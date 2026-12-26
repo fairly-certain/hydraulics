@@ -1003,6 +1003,7 @@ test "drain_clients_io_and_proto visits all 3 simultaneous clients without skipp
     provide {
         std.sys.Net.Live,
         std.sys.Poll.Live,
+        std.sys.Clock.Live,
         std.sys.SystemStdio,
     } {
         let .Ok((listener, ep)) = bind_direct_usb_listener() else {
@@ -1117,7 +1118,12 @@ test "drain_clients_io_and_proto visits all 3 simultaneous clients without skipp
                 break
             }
             wait_evs.clear()
-            let _ = std.sys.Poll.wait(mut poller, mut wait_evs, .Some(wait_dl - now_ns))?
+            let _ = std.sys.Poll.wait(mut poller, mut wait_evs, .Some(wait_dl - now_ns)) catch {
+                std.sys.IoError { .. } => {
+                    assert false
+                    break
+                }
+            }
             for ev in wait_evs {
                 if ev.readable {
                     if ev.token.raw == 10 { ready_a = true }
