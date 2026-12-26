@@ -239,8 +239,8 @@ uint32_t hyd_csd_hit_border(
         return HYD_CSD_EDGE_NONE;
     }
     int64_t strip_h64 = (int64_t)HYD_CSD_TITLE_H + (int64_t)content_h + (int64_t)HYD_CSD_BORDER;
-    if (strip_h64 > (int64_t)INT32_MAX) {
-        strip_h64 = (int64_t)INT32_MAX;
+    if (strip_h64 > (int64_t)HYD_CSD_MAX_BUF_W) {
+        strip_h64 = (int64_t)HYD_CSD_MAX_BUF_W;
     }
     int32_t strip_h = (int32_t)strip_h64;
     if (part == HYD_CSD_LEFT) {

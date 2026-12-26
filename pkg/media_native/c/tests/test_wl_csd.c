@@ -271,15 +271,24 @@ static void test_hit_testing_across_widths(void) {
         assert(hyd_csd_hit_titlebar(w, w, 10, 0, NULL) == HYD_CSD_HIT_NONE);
         assert(hyd_csd_hit_titlebar(w, 10, HYD_CSD_TITLE_H, 0, NULL) == HYD_CSD_HIT_NONE);
 
-        /* Border strips including 16384 height. */
+        /* Border strips including 16384 height clamped symmetrically to HYD_CSD_MAX_BUF_W. */
         uint32_t ch = (w == 16384) ? 16384u : 720u;
         int32_t strip_h = HYD_CSD_TITLE_H + (int32_t)ch + HYD_CSD_BORDER;
+        if (strip_h > (int32_t)HYD_CSD_MAX_BUF_W) strip_h = (int32_t)HYD_CSD_MAX_BUF_W;
         assert(hyd_csd_hit_border(HYD_CSD_LEFT, (uint32_t)w, ch, 1, 2, 0) == HYD_CSD_EDGE_TOP_LEFT);
         assert(hyd_csd_hit_border(HYD_CSD_LEFT, (uint32_t)w, ch, 1, strip_h / 2, 0) == HYD_CSD_EDGE_LEFT);
         assert(hyd_csd_hit_border(HYD_CSD_LEFT, (uint32_t)w, ch, 1, strip_h - 1, 0) == HYD_CSD_EDGE_BOTTOM_LEFT);
+        assert(hyd_csd_hit_border(HYD_CSD_LEFT, (uint32_t)w, ch, 1, strip_h, 0) == HYD_CSD_EDGE_NONE);
         assert(hyd_csd_hit_border(HYD_CSD_RIGHT, (uint32_t)w, ch, 1, 2, 0) == HYD_CSD_EDGE_TOP_RIGHT);
         assert(hyd_csd_hit_border(HYD_CSD_RIGHT, (uint32_t)w, ch, 1, strip_h / 2, 0) == HYD_CSD_EDGE_RIGHT);
         assert(hyd_csd_hit_border(HYD_CSD_RIGHT, (uint32_t)w, ch, 1, strip_h - 1, 0) == HYD_CSD_EDGE_BOTTOM_RIGHT);
+        assert(hyd_csd_hit_border(HYD_CSD_RIGHT, (uint32_t)w, ch, 1, strip_h, 0) == HYD_CSD_EDGE_NONE);
+        if (ch == 16384u) {
+            assert(strip_h == (int32_t)HYD_CSD_MAX_BUF_W);
+            assert(hyd_csd_hit_border(HYD_CSD_LEFT, (uint32_t)w, ch, 1, (int32_t)HYD_CSD_MAX_BUF_W - 1, 0) == HYD_CSD_EDGE_BOTTOM_LEFT);
+            assert(hyd_csd_hit_border(HYD_CSD_LEFT, (uint32_t)w, ch, 1, (int32_t)HYD_CSD_MAX_BUF_W, 0) == HYD_CSD_EDGE_NONE);
+            assert(hyd_csd_hit_border(HYD_CSD_RIGHT, (uint32_t)w, ch, 1, (int32_t)HYD_CSD_MAX_BUF_W, 0) == HYD_CSD_EDGE_NONE);
+        }
         assert(hyd_csd_hit_border(HYD_CSD_BOTTOM, (uint32_t)w, ch, 2, 1, 0) == HYD_CSD_EDGE_BOTTOM_LEFT);
         assert(hyd_csd_hit_border(HYD_CSD_BOTTOM, (uint32_t)w, ch, w / 2, 1, 0) == HYD_CSD_EDGE_BOTTOM);
         assert(hyd_csd_hit_border(HYD_CSD_BOTTOM, (uint32_t)w, ch, w - 2, 1, 0) == HYD_CSD_EDGE_BOTTOM_RIGHT);

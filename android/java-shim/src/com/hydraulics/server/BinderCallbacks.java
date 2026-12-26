@@ -37,7 +37,6 @@ final class BinderCallbacks {
     private volatile int virtualDisplayId = BinderShim.DISPLAY_ID_NONE, targetWidth, targetHeight, videoWidth, videoHeight;
     private float[] videoToTargetMatrix;
     private final float[] mappedOut = new float[2];
-    private static final double BOUNDS_EPS_PX = 1e-3;
     private long lastTouchDownMs;
     private final long[] pointerIds = new long[MAX_POINTERS];
     private final int[] localIds = new int[MAX_POINTERS], pointerTool = new int[MAX_POINTERS];
@@ -183,37 +182,9 @@ final class BinderCallbacks {
 
     private int actionDisplayId() { return configuredDisplayId != BinderShim.DISPLAY_ID_NONE ? configuredDisplayId : virtualDisplayId; }
     private int touchDisplayId() { int vd = virtualDisplayId; return vd != BinderShim.DISPLAY_ID_NONE ? vd : configuredDisplayId; }
-    private float mapCoord(int c, int src, int dst) { return (src > 0 && dst > 0 && src != dst) ? ((float) c * dst / src) : c; }
 
-    /**
-     * Maps video pixel {@code (x, y)} in top-left origin {@code [0, screenW] x [0, screenH]} to
-     * target display pixel coordinates in {@code [0, targetWidth] x [0, targetHeight]} using the
-     * exact inverse column-major affine matrix from {@code nativeComputeAffineMatrix}.
-     */
     private boolean mapPoint(int x, int y, int screenW, int screenH, float[] out) {
-        if (screenW <= 0 || screenH <= 0) { return false; }
-        int dstW = targetWidth, dstH = targetHeight;
-        float[] m = videoToTargetMatrix;
-        if (m == null) {
-            out[0] = mapCoord(x, screenW, dstW);
-            out[1] = mapCoord(y, screenH, dstH);
-            return true;
-        }
-        if (dstW <= 0 || dstH <= 0) { return false; }
-        // gl_filter.blood uses OpenGL bottom-left normalized coordinates: u = x / videoW, v = 1 - y / videoH.
-        double u = (double) x / screenW;
-        double v = 1.0 - ((double) y / screenH);
-        double u2 = m[0] * u + m[4] * v + m[12];
-        double v2 = m[1] * u + m[5] * v + m[13];
-        if (!Double.isFinite(u2) || !Double.isFinite(v2)) { return false; }
-        double tx = u2 * dstW;
-        double ty = (1.0 - v2) * dstH;
-        if (tx < -BOUNDS_EPS_PX || ty < -BOUNDS_EPS_PX || tx > dstW + BOUNDS_EPS_PX || ty > dstH + BOUNDS_EPS_PX) {
-            return false;
-        }
-        out[0] = (float) Math.max(0.0, Math.min(dstW, tx));
-        out[1] = (float) Math.max(0.0, Math.min(dstH, ty));
-        return true;
+        return ShimLogic.mapPoint(x, y, screenW, screenH, targetWidth, targetHeight, videoToTargetMatrix, out);
     }
 
     private int findPointer(long id) {

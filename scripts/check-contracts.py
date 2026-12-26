@@ -197,7 +197,7 @@ def check_jni_contract() -> list[str]:
             errors.append(f"check-contracts.py: missing EXPECTED_INT_FIELD_HINTS entry for {name}")
             continue
         rhs = exp_ints.get(idx, "")
-        if hint not in rhs:
+        if not re.search(rf"(?<![A-Za-z0-9_.]){re.escape(hint)}(?![A-Za-z0-9_])", rhs):
             errors.append(f"JNI slot mismatch at P index {idx} ({name}): expected '{hint}' in '{rhs}'")
 
     for name, idx in sorted(j_s.items(), key=lambda kv: kv[1]):

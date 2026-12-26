@@ -102,7 +102,7 @@ public final class Server {
         int origStay = 0, origTouches = 0, origScreenOff = -1, origImePolicy = -1;
         if (p[NativeBridge.P_SHOW_TOUCHES] != 0) {
             String old = BinderShim.Settings.getValue(BinderShim.TABLE_SYSTEM, "show_touches");
-            Integer oldVal = parseIntOrNull(old);
+            Integer oldVal = ShimLogic.parseIntOrNull(old);
             if (oldVal == null || (oldVal != 0 && oldVal != 1)) {
                 Log.w("Could not read current show_touches (value=" + old + "); leaving unchanged");
             } else if (oldVal != 1) {
@@ -114,7 +114,7 @@ public final class Server {
         if (p[NativeBridge.P_STAY_AWAKE] != 0) {
             int mask = BatteryManager.BATTERY_PLUGGED_AC | BatteryManager.BATTERY_PLUGGED_USB | BatteryManager.BATTERY_PLUGGED_WIRELESS;
             String old = BinderShim.Settings.getValue(BinderShim.TABLE_GLOBAL, "stay_on_while_plugged_in");
-            Integer oldVal = parseIntOrNull(old);
+            Integer oldVal = ShimLogic.parseIntOrNull(old);
             if (oldVal == null || oldVal < 0) {
                 Log.w("Could not read current stay_on_while_plugged_in (value=" + old + "); leaving unchanged");
             } else if (oldVal != mask) {
@@ -126,7 +126,7 @@ public final class Server {
         long reqScreenOff = p[NativeBridge.P_SCREEN_OFF_TIMEOUT];
         if (reqScreenOff >= 0) {
             String old = BinderShim.Settings.getValue(BinderShim.TABLE_SYSTEM, "screen_off_timeout");
-            Integer oldVal = parseIntOrNull(old);
+            Integer oldVal = ShimLogic.parseIntOrNull(old);
             if (oldVal == null || oldVal < 0) {
                 Log.w("Could not read current screen_off_timeout (value=" + old + "); leaving unchanged");
             } else if (oldVal != reqScreenOff) {
@@ -243,11 +243,6 @@ public final class Server {
         if ((flags & (NativeBridge.LIST_CAMERAS | NativeBridge.LIST_CAMERA_SIZES | NativeBridge.LIST_APPS)) != 0) { Workarounds.apply(); }
         if ((flags & (NativeBridge.LIST_CAMERAS | NativeBridge.LIST_CAMERA_SIZES)) != 0) { Log.print(BinderShim.buildCamerasReport((flags & NativeBridge.LIST_CAMERA_SIZES) != 0)); }
         if ((flags & NativeBridge.LIST_APPS) != 0) { Log.print(BinderShim.buildAppsReport()); }
-    }
-
-    private static Integer parseIntOrNull(String s) {
-        if (s == null || s.isEmpty()) { return null; }
-        try { return Integer.parseInt(s.trim()); } catch (NumberFormatException e) { return null; }
     }
 
     @SuppressLint("DiscouragedPrivateApi")

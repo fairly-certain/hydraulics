@@ -53,3 +53,28 @@ test "server_cache parse_sha256sum_output validates exact 64-hex token and delim
     assert parse_sha256sum_output("${expected}  /data/local/tmp/foo.jar\nextra") is .None
     assert parse_sha256sum_output("") is .None
 }
+
+test "server_cache build_promote_server_cmd verifies native sha256 before mv and rejects unsafe inputs" {
+    let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let remote = server_path_from_hex64(expected)
+    let tmp = unique_sibling_tmp_path("ba7816bf8f01cfea414140de5dae2223", 1234, 99)
+
+    let native_cmd = build_promote_server_cmd(tmp, remote, expected)
+    match native_cmd {
+        .Ok(cmd_str) => {
+            assert cmd_str.starts_with("got=")
+            assert cmd_str.contains("sha256sum '${tmp}' 2>/dev/null")
+            assert cmd_str.contains("in '${expected}'[[:space:]]*) mv -f '${tmp}' '${remote}' && echo OK ;; *) rm -f '${tmp}'; echo MISMATCH ;; esac")
+        }
+        .Err(_) => assert false,
+    }
+
+    let upstream_tmp = unique_sibling_tmp_path("upstream", 1234, 1)
+    assert build_promote_server_cmd(upstream_tmp, REMOTE_SERVER_PATH, "") == .Ok("mv -f '${upstream_tmp}' '${REMOTE_SERVER_PATH}' && echo OK")
+
+    assert !is_valid_lower_hex64("BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD")
+    assert !is_valid_lower_hex64("short")
+    assert build_promote_server_cmd(tmp, remote, "bad'digest") is .Err(_)
+    assert build_promote_server_cmd("/data/local/tmp/.hydraulics-server-bad'quote.tmp", remote, expected) is .Err(_)
+    assert build_promote_server_cmd(tmp, "/data/local/tmp/hydraulics-server-';rm.jar", expected) is .Err(_)
+}

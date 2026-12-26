@@ -28,3 +28,91 @@ test "ipc parse_ipc_command parses focus, focus token, ping, and rejects malform
     assert parse_ipc_command("unknown") == .Invalid
     assert parse_ipc_command("") == .Invalid
 }
+
+test "ipc pick_live_session_for_focus isolates local vs remote peer sessions (B4)" {
+    let local_old = hydraulics.client.SessionRecord {
+        serial: "emulator-5554"
+        pid: 100
+        window_title: "Local"
+        transport: "usb"
+        started_at_ms: 1000
+        backend: "wayland"
+        peer: ""
+    }
+    let remote_newer = hydraulics.client.SessionRecord {
+        serial: "emulator-5554"
+        pid: 200
+        window_title: "Remote"
+        transport: "tcp"
+        started_at_ms: 9000
+        backend: "wayland"
+        peer: "macbook"
+    }
+    let records_local: Vec<hydraulics.client.SessionRecord> = [local_old.clone(), remote_newer.clone()]
+    assert pick_live_session_for_focus(move records_local, "emulator-5554", "") == .Some(local_old.clone())
+
+    let records_remote: Vec<hydraulics.client.SessionRecord> = [local_old.clone(), remote_newer.clone()]
+    assert pick_live_session_for_focus(move records_remote, "emulator-5554", "macbook") == .Some(remote_newer.clone())
+
+    let records_other: Vec<hydraulics.client.SessionRecord> = [local_old.clone(), remote_newer.clone()]
+    assert pick_live_session_for_focus(move records_other, "emulator-5554", "other-peer") is .None
+}
+
+test "ipc classify_focus_reply distinguishes empty/unexpected (1) from explicit err (4) (M6)" {
+    assert classify_focus_reply("ok") == 0
+    assert classify_focus_reply("ok_fallback") == 3
+    assert classify_focus_reply("err") == 4
+    assert classify_focus_reply("") == 1
+    assert classify_focus_reply("weird") == 1
+}
+
+test "ipc SessionIpcServer.accept_ready preserves in-flight client and serves queued peer (M7)" {
+    provide { std.sys.Host, hydraulics.media.native.IoSinkSys } {
+        let pid = std.os.current_pid()
+        let nonce = std.sys.Clock.now() & 0xffff_ffff
+        let dir = "/tmp/hyd-ipc-m7-${pid}-${nonce}"
+        defer {
+            let _ = try std.sys.Fs.remove(dir)
+        }
+        let poller = std.sys.Poll.open() catch { _ => { assert false; return } }
+        defer {
+            let _ = try std.sys.Poll.close(mut poller)
+        }
+        let server = match SessionIpcServer.bind(dir, "ser-m7", pid, mut poller) {
+            .Ok(s) => move s
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        defer server.close(mut poller)
+
+        let sock_path = server.path.clone()
+        let c1 = std.sys.Unix.connect(sock_path) catch { _ => { assert false; return } }
+        defer std.sys.Net.close_quiet(move c1)
+        let c2 = std.sys.Unix.connect(sock_path) catch { _ => { assert false; return } }
+        defer std.sys.Net.close_quiet(move c2)
+        let _ = try std.sys.Net.set_nonblocking(c1, true)
+        let _ = try std.sys.Net.set_nonblocking(c2, true)
+
+        server.accept_ready(mut poller)
+        // Second accept_ready while c1 is in-flight must NOT close/replace c1.
+        server.accept_ready(mut poller)
+        assert server.client is .Some(_)
+
+        server.reply_and_close(mut poller, b"ok\n")
+        let r1 = std.bytes.Bytes.with_capacity(16)
+        let n1 = std.sys.Net.recv_upto(c1, mut r1, 16) catch { _ => { assert false; return } }
+        assert n1 == 3
+        assert r1.into_str_lossy() == "ok\n"
+
+        // Now that c1 is closed, queued c2 is accepted and receives its own reply.
+        server.accept_ready(mut poller)
+        assert server.client is .Some(_)
+        server.reply_and_close(mut poller, b"ok_fallback\n")
+        let r2 = std.bytes.Bytes.with_capacity(32)
+        let n2 = std.sys.Net.recv_upto(c2, mut r2, 32) catch { _ => { assert false; return } }
+        assert n2 == 12
+        assert r2.into_str_lossy() == "ok_fallback\n"
+    }
+}

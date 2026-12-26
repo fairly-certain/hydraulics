@@ -899,10 +899,11 @@ priv fn open_video_once_deadline(
 }
 
 /// Connects to `localabstract:scrcpy_<scid>` with a low-latency poll cadence (2 ms for
-/// attempts 0..15, 5 ms for 16..49, 12 ms for 50..79, 25 ms for 80..99, then 40 ms) under one
-/// monotonic `CONNECT_TIMEOUT_NS` deadline spanning transport open, `localabstract:`, and the
-/// dummy-byte wait, polling `shell_fd` concurrently and checking `std.tasks.scope_cancelled()`.
-pub fn connect_video_polling_shell(
+/// attempts 0..15, 5 ms for 16..49, 12 ms for 50..79, 25 ms for 80..99, then 40 ms) under the
+/// caller-supplied monotonic `connect_deadline_ns` spanning transport open, `localabstract:`,
+/// and the dummy-byte wait, polling `shell_fd` concurrently and checking
+/// `std.tasks.scope_cancelled()`.
+pub fn connect_video_polling_shell_deadline(
     endpoint: hydraulics.adb.Endpoint,
     spec: hydraulics.adb.TunnelSpec,
     shell_fd: std.os.Fd,
@@ -910,8 +911,8 @@ pub fn connect_video_polling_shell(
     mut events: Vec<std.sys.PollEvent>,
     mut shell_buf: std.bytes.Bytes,
     mut shell_open: bool,
+    connect_deadline_ns: u64,
 ) -> Result<std.os.Fd, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
-    let connect_deadline_ns = std.sys.Clock.now().saturating_add(CONNECT_TIMEOUT_NS)
     let sock_name = hydraulics.adb.scrcpy_socket_name(spec.scid)
     // On high-RTT non-default ADB endpoints (e.g. SSH tunnels), pre-authenticate one
     // `host:transport:<serial>` socket during ART boot and wait for the server's first
@@ -1104,6 +1105,29 @@ pub fn connect_video_polling_shell(
             }
         }
     }
+}
+
+/// Convenience wrapper around `connect_video_polling_shell_deadline` using `CONNECT_TIMEOUT_NS`.
+pub fn connect_video_polling_shell(
+    endpoint: hydraulics.adb.Endpoint,
+    spec: hydraulics.adb.TunnelSpec,
+    shell_fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    mut shell_buf: std.bytes.Bytes,
+    mut shell_open: bool,
+) -> Result<std.os.Fd, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let connect_deadline_ns = std.sys.Clock.now().saturating_add(CONNECT_TIMEOUT_NS)
+    connect_video_polling_shell_deadline(
+        endpoint,
+        spec,
+        shell_fd,
+        mut poller,
+        mut events,
+        mut shell_buf,
+        mut shell_open,
+        connect_deadline_ns,
+    )
 }
 
 @derive(Copy)
@@ -1659,7 +1683,8 @@ priv fn launch_and_connect_loopback(
     std.sys.Clock,
     std.sys.Stdio,
 } {
-    let shell_fd = hydraulics.adb.smart_open_shell(endpoint, serial, shell_cmd) catch {
+    let deadline_ns = std.sys.Clock.now().saturating_add(HANDSHAKE_TIMEOUT_NS)
+    let shell_fd = hydraulics.adb.smart_open_shell_deadline(endpoint, serial, shell_cmd, deadline_ns) catch {
         e => return .Failed("failed to launch scrcpy-server: ${e}")
     }
     if (try std.sys.Net.set_nonblocking(shell_fd, true)) is .Err(e) {
@@ -1672,7 +1697,7 @@ priv fn launch_and_connect_loopback(
         return .Failed("failed registering shell socket: ${e}")
     }
     let shell_open = true
-    match connect_video_polling_shell(
+    match connect_video_polling_shell_deadline(
         endpoint,
         primary_spec,
         shell_fd,
@@ -1680,6 +1705,7 @@ priv fn launch_and_connect_loopback(
         mut events,
         mut shell_buf,
         mut shell_open,
+        deadline_ns,
     ) {
         .Ok(primary_fd) => .Ready { shell_fd: move shell_fd, primary_fd: move primary_fd, shell_open }
         .Err(msg) => {

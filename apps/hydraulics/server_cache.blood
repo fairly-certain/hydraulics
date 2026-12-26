@@ -144,6 +144,59 @@ pub fn sha256sum_matches_jar(raw: str, expected_hex64: str) -> bool {
     true
 }
 
+/// Returns `true` when `s` is exactly 64 lowercase hexadecimal ASCII characters.
+pub fn is_valid_lower_hex64(s: str) -> bool {
+    if s.len() != 64 {
+        return false
+    }
+    for i in 0..64 {
+        if !is_lower_hex_byte(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Builds the atomic remote staging promote command for `mv -f <tmp_path> <remote_path>`.
+/// When `expected_hex64` is non-empty (native JAR), verifies `<tmp_path>`'s full 64-hex
+/// SHA-256 on the device before `mv -f` inside the same single shell command, removing
+/// `<tmp_path>` and printing `MISMATCH` on any hash mismatch or `sha256sum` failure.
+pub fn build_promote_server_cmd(
+    tmp_path: str,
+    remote_path: str,
+    expected_hex64: str,
+) -> Result<str, str> {
+    if !is_valid_safe_tmp_path(tmp_path) {
+        return .Err("unsafe remote staging path: $tmp_path")
+    }
+    if !is_safe_remote_target(remote_path) {
+        return .Err("unsafe remote server path: $remote_path")
+    }
+    if expected_hex64.is_empty() {
+        return .Ok("mv -f '$tmp_path' '$remote_path' && echo OK")
+    }
+    if !is_valid_lower_hex64(expected_hex64) {
+        return .Err("invalid expected sha256 digest: $expected_hex64")
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("got=")
+    out.push_byte('$')
+    out.push_str("(sha256sum '")
+    out.push_str(tmp_path)
+    out.push_str("' 2>/dev/null); case \"")
+    out.push_byte('$')
+    out.push_str("got\" in '")
+    out.push_str(expected_hex64)
+    out.push_str("'[[:space:]]*) mv -f '")
+    out.push_str(tmp_path)
+    out.push_str("' '")
+    out.push_str(remote_path)
+    out.push_str("' && echo OK ;; *) rm -f '")
+    out.push_str(tmp_path)
+    out.push_str("'; echo MISMATCH ;; esac")
+    .Ok(out.into_str_lossy())
+}
+
 /// Result of preparing a server JAR on the target Android device.
 pub struct PreparedServerJar {
     pub remote_path: str
@@ -242,17 +295,28 @@ pub fn prepare_server_jar_on_device(
         cleanup_remote_tmp(endpoint, serial, tmp_path)
         return .Err("adb push failed: ${e}")
     }
+    let promote_cmd = match build_promote_server_cmd(tmp_path, remote_path, expected_hex64) {
+        .Ok(cmd) => cmd
+        .Err(msg) => {
+            cleanup_remote_tmp(endpoint, serial, tmp_path)
+            return .Err(msg)
+        }
+    }
     match try hydraulics.adb.smart_shell_output_bounded(
         endpoint,
         serial,
-        "mv -f '$tmp_path' '$remote_path' && echo OK",
+        promote_cmd,
         64,
         SERVER_RENAME_TIMEOUT_NS,
     ) {
         .Ok(out) => {
-            if out.trim() != "OK" {
+            let trimmed = out.trim()
+            if trimmed == "MISMATCH" {
+                return .Err("adb staged server sha256sum verification failed (MISMATCH); unverified staging file removed")
+            }
+            if trimmed != "OK" {
                 cleanup_remote_tmp(endpoint, serial, tmp_path)
-                return .Err("adb atomic rename failed: unexpected output '${out.trim()}'")
+                return .Err("adb atomic rename failed: unexpected output '$trimmed'")
             }
         }
         .Err(e) => {

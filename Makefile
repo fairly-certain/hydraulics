@@ -2,6 +2,7 @@ BLOOD ?= $(HOME)/.blood/bin/blood
 PREFIX ?= $(HOME)/.local/bin
 SHARE_DIR ?= $(HOME)/.local/share/hydraulics
 
+.DEFAULT_GOAL := typecheck
 .PHONY: check check-contracts test-c test-java typecheck lint test build install clean
 
 check-contracts:
@@ -20,7 +21,9 @@ test-java:
 	@if javac -version >/dev/null 2>&1 && java -version >/dev/null 2>&1; then \
 		tmp_dir="$$(mktemp -d)"; \
 		trap 'rm -rf "$$tmp_dir"' EXIT; \
-		javac -Xlint:all -Werror -d "$$tmp_dir" android/java-shim/tests/ShimUnitTests.java && \
+		javac -Xlint:all -Werror -d "$$tmp_dir" \
+			android/java-shim/src/com/hydraulics/server/ShimLogic.java \
+			android/java-shim/tests/ShimUnitTests.java && \
 		java -cp "$$tmp_dir" ShimUnitTests; \
 	else \
 		echo "[test-java] skipping: javac/java not available"; \

@@ -54,7 +54,7 @@ final class VideoAudioBridge {
         final boolean cameraHighSpeed;
         final boolean cameraTorch;
         final float cameraZoom;
-        private volatile int cachedVideoAlignment;
+        final ShimLogic.AlignmentCache alignmentCache;
 
         VideoConfig(long[] p, String[] s, boolean sendStreamMeta, boolean sendFrameMeta) {
             this.codecId = (int) p[NativeBridge.P_VIDEO_CODEC_ID];
@@ -92,6 +92,7 @@ final class VideoAudioBridge {
             this.cameraTorch = p[NativeBridge.P_CAMERA_TORCH] != 0;
             long zoomMilli = p[NativeBridge.P_CAMERA_ZOOM_MILLI];
             this.cameraZoom = zoomMilli > 0 ? zoomMilli / 1000.0f : 1.0f;
+            this.alignmentCache = new ShimLogic.AlignmentCache(this.minSizeAlignment, this.ignoreVideoEncoderConstraints);
         }
     }
 
@@ -104,7 +105,6 @@ final class VideoAudioBridge {
     private static final int[] MAX_SIZE_FALLBACK = { 2560, 1920, 1600, 1280, 1024, 800 };
     private static final int MAX_CONSECUTIVE_ERRORS = 3;
     private static final int FLEX_DEFAULT_WIDTH = 1280, FLEX_DEFAULT_HEIGHT = 960, FLEX_DEFAULT_DPI = 160;
-    private static final int DEFAULT_CODEC_ALIGNMENT_FALLBACK = 8;
 
     private static final int VD_FLAG_SUPPORTS_TOUCH = 1 << 6;
     private static final int VD_FLAG_ROTATES_WITH_CONTENT = 1 << 7;
@@ -1201,32 +1201,17 @@ final class VideoAudioBridge {
     }
 
     static int resolveVideoAlignment(VideoConfig cfg) {
-        int cached = cfg.cachedVideoAlignment;
-        if (cached > 0) {
-            return cached;
+        boolean wasCached = cfg.alignmentCache.cachedAlignment() > 0;
+        int effCodec = cfg.codecId == 0 ? NativeBridge.CODEC_ID_H264 : cfg.codecId;
+        int effAlign = cfg.alignmentCache.resolve(() -> queryCodecAlignment(videoMime(effCodec), cfg.encoderName));
+        if (!wasCached) {
+            if (cfg.alignmentCache.cachedAlignment() > 0) {
+                Log.d("Video codec size alignment: effective=" + effAlign + "px");
+            } else {
+                Log.d("Video codec alignment lookup failed; using uncached fallback=" + effAlign + "px");
+            }
         }
-        synchronized (cfg) {
-            cached = cfg.cachedVideoAlignment;
-            if (cached > 0) {
-                return cached;
-            }
-            int minAlign = Math.max(1, cfg.minSizeAlignment);
-            if (cfg.ignoreVideoEncoderConstraints) {
-                cfg.cachedVideoAlignment = minAlign;
-                return minAlign;
-            }
-            int effCodec = cfg.codecId == 0 ? NativeBridge.CODEC_ID_H264 : cfg.codecId;
-            Integer codecAlign = queryCodecAlignment(videoMime(effCodec), cfg.encoderName);
-            if (codecAlign == null) {
-                int fallback = Math.max(DEFAULT_CODEC_ALIGNMENT_FALLBACK, minAlign);
-                Log.d("Video codec alignment lookup failed; using uncached fallback=" + fallback + "px");
-                return fallback;
-            }
-            int effAlign = Math.max(codecAlign, minAlign);
-            Log.d("Video codec size alignment: codec=" + codecAlign + "px, effective=" + effAlign + "px");
-            cfg.cachedVideoAlignment = effAlign;
-            return effAlign;
-        }
+        return effAlign;
     }
 
     private static Integer queryCodecAlignment(String mime, String encoderName) {
@@ -1253,7 +1238,7 @@ final class VideoAudioBridge {
                 }
                 break;
             }
-            return DEFAULT_CODEC_ALIGNMENT_FALLBACK;
+            return ShimLogic.DEFAULT_CODEC_ALIGNMENT_FALLBACK;
         } catch (Throwable t) {
             Log.d("Could not query video encoder alignment for " + mime + ": " + t.getMessage());
             return null;

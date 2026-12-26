@@ -202,6 +202,11 @@ pub fn SessionIpcServer.accept_ready(
     mut s: SessionIpcServer,
     mut poller: std.sys.Poller,
 ) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    // M7: Never replace/close an in-flight client; leave queued peers in the kernel
+    // listen backlog (IPC_BACKLOG = 8) until reply_and_close finishes the active client.
+    if s.client is .Some(_) {
+        return
+    }
     let listener_opt = std.mem.replace(mut s.listener, .None)
     match move listener_opt {
         .None => (),
@@ -230,6 +235,7 @@ pub fn SessionIpcServer.accept_ready(
                             deregister_quiet(mut poller, old)
                             std.sys.Net.close_quiet(move old)
                         }
+                        break
                     }
                     .Err(std.sys.IoError { kind, path }) => {
                         if !(kind is .WouldBlock) {
@@ -380,14 +386,56 @@ pub fn SessionIpcServer.close(
     remove_file_quiet(path)
 }
 
-/// CLI handler for `--focus-serial <serial>`: locates the live session, connects to its
-/// local Unix socket, sends `"focus\n"`, and verifies the reply using non-blocking I/O
-/// and a strict 1.5 s total deadline.
+/// Picks the newest live session matching both `serial` and `expected_peer`
+/// so local `--focus-serial` never activates a remote peer session (or vice versa).
+pub fn pick_live_session_for_focus(
+    move records: Vec<hydraulics.client.SessionRecord>,
+    serial: str,
+    expected_peer: str,
+) -> Option<hydraulics.client.SessionRecord> {
+    let best: Option<hydraulics.client.SessionRecord> = .None
+    for rec in move records {
+        if rec.serial != serial || rec.peer != expected_peer {
+            continue
+        }
+        let replace = match best {
+            .None => true
+            .Some(cur) => {
+                rec.started_at_ms > cur.started_at_ms
+                    || (rec.started_at_ms == cur.started_at_ms && rec.pid > cur.pid)
+            }
+        }
+        if replace {
+            best = .Some(move rec)
+        }
+    }
+    best
+}
+
+/// Maps a focus IPC reply line to the `--focus-serial` CLI exit code:
+/// `0` on `"ok"`, `3` on `"ok_fallback"`, `4` on explicit `"err"`,
+/// and `1` on empty/closed or unexpected replies.
+pub fn classify_focus_reply(text: str) -> u8 {
+    if text == "ok" {
+        return 0
+    }
+    if text == "ok_fallback" {
+        return 3
+    }
+    if text == "err" {
+        return 4
+    }
+    1
+}
+
+/// CLI handler for `--focus-serial <serial>`: locates the live session matching
+/// `resolve_session_peer()`, connects to its local Unix socket, sends `"focus\n"`,
+/// and verifies the reply using non-blocking I/O and a strict 1.5 s total deadline.
 /// Exit codes:
 /// - `0`: focus activated (`"ok"`)
-/// - `1`: no live session, connect failure, timeout, or I/O error
+/// - `1`: no live session, connect failure, timeout, empty/unexpected reply, or I/O error
 /// - `3`: live session exists, but compositor did not activate focus (`"ok_fallback"`)
-/// - `4`: live session exists, but focus activation failed or was rejected (`"err"`)
+/// - `4`: live session exists, and explicitly returned `"err"`
 pub fn focus_serial_cmd(serial: str) -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
@@ -399,9 +447,13 @@ pub fn focus_serial_cmd(serial: str) -> u8 needs {
     std.sys.Stdio,
 } {
     let sessions_dir = resolve_sessions_dir()
-    let found = hydraulics.client.find_live_session_by_serial(
+    let expected_peer = resolve_session_peer()
+    if (try hydraulics.client.session_socket_path(sessions_dir, serial, 1)) is .Err(e) {
+        std.sys.Stdio.eprintln("[hydraulics] error: invalid session serial '$serial': ${e}")
+        return 1
+    }
+    let live = hydraulics.client.list_live_sessions(
         sessions_dir,
-        serial,
         { pid => is_pid_alive(pid) },
     ) catch {
         e => {
@@ -409,6 +461,7 @@ pub fn focus_serial_cmd(serial: str) -> u8 needs {
             return 1
         }
     }
+    let found = pick_live_session_for_focus(move live, serial, expected_peer)
     let .Some(rec) = found else {
         std.sys.Stdio.eprintln("[hydraulics] error: no live hydraulics session found for serial '$serial'")
         return 1
@@ -539,17 +592,22 @@ pub fn focus_serial_cmd(serial: str) -> u8 needs {
             return 1
         }
     }
-    if text == "ok" {
+    let code = classify_focus_reply(text)
+    if code == 0 {
         return 0
     }
-    if text == "ok_fallback" {
+    if code == 3 {
         std.sys.Stdio.eprintln("[hydraulics] warn: session for '$serial' is running, but compositor did not activate focus")
         return 3
     }
-    if text == "err" {
+    if code == 4 {
         std.sys.Stdio.eprintln("[hydraulics] error: live session for '$serial' failed or rejected focus activation")
         return 4
     }
-    std.sys.Stdio.eprintln("[hydraulics] error: focus request rejected for '$serial': '$text'")
-    4
+    if text.is_empty() {
+        std.sys.Stdio.eprintln("[hydraulics] error: focus IPC closed without reply for '$serial'")
+    } else {
+        std.sys.Stdio.eprintln("[hydraulics] error: unexpected focus reply for '$serial': '$text'")
+    }
+    1
 }
