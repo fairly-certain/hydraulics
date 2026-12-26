@@ -24,3 +24,16 @@ timestamp	wave	subject	commit	platform	benchmark	metric	value	unit	baseline_ref	
 2026-12-26T22:59:00Z	v3_w1	hydraulics-v3-mux	2fd6924	macos-arm64	agent_rpc	shot_png_full_usb_p50_ms	171.68	ms	v1_final:391.85	-56.2	android14-arm64-usb,5r,1080x2400,119767B,read-only
 2026-12-26T22:59:00Z	v3_w1	hydraulics-v3-mux	2fd6924	macos-arm64	agent_rpc	shot_jpeg_1024_usb_p50_ms	132.28	ms	v2_final:188.01	-29.6	android14-arm64-usb,5r,461x1024,28328B,frameScale,read-only
 2026-12-26T22:59:00Z	v3_w1	hydraulics-v3-mux	2fd6924	macos-arm64	agent_rpc	shot_webp_1024_usb_p50_ms	173.19	ms	v2_final:185.96	-6.9	android14-arm64-usb,5r,461x1024,13716B,frameScale,read-only
+2026-12-26T23:55:00Z	v3_w2	hydraulics-v3-mux	2770afd	linux-x86_64	agent_rpc	ui_full_settings_emu_p50_ms	3.74	ms	v1_final:1951.61	-99.8	Pixel_5_API_35,5r,Android-Settings,19389B
+2026-12-26T23:55:00Z	v3_w2	hydraulics-v3-mux	2770afd	linux-x86_64	agent_rpc	ui_compact_settings_emu_p50_ms	3.51	ms	v3_w2_full:3.74	-6.1	Pixel_5_API_35,5r,Android-Settings,9162B,-52.7pct-bytes,55-elems
+2026-12-26T23:55:00Z	v3_w2	hydraulics-v3-mux	2770afd	linux-x86_64	agent_rpc	ui_diff_unchanged_emu_p50_ms	3.83	ms	v3_w2_full:3.74	+2.4	Pixel_5_API_35,5r,18B,-99.9pct-bytes
+2026-12-26T23:55:00Z	v3_w2	hydraulics-v3-mux	2770afd	linux-x86_64	agent_rpc	wait_for_present_emu_p50_ms	3.11	ms	-	0.0	Pixel_5_API_35,5r,event-driven,min=2.58
+2026-12-26T23:55:00Z	v3_w2	hydraulics-v3-mux	2770afd	linux-x86_64	agent_rpc	wait_idle_100ms_emu_p50_ms	102.91	ms	-	0.0	Pixel_5_API_35,5r,quiet_ms=100,2.91ms-overhead,min=102.09
+2026-12-26T23:55:00Z	v3_w2	hydraulics-v3-mux	2770afd	linux-x86_64	agent_rpc	batch_5step_emu_p50_ms	76.97	ms	-	0.0	Pixel_5_API_35,5r,1-HYD1-roundtrip,incl-50ms-idle,min=57.01
+2026-12-26T23:55:00Z	v3_w2	hydraulics-v3-mux	2770afd	linux-x86_64	agent_rpc	headless_som_png_1024_emu_p50_ms	29.83	ms	-	0.0	Pixel_5_API_35,5r,55-marks,73211B
+2026-12-26T23:55:00Z	v3_w2	hydraulics-v3-mux	2770afd	linux-x86_64	agent_rpc	headless_som_jpeg_1024_emu_p50_ms	32.84	ms	-	0.0	Pixel_5_API_35,5r,55-marks,161586B
+2026-12-26T23:55:00Z	v3_w2	hydraulics-v3-mux	2770afd	linux-x86_64	agent_rpc	headless_visual_diff_1024_emu_p50_ms	30.94	ms	-	0.0	Pixel_5_API_35,5r,png-1024-diff
+2026-12-26T23:55:00Z	v3_w2	hydraulics-v3-mirror	2770afd	linux-x86_64	mirror_ipc	mirror_som_jpeg_1080p_emu_p50_ms	119.95	ms	-	0.0	Pixel_5_API_35,5r,1080x2340,55-marks,431906B
+2026-12-26T23:55:00Z	v3_w2	hydraulics-v3-mirror	2770afd	linux-x86_64	mirror_ipc	mirror_som_png_1080p_emu_p50_ms	121.30	ms	-	0.0	Pixel_5_API_35,5r,1080x2340,55-marks,180891B
+2026-12-26T23:55:00Z	v3_w2	cradle-v3-mcp	c601563+hyd@2770afd	linux-x86_64	mcp_stdio	ui_compact_emu_ms	9.48	ms	-	0.0	Pixel_5_API_35,15-tools-live
+2026-12-26T23:55:00Z	v3_w2	cradle-v3-mcp	c601563+hyd@2770afd	linux-x86_64	mcp_stdio	som_jpeg_1024_emu_ms	32.08	ms	-	0.0	Pixel_5_API_35,55-marks,persistent-stdio
