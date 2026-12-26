@@ -1,0 +1,382 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to validate/package (dry-run when not on a tag ref)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  BLOOD_VERSION: v0.0.23
+  SDL3_VERSION: 3.4.2
+  ANDROID_NDK_VERSION: "29.0.14206865"
+
+jobs:
+  validate:
+    name: Validate target ref and version grammar
+    runs-on: ubuntu-latest
+    outputs:
+      target_ref: ${{ steps.ref.outputs.target_ref }}
+      tag: ${{ steps.ref.outputs.tag }}
+      is_tag: ${{ steps.ref.outputs.is_tag }}
+      is_prerelease: ${{ steps.ref.outputs.is_prerelease }}
+    steps:
+      - name: Validate release tag grammar
+        id: ref
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          GITHUB_REF_FULL: ${{ github.ref }}
+          GITHUB_REF_SHORT: ${{ github.ref_name }}
+        run: |
+          SEMVER_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'
+          TARGET_REF="${GITHUB_REF_FULL}"
+          IS_TAG="false"
+          TAG=""
+          IS_PRERELEASE="false"
+
+          if [ -n "${INPUT_TAG}" ]; then
+            if [[ "${GITHUB_REF_FULL}" == refs/tags/* ]] && [ "${INPUT_TAG}" != "${GITHUB_REF_SHORT}" ]; then
+              echo "Conflicting tag selection: workflow ref is '${GITHUB_REF_SHORT}' but inputs.tag is '${INPUT_TAG}'" >&2
+              exit 1
+            fi
+            TAG="${INPUT_TAG}"
+            TARGET_REF="refs/tags/${TAG}"
+            IS_TAG="true"
+            if [[ ! "${TAG}" =~ ${SEMVER_RE} ]]; then
+              echo "Invalid release tag '${TAG}'; expected strict SemVer vX.Y.Z[-prerelease]" >&2
+              exit 1
+            fi
+          elif [[ "${GITHUB_REF_FULL}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_SHORT}"
+            TARGET_REF="refs/tags/${TAG}"
+            IS_TAG="true"
+            if [[ ! "${TAG}" =~ ${SEMVER_RE} ]]; then
+              echo "Invalid release tag '${TAG}'; expected strict SemVer vX.Y.Z[-prerelease]" >&2
+              exit 1
+            fi
+          fi
+
+          if [ "${IS_TAG}" = "true" ] && [[ "${TAG}" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          {
+            echo "target_ref=${TARGET_REF}"
+            echo "tag=${TAG}"
+            echo "is_tag=${IS_TAG}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Validated target_ref=${TARGET_REF} tag=${TAG} is_tag=${IS_TAG} is_prerelease=${IS_PRERELEASE}"
+
+  android-server:
+    name: Build multi-ABI hydraulics-server.jar
+    runs-on: ubuntu-latest
+    needs: validate
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.validate.outputs.target_ref }}
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          mkdir -p "$HOME/.blood/toolchains/${BLOOD_VERSION}" "$HOME/.blood/bin"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}/blood-${BLOOD_VERSION#v}-linux-x86_64.tar.gz" \
+            | tar -xz -C "$HOME/.blood/toolchains/${BLOOD_VERSION}"
+          ln -sfn "toolchains/${BLOOD_VERSION}" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Ensure Android SDK platform 35, build-tools 35.0.0, and NDK ${{ env.ANDROID_NDK_VERSION }}
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(command -v sdkmanager || echo "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager")"
+          yes | "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;${ANDROID_NDK_VERSION}" >/dev/null
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Fetch locked packages
+        run: blood pkg fetch
+
+      - name: Build multi-ABI hydraulics-server.jar
+        run: ./scripts/build-android-server.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hydraulics-server-jar
+          path: build/android/hydraulics-server.jar
+          if-no-files-found: error
+
+  build-linux:
+    name: Package Linux x86_64 tarball
+    runs-on: ubuntu-latest
+    needs: [validate, android-server]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.validate.outputs.target_ref }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          mkdir -p "$HOME/.blood/toolchains/${BLOOD_VERSION}" "$HOME/.blood/bin"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}/blood-${BLOOD_VERSION#v}-linux-x86_64.tar.gz" \
+            | tar -xz -C "$HOME/.blood/toolchains/${BLOOD_VERSION}"
+          ln -sfn "toolchains/${BLOOD_VERSION}" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install Linux dev headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libpipewire-0.3-dev \
+            libvulkan-dev \
+            libavcodec-dev \
+            libavformat-dev \
+            libavutil-dev \
+            libopus-dev \
+            libusb-1.0-0-dev
+          curl -fsSL "https://github.com/libsdl-org/SDL/releases/download/release-${SDL3_VERSION}/SDL3-${SDL3_VERSION}.tar.gz" \
+            | sudo tar -xz --strip-components=2 -C /usr/local/include "SDL3-${SDL3_VERSION}/include/SDL3"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: hydraulics-server-jar
+          path: build/android
+
+      - name: Fetch locked packages
+        run: blood pkg fetch
+
+      - name: Check, build, and package Linux tarball
+        env:
+          RELEASE_IS_TAG: ${{ needs.validate.outputs.is_tag }}
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          make check
+          make build
+          VER_OUT="$(./build/hydraulics --version)"
+          echo "${VER_OUT}"
+          if [ "${RELEASE_IS_TAG}" = "true" ]; then
+            BASE_VER="${RELEASE_TAG#v}"
+            BASE_VER="${BASE_VER%%-*}"
+            case "${VER_OUT}" in
+              "hydraulics ${BASE_VER}"|"hydraulics ${BASE_VER} "*) ;;
+              *)
+                echo "Version mismatch: binary reported '${VER_OUT}', expected 'hydraulics ${BASE_VER}' for tag '${RELEASE_TAG}'" >&2
+                exit 1
+                ;;
+            esac
+          fi
+          ./scripts/release-tarball.sh \
+            --target linux_amd64 \
+            --out-dir dist \
+            --server-jar build/android/hydraulics-server.jar \
+            --require-server-jar \
+            --no-checksums
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-amd64
+          path: dist/hydraulics_linux_amd64.tar.gz
+          if-no-files-found: error
+
+  build-macos:
+    name: Package macOS arm64 tarball
+    runs-on: macos-15
+    needs: [validate, android-server]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.validate.outputs.target_ref }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          mkdir -p "$HOME/.blood/toolchains/${BLOOD_VERSION}" "$HOME/.blood/bin"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}/blood-${BLOOD_VERSION#v}-macos-arm64.tar.gz" \
+            | tar -xz -C "$HOME/.blood/toolchains/${BLOOD_VERSION}"
+          ln -sfn "toolchains/${BLOOD_VERSION}" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install macOS dependencies
+        run: brew install sdl3 ffmpeg opus libusb
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: hydraulics-server-jar
+          path: build/android
+
+      - name: Fetch locked packages
+        run: blood pkg fetch
+
+      - name: Check, build, and package macOS tarball
+        env:
+          RELEASE_IS_TAG: ${{ needs.validate.outputs.is_tag }}
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          make check
+          make build
+          VER_OUT="$(./build/hydraulics --version)"
+          echo "${VER_OUT}"
+          if [ "${RELEASE_IS_TAG}" = "true" ]; then
+            BASE_VER="${RELEASE_TAG#v}"
+            BASE_VER="${BASE_VER%%-*}"
+            case "${VER_OUT}" in
+              "hydraulics ${BASE_VER}"|"hydraulics ${BASE_VER} "*) ;;
+              *)
+                echo "Version mismatch: binary reported '${VER_OUT}', expected 'hydraulics ${BASE_VER}' for tag '${RELEASE_TAG}'" >&2
+                exit 1
+                ;;
+            esac
+          fi
+          ./scripts/release-tarball.sh \
+            --target darwin_arm64 \
+            --out-dir dist \
+            --server-jar build/android/hydraulics-server.jar \
+            --require-server-jar \
+            --no-checksums
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-darwin-arm64
+          path: dist/hydraulics_darwin_arm64.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Generate checksums and publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [validate, android-server, build-linux, build-macos]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-linux-amd64
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-darwin-arm64
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: hydraulics-server-jar
+          path: dist
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          (
+            cd dist
+            sha256sum hydraulics_darwin_arm64.tar.gz hydraulics_linux_amd64.tar.gz hydraulics-server.jar > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && needs.validate.outputs.is_tag == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          RELEASE_IS_PRERELEASE: ${{ needs.validate.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          TAG="${RELEASE_TAG}"
+          EXPECTED_ASSETS=(
+            hydraulics_darwin_arm64.tar.gz
+            hydraulics_linux_amd64.tar.gz
+            hydraulics-server.jar
+          )
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            EXISTING_DIR="$(mktemp -d)"
+            trap 'rm -rf "${EXISTING_DIR}"' EXIT
+            if ! gh release download "${TAG}" --repo "${GITHUB_REPOSITORY}" \
+              --pattern SHA256SUMS.txt --dir "${EXISTING_DIR}"; then
+              echo "Release ${TAG} already exists but is missing SHA256SUMS.txt; refusing to clobber" >&2
+              exit 1
+            fi
+            EXISTING_ASSETS="$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" \
+              --json assets --jq '.assets[].name')"
+            for asset in "${EXPECTED_ASSETS[@]}" SHA256SUMS.txt; do
+              if ! printf '%s\n' "${EXISTING_ASSETS}" | grep -Fxq "${asset}"; then
+                echo "Release ${TAG} already exists but is missing expected asset ${asset}; refusing to clobber" >&2
+                exit 1
+              fi
+            done
+            python3 - "${EXISTING_DIR}/SHA256SUMS.txt" dist/SHA256SUMS.txt "${EXPECTED_ASSETS[@]}" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          line_re = re.compile(r"^([0-9a-f]{64}) [ *]([^/\s]+)$")
+
+          def parse(path_str: str) -> dict[str, str]:
+              entries: dict[str, str] = {}
+              for lineno, line in enumerate(Path(path_str).read_text(encoding="utf-8").splitlines(), 1):
+                  if not line.strip():
+                      continue
+                  m = line_re.fullmatch(line)
+                  if not m:
+                      sys.exit(f"Invalid checksum line {lineno} in {path_str}")
+                  digest, name = m.groups()
+                  if name in entries:
+                      sys.exit(f"Duplicate checksum entry for {name} in {path_str}")
+                  entries[name] = digest
+              return entries
+
+          published = parse(sys.argv[1])
+          built = parse(sys.argv[2])
+          expected = sys.argv[3:]
+          for name in expected:
+              if name not in published:
+                  sys.exit(f"Published SHA256SUMS.txt is missing {name}; refusing to clobber")
+              if name not in built:
+                  sys.exit(f"Built SHA256SUMS.txt is missing {name}")
+              if published[name] != built[name]:
+                  sys.exit(
+                      f"Digest mismatch for {name}: published={published[name]} built={built[name]}; refusing to clobber"
+                  )
+          PY
+            echo "Release ${TAG} already published with matching digests"
+            exit 0
+          fi
+
+          CREATE_ARGS=(--verify-tag --generate-notes)
+          if [ "${RELEASE_IS_PRERELEASE}" = "true" ]; then
+            CREATE_ARGS+=(--prerelease)
+          fi
+          gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" \
+            "${CREATE_ARGS[@]}" \
+            dist/hydraulics_linux_amd64.tar.gz \
+            dist/hydraulics_darwin_arm64.tar.gz \
+            dist/hydraulics-server.jar \
+            dist/SHA256SUMS.txt
