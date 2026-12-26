@@ -17,7 +17,7 @@ test-c:
 	./build/test_wl_csd
 
 test-java:
-	@if command -v javac >/dev/null 2>&1 && command -v java >/dev/null 2>&1; then \
+	@if javac -version >/dev/null 2>&1 && java -version >/dev/null 2>&1; then \
 		tmp_dir="$$(mktemp -d)"; \
 		trap 'rm -rf "$$tmp_dir"' EXIT; \
 		javac -Xlint:all -Werror -d "$$tmp_dir" android/java-shim/tests/ShimUnitTests.java && \
