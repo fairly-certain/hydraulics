@@ -107,3 +107,13 @@ timestamp	phase	subject	version_or_commit	metric	value	unit	baseline_ref	delta_p
 2026-12-26T13:33:11Z	w5r3	hydraulics-w5r3-warm	d9cb22e+w5r3	first_texture_ms	384.72	ms	w3-java-server:first_texture_ms	-14.1	emulator-5554,1w+3r,no-audio,native-csd,zipalign-mmap
 2026-12-26T13:33:11Z	w5r3	hydraulics-w5r3-warm	d9cb22e+w5r3	cpu_ms	50.00	ms	w3-java-server:cpu_ms	-84.1	emulator-5554,1w+3r,no-audio,native-csd,zipalign-mmap
 2026-12-26T13:33:11Z	w5r3	hydraulics-w5r3-warm	d9cb22e+w5r3	peak_rss_mib	93.68	MiB	hydraulics-w2-vk-wl:windowed_peak_rss_mib	-24.3	emulator-5554,1w+3r,no-audio,native-csd,zipalign-mmap
+2026-12-26T13:59:26Z	w5final	hydraulics-w5final-cold	632c174	device_ready_ms	200.19	ms	hydraulics-w3-java-server:server_x86_64_device_ready_ms	-19.5	emulator-5554,1w+3r,no-audio,native-csd,sha256-cache,zipalign-mmap
+2026-12-26T13:59:26Z	w5final	hydraulics-w5final-cold	632c174	renderer_ready_ms	260.79	ms	-	0.0	emulator-5554,1w+3r,no-audio,native-csd,sha256-cache,zipalign-mmap
+2026-12-26T13:59:26Z	w5final	hydraulics-w5final-cold	632c174	first_texture_ms	400.04	ms	hydraulics-w3-java-server:server_x86_64_first_texture_ms	-10.6	emulator-5554,1w+3r,no-audio,native-csd,sha256-cache,zipalign-mmap
+2026-12-26T13:59:26Z	w5final	hydraulics-w5final-cold	632c174	cpu_ms	50.00	ms	hydraulics-w3-java-server:server_x86_64_cpu_ms	-84.1	emulator-5554,1w+3r,no-audio,native-csd,sha256-cache,zipalign-mmap
+2026-12-26T13:59:26Z	w5final	hydraulics-w5final-cold	632c174	peak_rss_mib	94.15	MiB	hydraulics-w2-vk-wl:windowed_peak_rss_mib	-23.9	emulator-5554,1w+3r,no-audio,native-csd,sha256-cache,zipalign-mmap
+2026-12-26T13:59:26Z	w5final	hydraulics-w5final-warm	632c174	device_ready_ms	200.18	ms	hydraulics-w3-java-server:server_x86_64_device_ready_ms	-19.5	emulator-5554,1w+3r,no-audio,native-csd,sha256-cache,zipalign-mmap
+2026-12-26T13:59:26Z	w5final	hydraulics-w5final-warm	632c174	renderer_ready_ms	259.36	ms	-	0.0	emulator-5554,1w+3r,no-audio,native-csd,sha256-cache,zipalign-mmap
+2026-12-26T13:59:26Z	w5final	hydraulics-w5final-warm	632c174	first_texture_ms	412.98	ms	hydraulics-w3-java-server:server_x86_64_first_texture_ms	-7.8	emulator-5554,1w+3r,no-audio,native-csd,sha256-cache,zipalign-mmap
+2026-12-26T13:59:26Z	w5final	hydraulics-w5final-warm	632c174	cpu_ms	50.00	ms	hydraulics-w3-java-server:server_x86_64_cpu_ms	-84.1	emulator-5554,1w+3r,no-audio,native-csd,sha256-cache,zipalign-mmap
+2026-12-26T13:59:26Z	w5final	hydraulics-w5final-warm	632c174	peak_rss_mib	94.11	MiB	hydraulics-w2-vk-wl:windowed_peak_rss_mib	-23.9	emulator-5554,1w+3r,no-audio,native-csd,sha256-cache,zipalign-mmap
