@@ -10,13 +10,18 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #if defined(__APPLE__)
@@ -2200,21 +2205,643 @@ void hyd_usb_close(uint64_t handle) {
  * 4. POSIX IPC Directory & Socket Permission Hardening
  * ========================================================================== */
 
+static int hyd_ipc_mono_now_ms(uint64_t *out_ms) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    if (ts.tv_sec < 0 || ts.tv_nsec < 0) {
+        return 0;
+    }
+    *out_ms = (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L);
+    return 1;
+}
+
+static int32_t hyd_ipc_open_parent_dir(const char *path,
+                                       int *out_dir_fd,
+                                       const char **out_base,
+                                       struct stat *out_dst,
+                                       int *out_errno) {
+    if (out_dir_fd) {
+        *out_dir_fd = -1;
+    }
+    if (out_base) {
+        *out_base = NULL;
+    }
+    if (out_errno) {
+        *out_errno = 0;
+    }
+    if (!path || path[0] == '\0') {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    size_t len = strlen(path);
+    if (len == 0u || path[len - 1u] == '/') {
+        return HYD_IO_ERR_FAILED;
+    }
+    const char *slash = strrchr(path, '/');
+    const char *base = slash ? (slash + 1u) : path;
+    if (base[0] == '\0' || strcmp(base, ".") == 0 || strcmp(base, "..") == 0) {
+        return HYD_IO_ERR_FAILED;
+    }
+    char *parent = NULL;
+    const char *parent_path = ".";
+    if (slash == path) {
+        parent_path = "/";
+    } else if (slash != NULL) {
+        size_t plen = (size_t)(slash - path);
+        parent = (char *)malloc(plen + 1u);
+        if (!parent) {
+            return HYD_IO_ERR_FAILED;
+        }
+        memcpy(parent, path, plen);
+        parent[plen] = '\0';
+        parent_path = parent;
+    }
+
+    int dir_fd = open(parent_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int open_err = errno;
+    free(parent);
+    if (dir_fd < 0) {
+        if (out_errno) {
+            *out_errno = open_err;
+        }
+        return HYD_IO_ERR_FAILED;
+    }
+
+    struct stat dst;
+    if (fstat(dir_fd, &dst) != 0) {
+        int stat_err = errno;
+        close(dir_fd);
+        if (out_errno) {
+            *out_errno = stat_err;
+        }
+        return HYD_IO_ERR_FAILED;
+    }
+    if (!S_ISDIR(dst.st_mode) || dst.st_uid != geteuid()) {
+        close(dir_fd);
+        return HYD_IO_ERR_FAILED;
+    }
+    if (out_dir_fd) {
+        *out_dir_fd = dir_fd;
+    } else {
+        close(dir_fd);
+    }
+    if (out_base) {
+        *out_base = base;
+    }
+    if (out_dst) {
+        *out_dst = dst;
+    }
+    return 0;
+}
+
 int32_t hyd_ipc_harden_dir(const char *path) {
     if (!path || path[0] == '\0') {
         return HYD_IO_ERR_INVALID_ARG;
     }
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return HYD_IO_ERR_FAILED;
+    }
     struct stat st;
-    if (lstat(path, &st) != 0) {
+    if (fstat(fd, &st) != 0) {
+        close(fd);
         return HYD_IO_ERR_FAILED;
     }
-    if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid()) {
+    if (!S_ISDIR(st.st_mode) || st.st_uid != geteuid()) {
+        close(fd);
         return HYD_IO_ERR_FAILED;
     }
-    if (chmod(path, 0700) != 0) {
+    if (fchmod(fd, 0700) != 0) {
+        close(fd);
+        return HYD_IO_ERR_FAILED;
+    }
+    close(fd);
+    return 0;
+}
+
+int32_t hyd_ipc_verify_dir_no_symlink(const char *path) {
+    if (!path || path[0] == '\0') {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return HYD_IO_ERR_FAILED;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        close(fd);
+        return HYD_IO_ERR_FAILED;
+    }
+    close(fd);
+    if (!S_ISDIR(st.st_mode) || st.st_uid != geteuid()) {
         return HYD_IO_ERR_FAILED;
     }
     return 0;
+}
+
+int32_t hyd_ipc_verify_private_socket_0600(const char *path,
+                                           int32_t require_parent_0700) {
+    int dir_fd = -1;
+    const char *base = NULL;
+    struct stat dst;
+    int32_t prc = hyd_ipc_open_parent_dir(path, &dir_fd, &base, &dst, NULL);
+    if (prc != 0) {
+        return prc;
+    }
+    if (require_parent_0700 != 0 && (dst.st_mode & 07777u) != 0700u) {
+        close(dir_fd);
+        return HYD_IO_ERR_FAILED;
+    }
+
+    uid_t my_euid = geteuid();
+    struct stat sst;
+    if (fstatat(dir_fd, base, &sst, AT_SYMLINK_NOFOLLOW) != 0) {
+        close(dir_fd);
+        return HYD_IO_ERR_FAILED;
+    }
+    close(dir_fd);
+
+    if (S_ISLNK(sst.st_mode) || !S_ISSOCK(sst.st_mode) || sst.st_uid != my_euid || (sst.st_mode & 07777u) != 0600u) {
+        return HYD_IO_ERR_FAILED;
+    }
+    return 0;
+}
+
+int32_t hyd_ipc_probe_owned_socket(const char *path,
+                                   uint64_t *out_dev,
+                                   uint64_t *out_ino) {
+    if (out_dev) {
+        *out_dev = 0u;
+    }
+    if (out_ino) {
+        *out_ino = 0u;
+    }
+    if (!path || path[0] == '\0') {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    int dir_fd = -1;
+    const char *base = NULL;
+    int open_err = 0;
+    int32_t prc = hyd_ipc_open_parent_dir(path, &dir_fd, &base, NULL, &open_err);
+    if (prc != 0) {
+        if (prc == HYD_IO_ERR_FAILED && open_err == ENOENT) {
+            return HYD_IO_ERR_UNAVAILABLE;
+        }
+        return prc;
+    }
+    struct stat st;
+    if (fstatat(dir_fd, base, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        int stat_err = errno;
+        close(dir_fd);
+        return (stat_err == ENOENT) ? HYD_IO_ERR_UNAVAILABLE : HYD_IO_ERR_FAILED;
+    }
+    close(dir_fd);
+    if (S_ISLNK(st.st_mode) || !S_ISSOCK(st.st_mode) || st.st_uid != geteuid()) {
+        return HYD_IO_ERR_FAILED;
+    }
+    if (out_dev) {
+        *out_dev = (uint64_t)st.st_dev;
+    }
+    if (out_ino) {
+        *out_ino = (uint64_t)st.st_ino;
+    }
+    return 0;
+}
+
+int32_t hyd_ipc_unlink_if_same_socket(const char *path,
+                                      uint64_t expected_dev,
+                                      uint64_t expected_ino) {
+    if (!path || path[0] == '\0') {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    int dir_fd = -1;
+    const char *base = NULL;
+    int open_err = 0;
+    int32_t prc = hyd_ipc_open_parent_dir(path, &dir_fd, &base, NULL, &open_err);
+    if (prc != 0) {
+        if (prc == HYD_IO_ERR_FAILED && open_err == ENOENT) {
+            return 0;
+        }
+        return prc;
+    }
+    struct stat st;
+    if (fstatat(dir_fd, base, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        int stat_err = errno;
+        close(dir_fd);
+        return (stat_err == ENOENT) ? 0 : HYD_IO_ERR_FAILED;
+    }
+    if (S_ISLNK(st.st_mode)
+        || !S_ISSOCK(st.st_mode)
+        || st.st_uid != geteuid()
+        || (uint64_t)st.st_dev != expected_dev
+        || (uint64_t)st.st_ino != expected_ino) {
+        close(dir_fd);
+        return HYD_IO_ERR_FAILED;
+    }
+    if (unlinkat(dir_fd, base, 0) != 0 && errno != ENOENT) {
+        close(dir_fd);
+        return HYD_IO_ERR_FAILED;
+    }
+    close(dir_fd);
+    return 0;
+}
+
+int32_t hyd_ipc_lock_file_nb(const char *lock_path) {
+    if (!lock_path || lock_path[0] == '\0') {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    int dir_fd = -1;
+    const char *base = NULL;
+    int32_t prc = hyd_ipc_open_parent_dir(lock_path, &dir_fd, &base, NULL, NULL);
+    if (prc != 0) {
+        return prc;
+    }
+    int fd = openat(dir_fd, base, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+    close(dir_fd);
+    if (fd < 0) {
+        return HYD_IO_ERR_FAILED;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid()) {
+        close(fd);
+        return HYD_IO_ERR_FAILED;
+    }
+    if ((st.st_mode & 07777u) != 0600u && fchmod(fd, 0600) != 0) {
+        close(fd);
+        return HYD_IO_ERR_FAILED;
+    }
+    int frc;
+    do {
+        frc = flock(fd, LOCK_EX | LOCK_NB);
+    } while (frc != 0 && errno == EINTR);
+    if (frc != 0) {
+        int ferr = errno;
+        close(fd);
+        if (ferr == EWOULDBLOCK || ferr == EAGAIN) {
+            return HYD_IO_ERR_TIMEOUT;
+        }
+        return HYD_IO_ERR_FAILED;
+    }
+    return (int32_t)fd;
+}
+
+void hyd_ipc_unlock_file(int32_t lock_fd) {
+    if (lock_fd >= 0) {
+        (void)flock((int)lock_fd, LOCK_UN);
+        (void)close((int)lock_fd);
+    }
+}
+
+static int hyd_ipc_map_connect_errno(int err) {
+    if (err == ENOENT) {
+        return HYD_IPC_CONNECT_NOT_FOUND;
+    }
+    if (err == ECONNREFUSED) {
+        return HYD_IPC_CONNECT_REFUSED;
+    }
+    if (err == ETIMEDOUT || err == EAGAIN || err == EWOULDBLOCK) {
+        return HYD_IPC_CONNECT_TIMED_OUT;
+    }
+    return HYD_IPC_CONNECT_FAILED;
+}
+
+int32_t hyd_ipc_connect_unix_timeout(const char *path,
+                                     uint32_t timeout_ms,
+                                     int32_t *out_err) {
+    if (out_err) {
+        *out_err = HYD_IPC_CONNECT_FAILED;
+    }
+    if (!path || path[0] == '\0') {
+        return -1;
+    }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    size_t plen = strlen(path);
+    if (plen >= sizeof(addr.sun_path)) {
+        return -1;
+    }
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, path, plen + 1u);
+
+    uint64_t now_ms = 0u;
+    if (!hyd_ipc_mono_now_ms(&now_ms)) {
+        return -1;
+    }
+    uint64_t deadline_ms = now_ms + (uint64_t)timeout_ms;
+
+    int fd = -1;
+#if defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC)
+    fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+#else
+    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd >= 0) {
+        int fl = fcntl(fd, F_GETFL, 0);
+        if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) != 0) {
+            close(fd);
+            return -1;
+        }
+        int fd_fl = fcntl(fd, F_GETFD, 0);
+        if (fd_fl < 0 || fcntl(fd, F_SETFD, fd_fl | FD_CLOEXEC) != 0) {
+            close(fd);
+            return -1;
+        }
+    }
+#endif
+    if (fd < 0) {
+        return -1;
+    }
+#if defined(__APPLE__) && defined(SO_NOSIGPIPE)
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, (socklen_t)sizeof(one));
+#endif
+
+    int connected = 0;
+    int err_code = HYD_IPC_CONNECT_FAILED;
+    for (;;) {
+        int rc = connect(fd, (const struct sockaddr *)&addr, (socklen_t)sizeof(addr));
+        if (rc == 0) {
+            connected = 1;
+            break;
+        }
+        int cerr = errno;
+        if (cerr == EISCONN) {
+            connected = 1;
+            break;
+        }
+        if (cerr == ENOENT || cerr == ECONNREFUSED) {
+            err_code = hyd_ipc_map_connect_errno(cerr);
+            break;
+        }
+        if (!hyd_ipc_mono_now_ms(&now_ms)) {
+            err_code = HYD_IPC_CONNECT_FAILED;
+            break;
+        }
+        if (now_ms >= deadline_ms) {
+            err_code = HYD_IPC_CONNECT_TIMED_OUT;
+            break;
+        }
+        uint64_t rem = deadline_ms - now_ms;
+        if (cerr == EINTR) {
+            continue;
+        }
+        if (cerr == EAGAIN || cerr == EWOULDBLOCK) {
+            /* On Unix domain sockets, EAGAIN indicates the listen backlog is full.
+             * Wait briefly (bounded by deadline) before retrying connect(). */
+            uint64_t step_ms = rem < 5u ? rem : 5u;
+            (void)poll(NULL, 0u, (int)step_ms);
+            continue;
+        }
+        if (cerr == EINPROGRESS) {
+            for (;;) {
+                if (!hyd_ipc_mono_now_ms(&now_ms)) {
+                    err_code = HYD_IPC_CONNECT_FAILED;
+                    goto done_connect;
+                }
+                if (now_ms >= deadline_ms) {
+                    err_code = HYD_IPC_CONNECT_TIMED_OUT;
+                    goto done_connect;
+                }
+                uint64_t wait_ms = deadline_ms - now_ms;
+                if (wait_ms > (uint64_t)INT_MAX) {
+                    wait_ms = (uint64_t)INT_MAX;
+                }
+                struct pollfd pfd;
+                pfd.fd = fd;
+                pfd.events = POLLOUT;
+                pfd.revents = 0;
+                int pr = poll(&pfd, 1u, (int)wait_ms);
+                if (pr < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    err_code = HYD_IPC_CONNECT_FAILED;
+                    goto done_connect;
+                }
+                if (pr == 0) {
+                    err_code = HYD_IPC_CONNECT_TIMED_OUT;
+                    goto done_connect;
+                }
+                if ((pfd.revents & POLLNVAL) != 0) {
+                    err_code = HYD_IPC_CONNECT_FAILED;
+                    goto done_connect;
+                }
+                int so_err = 0;
+                socklen_t slen = (socklen_t)sizeof(so_err);
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0) {
+                    err_code = HYD_IPC_CONNECT_FAILED;
+                    goto done_connect;
+                }
+                if (so_err == 0) {
+                    connected = 1;
+                    goto done_connect;
+                }
+                err_code = hyd_ipc_map_connect_errno(so_err);
+                goto done_connect;
+            }
+        }
+        err_code = HYD_IPC_CONNECT_FAILED;
+        break;
+    }
+
+done_connect:
+    if (!connected) {
+        close(fd);
+        if (out_err) {
+            *out_err = err_code;
+        }
+        return -1;
+    }
+    if (hyd_ipc_verify_peer_euid((int32_t)fd) != 0) {
+        close(fd);
+        if (out_err) {
+            *out_err = HYD_IPC_CONNECT_BAD_PEER;
+        }
+        return -1;
+    }
+    if (out_err) {
+        *out_err = HYD_IPC_CONNECT_OK;
+    }
+    return (int32_t)fd;
+}
+
+int32_t hyd_ipc_send_all_timeout(int32_t fd,
+                                 const uint8_t *buf,
+                                 size_t len,
+                                 uint32_t timeout_ms,
+                                 size_t *out_sent) {
+    if (out_sent) {
+        *out_sent = 0u;
+    }
+    if (fd < 0 || (len > 0u && !buf)) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    if (len == 0u) {
+        return 0;
+    }
+    uint64_t now_ms = 0u;
+    if (!hyd_ipc_mono_now_ms(&now_ms)) {
+        return HYD_IO_ERR_FAILED;
+    }
+    uint64_t deadline_ms = now_ms + (uint64_t)timeout_ms;
+    int send_flags = 0;
+#ifdef MSG_NOSIGNAL
+    send_flags |= MSG_NOSIGNAL;
+#endif
+    size_t sent = 0u;
+    while (sent < len) {
+        ssize_t n = send((int)fd, buf + sent, len - sent, send_flags);
+        if (n > 0) {
+            sent += (size_t)n;
+            if (out_sent) {
+                *out_sent = sent;
+            }
+            continue;
+        }
+        if (n == 0) {
+            return HYD_IO_ERR_DISCONNECTED;
+        }
+        int serr = errno;
+        if (serr == EINTR) {
+            continue;
+        }
+        if (serr == EAGAIN || serr == EWOULDBLOCK) {
+            if (!hyd_ipc_mono_now_ms(&now_ms)) {
+                return HYD_IO_ERR_FAILED;
+            }
+            if (now_ms >= deadline_ms) {
+                return HYD_IO_ERR_TIMEOUT;
+            }
+            uint64_t wait_ms = deadline_ms - now_ms;
+            if (wait_ms > (uint64_t)INT_MAX) {
+                wait_ms = (uint64_t)INT_MAX;
+            }
+            struct pollfd pfd;
+            pfd.fd = (int)fd;
+            pfd.events = POLLOUT;
+            pfd.revents = 0;
+            int pr = poll(&pfd, 1u, (int)wait_ms);
+            if (pr < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                return HYD_IO_ERR_FAILED;
+            }
+            if (pr == 0) {
+                return HYD_IO_ERR_TIMEOUT;
+            }
+            if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) {
+                return HYD_IO_ERR_DISCONNECTED;
+            }
+            continue;
+        }
+        if (serr == EPIPE || serr == ECONNRESET) {
+            return HYD_IO_ERR_DISCONNECTED;
+        }
+        return HYD_IO_ERR_FAILED;
+    }
+    if (out_sent) {
+        *out_sent = sent;
+    }
+    return 0;
+}
+
+int32_t hyd_ipc_recv_chunk_timeout(int32_t fd,
+                                   uint8_t *buf,
+                                   size_t cap,
+                                   uint32_t timeout_ms,
+                                   size_t *out_len) {
+    if (out_len) {
+        *out_len = 0u;
+    }
+    if (fd < 0 || !buf || cap == 0u) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    uint64_t now_ms = 0u;
+    if (!hyd_ipc_mono_now_ms(&now_ms)) {
+        return HYD_IO_ERR_FAILED;
+    }
+    uint64_t deadline_ms = now_ms + (uint64_t)timeout_ms;
+    for (;;) {
+        ssize_t n = recv((int)fd, buf, cap, 0);
+        if (n >= 0) {
+            if (out_len) {
+                *out_len = (size_t)n;
+            }
+            return 0;
+        }
+        int rerr = errno;
+        if (rerr == EINTR) {
+            continue;
+        }
+        if (rerr == EAGAIN || rerr == EWOULDBLOCK) {
+            if (!hyd_ipc_mono_now_ms(&now_ms)) {
+                return HYD_IO_ERR_FAILED;
+            }
+            if (now_ms >= deadline_ms) {
+                return HYD_IO_ERR_TIMEOUT;
+            }
+            uint64_t wait_ms = deadline_ms - now_ms;
+            if (wait_ms > (uint64_t)INT_MAX) {
+                wait_ms = (uint64_t)INT_MAX;
+            }
+            struct pollfd pfd;
+            pfd.fd = (int)fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int pr = poll(&pfd, 1u, (int)wait_ms);
+            if (pr < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                return HYD_IO_ERR_FAILED;
+            }
+            if (pr == 0) {
+                return HYD_IO_ERR_TIMEOUT;
+            }
+            continue;
+        }
+        if (rerr == ECONNRESET || rerr == EPIPE) {
+            return HYD_IO_ERR_DISCONNECTED;
+        }
+        return HYD_IO_ERR_FAILED;
+    }
+}
+
+void hyd_ipc_close_fd(int32_t fd) {
+    if (fd >= 0) {
+        (void)close((int)fd);
+    }
+}
+
+int32_t hyd_ipc_verify_peer_euid(int32_t fd) {
+    if (fd < 0) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+#if defined(__linux__)
+    struct ucred cred;
+    socklen_t len = (socklen_t)sizeof(cred);
+    memset(&cred, 0, sizeof(cred));
+    if (getsockopt((int)fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) {
+        return HYD_IO_ERR_FAILED;
+    }
+    if (len != (socklen_t)sizeof(cred) || cred.uid != geteuid()) {
+        return HYD_IO_ERR_FAILED;
+    }
+    return 0;
+#elif defined(__APPLE__)
+    uid_t euid = (uid_t)-1;
+    gid_t egid = (gid_t)-1;
+    if (getpeereid((int)fd, &euid, &egid) != 0) {
+        return HYD_IO_ERR_FAILED;
+    }
+    if (euid != geteuid()) {
+        return HYD_IO_ERR_FAILED;
+    }
+    return 0;
+#else
+    return HYD_IO_ERR_UNAVAILABLE;
+#endif
 }
 
 int32_t hyd_ipc_chmod_0600(const char *path) {
@@ -2328,6 +2955,20 @@ int32_t hyd_resolve_exe_dir(char *out_buf, uint32_t out_cap) {
     memcpy(out_buf, resolved, dir_len);
     out_buf[dir_len] = '\0';
     return (int32_t)dir_len;
+}
+
+int32_t hyd_resolve_cwd(char *out_buf, uint32_t out_cap) {
+    if (!out_buf || out_cap < 2u) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    if (!getcwd(out_buf, (size_t)out_cap)) {
+        return HYD_IO_ERR_FAILED;
+    }
+    size_t len = strlen(out_buf);
+    if (len == 0 || len >= (size_t)out_cap || len > (size_t)INT32_MAX) {
+        return HYD_IO_ERR_FAILED;
+    }
+    return (int32_t)len;
 }
 
 /* ==========================================================================

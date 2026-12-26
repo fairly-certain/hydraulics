@@ -426,3 +426,71 @@ test "B1 probe_ffmpeg_license returns valid UTF-8 string without panicking" {
         }
     }
 }
+
+test "ipc_verify_private_socket_0600 and ipc_verify_peer_euid validate errors and reject bad files/symlinks" {
+    provide { std.sys.Host } {
+        provide { IoSinkSys } {
+            let dir = std.r#test.TempDir.with_prefix("hyd_ipc_verify_")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            ipc_harden_dir(dir.path())?
+
+            // Reject non-socket regular file even with mode 0600 inside 0700 dir.
+            let reg_path = dir.join("not-a-sock")?
+            std.sys.Fs.write(reg_path, [0x01])?
+            ipc_chmod_0600(reg_path)?
+            assert (try ipc_verify_private_socket_0600(reg_path, true)) is .Err(_)
+            assert (try ipc_probe_owned_socket(reg_path)) is .Err(.Failed { .. })
+
+            // Reject symlink pointing to regular file.
+            let link_path = dir.join("mux-link.sock")?
+            std.sys.Fs.symlink(reg_path, link_path)?
+            assert (try ipc_verify_private_socket_0600(link_path, true)) is .Err(_)
+            assert (try ipc_probe_owned_socket(link_path)) is .Err(.Failed { .. })
+
+            // Reject symlinked parent directory in ipc_harden_dir and ipc_verify_dir_no_symlink.
+            let real_sub = dir.join("real_sub")?
+            std.sys.Fs.create_dir_mode(real_sub, 0o755)?
+            ipc_verify_dir_no_symlink(real_sub)?
+            let st_sub = std.sys.Fs.stat(real_sub)?
+            assert (st_sub.mode & 0o7777u16) == 0o755u16
+            let link_dir = dir.join("link_sub")?
+            std.sys.Fs.symlink(real_sub, link_dir)?
+            assert (try ipc_harden_dir(link_dir)) is .Err(_)
+            assert (try ipc_verify_dir_no_symlink(link_dir)) is .Err(_)
+
+            // Lockfile exclusivity & unlock re-acquire.
+            let lock_path = dir.join("mux.sock.lock")?
+            let l1 = IpcFileLock.try_lock(lock_path)?
+            let contended_timeout = match try IpcFileLock.try_lock(lock_path) {
+                .Ok(extra) => {
+                    extra.unlock()
+                    false
+                }
+                .Err(.Timeout) => true
+                .Err(_) => false
+            }
+            assert contended_timeout
+            l1.unlock()
+            let l2 = IpcFileLock.try_lock(lock_path)?
+            l2.unlock()
+
+            // Reject invalid fd and bad/missing paths.
+            assert (try ipc_verify_peer_euid(-1)) is .Err(.InvalidArg)
+            assert (try ipc_verify_private_socket_0600("bad\0sock", true)) is .Err(.InteriorNul)
+            assert (try ipc_verify_private_socket_0600("", true)) is .Err(.InvalidArg)
+            assert (try ipc_verify_private_socket_0600("${dir.path()}/", true)) is .Err(_)
+            assert (try ipc_verify_private_socket_0600("${dir.path()}/missing.sock", true)) is .Err(_)
+            assert (try ipc_probe_owned_socket("${dir.path()}/missing.sock")) is .Err(.Unavailable)
+            let short_missing = "/tmp/hyd-io-missing-${std.os.current_pid()}.sock"
+            let missing_not_found = match try PrivateUnixConn.connect(short_missing, 200) {
+                .Ok(c) => {
+                    c.close()
+                    false
+                }
+                .Err(.NotFound) => true
+                .Err(_) => false
+            }
+            assert missing_not_found
+        }
+    }
+}

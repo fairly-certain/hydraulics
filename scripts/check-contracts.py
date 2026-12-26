@@ -288,6 +288,12 @@ HYD1_SHARED_CONST_NAMES: dict[str, tuple[str, str, str]] = {
     "HYD1_RPC_OPEN_URL": ("HYD1_RPC_OPEN_URL", "HYD1_RPC_OPEN_URL", "HYD1_RPC_OPEN_URL"),
     "HYD1_RPC_LAUNCH_APP": ("HYD1_RPC_LAUNCH_APP", "HYD1_RPC_LAUNCH_APP", "HYD1_RPC_LAUNCH_APP"),
     "HYD1_RPC_DEVICE_INFO": ("HYD1_RPC_DEVICE_INFO", "HYD1_RPC_DEVICE_INFO", "HYD1_RPC_DEVICE_INFO"),
+    # Snapshot RPC response header constants
+    "HYD1_SNAP_HEADER_LEN": ("HYD1_SNAP_HEADER_LEN", "HYD1_SNAP_HEADER_LEN", "HYD1_SNAP_HEADER_LEN"),
+    "HYD1_SNAP_FMT_PNG": ("HYD1_SNAP_FMT_PNG", "HYD1_SNAP_FMT_PNG", "HYD1_SNAP_FMT_PNG"),
+    "HYD1_SNAP_FMT_JPEG": ("HYD1_SNAP_FMT_JPEG", "HYD1_SNAP_FMT_JPEG", "HYD1_SNAP_FMT_JPEG"),
+    "HYD1_SNAP_FMT_RGBA": ("HYD1_SNAP_FMT_RGBA", "HYD1_SNAP_FMT_RGBA", "HYD1_SNAP_FMT_RGBA"),
+    "HYD1_SNAP_FMT_WEBP": ("HYD1_SNAP_FMT_WEBP", "HYD1_SNAP_FMT_WEBP", "HYD1_SNAP_FMT_WEBP"),
     # 41 TLV config tags (0x0001..0x0029)
     **{
         name: (name, name, name)
@@ -347,7 +353,15 @@ HYD1_PAIRWISE_CONSTS: tuple[tuple[str, str, str, str, str], ...] = (
     ("blood", "HYD1_CLIENT_HELLO_FIXED_LEN", "java", "HYD1_CLIENT_HELLO_FIXED_LEN", "client hello fixed len"),
 )
 
-_HYD1_STRICT_PREFIXES = ("HYD1_FRAME_", "HYD1_ERR_", "HYD1_SCTRL_", "HYD1_CAP_", "HYD1_FLAG_", "HYD1_TLV_")
+_HYD1_STRICT_PREFIXES = (
+    "HYD1_FRAME_",
+    "HYD1_ERR_",
+    "HYD1_SCTRL_",
+    "HYD1_CAP_",
+    "HYD1_FLAG_",
+    "HYD1_TLV_",
+    "HYD1_SNAP_",
+)
 
 
 def _parse_hyd1_int(raw: str, allow_u_suffix: bool = False) -> int:

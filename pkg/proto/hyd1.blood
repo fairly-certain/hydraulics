@@ -33,6 +33,7 @@ pub const HYD1_SNAP_HEADER_LEN: u64 = 12
 pub const HYD1_SNAP_FMT_PNG: u8 = 1
 pub const HYD1_SNAP_FMT_JPEG: u8 = 2
 pub const HYD1_SNAP_FMT_RGBA: u8 = 3
+pub const HYD1_SNAP_FMT_WEBP: u8 = 4
 
 priv const HYD1_CLIENT_HELLO_FIXED_LEN: u64 = 30
 priv const HYD1_SERVER_HELLO_FIXED_LEN: u64 = 32
@@ -887,7 +888,11 @@ pub fn decode_hyd1_snapshot_header(raw: [u8]) -> Hyd1SnapshotHeader fails { Wire
     let width = std.bytes.load_u32_be(raw, 0)
     let height = std.bytes.load_u32_be(raw, 4)
     let format = raw[8]
-    if format != HYD1_SNAP_FMT_PNG && format != HYD1_SNAP_FMT_JPEG && format != HYD1_SNAP_FMT_RGBA {
+    if format != HYD1_SNAP_FMT_PNG
+        && format != HYD1_SNAP_FMT_JPEG
+        && format != HYD1_SNAP_FMT_RGBA
+        && format != HYD1_SNAP_FMT_WEBP
+    {
         fail .InvalidHeader
     }
     if raw[9] != 0 || std.bytes.load_u16_be(raw, 10) != 0 {

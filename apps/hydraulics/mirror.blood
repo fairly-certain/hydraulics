@@ -845,7 +845,7 @@ priv fn drop_worker_loop(
                 .Ok(out) => match open_url_output_ok(out) {
                     .Ok(()) => {
                         write_line("INFO: Opened URL $safe_url")
-                        format_ipc_ok_json()
+                        format_ipc_open_url_ok_json()
                     }
                     .Err(reason) => {
                         std.sys.Stdio.eprintln("[hydraulics] warn: failed opening URL '$safe_url': $reason")
@@ -941,17 +941,321 @@ priv fn drop_worker_loop(
     }
 }
 
+pub const HYD1_TX_QUEUE_MAX_BYTES: u64 = 1_048_576
+const HYD1_TX_COMPACT_THRESHOLD: u64 = 65_536
+
+/// Bounded non-blocking outbound `HYD1` frame write queue for `run_mirror_hyd1`.
+/// Ensures outbound RPC/control/ping frames never block the event loop and marks
+/// `fatal_partial_write` on broken-pipe/EOF/socket errors so partial frames can never
+/// corrupt stream framing.
+pub struct Hyd1TxQueue {
+    pub buf: std.bytes.Bytes
+    pub off: u64
+    pub max_bytes: u64
+    pub writable_registered: bool
+    pub fatal_partial_write: bool
+}
+
+pub fn Hyd1TxQueue.new(max_bytes: u64) -> Hyd1TxQueue {
+    let init_cap = if max_bytes == 0 {
+        0
+    } else {
+        std.num.min(max_bytes, 65_536)
+    }
+    Hyd1TxQueue {
+        buf: std.bytes.Bytes.with_capacity(init_cap)
+        off: 0
+        max_bytes
+        writable_registered: false
+        fatal_partial_write: false
+    }
+}
+
+pub fn Hyd1TxQueue.pending_bytes(q: Hyd1TxQueue) -> u64 {
+    if q.buf.len() > q.off { q.buf.len() - q.off } else { 0 }
+}
+
+pub fn Hyd1TxQueue.enqueue_frame(
+    mut q: Hyd1TxQueue,
+    frame_type: u8,
+    flags: u8,
+    stream_id: u16,
+    payload: [u8],
+) -> Result<(), str> {
+    if q.fatal_partial_write {
+        return .Err("HYD1 outbound stream already failed")
+    }
+    if payload.len() > hydraulics.proto.HYD1_MAX_PAYLOAD_LEN.to_u64() {
+        return .Err("hyd1 frame payload exceeds maximum length")
+    }
+    let pending = q.pending_bytes()
+    let frame_len = hydraulics.proto.HYD1_FRAME_HEADER_LEN + payload.len()
+    if pending > q.max_bytes || frame_len > q.max_bytes - pending {
+        return .Err("outbound HYD1 write queue full")
+    }
+    if q.off > 0 {
+        if q.off >= q.buf.len() {
+            q.buf.clear()
+            q.off = 0
+        } else if q.off >= HYD1_TX_COMPACT_THRESHOLD {
+            q.buf.consume(q.off)
+            q.off = 0
+        }
+    }
+    hydraulics.proto.encode_hyd1_frame_header(
+        hydraulics.proto.Hyd1FrameHeader {
+            frame_type
+            flags
+            stream_id
+            payload_len: payload.len().to_u32()
+        },
+        mut q.buf,
+    )
+    if !payload.is_empty() {
+        q.buf.push_bytes(payload)
+    }
+    .Ok(())
+}
+
+priv fn update_hyd1_tx_poll_interest(
+    mut q: Hyd1TxQueue,
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    tok_raw: u64,
+) -> Result<(), str> needs { std.sys.Poll } {
+    let want_write = q.off < q.buf.len()
+    if want_write != q.writable_registered {
+        let interest = if want_write {
+            std.sys.Interest.of(.Readable).with(.Writable)
+        } else {
+            std.sys.Interest.of(.Readable)
+        }
+        if (try std.sys.Poll.modify_fd(
+            mut poller,
+            fd.borrow(),
+            std.sys.Token { raw: tok_raw },
+            interest,
+        )) is .Err(e) {
+            q.fatal_partial_write = true
+            return .Err("hyd1 tx poll modify failed: ${e}")
+        }
+        q.writable_registered = want_write
+    }
+    .Ok(())
+}
+
+pub fn Hyd1TxQueue.flush_nonblocking(
+    mut q: Hyd1TxQueue,
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    tok_raw: u64,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll } {
+    if q.fatal_partial_write {
+        return .Err("HYD1 outbound stream already failed")
+    }
+    while q.off < q.buf.len() {
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(fd, q.buf, q.off)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0) => {
+                q.fatal_partial_write = true
+                return .Err("HYD1 socket closed during send")
+            }
+            .Ok(n) => {
+                q.off += n
+                if q.off >= q.buf.len() {
+                    q.buf.clear()
+                    q.off = 0
+                    break
+                }
+            }
+            .Err(err) => {
+                let retryable = err.kind is .WouldBlock || (err.kind is .Other { code } && code == std.os.EINTR)
+                if retryable {
+                    break
+                }
+                q.fatal_partial_write = true
+                return .Err("HYD1 send failed: ${err}")
+            }
+        }
+    }
+    update_hyd1_tx_poll_interest(mut q, fd, mut poller, tok_raw)
+}
+
+priv fn enqueue_and_flush_hyd1_frame(
+    mut q: Hyd1TxQueue,
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    frame_type: u8,
+    flags: u8,
+    stream_id: u16,
+    payload: [u8],
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll } {
+    q.enqueue_frame(frame_type, flags, stream_id, payload)?
+    q.flush_nonblocking(fd, mut poller, TOK_VIDEO)
+}
+
+priv fn enqueue_and_flush_hyd1_control(
+    mut q: Hyd1TxQueue,
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    msg: hydraulics.proto.ControlMessage,
+    mut payload_buf: std.bytes.Bytes,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll } {
+    payload_buf.clear()
+    hydraulics.proto.serialize_control_msg(msg, mut payload_buf) catch {
+        e => return .Err("failed encoding control message: ${e}"),
+    }
+    enqueue_and_flush_hyd1_frame(
+        mut q,
+        fd,
+        mut poller,
+        hydraulics.proto.HYD1_FRAME_CONTROL,
+        0,
+        hydraulics.proto.HYD1_STREAM_CTRL_ID,
+        payload_buf.view_of(),
+    )
+}
+
+priv fn enqueue_and_flush_hyd1_stream_ctrl(
+    mut q: Hyd1TxQueue,
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    action: u8,
+    arg0: u32,
+    arg1: u32,
+    mut payload_buf: std.bytes.Bytes,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll } {
+    payload_buf.clear()
+    hydraulics.proto.encode_hyd1_stream_ctrl(
+        hydraulics.proto.Hyd1StreamCtrl { action, arg0, arg1 },
+        mut payload_buf,
+    )
+    enqueue_and_flush_hyd1_frame(
+        mut q,
+        fd,
+        mut poller,
+        hydraulics.proto.HYD1_FRAME_STREAM_CTRL,
+        0,
+        hydraulics.proto.HYD1_STREAM_CTRL_ID,
+        payload_buf.view_of(),
+    )
+}
+
+priv fn enqueue_and_flush_hyd1_ping(
+    mut q: Hyd1TxQueue,
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    client_mono_us: u64,
+    mut payload_buf: std.bytes.Bytes,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll } {
+    payload_buf.clear()
+    hydraulics.proto.encode_hyd1_ping(
+        hydraulics.proto.Hyd1Ping { client_mono_us },
+        mut payload_buf,
+    )
+    enqueue_and_flush_hyd1_frame(
+        mut q,
+        fd,
+        mut poller,
+        hydraulics.proto.HYD1_FRAME_PING,
+        0,
+        hydraulics.proto.HYD1_STREAM_CTRL_ID,
+        payload_buf.view_of(),
+    )
+}
+
+priv fn enqueue_and_flush_abr_action_hyd1(
+    mut q: Hyd1TxQueue,
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    action: hydraulics.core.AbrAction,
+    mut last_fps: u32,
+    mut payload_buf: std.bytes.Bytes,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll } {
+    if !action.changed {
+        return .Ok(())
+    }
+    let frame_sz = hydraulics.proto.HYD1_FRAME_HEADER_LEN + hydraulics.proto.HYD1_STREAM_CTRL_LEN
+    let needed = frame_sz
+        + (if action.max_fps != last_fps { frame_sz } else { 0 })
+        + (if action.request_keyframe { frame_sz } else { 0 })
+    let pending = q.pending_bytes()
+    if pending > q.max_bytes || needed > q.max_bytes - pending {
+        return .Err("outbound HYD1 write queue full")
+    }
+    payload_buf.clear()
+    hydraulics.proto.encode_hyd1_stream_ctrl(
+        hydraulics.proto.Hyd1StreamCtrl {
+            action: hydraulics.proto.HYD1_SCTRL_SET_BITRATE
+            arg0: action.bitrate_bps
+            arg1: 0
+        },
+        mut payload_buf,
+    )
+    q.enqueue_frame(
+        hydraulics.proto.HYD1_FRAME_STREAM_CTRL,
+        0,
+        hydraulics.proto.HYD1_STREAM_CTRL_ID,
+        payload_buf.view_of(),
+    )?
+    if action.max_fps != last_fps {
+        payload_buf.clear()
+        hydraulics.proto.encode_hyd1_stream_ctrl(
+            hydraulics.proto.Hyd1StreamCtrl {
+                action: hydraulics.proto.HYD1_SCTRL_SET_MAX_FPS
+                arg0: action.max_fps.saturating_mul(1_000)
+                arg1: 0
+            },
+            mut payload_buf,
+        )
+        q.enqueue_frame(
+            hydraulics.proto.HYD1_FRAME_STREAM_CTRL,
+            0,
+            hydraulics.proto.HYD1_STREAM_CTRL_ID,
+            payload_buf.view_of(),
+        )?
+        last_fps = action.max_fps
+    }
+    if action.request_keyframe {
+        payload_buf.clear()
+        hydraulics.proto.encode_hyd1_stream_ctrl(
+            hydraulics.proto.Hyd1StreamCtrl {
+                action: hydraulics.proto.HYD1_SCTRL_REQUEST_KEYFRAME
+                arg0: 0
+                arg1: 0
+            },
+            mut payload_buf,
+        )
+        q.enqueue_frame(
+            hydraulics.proto.HYD1_FRAME_STREAM_CTRL,
+            0,
+            hydraulics.proto.HYD1_STREAM_CTRL_ID,
+            payload_buf.view_of(),
+        )?
+    }
+    q.flush_nonblocking(fd, mut poller, TOK_VIDEO)
+}
+
+/// Formats the structured Wave 1 success envelope for mirrored `open_url` replies.
+pub fn format_ipc_open_url_ok_json() -> str {
+    "{\"ok\":true,\"status\":\"ok\",\"code\":\"\",\"dispatched\":true,\"error\":\"\"}\n"
+}
+
 priv fn send_ctrl_msg_mode(
     mut sender: hydraulics.client.ControlSender,
     mut ctrl_payload_buf: std.bytes.Bytes,
-    mut tx_frame_buf: std.bytes.Bytes,
+    mut hyd1_tx: Hyd1TxQueue,
+    mut poller: std.sys.Poller,
     cfd: std.os.Fd,
     msg: hydraulics.proto.ControlMessage,
     hyd1_mode: bool,
-) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll } {
     if hyd1_mode {
-        let dl = std.sys.Clock.now().saturating_add(DAEMON_RPC_TIMEOUT_NS)
-        hyd1_send_control_msg_buffered(cfd, msg, mut ctrl_payload_buf, mut tx_frame_buf, dl)
+        enqueue_and_flush_hyd1_control(mut hyd1_tx, cfd, mut poller, msg, mut ctrl_payload_buf)
     } else {
         match try sender.send_msg(cfd, msg) {
             .Ok(_) => .Ok(())
@@ -1030,6 +1334,188 @@ priv fn ipc_reply_str(
     ipc_server.reply_and_close(mut poller, b.view_of())
 }
 
+const MAX_PENDING_MIRROR_RPCS: u64 = 8
+const MIRROR_RPC_TIMEOUT_NS: u64 = 5_000_000_000
+
+/// Tracks one in-flight `HYD1_FRAME_RPC_REQ` dispatched on an active mirror socket.
+pub linear struct PendingMirrorRpc {
+    pub stream_id: u16
+    pub opcode: u16
+    pub deadline_ns: u64
+    pub reply_fd: Option<std.os.Fd>
+    pub safe_url: str
+}
+
+priv fn stream_id_in_pending(pending: [PendingMirrorRpc], sid: u16) -> bool {
+    for item in pending {
+        if item.stream_id == sid {
+            return true
+        }
+    }
+    false
+}
+
+/// Allocates an unused stream ID in `HYD1_STREAM_RPC_MIN_ID..=65535`, advancing `next_id`.
+pub fn allocate_mirror_rpc_stream_id(pending: [PendingMirrorRpc], mut next_id: u16) -> Option<u16> {
+    if next_id < hydraulics.proto.HYD1_STREAM_RPC_MIN_ID {
+        next_id = hydraulics.proto.HYD1_STREAM_RPC_MIN_ID
+    }
+    let start = next_id
+    loop {
+        let cand = next_id
+        next_id = if cand == 65_535 {
+            hydraulics.proto.HYD1_STREAM_RPC_MIN_ID
+        } else {
+            cand + 1
+        }
+        if !stream_id_in_pending(pending, cand) {
+            return .Some(cand)
+        }
+        if next_id == start {
+            return .None
+        }
+    }
+}
+
+/// Formats the IPC JSON reply for a mirrored `HYD1_FRAME_RPC_RESP` payload,
+/// verifying `opcode == expected_opcode` and redacting embedded URLs in errors.
+pub fn format_mirror_rpc_resp_reply(expected_opcode: u16, payload: [u8]) -> (bool, str) {
+    let resp_hdr = hydraulics.proto.decode_hyd1_rpc_header(payload) catch {
+        e => {
+            let msg = "malformed HYD1 RPC_RESP header: ${e}"
+            return (false, format_ipc_err_code_json("rpc_failed", true, msg))
+        }
+    }
+    if resp_hdr.opcode != expected_opcode {
+        return (false, format_ipc_err_code_json("rpc_failed", true, "daemon RPC_RESP opcode mismatch"))
+    }
+    if resp_hdr.status == 0 {
+        return (true, format_ipc_open_url_ok_json())
+    }
+    let body_raw: [u8] = if payload.len() > hydraulics.proto.HYD1_RPC_HEADER_LEN {
+        payload[hydraulics.proto.HYD1_RPC_HEADER_LEN..payload.len()]
+    } else {
+        []
+    }
+    let reason = if body_raw.is_empty() {
+        "daemon RPC failed (status=${resp_hdr.status})"
+    } else {
+        redact_embedded_urls(std.text.from_utf8_lossy(body_raw).trim())
+    }
+    let code = hyd1_err_code_to_json_code(resp_hdr.status.to_u32())
+    (false, format_ipc_err_code_json(code, true, reason))
+}
+
+/// Formats the IPC JSON reply for a mirrored `HYD1_FRAME_ERROR` targeting an RPC stream.
+pub fn format_mirror_rpc_error_frame_reply(payload: [u8]) -> str {
+    match try hydraulics.proto.decode_hyd1_error(payload) {
+        .Ok(ef) => {
+            let code = hyd1_err_code_to_json_code(ef.code)
+            let reason = redact_embedded_urls("daemon error (${ef.code}): ${ef.message}")
+            format_ipc_err_code_json(code, true, reason)
+        }
+        .Err(e) => format_ipc_err_code_json("rpc_failed", true, "malformed HYD1 ERROR frame: ${e}")
+    }
+}
+
+priv fn close_pending_rpc_with_reply(
+    move item: PendingMirrorRpc,
+    reply: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let PendingMirrorRpc { stream_id: _, opcode: _, deadline_ns: _, reply_fd, safe_url: _ } = item
+    if move reply_fd is .Some(fd) {
+        send_async_ipc_reply_and_close(move fd, reply)
+    }
+}
+
+/// Resolves and removes the matching `PendingMirrorRpc` entry on `HYD1_FRAME_RPC_RESP`
+/// or stream-scoped `HYD1_FRAME_ERROR`.
+pub fn resolve_pending_mirror_rpc(
+    mut pending: Vec<PendingMirrorRpc>,
+    stream_id: u16,
+    frame_type: u8,
+    payload: [u8],
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let old = std.mem.replace(mut pending, Vec.new_linear())
+    let kept: Vec<PendingMirrorRpc> = Vec.new_linear()
+    let matched = false
+    old.drain_with({ move item =>
+        if !matched && item.stream_id == stream_id {
+            matched = true
+            let safe_url = item.safe_url.clone()
+            let (ok, reply) = if frame_type == hydraulics.proto.HYD1_FRAME_RPC_RESP {
+                format_mirror_rpc_resp_reply(item.opcode, payload)
+            } else {
+                (false, format_mirror_rpc_error_frame_reply(payload))
+            }
+            if ok {
+                write_line("INFO: Opened URL $safe_url")
+            } else {
+                std.sys.Stdio.eprintln("[hydraulics] warn: failed opening URL '$safe_url' via HYD1 RPC")
+            }
+            close_pending_rpc_with_reply(move item, reply)
+        } else {
+            kept.push_linear(move item)
+        }
+    })
+    let leftover = std.mem.replace(mut pending, move kept)
+    leftover.drain_with({ move item =>
+        close_pending_rpc_with_reply(move item, format_ipc_err_code_json("rpc_failed", true, "session closing"))
+    })
+    matched
+}
+
+/// Evicts any in-flight `PendingMirrorRpc` whose deadline has passed.
+pub fn evict_expired_mirror_rpcs(
+    mut pending: Vec<PendingMirrorRpc>,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    if pending.is_empty() {
+        return
+    }
+    let old = std.mem.replace(mut pending, Vec.new_linear())
+    let kept: Vec<PendingMirrorRpc> = Vec.new_linear()
+    old.drain_with({ move item =>
+        if now_ns >= item.deadline_ns {
+            close_pending_rpc_with_reply(
+                move item,
+                format_ipc_err_code_json("timeout", true, "timed out waiting for open_url RPC response"),
+            )
+        } else {
+            kept.push_linear(move item)
+        }
+    })
+    let leftover = std.mem.replace(mut pending, move kept)
+    leftover.drain_with({ move item =>
+        close_pending_rpc_with_reply(move item, format_ipc_err_code_json("rpc_failed", true, "session closing"))
+    })
+}
+
+/// Returns nanoseconds remaining until the earliest `PendingMirrorRpc` deadline.
+pub fn nearest_mirror_rpc_wait_ns(pending: [PendingMirrorRpc], now_ns: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for item in pending {
+        let rem = remaining_ns(item.deadline_ns, now_ns)
+        best = match best {
+            .Some(cur) => .Some(std.num.min(cur, rem))
+            .None => .Some(rem)
+        }
+    }
+    best
+}
+
+/// Drains all remaining in-flight `PendingMirrorRpc` entries during mirror shutdown.
+pub fn drain_pending_mirror_rpcs(
+    move pending: Vec<PendingMirrorRpc>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    pending.drain_with({ move item =>
+        close_pending_rpc_with_reply(
+            move item,
+            format_ipc_err_code_json("rpc_failed", true, "session closing"),
+        )
+    })
+}
+
 priv fn dispatch_ipc_v2_command(
     cmd_str: str,
     mut ipc_server: SessionIpcServer,
@@ -1050,7 +1536,9 @@ priv fn dispatch_ipc_v2_command(
     hyd1_mode: bool,
     mut sender: hydraulics.client.ControlSender,
     mut ctrl_payload_buf: std.bytes.Bytes,
-    mut tx_frame_buf: std.bytes.Bytes,
+    mut hyd1_tx: Hyd1TxQueue,
+    mut pending_rpcs: Vec<PendingMirrorRpc>,
+    mut next_rpc_stream_id: u16,
     drop_ch: std.sync.Channel<DropWorkItem>,
     options: hydraulics.core.Options,
     vcodec_id: u32,
@@ -1067,6 +1555,7 @@ priv fn dispatch_ipc_v2_command(
     telemetry: hydraulics.media.TelemetryTracker,
     dropped_total: u64,
     mut next_ipc_stats_ns: u64,
+    mut exit_code: u8,
     mut stop_loop: bool,
 ) -> bool needs {
     std.sys.Net,
@@ -1172,6 +1661,68 @@ priv fn dispatch_ipc_v2_command(
         .OpenUrl { url } => {
             if !control_open {
                 ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("control_disabled", false, "control disabled (--no-control)"))
+            } else if hyd1_mode && control_fd_opt is .Some(hyd_fd) {
+                let cfd_opt = ipc_server.take_client_for_async(mut poller)
+                if pending_rpcs.len() >= MAX_PENDING_MIRROR_RPCS {
+                    if move cfd_opt is .Some(fd) {
+                        send_async_ipc_reply_and_close(
+                            move fd,
+                            format_ipc_err_code_json("worker_queue_full", false, "too many pending RPCs"),
+                        )
+                    }
+                    return false
+                }
+                let .Some(stream_id) = allocate_mirror_rpc_stream_id(pending_rpcs, mut next_rpc_stream_id) else {
+                    if move cfd_opt is .Some(fd) {
+                        send_async_ipc_reply_and_close(
+                            move fd,
+                            format_ipc_err_code_json("worker_queue_full", false, "too many pending RPCs"),
+                        )
+                    }
+                    return false
+                }
+                let req_json = build_rpc_open_url_json(url, options.display_id)
+                let req_bytes = std.bytes.of_str(req_json)
+                ctrl_payload_buf.clear()
+                hydraulics.proto.encode_hyd1_rpc_header(
+                    hydraulics.proto.Hyd1RpcHeader {
+                        opcode: hydraulics.proto.HYD1_RPC_OPEN_URL
+                        status: 0
+                    },
+                    mut ctrl_payload_buf,
+                )
+                ctrl_payload_buf.push_bytes(req_bytes.view_of())
+                let dl = std.sys.Clock.now().saturating_add(MIRROR_RPC_TIMEOUT_NS)
+                match hyd1_tx.enqueue_frame(
+                    hydraulics.proto.HYD1_FRAME_RPC_REQ,
+                    0,
+                    stream_id,
+                    ctrl_payload_buf.view_of(),
+                ) {
+                    .Ok(()) => {
+                        pending_rpcs.push_linear(PendingMirrorRpc {
+                            stream_id
+                            opcode: hydraulics.proto.HYD1_RPC_OPEN_URL
+                            deadline_ns: dl
+                            reply_fd: move cfd_opt
+                            safe_url: redact_url_for_log(url)
+                        })
+                        if hyd1_tx.flush_nonblocking(hyd_fd, mut poller, TOK_VIDEO) is .Err(msg) {
+                            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                            exit_code = 1
+                            stop_loop = true
+                        }
+                    }
+                    .Err(msg) => {
+                        if move cfd_opt is .Some(fd) {
+                            send_async_ipc_reply_and_close(
+                                move fd,
+                                format_ipc_err_code_json("worker_queue_full", false, msg),
+                            )
+                        }
+                    }
+                }
+                return false
             } else {
                 let cfd_opt = ipc_server.take_client_for_async(mut poller)
                 let work = DropWorkItem {
@@ -1209,13 +1760,28 @@ priv fn dispatch_ipc_v2_command(
                     repeat: 0
                     metastate: 0
                 }
-                let r1 = send_ctrl_msg_mode(mut sender, mut ctrl_payload_buf, mut tx_frame_buf, cfd, down_msg, hyd1_mode)
+                let r1 = send_ctrl_msg_mode(mut sender, mut ctrl_payload_buf, mut hyd1_tx, mut poller, cfd, down_msg, hyd1_mode)
                 match r1 {
-                    .Ok(()) => match send_ctrl_msg_mode(mut sender, mut ctrl_payload_buf, mut tx_frame_buf, cfd, up_msg, hyd1_mode) {
+                    .Ok(()) => match send_ctrl_msg_mode(mut sender, mut ctrl_payload_buf, mut hyd1_tx, mut poller, cfd, up_msg, hyd1_mode) {
                         .Ok(()) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_ok_json())
-                        .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("rpc_failed", true, msg))
+                        .Err(msg) => {
+                            let code = if !hyd1_mode || hyd1_tx.fatal_partial_write { "rpc_failed" } else { "worker_queue_full" }
+                            ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json(code, true, msg))
+                            if hyd1_tx.fatal_partial_write {
+                                exit_code = 1
+                                stop_loop = true
+                            }
+                        }
                     }
-                    .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("rpc_failed", true, msg))
+                    .Err(msg) => {
+                        let dispatched = !hyd1_mode || hyd1_tx.fatal_partial_write
+                        let code = if dispatched { "rpc_failed" } else { "worker_queue_full" }
+                        ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json(code, dispatched, msg))
+                        if hyd1_tx.fatal_partial_write {
+                            exit_code = 1
+                            stop_loop = true
+                        }
+                    }
                 }
             } else {
                 ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("control_disabled", false, "control socket closed"))
@@ -1252,13 +1818,28 @@ priv fn dispatch_ipc_v2_command(
                     action_button: hydraulics.core.AMOTION_EVENT_BUTTON_PRIMARY
                     buttons: 0
                 }
-                let r1 = send_ctrl_msg_mode(mut sender, mut ctrl_payload_buf, mut tx_frame_buf, cfd, down_msg, hyd1_mode)
+                let r1 = send_ctrl_msg_mode(mut sender, mut ctrl_payload_buf, mut hyd1_tx, mut poller, cfd, down_msg, hyd1_mode)
                 match r1 {
-                    .Ok(()) => match send_ctrl_msg_mode(mut sender, mut ctrl_payload_buf, mut tx_frame_buf, cfd, up_msg, hyd1_mode) {
+                    .Ok(()) => match send_ctrl_msg_mode(mut sender, mut ctrl_payload_buf, mut hyd1_tx, mut poller, cfd, up_msg, hyd1_mode) {
                         .Ok(()) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_ok_json())
-                        .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("rpc_failed", true, msg))
+                        .Err(msg) => {
+                            let code = if !hyd1_mode || hyd1_tx.fatal_partial_write { "rpc_failed" } else { "worker_queue_full" }
+                            ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json(code, true, msg))
+                            if hyd1_tx.fatal_partial_write {
+                                exit_code = 1
+                                stop_loop = true
+                            }
+                        }
                     }
-                    .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("rpc_failed", true, msg))
+                    .Err(msg) => {
+                        let dispatched = !hyd1_mode || hyd1_tx.fatal_partial_write
+                        let code = if dispatched { "rpc_failed" } else { "worker_queue_full" }
+                        ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json(code, dispatched, msg))
+                        if hyd1_tx.fatal_partial_write {
+                            exit_code = 1
+                            stop_loop = true
+                        }
+                    }
                 }
             } else {
                 ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("control_disabled", false, "control socket closed"))
@@ -1268,9 +1849,17 @@ priv fn dispatch_ipc_v2_command(
             if !control_open {
                 ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("control_disabled", false, "control disabled (--no-control)"))
             } else if control_fd_opt is .Some(cfd) {
-                match send_ctrl_msg_mode(mut sender, mut ctrl_payload_buf, mut tx_frame_buf, cfd, .InjectText { text }, hyd1_mode) {
+                match send_ctrl_msg_mode(mut sender, mut ctrl_payload_buf, mut hyd1_tx, mut poller, cfd, .InjectText { text }, hyd1_mode) {
                     .Ok(()) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_ok_json())
-                    .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("rpc_failed", true, msg))
+                    .Err(msg) => {
+                        let dispatched = !hyd1_mode || hyd1_tx.fatal_partial_write
+                        let code = if dispatched { "rpc_failed" } else { "worker_queue_full" }
+                        ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json(code, dispatched, msg))
+                        if hyd1_tx.fatal_partial_write {
+                            exit_code = 1
+                            stop_loop = true
+                        }
+                    }
                 }
             } else {
                 ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("control_disabled", false, "control socket closed"))
@@ -1280,9 +1869,17 @@ priv fn dispatch_ipc_v2_command(
             if !control_open {
                 ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("control_disabled", false, "control disabled (--no-control)"))
             } else if control_fd_opt is .Some(cfd) {
-                match send_ctrl_msg_mode(mut sender, mut ctrl_payload_buf, mut tx_frame_buf, cfd, .RotateDevice, hyd1_mode) {
+                match send_ctrl_msg_mode(mut sender, mut ctrl_payload_buf, mut hyd1_tx, mut poller, cfd, .RotateDevice, hyd1_mode) {
                     .Ok(()) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_ok_json())
-                    .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("rpc_failed", true, msg))
+                    .Err(msg) => {
+                        let dispatched = !hyd1_mode || hyd1_tx.fatal_partial_write
+                        let code = if dispatched { "rpc_failed" } else { "worker_queue_full" }
+                        ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json(code, dispatched, msg))
+                        if hyd1_tx.fatal_partial_write {
+                            exit_code = 1
+                            stop_loop = true
+                        }
+                    }
                 }
             } else {
                 ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("control_disabled", false, "control socket closed"))
@@ -1294,21 +1891,28 @@ priv fn dispatch_ipc_v2_command(
             } else if !hyd1_mode {
                 ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("unsupported_op", false, "dynamic bitrate requires HYD1 daemon mode"))
             } else if control_fd_opt is .Some(cfd) {
-                let dl = std.sys.Clock.now().saturating_add(DAEMON_RPC_TIMEOUT_NS)
-                match hyd1_send_stream_ctrl_buffered(
+                match enqueue_and_flush_hyd1_stream_ctrl(
+                    mut hyd1_tx,
                     cfd,
+                    mut poller,
                     hydraulics.proto.HYD1_SCTRL_SET_BITRATE,
                     bitrate_bps,
                     0,
                     mut ctrl_payload_buf,
-                    mut tx_frame_buf,
-                    dl,
                 ) {
                     .Ok(()) => {
                         current_bitrate_bps = bitrate_bps
                         ipc_reply_str(mut ipc_server, mut poller, format_ipc_ok_json())
                     }
-                    .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("rpc_failed", true, msg))
+                    .Err(msg) => {
+                        let dispatched = hyd1_tx.fatal_partial_write
+                        let code = if dispatched { "rpc_failed" } else { "worker_queue_full" }
+                        ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json(code, dispatched, msg))
+                        if hyd1_tx.fatal_partial_write {
+                            exit_code = 1
+                            stop_loop = true
+                        }
+                    }
                 }
             } else {
                 ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("control_disabled", false, "control socket closed"))
@@ -1372,16 +1976,21 @@ priv fn dispatch_ipc_v2_command(
                                 LiveRecorder.close_quiet(std.mem.replace(mut recorder, move new_rec))
                                 recorder_is_ipc = true
                                 if hyd1_mode && control_open && control_fd_opt is .Some(cfd) {
-                                    let dl = std.sys.Clock.now().saturating_add(DAEMON_RPC_TIMEOUT_NS)
-                                    let _ = hyd1_send_stream_ctrl_buffered(
+                                    if enqueue_and_flush_hyd1_stream_ctrl(
+                                        mut hyd1_tx,
                                         cfd,
+                                        mut poller,
                                         hydraulics.proto.HYD1_SCTRL_REQUEST_KEYFRAME,
                                         0,
                                         0,
                                         mut ctrl_payload_buf,
-                                        mut tx_frame_buf,
-                                        dl,
-                                    )
+                                    ) is .Err(msg) {
+                                        std.sys.Stdio.eprintln("[hydraulics] warn: failed sending REQUEST_KEYFRAME: $msg")
+                                        if hyd1_tx.fatal_partial_write {
+                                            exit_code = 1
+                                            stop_loop = true
+                                        }
+                                    }
                                 }
                                 ipc_reply_str(mut ipc_server, mut poller, format_ipc_record_json(true, path))
                             }
@@ -1446,7 +2055,8 @@ priv fn apply_input_actions(
     win_h: u32,
     mut sender: hydraulics.client.ControlSender,
     mut ctrl_payload_buf: std.bytes.Bytes,
-    mut tx_frame_buf: std.bytes.Bytes,
+    mut hyd1_tx: Hyd1TxQueue,
+    mut poller: std.sys.Poller,
     control_open: bool,
     control_fd_opt: Option<std.os.Fd>,
     hyd1_mode: bool,
@@ -1458,6 +2068,7 @@ priv fn apply_input_actions(
     mut last_clipboard: str,
     mut fps_enabled: bool,
     mut fps_counter: hydraulics.client.FpsCounter,
+    mut exit_code: u8,
     mut stop_loop: bool,
 ) needs {
     std.sys.Net,
@@ -1471,8 +2082,13 @@ priv fn apply_input_actions(
         match move action {
             .SendControl(msg) => {
                 if control_open && control_fd_opt is .Some(cfd) {
-                    if send_ctrl_msg_mode(mut sender, mut ctrl_payload_buf, mut tx_frame_buf, cfd, msg, hyd1_mode) is .Err(e) {
+                    if send_ctrl_msg_mode(mut sender, mut ctrl_payload_buf, mut hyd1_tx, mut poller, cfd, msg, hyd1_mode) is .Err(e) {
                         std.sys.Stdio.eprintln("[hydraulics] warn: failed sending control message: $e")
+                        if hyd1_tx.fatal_partial_write {
+                            exit_code = 1
+                            stop_loop = true
+                            return
+                        }
                     }
                 }
             }
@@ -1539,8 +2155,13 @@ priv fn apply_input_actions(
                                 last_clipboard = text.clone()
                                 .SetClipboard { sequence, paste: !sync_only, text }
                             }
-                            if send_ctrl_msg_mode(mut sender, mut ctrl_payload_buf, mut tx_frame_buf, cfd, msg, hyd1_mode) is .Err(e) {
+                            if send_ctrl_msg_mode(mut sender, mut ctrl_payload_buf, mut hyd1_tx, mut poller, cfd, msg, hyd1_mode) is .Err(e) {
                                 std.sys.Stdio.eprintln("[hydraulics] warn: failed sending clipboard message: $e")
+                                if hyd1_tx.fatal_partial_write {
+                                    exit_code = 1
+                                    stop_loop = true
+                                    return
+                                }
                             }
                         }
                     }
@@ -1596,7 +2217,8 @@ priv fn pump_window_events(
     mut win_h: u32,
     mut sender: hydraulics.client.ControlSender,
     mut ctrl_payload_buf: std.bytes.Bytes,
-    mut tx_frame_buf: std.bytes.Bytes,
+    mut hyd1_tx: Hyd1TxQueue,
+    mut poller: std.sys.Poller,
     control_open: bool,
     control_fd_opt: Option<std.os.Fd>,
     hyd1_mode: bool,
@@ -1609,6 +2231,7 @@ priv fn pump_window_events(
     mut fps_counter: hydraulics.client.FpsCounter,
     mut resizer: hydraulics.core.ResizeDebouncer,
     flex_display: bool,
+    mut exit_code: u8,
     mut stop_loop: bool,
 ) -> bool needs {
     std.sys.Net,
@@ -1698,8 +2321,13 @@ priv fn pump_window_events(
                                 paste: false
                                 text
                             }
-                            if send_ctrl_msg_mode(mut sender, mut ctrl_payload_buf, mut tx_frame_buf, cfd, msg, hyd1_mode) is .Err(e) {
+                            if send_ctrl_msg_mode(mut sender, mut ctrl_payload_buf, mut hyd1_tx, mut poller, cfd, msg, hyd1_mode) is .Err(e) {
                                 std.sys.Stdio.eprintln("[hydraulics] warn: failed autosyncing host clipboard: $e")
+                                if hyd1_tx.fatal_partial_write {
+                                    exit_code = 1
+                                    stop_loop = true
+                                    return had_input
+                                }
                             }
                         }
                     }
@@ -1728,7 +2356,8 @@ priv fn pump_window_events(
                     win_h,
                     mut sender,
                     mut ctrl_payload_buf,
-                    mut tx_frame_buf,
+                    mut hyd1_tx,
+                    mut poller,
                     control_open,
                     control_fd_opt,
                     hyd1_mode,
@@ -1740,6 +2369,7 @@ priv fn pump_window_events(
                     mut last_clipboard,
                     mut fps_enabled,
                     mut fps_counter,
+                    mut exit_code,
                     mut stop_loop,
                 )
                 if stop_loop {
@@ -1763,7 +2393,8 @@ priv fn pump_window_events(
                         win_h,
                         mut sender,
                         mut ctrl_payload_buf,
-                        mut tx_frame_buf,
+                        mut hyd1_tx,
+                        mut poller,
                         control_open,
                         control_fd_opt,
                         hyd1_mode,
@@ -1775,6 +2406,7 @@ priv fn pump_window_events(
                         mut last_clipboard,
                         mut fps_enabled,
                         mut fps_counter,
+                        mut exit_code,
                         mut stop_loop,
                     )
                     if stop_loop {
@@ -1809,7 +2441,8 @@ priv fn pump_window_events(
                     win_h,
                     mut sender,
                     mut ctrl_payload_buf,
-                    mut tx_frame_buf,
+                    mut hyd1_tx,
+                    mut poller,
                     control_open,
                     control_fd_opt,
                     hyd1_mode,
@@ -1821,6 +2454,7 @@ priv fn pump_window_events(
                     mut last_clipboard,
                     mut fps_enabled,
                     mut fps_counter,
+                    mut exit_code,
                     mut stop_loop,
                 )
                 if stop_loop {
@@ -1850,7 +2484,8 @@ priv fn pump_window_events(
                     win_h,
                     mut sender,
                     mut ctrl_payload_buf,
-                    mut tx_frame_buf,
+                    mut hyd1_tx,
+                    mut poller,
                     control_open,
                     control_fd_opt,
                     hyd1_mode,
@@ -1862,6 +2497,7 @@ priv fn pump_window_events(
                     mut last_clipboard,
                     mut fps_enabled,
                     mut fps_counter,
+                    mut exit_code,
                     mut stop_loop,
                 )
                 if stop_loop {
@@ -1889,7 +2525,8 @@ priv fn pump_window_events(
                     win_h,
                     mut sender,
                     mut ctrl_payload_buf,
-                    mut tx_frame_buf,
+                    mut hyd1_tx,
+                    mut poller,
                     control_open,
                     control_fd_opt,
                     hyd1_mode,
@@ -1901,6 +2538,7 @@ priv fn pump_window_events(
                     mut last_clipboard,
                     mut fps_enabled,
                     mut fps_counter,
+                    mut exit_code,
                     mut stop_loop,
                 )
                 if stop_loop {
@@ -1939,7 +2577,8 @@ priv fn pump_window_events(
                     win_h,
                     mut sender,
                     mut ctrl_payload_buf,
-                    mut tx_frame_buf,
+                    mut hyd1_tx,
+                    mut poller,
                     control_open,
                     control_fd_opt,
                     hyd1_mode,
@@ -1951,6 +2590,7 @@ priv fn pump_window_events(
                     mut last_clipboard,
                     mut fps_enabled,
                     mut fps_counter,
+                    mut exit_code,
                     mut stop_loop,
                 )
                 if stop_loop {
@@ -3654,6 +4294,10 @@ priv fn run_mirror_on(
     let ipc_server = SessionIpcServer.none()
     defer ipc_server.close(mut poller)
 
+    let pending_rpcs: Vec<PendingMirrorRpc> = Vec.new_linear()
+    defer drain_pending_mirror_rpcs(move pending_rpcs)
+    let next_rpc_stream_id: u16 = hydraulics.proto.HYD1_STREAM_RPC_MIN_ID
+
     // Declare `window` before `audio_pipe` so LIFO `defer` closes audio output before SDL3/Wayland.
     let window: ActiveWindow = .None
     let wl_fd: i32 = -1
@@ -3842,6 +4486,12 @@ priv fn run_mirror_on(
             timeout_opt = match timeout_opt {
                 .Some(cur) => .Some(std.num.min(cur, ipc_wait_ns))
                 .None => .Some(ipc_wait_ns)
+            }
+        }
+        if nearest_mirror_rpc_wait_ns(pending_rpcs, now_ns) is .Some(rpc_wait_ns) {
+            timeout_opt = match timeout_opt {
+                .Some(cur) => .Some(std.num.min(cur, rpc_wait_ns))
+                .None => .Some(rpc_wait_ns)
             }
         }
         if session_ready {
@@ -4266,7 +4916,8 @@ priv fn run_mirror_on(
                     mut win_h,
                     mut sender,
                     mut std.bytes.Bytes.new(),
-                    mut std.bytes.Bytes.new(),
+                    mut Hyd1TxQueue.new(0),
+                    mut poller,
                     control_open,
                     control_fd_opt,
                     false,
@@ -4279,6 +4930,7 @@ priv fn run_mirror_on(
                     mut fps_counter,
                     mut resizer,
                     options.flex_display,
+                    mut exit_code,
                     mut stop_loop,
                 )
                 if window is .Sdl3(_) {
@@ -4344,7 +4996,9 @@ priv fn run_mirror_on(
                     false,
                     mut sender,
                     mut std.bytes.Bytes.new(),
-                    mut std.bytes.Bytes.new(),
+                    mut Hyd1TxQueue.new(0),
+                    mut pending_rpcs,
+                    mut next_rpc_stream_id,
                     drop_ch,
                     options,
                     vcodec_id,
@@ -4361,6 +5015,7 @@ priv fn run_mirror_on(
                     telemetry,
                     v1_dropped_total,
                     mut next_ipc_stats_ns,
+                    mut exit_code,
                     mut stop_loop,
                 )
                 if pump_wl && !(window is .Sdl3(_) && sdl_pumped_this_iter) {
@@ -4377,7 +5032,8 @@ priv fn run_mirror_on(
                         mut win_h,
                         mut sender,
                         mut std.bytes.Bytes.new(),
-                        mut std.bytes.Bytes.new(),
+                        mut Hyd1TxQueue.new(0),
+                        mut poller,
                         control_open,
                         control_fd_opt,
                         false,
@@ -4390,6 +5046,7 @@ priv fn run_mirror_on(
                         mut fps_counter,
                         mut resizer,
                         options.flex_display,
+                        mut exit_code,
                         mut stop_loop,
                     )
                     if window is .Sdl3(_) {
@@ -4798,6 +5455,10 @@ priv fn run_mirror_hyd1(
     let ipc_server = SessionIpcServer.none()
     defer ipc_server.close(mut poller)
 
+    let pending_rpcs: Vec<PendingMirrorRpc> = Vec.new_linear()
+    defer drain_pending_mirror_rpcs(move pending_rpcs)
+    let next_rpc_stream_id: u16 = hydraulics.proto.HYD1_STREAM_RPC_MIN_ID
+
     // Declare `window` before `audio_pipe` so LIFO `defer` closes audio output before SDL3/Wayland.
     let window: ActiveWindow = .None
     let wl_fd: i32 = -1
@@ -4834,7 +5495,7 @@ priv fn run_mirror_hyd1(
     let audio_scratch = std.bytes.Bytes.with_capacity(AUDIO_READ_CHUNK)
     let ping_payload_buf = std.bytes.Bytes.with_capacity(hydraulics.proto.HYD1_PING_LEN)
     let ctrl_payload_buf = std.bytes.Bytes.with_capacity(256)
-    let tx_frame_buf = std.bytes.Bytes.with_capacity(256)
+    let hyd1_tx = Hyd1TxQueue.new(HYD1_TX_QUEUE_MAX_BYTES)
     let v_merger = hydraulics.core.PacketMerger.new()
     let hdr = hydraulics.proto.Hyd1FrameHeader { frame_type: 0, flags: 0, stream_id: 0, payload_len: 0 }
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(16)
@@ -5008,25 +5669,26 @@ priv fn run_mirror_hyd1(
             )
         }
         if control_open && control_fd_opt is .Some(cfd) {
-            let dl = start_ns.saturating_add(DAEMON_RPC_TIMEOUT_NS)
-            if hyd1_send_control_msg_buffered(
+            if enqueue_and_flush_hyd1_control(
+                mut hyd1_tx,
                 cfd,
+                mut poller,
                 .GetClipboard { copy_key: .None },
                 mut ctrl_payload_buf,
-                mut tx_frame_buf,
-                dl,
             ) is .Err(msg) {
-                std.sys.Stdio.eprintln("[hydraulics] warn: failed sending GetClipboard: $msg")
+                std.sys.Stdio.eprintln("[hydraulics] error: failed sending GetClipboard: $msg")
+                return 1
             }
             if options.turn_screen_off {
-                if hyd1_send_control_msg_buffered(
+                if enqueue_and_flush_hyd1_control(
+                    mut hyd1_tx,
                     cfd,
+                    mut poller,
                     .SetDisplayPower { on: false },
                     mut ctrl_payload_buf,
-                    mut tx_frame_buf,
-                    dl,
                 ) is .Err(msg) {
-                    std.sys.Stdio.eprintln("[hydraulics] warn: failed turning screen off: $msg")
+                    std.sys.Stdio.eprintln("[hydraulics] error: failed turning screen off: $msg")
+                    return 1
                 }
             }
         }
@@ -5059,15 +5721,19 @@ priv fn run_mirror_hyd1(
         }
         if options.abr_enabled && !was_suspended && now_ns >= next_ping_ns {
             if control_fd_opt is .Some(pfd) {
-                let dl = now_ns.saturating_add(DAEMON_RPC_TIMEOUT_NS)
-                if hyd1_send_ping_buffered(
+                if enqueue_and_flush_hyd1_ping(
+                    mut hyd1_tx,
                     pfd,
+                    mut poller,
                     now_ns / 1_000,
                     mut ping_payload_buf,
-                    mut tx_frame_buf,
-                    dl,
                 ) is .Err(msg) {
                     std.sys.Stdio.eprintln("[hydraulics] warn: failed sending HYD1 PING: $msg")
+                    if hyd1_tx.fatal_partial_write {
+                        exit_code = 1
+                        stop_loop = true
+                        break
+                    }
                 }
             }
             next_ping_ns = now_ns.saturating_add(HYD1_PING_INTERVAL_NS)
@@ -5133,6 +5799,12 @@ priv fn run_mirror_hyd1(
                 .None => .Some(ipc_wait_ns)
             }
         }
+        if nearest_mirror_rpc_wait_ns(pending_rpcs, now_ns) is .Some(rpc_wait_ns) {
+            timeout_opt = match timeout_opt {
+                .Some(cur) => .Some(std.num.min(cur, rpc_wait_ns))
+                .None => .Some(rpc_wait_ns)
+            }
+        }
         if session_ready {
             let fps_wait_ns = remaining_ns(next_fps_tick_ns, now_ns)
             timeout_opt = match timeout_opt {
@@ -5161,11 +5833,15 @@ priv fn run_mirror_hyd1(
         }
 
         let hyd_ready = false
+        let hyd_writable = false
         let wayland_ready = false
         let ipc_ready = false
         let ipc_client_ready = false
         let signal_ready = false
         for ev in events {
+            if ev.token.raw == TOK_VIDEO && ev.writable {
+                hyd_writable = true
+            }
             let hit = ev.readable || ev.hangup || ev.error
             if !hit {
                 continue
@@ -5177,6 +5853,14 @@ priv fn run_mirror_hyd1(
                 TOK_IPC_CLIENT => ipc_client_ready = true
                 TOK_SIGNAL => signal_ready = true
                 _ => ()
+            }
+        }
+        if hyd_writable && control_fd_opt is .Some(hyd_fd) {
+            if hyd1_tx.flush_nonblocking(hyd_fd, mut poller, TOK_VIDEO) is .Err(msg) {
+                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                exit_code = 1
+                stop_loop = true
+                break
             }
         }
         if video_backlog_pending {
@@ -5221,6 +5905,15 @@ priv fn run_mirror_hyd1(
                     let ftype = hdr.frame_type
                     let fflags = hdr.flags
                     if ftype == hydraulics.proto.HYD1_FRAME_ERROR {
+                        if hdr.stream_id >= hydraulics.proto.HYD1_STREAM_RPC_MIN_ID {
+                            let _ = resolve_pending_mirror_rpc(
+                                mut pending_rpcs,
+                                hdr.stream_id,
+                                ftype,
+                                rx_frame_payload_buf.view_of(),
+                            )
+                            continue
+                        }
                         let err_detail = match try hydraulics.proto.decode_hyd1_error(rx_frame_payload_buf.view_of()) {
                             .Ok(ef) => "daemon error (${ef.code}): ${ef.message}"
                             .Err(e) => "malformed HYD1 ERROR frame: ${e}"
@@ -5317,25 +6010,34 @@ priv fn run_mirror_hyd1(
                                     }
                                     session_ready = true
                                     if control_open {
-                                        let init_dl = std.sys.Clock.now().saturating_add(DAEMON_RPC_TIMEOUT_NS)
-                                        if hyd1_send_control_msg_buffered(
+                                        if enqueue_and_flush_hyd1_control(
+                                            mut hyd1_tx,
                                             hyd_fd,
+                                            mut poller,
                                             .GetClipboard { copy_key: .None },
                                             mut ctrl_payload_buf,
-                                            mut tx_frame_buf,
-                                            init_dl,
                                         ) is .Err(msg) {
                                             std.sys.Stdio.eprintln("[hydraulics] warn: failed sending GetClipboard: $msg")
+                                            if hyd1_tx.fatal_partial_write {
+                                                exit_code = 1
+                                                stop_loop = true
+                                                break
+                                            }
                                         }
                                         if options.turn_screen_off {
-                                            if hyd1_send_control_msg_buffered(
+                                            if enqueue_and_flush_hyd1_control(
+                                                mut hyd1_tx,
                                                 hyd_fd,
+                                                mut poller,
                                                 .SetDisplayPower { on: false },
                                                 mut ctrl_payload_buf,
-                                                mut tx_frame_buf,
-                                                init_dl,
                                             ) is .Err(msg) {
                                                 std.sys.Stdio.eprintln("[hydraulics] warn: failed turning screen off: $msg")
+                                                if hyd1_tx.fatal_partial_write {
+                                                    exit_code = 1
+                                                    stop_loop = true
+                                                    break
+                                                }
                                             }
                                         }
                                     }
@@ -5562,6 +6264,15 @@ priv fn run_mirror_hyd1(
                                 .Err(_) => std.sys.Stdio.eprintln("[hydraulics] warn: ignoring invalid UTF-8 device clipboard payload")
                             }
                         }
+                    } else if ftype == hydraulics.proto.HYD1_FRAME_RPC_RESP {
+                        if !resolve_pending_mirror_rpc(
+                            mut pending_rpcs,
+                            hdr.stream_id,
+                            ftype,
+                            rx_frame_payload_buf.view_of(),
+                        ) {
+                            std.sys.Stdio.eprintln("[hydraulics] warn: unmatched HYD1 RPC_RESP for stream_id=${hdr.stream_id}")
+                        }
                     } else if ftype == hydraulics.proto.HYD1_FRAME_PONG {
                         if options.abr_enabled && !was_suspended {
                             if (try hydraulics.proto.decode_hyd1_pong(rx_frame_payload_buf.view_of())) is .Ok(pong) {
@@ -5584,21 +6295,27 @@ priv fn run_mirror_hyd1(
                                     dropped_frames: dropped_delta
                                     encode_us: last_encode_us
                                 })
-                                let dl = cur_ns.saturating_add(DAEMON_RPC_TIMEOUT_NS)
-                                match apply_abr_action_hyd1_buffered(
+                                match enqueue_and_flush_abr_action_hyd1(
+                                    mut hyd1_tx,
                                     hyd_fd,
+                                    mut poller,
                                     action,
                                     mut abr_last_fps,
                                     mut ctrl_payload_buf,
-                                    mut tx_frame_buf,
-                                    dl,
                                 ) {
                                     .Ok(()) => {
                                         if action.changed {
                                             current_bitrate_bps = action.bitrate_bps
                                         }
                                     }
-                                    .Err(msg) => std.sys.Stdio.eprintln("[hydraulics] warn: ABR control send failed: $msg")
+                                    .Err(msg) => {
+                                        std.sys.Stdio.eprintln("[hydraulics] warn: ABR control send failed: $msg")
+                                        if hyd1_tx.fatal_partial_write {
+                                            exit_code = 1
+                                            stop_loop = true
+                                            break
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -5675,7 +6392,8 @@ priv fn run_mirror_hyd1(
                     mut win_h,
                     mut sender,
                     mut ctrl_payload_buf,
-                    mut tx_frame_buf,
+                    mut hyd1_tx,
+                    mut poller,
                     control_open,
                     control_fd_opt,
                     true,
@@ -5688,6 +6406,7 @@ priv fn run_mirror_hyd1(
                     mut fps_counter,
                     mut resizer,
                     options.flex_display,
+                    mut exit_code,
                     mut stop_loop,
                 )
                 if window is .Sdl3(_) {
@@ -5714,43 +6433,58 @@ priv fn run_mirror_hyd1(
             if !was_suspended && cur_suspended {
                 was_suspended = true
                 abr.pause()
-                let dl = std.sys.Clock.now().saturating_add(DAEMON_RPC_TIMEOUT_NS)
-                if hyd1_send_stream_ctrl_buffered(
+                if enqueue_and_flush_hyd1_stream_ctrl(
+                    mut hyd1_tx,
                     hyd_fd,
+                    mut poller,
                     hydraulics.proto.HYD1_SCTRL_PAUSE_STREAM,
                     0,
                     0,
                     mut ctrl_payload_buf,
-                    mut tx_frame_buf,
-                    dl,
                 ) is .Err(msg) {
                     std.sys.Stdio.eprintln("[hydraulics] warn: failed sending PAUSE_STREAM: $msg")
+                    if hyd1_tx.fatal_partial_write {
+                        exit_code = 1
+                        stop_loop = true
+                        break
+                    }
                 }
             } else if was_suspended && !cur_suspended {
                 was_suspended = false
                 abr.resume()
-                let dl = std.sys.Clock.now().saturating_add(DAEMON_RPC_TIMEOUT_NS)
-                if hyd1_send_stream_ctrl_buffered(
+                if enqueue_and_flush_hyd1_stream_ctrl(
+                    mut hyd1_tx,
                     hyd_fd,
+                    mut poller,
                     hydraulics.proto.HYD1_SCTRL_RESUME_STREAM,
                     0,
                     0,
                     mut ctrl_payload_buf,
-                    mut tx_frame_buf,
-                    dl,
                 ) is .Err(msg) {
                     std.sys.Stdio.eprintln("[hydraulics] warn: failed sending RESUME_STREAM: $msg")
+                    if hyd1_tx.fatal_partial_write {
+                        exit_code = 1
+                        stop_loop = true
+                        break
+                    }
                 }
-                if hyd1_send_stream_ctrl_buffered(
-                    hyd_fd,
-                    hydraulics.proto.HYD1_SCTRL_REQUEST_KEYFRAME,
-                    0,
-                    0,
-                    mut ctrl_payload_buf,
-                    mut tx_frame_buf,
-                    dl,
-                ) is .Err(msg) {
-                    std.sys.Stdio.eprintln("[hydraulics] warn: failed sending REQUEST_KEYFRAME: $msg")
+                if !stop_loop {
+                    if enqueue_and_flush_hyd1_stream_ctrl(
+                        mut hyd1_tx,
+                        hyd_fd,
+                        mut poller,
+                        hydraulics.proto.HYD1_SCTRL_REQUEST_KEYFRAME,
+                        0,
+                        0,
+                        mut ctrl_payload_buf,
+                    ) is .Err(msg) {
+                        std.sys.Stdio.eprintln("[hydraulics] warn: failed sending REQUEST_KEYFRAME: $msg")
+                        if hyd1_tx.fatal_partial_write {
+                            exit_code = 1
+                            stop_loop = true
+                            break
+                        }
+                    }
                 }
             }
         }
@@ -5765,22 +6499,28 @@ priv fn run_mirror_hyd1(
                 let rw = std.num.min(oriented.width, 65_535).to_u16()
                 let rh = std.num.min(oriented.height, 65_535).to_u16()
                 if rw > 0 && rh > 0 {
-                    let dl = std.sys.Clock.now().saturating_add(DAEMON_RPC_TIMEOUT_NS)
-                    if hyd1_send_control_msg_buffered(
+                    if enqueue_and_flush_hyd1_control(
+                        mut hyd1_tx,
                         cfd,
+                        mut poller,
                         .ResizeDisplay { width: rw, height: rh },
                         mut ctrl_payload_buf,
-                        mut tx_frame_buf,
-                        dl,
                     ) is .Err(msg) {
                         std.sys.Stdio.eprintln("[hydraulics] warn: failed sending ResizeDisplay: $msg")
+                        if hyd1_tx.fatal_partial_write {
+                            exit_code = 1
+                            stop_loop = true
+                            break
+                        }
                     }
                 }
             }
         }
 
         if !stop_loop {
-            let _ = ipc_server.evict_stale_client(mut poller, std.sys.Clock.now())
+            let tick_now = std.sys.Clock.now()
+            evict_expired_mirror_rpcs(mut pending_rpcs, tick_now)
+            let _ = ipc_server.evict_stale_client(mut poller, tick_now)
         }
         if !stop_loop && ipc_ready {
             ipc_server.accept_ready(mut poller)
@@ -5807,7 +6547,9 @@ priv fn run_mirror_hyd1(
                     true,
                     mut sender,
                     mut ctrl_payload_buf,
-                    mut tx_frame_buf,
+                    mut hyd1_tx,
+                    mut pending_rpcs,
+                    mut next_rpc_stream_id,
                     drop_ch,
                     options,
                     vcodec,
@@ -5824,6 +6566,7 @@ priv fn run_mirror_hyd1(
                     telemetry,
                     dropped_total,
                     mut next_ipc_stats_ns,
+                    mut exit_code,
                     mut stop_loop,
                 )
                 if pump_wl && !(window is .Sdl3(_) && sdl_pumped_this_iter) {
@@ -5840,7 +6583,8 @@ priv fn run_mirror_hyd1(
                         mut win_h,
                         mut sender,
                         mut ctrl_payload_buf,
-                        mut tx_frame_buf,
+                        mut hyd1_tx,
+                        mut poller,
                         control_open,
                         control_fd_opt,
                         true,
@@ -5853,6 +6597,7 @@ priv fn run_mirror_hyd1(
                         mut fps_counter,
                         mut resizer,
                         options.flex_display,
+                        mut exit_code,
                         mut stop_loop,
                     )
                     if window is .Sdl3(_) {
@@ -5918,14 +6663,13 @@ priv fn run_mirror_hyd1(
     }
 
     let clean_ok = exit_code == 0 || terminated_by_sig is .Some(_)
-    if clean_ok && options.power_off_on_close && control_open && control_fd_opt is .Some(cfd) {
-        let dl = std.sys.Clock.now().saturating_add(DAEMON_RPC_TIMEOUT_NS)
-        if hyd1_send_control_msg_buffered(
+    if clean_ok && !hyd1_tx.fatal_partial_write && options.power_off_on_close && control_open && control_fd_opt is .Some(cfd) {
+        if enqueue_and_flush_hyd1_control(
+            mut hyd1_tx,
             cfd,
+            mut poller,
             .SetDisplayPower { on: false },
             mut ctrl_payload_buf,
-            mut tx_frame_buf,
-            dl,
         ) is .Err(msg) {
             std.sys.Stdio.eprintln("[hydraulics] warn: failed powering off device on close: $msg")
         }

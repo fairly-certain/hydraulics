@@ -171,6 +171,7 @@ test "hyd1 locked constants and TLV tag numbering match spec" {
     assert HYD1_SNAP_FMT_PNG == 1
     assert HYD1_SNAP_FMT_JPEG == 2
     assert HYD1_SNAP_FMT_RGBA == 3
+    assert HYD1_SNAP_FMT_WEBP == 4
 
     assert HYD1_TLV_VIDEO == 0x0001
     assert HYD1_TLV_AUDIO == 0x0002
@@ -576,10 +577,16 @@ test "hyd1 snapshot header round-trips big-endian zero-alloc and rejects malform
     budget_hyd1_encode_snapshot_header(rgba, mut buf)
     assert budget_hyd1_decode_snapshot_header(buf.view_of())? == rgba
 
+    // WebP variant
+    buf.clear()
+    let webp = Hyd1SnapshotHeader { width: 640, height: 1280, format: HYD1_SNAP_FMT_WEBP }
+    budget_hyd1_encode_snapshot_header(webp, mut buf)
+    assert budget_hyd1_decode_snapshot_header(buf.view_of())? == webp
+
     // Truncated, bad format code, non-zero reserved bytes
     assert (try decode_hyd1_snapshot_header(want[0..11])) is .Err(.Truncated)
     assert (try decode_hyd1_snapshot_header([0, 0, 4, 56, 0, 0, 9, 96, 0, 0, 0, 0])) is .Err(.InvalidHeader)
-    assert (try decode_hyd1_snapshot_header([0, 0, 4, 56, 0, 0, 9, 96, 4, 0, 0, 0])) is .Err(.InvalidHeader)
+    assert (try decode_hyd1_snapshot_header([0, 0, 4, 56, 0, 0, 9, 96, 5, 0, 0, 0])) is .Err(.InvalidHeader)
     assert (try decode_hyd1_snapshot_header([0, 0, 4, 56, 0, 0, 9, 96, 1, 1, 0, 0])) is .Err(.InvalidHeader)
     assert (try decode_hyd1_snapshot_header([0, 0, 4, 56, 0, 0, 9, 96, 1, 0, 0, 1])) is .Err(.InvalidHeader)
 }

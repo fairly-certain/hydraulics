@@ -100,6 +100,7 @@ public final class ShimLogic {
     public static final int HYD1_SNAP_FMT_PNG = 1;
     public static final int HYD1_SNAP_FMT_JPEG = 2;
     public static final int HYD1_SNAP_FMT_RGBA = 3;
+    public static final int HYD1_SNAP_FMT_WEBP = 4;
 
     // Agent RPC JSON validation limits
     public static final int MAX_RPC_JSON_BYTES = 65536;
@@ -964,17 +965,33 @@ public final class ShimLogic {
 
     // ---------- Agent RPC codecs & strict JSON parsers ----------
 
+    public static final class SnapshotCrop {
+        public final int x;
+        public final int y;
+        public final int w;
+        public final int h;
+
+        SnapshotCrop(int x, int y, int w, int h) {
+            this.x = x;
+            this.y = y;
+            this.w = w;
+            this.h = h;
+        }
+    }
+
     public static final class SnapshotReq {
         public final int displayId;
         public final int formatCode;
         public final int quality;
         public final int maxSize;
+        public final SnapshotCrop crop;
 
-        SnapshotReq(int displayId, int formatCode, int quality, int maxSize) {
+        SnapshotReq(int displayId, int formatCode, int quality, int maxSize, SnapshotCrop crop) {
             this.displayId = displayId;
             this.formatCode = formatCode;
             this.quality = quality;
             this.maxSize = maxSize;
+            this.crop = crop;
         }
     }
 
@@ -1057,6 +1074,8 @@ public final class ShimLogic {
             formatCode = HYD1_SNAP_FMT_JPEG;
         } else if ("rgba".equals(fmt)) {
             formatCode = HYD1_SNAP_FMT_RGBA;
+        } else if ("webp".equals(fmt)) {
+            formatCode = HYD1_SNAP_FMT_WEBP;
         } else {
             throw new IllegalArgumentException("unsupported snapshot format: " + fmt);
         }
@@ -1068,7 +1087,147 @@ public final class ShimLogic {
         if (maxSize < 0) {
             throw new IllegalArgumentException("max_size must be >= 0");
         }
-        return new SnapshotReq(displayId, formatCode, quality, maxSize);
+        SnapshotCrop crop = parseOptionalCrop(obj);
+        return new SnapshotReq(displayId, formatCode, quality, maxSize, crop);
+    }
+
+    private static SnapshotCrop parseOptionalCrop(Map<String, Object> obj) {
+        if (!obj.containsKey("crop") || obj.get("crop") == null) {
+            return null;
+        }
+        Object rawCrop = obj.get("crop");
+        if (!(rawCrop instanceof Map<?, ?>)) {
+            throw new IllegalArgumentException("field crop must be a JSON object");
+        }
+        Map<?, ?> rawMap = (Map<?, ?>) rawCrop;
+        for (Object k : rawMap.keySet()) {
+            if (!"x".equals(k) && !"y".equals(k) && !"w".equals(k) && !"h".equals(k)) {
+                throw new IllegalArgumentException("unknown crop field: " + k);
+            }
+        }
+        int x = getRequiredIntFromRawMap(rawMap, "x", "crop.x");
+        int y = getRequiredIntFromRawMap(rawMap, "y", "crop.y");
+        int w = getRequiredIntFromRawMap(rawMap, "w", "crop.w");
+        int h = getRequiredIntFromRawMap(rawMap, "h", "crop.h");
+        if (x < 0 || y < 0 || w <= 0 || h <= 0) {
+            throw new IllegalArgumentException("crop requires x >= 0, y >= 0, w > 0, h > 0");
+        }
+        if ((long) x + (long) w > Integer.MAX_VALUE || (long) y + (long) h > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("crop rectangle overflows 32-bit int bounds");
+        }
+        return new SnapshotCrop(x, y, w, h);
+    }
+
+    public static void validateCropBounds(SnapshotCrop crop, int displayW, int displayH) {
+        if (crop == null) {
+            return;
+        }
+        if (displayW <= 0 || displayH <= 0) {
+            throw new IllegalArgumentException("display bounds unavailable for crop");
+        }
+        if (crop.x < 0 || crop.y < 0 || crop.w <= 0 || crop.h <= 0
+                || (long) crop.x + (long) crop.w > displayW
+                || (long) crop.y + (long) crop.h > displayH) {
+            throw new IllegalArgumentException(
+                    "crop rectangle exceeds display bounds ("
+                            + crop.x + "," + crop.y + "+" + crop.w + "x" + crop.h
+                            + " vs " + displayW + "x" + displayH + ")");
+        }
+    }
+
+    public static final class SnapshotCapturePlan {
+        public final int srcW;
+        public final int srcH;
+        public final int targetW;
+        public final int targetH;
+        public final float frameScale;
+        public final boolean cropped;
+        public final boolean scaled;
+
+        SnapshotCapturePlan(int srcW, int srcH, int targetW, int targetH,
+                            float frameScale, boolean cropped, boolean scaled) {
+            this.srcW = srcW;
+            this.srcH = srcH;
+            this.targetW = targetW;
+            this.targetH = targetH;
+            this.frameScale = frameScale;
+            this.cropped = cropped;
+            this.scaled = scaled;
+        }
+    }
+
+    /**
+     * Plans snapshot capture dimensions and scaling, validating {@code req.crop} against logical
+     * display dimensions first whenever {@code displayW > 0 && displayH > 0}.
+     */
+    public static SnapshotCapturePlan planSnapshotCapture(int displayW, int displayH, SnapshotReq req) {
+        if (req == null) {
+            throw new IllegalArgumentException("snapshot request must not be null");
+        }
+        if (displayW > 0 && displayH > 0) {
+            validateCropBounds(req.crop, displayW, displayH);
+        }
+        boolean cropped = req.crop != null;
+        int srcW = cropped ? req.crop.w : Math.max(0, displayW);
+        int srcH = cropped ? req.crop.h : Math.max(0, displayH);
+        int targetW = 0;
+        int targetH = 0;
+        float frameScale = 1.0f;
+        if (srcW > 0 && srcH > 0) {
+            int[] scaledSize = computeScaledSize(srcW, srcH, req.maxSize);
+            targetW = scaledSize[0];
+            targetH = scaledSize[1];
+            frameScale = computeFrameScale(srcW, srcH, req.maxSize);
+        }
+        return new SnapshotCapturePlan(srcW, srcH, targetW, targetH, frameScale, cropped, frameScale < 1.0f);
+    }
+
+    /**
+     * Validates a captured snapshot buffer's pixel dimensions against the expected target size.
+     * Unscaled captures require an exact match; scaled captures allow at most 2 px rounding per
+     * axis plus matching orientation (when not both &lt;= 4) and aspect ratio within 0.05 (when min dim &gt;= 16).
+     */
+    public static boolean isSnapshotBufferDimsValid(int actualW, int actualH,
+                                                    int expectedW, int expectedH,
+                                                    boolean scaled) {
+        if (actualW <= 0 || actualH <= 0 || expectedW <= 0 || expectedH <= 0) {
+            return false;
+        }
+        if (!scaled) {
+            return actualW == expectedW && actualH == expectedH;
+        }
+        if (Math.abs((long) actualW - (long) expectedW) > 2L
+                || Math.abs((long) actualH - (long) expectedH) > 2L) {
+            return false;
+        }
+        if (expectedW != expectedH && Math.max(expectedW, expectedH) > 4) {
+            boolean expectedWide = expectedW > expectedH;
+            if (actualW == actualH || (actualW > actualH) != expectedWide) {
+                return false;
+            }
+        }
+        if (Math.min(expectedW, expectedH) >= 16) {
+            double actualAspect = (double) actualW / (double) actualH;
+            double expectedAspect = (double) expectedW / (double) expectedH;
+            if (Math.abs(actualAspect - expectedAspect) > 0.05) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public static float computeFrameScale(int srcW, int srcH, int maxSize) {
+        if (srcW <= 0 || srcH <= 0) {
+            throw new IllegalArgumentException("source dimensions must be > 0");
+        }
+        if (maxSize <= 0) {
+            return 1.0f;
+        }
+        int maxDim = Math.max(srcW, srcH);
+        if (maxDim <= maxSize) {
+            return 1.0f;
+        }
+        return Math.min(1.0f, (float) maxSize / (float) maxDim);
     }
 
     public static byte[] encodeSnapshotResponse(int width, int height, int formatCode, byte[] imgBytes) {
@@ -1077,7 +1236,8 @@ public final class ShimLogic {
         }
         if (formatCode != HYD1_SNAP_FMT_PNG
                 && formatCode != HYD1_SNAP_FMT_JPEG
-                && formatCode != HYD1_SNAP_FMT_RGBA) {
+                && formatCode != HYD1_SNAP_FMT_RGBA
+                && formatCode != HYD1_SNAP_FMT_WEBP) {
             throw new IllegalArgumentException("invalid snapshot format code: " + formatCode);
         }
         if (imgBytes == null) {
@@ -1295,19 +1455,23 @@ public final class ShimLogic {
         }
     }
 
-    private static int getRequiredInt(Map<String, Object> obj, String key) {
+    private static int getRequiredIntFromRawMap(Map<?, ?> obj, String key, String label) {
         if (!obj.containsKey(key)) {
-            throw new IllegalArgumentException("missing required integer field: " + key);
+            throw new IllegalArgumentException("missing required integer field: " + label);
         }
         Object v = obj.get(key);
         if (!(v instanceof Long)) {
-            throw new IllegalArgumentException("field " + key + " must be an integer");
+            throw new IllegalArgumentException("field " + label + " must be an integer");
         }
         long lv = (Long) v;
         if (lv < Integer.MIN_VALUE || lv > Integer.MAX_VALUE) {
-            throw new IllegalArgumentException("field " + key + " out of 32-bit int range");
+            throw new IllegalArgumentException("field " + label + " out of 32-bit int range");
         }
         return (int) lv;
+    }
+
+    private static int getRequiredInt(Map<String, Object> obj, String key) {
+        return getRequiredIntFromRawMap(obj, key, key);
     }
 
     private static int getOptionalInt(Map<String, Object> obj, String key, int defaultVal) {
@@ -1386,6 +1550,9 @@ public final class ShimLogic {
                     throw new IllegalArgumentException("expected JSON string key at offset " + pos);
                 }
                 String key = readString();
+                if (map.containsKey(key)) {
+                    throw new IllegalArgumentException("duplicate JSON key: " + key);
+                }
                 skipWs();
                 expect(':');
                 skipWs();

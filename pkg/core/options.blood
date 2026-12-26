@@ -473,6 +473,18 @@ pub struct Options {
     pub rpc_keycode: i32 = 0
     pub rpc_text: str = ""
     pub rpc_force_stop: bool = false
+
+    // Wave 4 mux daemon and snapshot crop/format options
+    pub mux_cmd: str = ""
+    pub no_mux: bool = false
+    pub mux_socket: str = ""
+    pub mux_idle_ttl_ms: u64 = 120_000
+    pub mux_peer_ttl_ms: u64 = 300_000
+    pub rpc_crop_set: bool = false
+    pub rpc_crop_x: u32 = 0
+    pub rpc_crop_y: u32 = 0
+    pub rpc_crop_w: u32 = 0
+    pub rpc_crop_h: u32 = 0
 }
 
 /// Returns default scrcpy v5.2 + hydraulics options.

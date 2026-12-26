@@ -662,7 +662,29 @@ test "cli wave 3 subcommands parse cleanly with defaults and explicit flags" {
 }
 
 test "cli wave 3 subcommand validation rejects bad args and conflicting flags" {
-    assert expect_err(parse_argv(["shot", "--format", "webp"]))
+    assert expect_err(parse_argv(["shot", "--format", "gif"]))
+    let shot_webp = expect_ok(parse_argv([
+        "shot", "--format", "WEBP", "--crop", "10,20,300,400", "--no-mux", "--mux-socket", "/tmp/m.sock",
+    ]))?
+    assert shot_webp.rpc_format == "webp"
+    assert shot_webp.rpc_crop_set
+    assert shot_webp.rpc_crop_x == 10
+    assert shot_webp.rpc_crop_y == 20
+    assert shot_webp.rpc_crop_w == 300
+    assert shot_webp.rpc_crop_h == 400
+    assert shot_webp.no_mux
+    assert shot_webp.mux_socket == "/tmp/m.sock"
+
+    assert expect_err(parse_argv(["shot", "--crop", ""]))
+    assert expect_err(parse_argv(["shot", "--crop", "1,2,3"]))
+    assert expect_err(parse_argv(["shot", "--crop", "1,2,3,4,"]))
+    assert expect_err(parse_argv(["shot", "--crop", "1,2,0,4"]))
+    assert expect_err(parse_argv(["shot", "--crop", "1,2,3,0"]))
+    assert expect_err(parse_argv(["shot", "--crop", "-1,2,3,4"]))
+    assert expect_err(parse_argv(["shot", "--crop", "1, 2,3,4"]))
+    assert expect_err(parse_argv(["shot", "--crop", "2147483640,0,10,1"]))
+    assert expect_err(parse_argv(["shot", "--crop", "0,2147483647,1,1"]))
+    assert expect_err(parse_argv(["shot", "--crop", "1,2,3,4,5"]))
     assert expect_err(parse_argv(["shot", "--quality", "0"]))
     assert expect_err(parse_argv(["shot", "--quality", "101"]))
     assert expect_err(parse_argv(["shot", "--out", ""]))
@@ -804,4 +826,48 @@ test "cli M3 rejects missing option values before flags and validates pre-subcom
     assert pre_doctor.doctor
     assert pre_doctor.server_jar == .Some("/tmp/h.jar")
     assert pre_doctor.json_output
+}
+
+test "cli wave 4 serve, mux, and --no-mux options" {
+    let serve_def = expect_ok(parse_argv(["serve"]))?
+    assert serve_def.mux_cmd == "serve"
+    assert serve_def.mux_idle_ttl_ms == 120_000
+    assert serve_def.mux_peer_ttl_ms == 300_000
+
+    let serve_opts = expect_ok(parse_argv([
+        "serve", "--socket", "/tmp/hyd-mux.sock", "--idle-ttl-ms", "60000",
+        "--peer-ttl-ms=180000", "--server-jar=/tmp/hydraulics-server.jar", "--json",
+    ]))?
+    assert serve_opts.mux_cmd == "serve"
+    assert serve_opts.mux_socket == "/tmp/hyd-mux.sock"
+    assert serve_opts.mux_idle_ttl_ms == 60_000
+    assert serve_opts.mux_peer_ttl_ms == 180_000
+    assert serve_opts.server_jar == .Some("/tmp/hydraulics-server.jar")
+    assert serve_opts.json_output
+
+    let m_start = expect_ok(parse_argv(["mux", "start", "--socket=/tmp/m.sock", "--idle-ttl-ms=1000"]))?
+    assert m_start.mux_cmd == "start"
+    assert m_start.mux_socket == "/tmp/m.sock"
+    assert m_start.mux_idle_ttl_ms == 1_000
+    assert expect_ok(parse_argv(["mux", "stop"]))?.mux_cmd == "stop"
+    assert expect_ok(parse_argv(["mux", "status", "--json"]))?.mux_cmd == "status"
+
+    assert expect_ok(parse_argv(["--no-mux", "device-info"]))?.no_mux
+    assert expect_ok(parse_argv(["device-info", "--no-mux"]))?.no_mux
+    assert expect_ok(parse_argv(["ui", "--no-mux"]))?.no_mux
+    assert expect_ok(parse_argv(["input", "tap", "1", "2", "--no-mux"]))?.no_mux
+    assert expect_ok(parse_argv(["open", "https://example.com", "--no-mux"]))?.no_mux
+    assert expect_ok(parse_argv(["launch", "com.example.app", "--no-mux"]))?.no_mux
+
+    assert expect_err(parse_argv(["serve", "extra"]))
+    assert expect_err(parse_argv(["serve", "--idle-ttl-ms=999"]))
+    assert expect_err(parse_argv(["serve", "--idle-ttl-ms=3600001"]))
+    assert expect_err(parse_argv(["serve", "--peer-ttl-ms=999"]))
+    assert expect_err(parse_argv(["serve", "--peer-ttl-ms=3600001"]))
+    assert expect_err(parse_argv(["serve", "--socket="]))
+    assert expect_err(parse_argv(["mux"]))
+    assert expect_err(parse_argv(["mux", "restart"]))
+    assert expect_err(parse_argv(["mux", "start", "stop"]))
+    assert expect_err(parse_argv(["device-info", "--no-mux=true"]))
+    assert expect_err(parse_argv(["doctor", "--mux-socket="]))
 }

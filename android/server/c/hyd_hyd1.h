@@ -82,6 +82,13 @@ extern "C" {
 #define HYD1_RPC_LAUNCH_APP  14u
 #define HYD1_RPC_DEVICE_INFO 15u
 
+/* Snapshot RPC response header constants */
+#define HYD1_SNAP_HEADER_LEN 12u
+#define HYD1_SNAP_FMT_PNG    1u
+#define HYD1_SNAP_FMT_JPEG   2u
+#define HYD1_SNAP_FMT_RGBA   3u
+#define HYD1_SNAP_FMT_WEBP   4u
+
 /* TLV config tags (u16 tag + u16 len + value) */
 #define HYD1_TLV_VIDEO              0x0001u
 #define HYD1_TLV_AUDIO              0x0002u

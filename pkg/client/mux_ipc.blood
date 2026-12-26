@@ -1,0 +1,800 @@
+namespace hydraulics.client
+
+/// Maximum allowed JSON-lines request size for `hydraulics-mux` (256 KiB).
+pub const MUX_MAX_REQ_BYTES: u64 = 262_144
+
+/// Maximum allowed JSON-lines response size for `hydraulics-mux` (96 MiB to fit base64-encoded 64 MiB HYD1 frames).
+pub const MUX_MAX_RESP_BYTES: u64 = 100_663_296
+
+/// Default idle TTL for warm `HYD1` device connections pooled by `hydraulics-mux` (120 s).
+pub const MUX_DEFAULT_IDLE_TTL_MS: u64 = 120_000
+
+/// Default idle TTL for persistent SSH peer tunnels pooled by `hydraulics-mux` (300 s).
+pub const MUX_DEFAULT_PEER_TTL_MS: u64 = 300_000
+
+const MUX_MAX_TOP_LEVEL_KEYS: u64 = 32
+const MUX_MAX_STATUS_ENTRIES: u64 = 256
+
+/// Resolves the Unix domain socket path for `hydraulics-mux`, preferring a non-empty
+/// explicit override and otherwise defaulting to `<sessions_dir>/mux.sock`.
+pub fn resolve_mux_socket_path(sessions_dir: str, override_opt: Option<str>) -> str {
+    if override_opt is .Some(raw) {
+        if !raw.is_empty() {
+            return raw.clone()
+        }
+    }
+    std.path.join(sessions_dir, "mux.sock")
+}
+
+/// Decoded request sent over the private `hydraulics-mux` JSON-lines socket.
+@derive(Eq, Show)
+pub enum MuxRequest {
+    Ping
+    Status
+    Shutdown
+    Rpc {
+        opcode: u16
+        body_json: str
+        serial: str
+        peer: str
+        adb_endpoint: str
+        select_usb: bool
+        select_tcpip: bool
+        timeout_ms: u64
+        cold_timeout_ms: u64
+        daemon_idle_ms: u32
+        server_jar: str
+    }
+}
+
+/// Structured envelope returned for `Ping`, `Shutdown`, and `Rpc` mux calls.
+@derive(Eq, Show)
+pub struct MuxResponse {
+    pub ok: bool
+    pub code: str
+    pub dispatched: bool
+    pub warm: bool
+    pub mux_hit: bool
+    pub elapsed_ms: u64
+    pub payload_b64: str
+    pub error: str
+}
+
+/// Status snapshot for one pooled warm `HYD1` device connection (never holds auth tokens).
+@derive(Eq, Show)
+pub struct MuxConnInfo {
+    pub peer: str
+    pub serial: str
+    pub rpc_count: u64
+    pub idle_ms: u64
+}
+
+/// Status snapshot for one pooled SSH peer tunnel.
+@derive(Eq, Show)
+pub struct MuxPeerInfo {
+    pub peer: str
+    pub port: u16
+    pub idle_ms: u64
+}
+
+/// Structured status response returned by `{"op":"status"}`.
+@derive(Eq, Show)
+pub struct MuxStatus {
+    pub ok: bool
+    pub running: bool
+    pub pid: u32
+    pub socket: str
+    pub uptime_ms: u64
+    pub idle_ttl_ms: u64
+    pub connections: Vec<MuxConnInfo>
+    pub peer_tunnels: Vec<MuxPeerInfo>
+}
+
+priv fn has_no_ctrl_bytes(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7f {
+            return false
+        }
+    }
+    true
+}
+
+priv fn record_unique_key(mut seen: Vec<str>, move key: str) -> Result<(), str> {
+    for existing in seen {
+        if existing == key {
+            return .Err("duplicate top-level JSON key '$key'")
+        }
+    }
+    if seen.len() >= MUX_MAX_TOP_LEVEL_KEYS {
+        return .Err("too many top-level JSON keys")
+    }
+    seen.push(key)
+    .Ok(())
+}
+
+priv fn strip_single_trailing_newline(raw: [u8]) -> Result<[u8], str> {
+    if raw.is_empty() {
+        return .Err("empty mux JSON line")
+    }
+    let end = raw.len()
+    if raw[end - 1] == '\n' {
+        end -= 1
+        if end > 0 && raw[end - 1] == '\r' {
+            end -= 1
+        }
+    }
+    if end == 0 {
+        return .Err("empty mux JSON line")
+    }
+    for i in 0..end {
+        let b = raw[i]
+        if b == '\n' || b == '\r' {
+            return .Err("unexpected embedded newline in mux JSON line")
+        }
+    }
+    .Ok(raw[0..end])
+}
+
+priv fn validate_mux_line_bytes(raw: [u8], max_bytes: u64) -> Result<[u8], str> {
+    if raw.len() > max_bytes {
+        return .Err("mux JSON line exceeds maximum length ($max_bytes bytes)")
+    }
+    let line = strip_single_trailing_newline(raw)?
+    std.bytes.validate_utf8(line) catch {
+        std.Malformed { .. } => return .Err("mux JSON line is not valid UTF-8"),
+    }
+    .Ok(line)
+}
+
+/// Encodes a `MuxRequest` as a single newline-terminated JSON line.
+pub fn encode_mux_request(req: MuxRequest) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    match req {
+        .Ping => w.field_str("op", "ping")
+        .Status => w.field_str("op", "status")
+        .Shutdown => w.field_str("op", "shutdown")
+        .Rpc {
+            opcode,
+            body_json,
+            serial,
+            peer,
+            adb_endpoint,
+            select_usb,
+            select_tcpip,
+            timeout_ms,
+            cold_timeout_ms,
+            daemon_idle_ms,
+            server_jar,
+        } => {
+            w.field_str("op", "rpc")
+            w.field_u64("opcode", opcode.to_u64())
+            w.field_str("body_json", body_json)
+            w.field_str("serial", serial)
+            w.field_str("peer", peer)
+            w.field_str("adb_endpoint", adb_endpoint)
+            w.field_bool("select_usb", select_usb)
+            w.field_bool("select_tcpip", select_tcpip)
+            w.field_u64("timeout_ms", timeout_ms)
+            w.field_u64("cold_timeout_ms", cold_timeout_ms)
+            w.field_u64("daemon_idle_ms", daemon_idle_ms.to_u64())
+            w.field_str("server_jar", server_jar)
+        }
+    }
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+/// Decodes and strictly validates a single `MuxRequest` JSON line from raw bytes.
+/// Rejects invalid UTF-8, oversized lines, trailing tokens, and duplicate top-level keys
+/// (including Unicode-escaped duplicates such as `"o\u0070"`).
+pub fn decode_mux_request_bytes(raw: [u8]) -> Result<MuxRequest, str> {
+    let line = validate_mux_line_bytes(raw, MUX_MAX_REQ_BYTES)?
+    let c = std.json.Cursor.new(line)
+    let root_kind = c.kind() catch {
+        std.json.Bad { .. } => return .Err("malformed mux request JSON"),
+    }
+    if !(root_kind is .Object) {
+        return .Err("mux request must be a JSON object")
+    }
+    let seen: Vec<str> = []
+    let op = ""
+    let has_op = false
+    let opcode_u64: u64 = 0
+    let has_opcode = false
+    let body_json = "{}"
+    let serial = ""
+    let peer = ""
+    let adb_endpoint = ""
+    let select_usb = false
+    let select_tcpip = false
+    let timeout_ms: u64 = 5_000
+    let cold_timeout_ms: u64 = 10_000
+    let daemon_idle_ms_u64: u64 = 300_000
+    let server_jar = ""
+
+    loop {
+        let field_opt = c.next_field() catch {
+            std.json.Bad { .. } => return .Err("malformed mux request JSON"),
+        }
+        let .Some(f) = field_opt else { break }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .Err("malformed mux request key"),
+        }
+        record_unique_key(mut seen, key.clone())?
+        match key {
+            "op" => {
+                op = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("op must be a string"),
+                }
+                has_op = true
+            }
+            "opcode" => {
+                opcode_u64 = f.value.as_u64() catch {
+                    std.json.Bad { .. } => return .Err("opcode must be a non-negative integer"),
+                }
+                has_opcode = true
+            }
+            "body_json" => {
+                body_json = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("body_json must be a string"),
+                }
+            }
+            "serial" => {
+                serial = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("serial must be a string"),
+                }
+            }
+            "peer" => {
+                peer = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("peer must be a string"),
+                }
+            }
+            "adb_endpoint" => {
+                adb_endpoint = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("adb_endpoint must be a string"),
+                }
+            }
+            "select_usb" => {
+                select_usb = f.value.as_bool() catch {
+                    std.json.Bad { .. } => return .Err("select_usb must be a boolean"),
+                }
+            }
+            "select_tcpip" => {
+                select_tcpip = f.value.as_bool() catch {
+                    std.json.Bad { .. } => return .Err("select_tcpip must be a boolean"),
+                }
+            }
+            "timeout_ms" => {
+                timeout_ms = f.value.as_u64() catch {
+                    std.json.Bad { .. } => return .Err("timeout_ms must be a non-negative integer"),
+                }
+            }
+            "cold_timeout_ms" => {
+                cold_timeout_ms = f.value.as_u64() catch {
+                    std.json.Bad { .. } => return .Err("cold_timeout_ms must be a non-negative integer"),
+                }
+            }
+            "daemon_idle_ms" => {
+                daemon_idle_ms_u64 = f.value.as_u64() catch {
+                    std.json.Bad { .. } => return .Err("daemon_idle_ms must be a non-negative integer"),
+                }
+            }
+            "server_jar" => {
+                server_jar = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("server_jar must be a string"),
+                }
+            }
+            _ => {
+                f.value.skip_value() catch {
+                    std.json.Bad { .. } => return .Err("malformed mux request JSON"),
+                }
+            }
+        }
+    }
+    if !c.at_end() {
+        return .Err("trailing data after mux request JSON object")
+    }
+    if !has_op || op.is_empty() {
+        return .Err("missing op field in mux request")
+    }
+    match op {
+        "ping" => .Ok(.Ping)
+        "status" => .Ok(.Status)
+        "shutdown" => .Ok(.Shutdown)
+        "rpc" => {
+            if !has_opcode || opcode_u64 == 0 || opcode_u64 > std.u16.MAX.to_u64() {
+                return .Err("rpc opcode must be in 1..=65535")
+            }
+            if select_usb && select_tcpip {
+                return .Err("select_usb and select_tcpip are mutually exclusive")
+            }
+            if !serial.is_empty() && !has_no_ctrl_bytes(serial) {
+                return .Err("invalid serial in mux request")
+            }
+            if !peer.is_empty() && !hydraulics.core.is_valid_ssh_peer(peer) {
+                return .Err("invalid peer in mux request")
+            }
+            if !adb_endpoint.is_empty() && !has_no_ctrl_bytes(adb_endpoint) {
+                return .Err("invalid adb_endpoint in mux request")
+            }
+            if !server_jar.is_empty() && !has_no_ctrl_bytes(server_jar) {
+                return .Err("invalid server_jar in mux request")
+            }
+            if daemon_idle_ms_u64 > std.u32.MAX.to_u64() {
+                return .Err("daemon_idle_ms out of u32 range")
+            }
+            .Ok(.Rpc {
+                opcode: opcode_u64.to_u16()
+                body_json
+                serial
+                peer
+                adb_endpoint
+                select_usb
+                select_tcpip
+                timeout_ms
+                cold_timeout_ms
+                daemon_idle_ms: daemon_idle_ms_u64.to_u32()
+                server_jar
+            })
+        }
+        _ => .Err("unknown mux op '$op'")
+    }
+}
+
+/// Decodes and strictly validates a single `MuxRequest` JSON line from `str`.
+pub fn decode_mux_request(raw: str) -> Result<MuxRequest, str> {
+    let bytes = std.bytes.of_str(raw)
+    decode_mux_request_bytes(bytes.view_of())
+}
+
+/// Encodes a `MuxResponse` as a single newline-terminated JSON line.
+pub fn encode_mux_response(resp: MuxResponse) -> str {
+    let w = std.json.Writer.with_capacity(192 + resp.payload_b64.len() + resp.error.len())
+    w.begin_object()
+    w.field_bool("ok", resp.ok)
+    w.field_str("code", resp.code)
+    w.field_bool("dispatched", resp.dispatched)
+    w.field_bool("warm", resp.warm)
+    w.field_bool("mux_hit", resp.mux_hit)
+    w.field_u64("elapsed_ms", resp.elapsed_ms)
+    w.field_str("payload_b64", resp.payload_b64)
+    w.field_str("error", resp.error)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+/// Metadata flags accompanying a `MuxResponse` envelope.
+@derive(Copy, Eq, Show)
+pub struct MuxResponseMeta {
+    pub dispatched: bool = false
+    pub warm: bool = false
+    pub mux_hit: bool = false
+    pub elapsed_ms: u64 = 0
+}
+
+/// Encodes a successful binary `MuxResponse` using standard RFC 4648 base64.
+pub fn encode_mux_ok_bytes(payload: [u8], meta: MuxResponseMeta) -> str {
+    let payload_b64 = if payload.is_empty() {
+        ""
+    } else {
+        std.enc.base64_str(payload, .Standard)
+    }
+    encode_mux_response(MuxResponse {
+        ok: true
+        code: ""
+        dispatched: false
+        warm: meta.warm
+        mux_hit: meta.mux_hit
+        elapsed_ms: meta.elapsed_ms
+        payload_b64
+        error: ""
+    })
+}
+
+/// Encodes an error `MuxResponse` with explicit dispatch boundary metadata.
+pub fn encode_mux_err(code: str, meta: MuxResponseMeta, error: str) -> str {
+    encode_mux_response(MuxResponse {
+        ok: false
+        code: code.clone()
+        dispatched: meta.dispatched
+        warm: meta.warm
+        mux_hit: meta.mux_hit
+        elapsed_ms: meta.elapsed_ms
+        payload_b64: ""
+        error: error.clone()
+    })
+}
+
+/// Decodes `resp.payload_b64` into raw bytes using strict standard RFC 4648 base64.
+pub fn MuxResponse.decode_payload(resp: MuxResponse) -> Result<Vec<u8>, str> {
+    if resp.payload_b64.is_empty() {
+        return .Ok([])
+    }
+    let raw = std.bytes.of_str(resp.payload_b64)
+    let decoded = std.enc.base64_decode_vec(raw.view_of(), .Standard) catch {
+        std.Malformed { .. } => return .Err("invalid base64 payload in mux response"),
+    }
+    .Ok(decoded)
+}
+
+/// Decodes and strictly validates a single `MuxResponse` JSON line from raw bytes.
+pub fn decode_mux_response_bytes(raw: [u8]) -> Result<MuxResponse, str> {
+    let line = validate_mux_line_bytes(raw, MUX_MAX_RESP_BYTES)?
+    let c = std.json.Cursor.new(line)
+    let root_kind = c.kind() catch {
+        std.json.Bad { .. } => return .Err("malformed mux response JSON"),
+    }
+    if !(root_kind is .Object) {
+        return .Err("mux response must be a JSON object")
+    }
+    let seen: Vec<str> = []
+    let ok = false
+    let has_ok = false
+    let code = ""
+    let dispatched = false
+    let has_dispatched = false
+    let warm = false
+    let mux_hit = false
+    let elapsed_ms: u64 = 0
+    let payload_b64 = ""
+    let error = ""
+
+    loop {
+        let field_opt = c.next_field() catch {
+            std.json.Bad { .. } => return .Err("malformed mux response JSON"),
+        }
+        let .Some(f) = field_opt else { break }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .Err("malformed mux response key"),
+        }
+        record_unique_key(mut seen, key.clone())?
+        match key {
+            "ok" => {
+                ok = f.value.as_bool() catch {
+                    std.json.Bad { .. } => return .Err("ok must be a boolean"),
+                }
+                has_ok = true
+            }
+            "code" => {
+                code = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("code must be a string"),
+                }
+            }
+            "dispatched" => {
+                dispatched = f.value.as_bool() catch {
+                    std.json.Bad { .. } => return .Err("dispatched must be a boolean"),
+                }
+                has_dispatched = true
+            }
+            "warm" => {
+                warm = f.value.as_bool() catch {
+                    std.json.Bad { .. } => return .Err("warm must be a boolean"),
+                }
+            }
+            "mux_hit" => {
+                mux_hit = f.value.as_bool() catch {
+                    std.json.Bad { .. } => return .Err("mux_hit must be a boolean"),
+                }
+            }
+            "elapsed_ms" => {
+                elapsed_ms = f.value.as_u64() catch {
+                    std.json.Bad { .. } => return .Err("elapsed_ms must be a non-negative integer"),
+                }
+            }
+            "payload_b64" => {
+                payload_b64 = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("payload_b64 must be a string"),
+                }
+            }
+            "error" => {
+                error = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("error must be a string"),
+                }
+            }
+            _ => {
+                f.value.skip_value() catch {
+                    std.json.Bad { .. } => return .Err("malformed mux response JSON"),
+                }
+            }
+        }
+    }
+    if !c.at_end() {
+        return .Err("trailing data after mux response JSON object")
+    }
+    if !has_ok {
+        return .Err("missing ok field in mux response")
+    }
+    if !ok && !has_dispatched {
+        return .Err("missing required 'dispatched' boolean on mux error response")
+    }
+    .Ok(MuxResponse {
+        ok
+        code
+        dispatched
+        warm
+        mux_hit
+        elapsed_ms
+        payload_b64
+        error
+    })
+}
+
+/// Decodes and strictly validates a single `MuxResponse` JSON line from `str`.
+pub fn decode_mux_response(raw: str) -> Result<MuxResponse, str> {
+    let bytes = std.bytes.of_str(raw)
+    decode_mux_response_bytes(bytes.view_of())
+}
+
+/// Encodes a `MuxStatus` snapshot as a single newline-terminated JSON line.
+/// Never contains authentication tokens.
+pub fn encode_mux_status(st: MuxStatus) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_bool("ok", st.ok)
+    w.field_bool("running", st.running)
+    w.field_u64("pid", st.pid.to_u64())
+    w.field_str("socket", st.socket)
+    w.field_u64("uptime_ms", st.uptime_ms)
+    w.field_u64("idle_ttl_ms", st.idle_ttl_ms)
+    w.key("connections")
+    w.begin_array()
+    for conn in st.connections {
+        w.begin_object()
+        w.field_str("peer", conn.peer)
+        w.field_str("serial", conn.serial)
+        w.field_u64("rpc_count", conn.rpc_count)
+        w.field_u64("idle_ms", conn.idle_ms)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("peer_tunnels")
+    w.begin_array()
+    for pt in st.peer_tunnels {
+        w.begin_object()
+        w.field_str("peer", pt.peer)
+        w.field_u64("port", pt.port.to_u64())
+        w.field_u64("idle_ms", pt.idle_ms)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn decode_mux_conn_info(mut c: std.json.Cursor) -> Result<MuxConnInfo, str> {
+    let k = c.kind() catch {
+        std.json.Bad { .. } => return .Err("malformed connection entry"),
+    }
+    if !(k is .Object) {
+        return .Err("connection entry must be a JSON object")
+    }
+    let seen: Vec<str> = []
+    let peer = ""
+    let serial = ""
+    let rpc_count: u64 = 0
+    let idle_ms: u64 = 0
+    loop {
+        let field_opt = c.next_field() catch {
+            std.json.Bad { .. } => return .Err("malformed connection entry"),
+        }
+        let .Some(f) = field_opt else { break }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .Err("malformed connection key"),
+        }
+        record_unique_key(mut seen, key.clone())?
+        match key {
+            "peer" => {
+                peer = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("connection peer must be a string"),
+                }
+            }
+            "serial" => {
+                serial = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("connection serial must be a string"),
+                }
+            }
+            "rpc_count" => {
+                rpc_count = f.value.as_u64() catch {
+                    std.json.Bad { .. } => return .Err("connection rpc_count must be an integer"),
+                }
+            }
+            "idle_ms" => {
+                idle_ms = f.value.as_u64() catch {
+                    std.json.Bad { .. } => return .Err("connection idle_ms must be an integer"),
+                }
+            }
+            _ => {
+                f.value.skip_value() catch {
+                    std.json.Bad { .. } => return .Err("malformed connection entry"),
+                }
+            }
+        }
+    }
+    .Ok(MuxConnInfo { peer, serial, rpc_count, idle_ms })
+}
+
+priv fn decode_mux_peer_info(mut c: std.json.Cursor) -> Result<MuxPeerInfo, str> {
+    let k = c.kind() catch {
+        std.json.Bad { .. } => return .Err("malformed peer_tunnel entry"),
+    }
+    if !(k is .Object) {
+        return .Err("peer_tunnel entry must be a JSON object")
+    }
+    let seen: Vec<str> = []
+    let peer = ""
+    let port_u64: u64 = 0
+    let idle_ms: u64 = 0
+    loop {
+        let field_opt = c.next_field() catch {
+            std.json.Bad { .. } => return .Err("malformed peer_tunnel entry"),
+        }
+        let .Some(f) = field_opt else { break }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .Err("malformed peer_tunnel key"),
+        }
+        record_unique_key(mut seen, key.clone())?
+        match key {
+            "peer" => {
+                peer = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("peer_tunnel peer must be a string"),
+                }
+            }
+            "port" => {
+                port_u64 = f.value.as_u64() catch {
+                    std.json.Bad { .. } => return .Err("peer_tunnel port must be an integer"),
+                }
+            }
+            "idle_ms" => {
+                idle_ms = f.value.as_u64() catch {
+                    std.json.Bad { .. } => return .Err("peer_tunnel idle_ms must be an integer"),
+                }
+            }
+            _ => {
+                f.value.skip_value() catch {
+                    std.json.Bad { .. } => return .Err("malformed peer_tunnel entry"),
+                }
+            }
+        }
+    }
+    if port_u64 > std.u16.MAX.to_u64() {
+        return .Err("peer_tunnel port out of u16 range")
+    }
+    .Ok(MuxPeerInfo { peer, port: port_u64.to_u16(), idle_ms })
+}
+
+/// Decodes and strictly validates a single `MuxStatus` JSON line from raw bytes.
+pub fn decode_mux_status_bytes(raw: [u8]) -> Result<MuxStatus, str> {
+    let line = validate_mux_line_bytes(raw, MUX_MAX_RESP_BYTES)?
+    let c = std.json.Cursor.new(line)
+    let root_kind = c.kind() catch {
+        std.json.Bad { .. } => return .Err("malformed mux status JSON"),
+    }
+    if !(root_kind is .Object) {
+        return .Err("mux status must be a JSON object")
+    }
+    let seen: Vec<str> = []
+    let ok = false
+    let has_ok = false
+    let running = false
+    let pid_u64: u64 = 0
+    let socket = ""
+    let uptime_ms: u64 = 0
+    let idle_ttl_ms: u64 = 0
+    let connections: Vec<MuxConnInfo> = []
+    let peer_tunnels: Vec<MuxPeerInfo> = []
+
+    loop {
+        let field_opt = c.next_field() catch {
+            std.json.Bad { .. } => return .Err("malformed mux status JSON"),
+        }
+        let .Some(f) = field_opt else { break }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .Err("malformed mux status key"),
+        }
+        record_unique_key(mut seen, key.clone())?
+        match key {
+            "ok" => {
+                ok = f.value.as_bool() catch {
+                    std.json.Bad { .. } => return .Err("ok must be a boolean"),
+                }
+                has_ok = true
+            }
+            "running" => {
+                running = f.value.as_bool() catch {
+                    std.json.Bad { .. } => return .Err("running must be a boolean"),
+                }
+            }
+            "pid" => {
+                pid_u64 = f.value.as_u64() catch {
+                    std.json.Bad { .. } => return .Err("pid must be a non-negative integer"),
+                }
+            }
+            "socket" => {
+                socket = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("socket must be a string"),
+                }
+            }
+            "uptime_ms" => {
+                uptime_ms = f.value.as_u64() catch {
+                    std.json.Bad { .. } => return .Err("uptime_ms must be a non-negative integer"),
+                }
+            }
+            "idle_ttl_ms" => {
+                idle_ttl_ms = f.value.as_u64() catch {
+                    std.json.Bad { .. } => return .Err("idle_ttl_ms must be a non-negative integer"),
+                }
+            }
+            "connections" => {
+                let ak = f.value.kind() catch {
+                    std.json.Bad { .. } => return .Err("malformed connections array"),
+                }
+                if !(ak is .Array) {
+                    return .Err("connections must be a JSON array")
+                }
+                loop {
+                    let elem_opt = f.value.next_elem() catch {
+                        std.json.Bad { .. } => return .Err("malformed connections array"),
+                    }
+                    let .Some(elem) = elem_opt else { break }
+                    if connections.len() >= MUX_MAX_STATUS_ENTRIES {
+                        return .Err("too many connections entries in status")
+                    }
+                    connections.push(decode_mux_conn_info(mut elem)?)
+                }
+            }
+            "peer_tunnels" => {
+                let ak = f.value.kind() catch {
+                    std.json.Bad { .. } => return .Err("malformed peer_tunnels array"),
+                }
+                if !(ak is .Array) {
+                    return .Err("peer_tunnels must be a JSON array")
+                }
+                loop {
+                    let elem_opt = f.value.next_elem() catch {
+                        std.json.Bad { .. } => return .Err("malformed peer_tunnels array"),
+                    }
+                    let .Some(elem) = elem_opt else { break }
+                    if peer_tunnels.len() >= MUX_MAX_STATUS_ENTRIES {
+                        return .Err("too many peer_tunnels entries in status")
+                    }
+                    peer_tunnels.push(decode_mux_peer_info(mut elem)?)
+                }
+            }
+            _ => {
+                f.value.skip_value() catch {
+                    std.json.Bad { .. } => return .Err("malformed mux status JSON"),
+                }
+            }
+        }
+    }
+    if !c.at_end() {
+        return .Err("trailing data after mux status JSON object")
+    }
+    if !has_ok {
+        return .Err("missing ok field in mux status")
+    }
+    if pid_u64 > std.u32.MAX.to_u64() {
+        return .Err("pid out of u32 range")
+    }
+    .Ok(MuxStatus {
+        ok
+        running
+        pid: pid_u64.to_u32()
+        socket
+        uptime_ms
+        idle_ttl_ms
+        connections
+        peer_tunnels
+    })
+}
+
+/// Decodes and strictly validates a single `MuxStatus` JSON line from `str`.
+pub fn decode_mux_status(raw: str) -> Result<MuxStatus, str> {
+    let bytes = std.bytes.of_str(raw)
+    decode_mux_status_bytes(bytes.view_of())
+}

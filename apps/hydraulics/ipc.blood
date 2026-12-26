@@ -10,6 +10,7 @@ pub const IPC_CLIENT_TOTAL_TIMEOUT_NS: u64 = 2_000_000_000
 const MAX_ACTIVATION_TOKEN_BYTES: u64 = 256
 const IPC_MAX_PATH_BYTES: u64 = 4_096
 const IPC_MAX_URL_BYTES: u64 = 4_096
+const IPC_MAX_TOP_LEVEL_KEYS: u64 = 32
 const IPC_MIN_BITRATE_BPS: u64 = 100_000
 const IPC_MAX_BITRATE_BPS: u64 = 100_000_000
 const IPC_MAX_DIM: u32 = 16_384
@@ -388,62 +389,75 @@ priv fn parse_ipc_json_command(cmd: str) -> IpcCommand {
     if !(obj_kind is .Object) {
         return .Invalid { json_reply: true, reason: "expected json object" }
     }
+    let seen_keys: Vec<str> = []
     loop {
         let field_opt = c.next_field() catch {
             std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "malformed json" }
         }
         let .Some(f) = field_opt else { break }
-        if f.key_eq("op") {
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "malformed json" }
+        }
+        for existing in seen_keys {
+            if existing == key {
+                return .Invalid { json_reply: true, reason: "duplicate top-level json key" }
+            }
+        }
+        if seen_keys.len() >= IPC_MAX_TOP_LEVEL_KEYS {
+            return .Invalid { json_reply: true, reason: "too many json fields" }
+        }
+        seen_keys.push(key.clone())
+        if key == "op" {
             cmd_name = f.value.as_str() catch {
                 std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "op must be a string" }
             }
             has_cmd = true
-        } else if f.key_eq("token") {
+        } else if key == "token" {
             token = f.value.as_str() catch {
                 std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "token must be a string" }
             }
             has_token = true
-        } else if f.key_eq("path") {
+        } else if key == "path" {
             path = f.value.as_str() catch {
                 std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "path must be a string" }
             }
             has_path = true
-        } else if f.key_eq("format") {
+        } else if key == "format" {
             format = f.value.as_str() catch {
                 std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "format must be a string" }
             }
             has_format = true
-        } else if f.key_eq("url") {
+        } else if key == "url" {
             url = f.value.as_str() catch {
                 std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "url must be a string" }
             }
             has_url = true
-        } else if f.key_eq("kind") {
+        } else if key == "kind" {
             kind = f.value.as_str() catch {
                 std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "kind must be a string" }
             }
             has_kind = true
-        } else if f.key_eq("keycode") {
+        } else if key == "keycode" {
             keycode_i64 = f.value.as_i64() catch {
                 std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "keycode must be an integer" }
             }
             has_keycode = true
-        } else if f.key_eq("x") {
+        } else if key == "x" {
             x_i64 = f.value.as_i64() catch {
                 std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "x must be an integer" }
             }
             has_x = true
-        } else if f.key_eq("y") {
+        } else if key == "y" {
             y_i64 = f.value.as_i64() catch {
                 std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "y must be an integer" }
             }
             has_y = true
-        } else if f.key_eq("text") {
+        } else if key == "text" {
             text = f.value.as_str() catch {
                 std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "text must be a string" }
             }
             has_text = true
-        } else if f.key_eq("bitrate_bps") {
+        } else if key == "bitrate_bps" {
             bitrate_u64 = f.value.as_u64() catch {
                 std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "bitrate_bps must be a positive integer" }
             }

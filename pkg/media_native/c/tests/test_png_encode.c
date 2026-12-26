@@ -6,10 +6,16 @@
 
 #include <assert.h>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
 
 #include "hydraulics_io.h"
 
@@ -183,6 +189,157 @@ static void verify_roundtrip(const TestZlib *z, uint32_t w, uint32_t h, int opaq
     free(rgba);
 }
 
+static void test_ipc_helpers(void) {
+    char dir_tmpl[] = "/tmp/hyd_ipc_c_XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    assert(dir != NULL);
+    assert(chmod(dir, 0755) == 0);
+
+    /* M1: verify_dir_no_symlink accepts 0755 without mutating mode. */
+    assert(hyd_ipc_verify_dir_no_symlink(dir) == 0);
+    struct stat dst;
+    assert(stat(dir, &dst) == 0);
+    assert((dst.st_mode & 07777u) == 0755u);
+
+    /* Reject symlinked directory. */
+    char link_dir[PATH_MAX];
+    snprintf(link_dir, sizeof(link_dir), "%s/dir_link", dir);
+    assert(symlink(dir, link_dir) == 0);
+    assert(hyd_ipc_verify_dir_no_symlink(link_dir) == HYD_IO_ERR_FAILED);
+    assert(unlink(link_dir) == 0);
+
+    /* B2: probe_owned_socket rejects missing, regular file, FIFO, dir, symlink. */
+    char missing_path[PATH_MAX];
+    snprintf(missing_path, sizeof(missing_path), "%s/missing.sock", dir);
+    uint64_t dev = 99u;
+    uint64_t ino = 99u;
+    assert(hyd_ipc_probe_owned_socket(missing_path, &dev, &ino) == HYD_IO_ERR_UNAVAILABLE);
+    assert(dev == 0u && ino == 0u);
+
+    char reg_path[PATH_MAX];
+    snprintf(reg_path, sizeof(reg_path), "%s/reg", dir);
+    int rfd = open(reg_path, O_CREAT | O_RDWR, 0600);
+    assert(rfd >= 0);
+    close(rfd);
+    assert(hyd_ipc_probe_owned_socket(reg_path, &dev, &ino) == HYD_IO_ERR_FAILED);
+
+    char fifo_path[PATH_MAX];
+    snprintf(fifo_path, sizeof(fifo_path), "%s/fifo.sock", dir);
+    assert(mkfifo(fifo_path, 0600) == 0);
+    assert(hyd_ipc_probe_owned_socket(fifo_path, &dev, &ino) == HYD_IO_ERR_FAILED);
+    struct stat fst;
+    assert(lstat(fifo_path, &fst) == 0);
+    /* unlink_if_same_socket refuses to unlink non-socket FIFO even with matching dev/ino. */
+    assert(hyd_ipc_unlink_if_same_socket(fifo_path, (uint64_t)fst.st_dev, (uint64_t)fst.st_ino) == HYD_IO_ERR_FAILED);
+    assert(lstat(fifo_path, &fst) == 0);
+
+    /* Lockfile: acquire, contend (TIMEOUT), reject symlink, unlock, re-acquire. */
+    char lock_path[PATH_MAX];
+    snprintf(lock_path, sizeof(lock_path), "%s/mux.sock.lock", dir);
+    int32_t lfd1 = hyd_ipc_lock_file_nb(lock_path);
+    assert(lfd1 >= 0);
+    assert(hyd_ipc_lock_file_nb(lock_path) == HYD_IO_ERR_TIMEOUT);
+    hyd_ipc_unlock_file(lfd1);
+    int32_t lfd2 = hyd_ipc_lock_file_nb(lock_path);
+    assert(lfd2 >= 0);
+    hyd_ipc_unlock_file(lfd2);
+
+    char lock_sym[PATH_MAX];
+    snprintf(lock_sym, sizeof(lock_sym), "%s/lock_sym", dir);
+    assert(symlink(lock_path, lock_sym) == 0);
+    assert(hyd_ipc_lock_file_nb(lock_sym) == HYD_IO_ERR_FAILED);
+    assert(unlink(lock_sym) == 0);
+
+    /* Real Unix socket: permissions, identity probe, mismatch unlink refusal, connect/send/recv. */
+    char sock_path[PATH_MAX];
+    snprintf(sock_path, sizeof(sock_path), "%s/test.sock", dir);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    assert(strlen(sock_path) < sizeof(addr.sun_path));
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, sock_path, strlen(sock_path) + 1u);
+
+    int lsn = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(lsn >= 0);
+    assert(bind(lsn, (const struct sockaddr *)&addr, (socklen_t)sizeof(addr)) == 0);
+    assert(chmod(sock_path, 0600) == 0);
+    assert(listen(lsn, 2) == 0);
+
+    /* Parent is 0755: require_parent_0700=1 fails, require_parent_0700=0 succeeds. */
+    assert(hyd_ipc_verify_private_socket_0600(sock_path, 1) == HYD_IO_ERR_FAILED);
+    assert(hyd_ipc_verify_private_socket_0600(sock_path, 0) == 0);
+
+    assert(hyd_ipc_probe_owned_socket(sock_path, &dev, &ino) == 0);
+    assert(ino != 0u);
+
+    /* Wrong inode must fail and leave socket intact. */
+    assert(hyd_ipc_unlink_if_same_socket(sock_path, dev, ino + 1u) == HYD_IO_ERR_FAILED);
+    assert(hyd_ipc_probe_owned_socket(sock_path, NULL, NULL) == 0);
+
+    /* Connect timeout API: NOT_FOUND, OK + send/recv round-trip. */
+    int32_t cerr = 0;
+    assert(hyd_ipc_connect_unix_timeout(missing_path, 200u, &cerr) == -1);
+    assert(cerr == HYD_IPC_CONNECT_NOT_FOUND);
+
+    int32_t cfd = hyd_ipc_connect_unix_timeout(sock_path, 500u, &cerr);
+    assert(cfd >= 0 && cerr == HYD_IPC_CONNECT_OK);
+    int afd = accept(lsn, NULL, NULL);
+    assert(afd >= 0);
+    const uint8_t ping[] = "ping\n";
+    size_t sent = 0u;
+    assert(hyd_ipc_send_all_timeout(cfd, ping, sizeof(ping) - 1u, 500u, &sent) == 0);
+    assert(sent == sizeof(ping) - 1u);
+    uint8_t rbuf[16];
+    size_t rlen = 0u;
+    assert(hyd_ipc_recv_chunk_timeout((int32_t)afd, rbuf, sizeof(rbuf), 500u, &rlen) == 0);
+    assert(rlen == sizeof(ping) - 1u && memcmp(rbuf, ping, rlen) == 0);
+    close(afd);
+    hyd_ipc_close_fd(cfd);
+
+    /* Stale socket -> REFUSED, then unlink_if_same_socket succeeds on exact (dev, ino). */
+    close(lsn);
+    assert(hyd_ipc_connect_unix_timeout(sock_path, 200u, &cerr) == -1);
+    assert(cerr == HYD_IPC_CONNECT_REFUSED);
+    assert(hyd_ipc_unlink_if_same_socket(sock_path, dev, ino) == 0);
+    assert(hyd_ipc_probe_owned_socket(sock_path, NULL, NULL) == HYD_IO_ERR_UNAVAILABLE);
+
+    /* Full-backlog Unix socket connect bounds timeout cleanly (Linux/macOS). */
+    int bl = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(bl >= 0);
+    assert(bind(bl, (const struct sockaddr *)&addr, (socklen_t)sizeof(addr)) == 0);
+    assert(chmod(sock_path, 0600) == 0);
+    assert(listen(bl, 1) == 0);
+    int32_t held[16];
+    int n_held = 0;
+    int saw_timeout = 0;
+    for (int i = 0; i < 16; i++) {
+        int32_t herr = 0;
+        int32_t hfd = hyd_ipc_connect_unix_timeout(sock_path, 80u, &herr);
+        if (hfd >= 0) {
+            held[n_held++] = hfd;
+        } else {
+#if defined(__linux__)
+            assert(herr == HYD_IPC_CONNECT_TIMED_OUT);
+#else
+            assert(herr == HYD_IPC_CONNECT_TIMED_OUT || herr == HYD_IPC_CONNECT_REFUSED);
+#endif
+            saw_timeout = 1;
+            break;
+        }
+    }
+    assert(saw_timeout == 1);
+    for (int i = 0; i < n_held; i++) {
+        hyd_ipc_close_fd(held[i]);
+    }
+    close(bl);
+    assert(unlink(sock_path) == 0);
+
+    assert(unlink(lock_path) == 0);
+    assert(unlink(fifo_path) == 0);
+    assert(unlink(reg_path) == 0);
+    assert(rmdir(dir) == 0);
+}
+
 int main(void) {
     /* Invalid dimension bounds checks. */
     assert(hyd_png_encode_bound(0u, 10u) == 0u);
@@ -214,6 +371,7 @@ int main(void) {
     verify_roundtrip(&z, 1080u, 2340u, 0);
 
     dlclose(z.lib);
+    test_ipc_helpers();
     printf("[test_png_encode] all tests passed\n");
     return 0;
 }

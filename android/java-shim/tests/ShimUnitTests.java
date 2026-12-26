@@ -602,6 +602,7 @@ public final class ShimUnitTests {
         assertEquals(1, ShimLogic.HYD1_SNAP_FMT_PNG, "snap fmt png");
         assertEquals(2, ShimLogic.HYD1_SNAP_FMT_JPEG, "snap fmt jpeg");
         assertEquals(3, ShimLogic.HYD1_SNAP_FMT_RGBA, "snap fmt rgba");
+        assertEquals(4, ShimLogic.HYD1_SNAP_FMT_WEBP, "snap fmt webp");
         assertEquals(ShimLogic.HYD1_MAX_PAYLOAD_LEN - 4, ShimLogic.HYD1_MAX_RPC_BODY_LEN, "max rpc body len");
         assertEquals(ShimLogic.HYD1_MAX_PAYLOAD_LEN, ShimLogic.HYD1_MAX_RPC_BODY_LEN + 4, "max payload len budget");
 
@@ -611,9 +612,14 @@ public final class ShimUnitTests {
         assertEquals(ShimLogic.HYD1_SNAP_FMT_PNG, sDef.formatCode, "snap default png");
         assertEquals(90, sDef.quality, "snap default quality");
         assertEquals(0, sDef.maxSize, "snap default maxSize");
+        assertNull(sDef.crop, "snap default crop null");
 
         ShimLogic.SnapshotReq sEmptyObj = ShimLogic.parseSnapshotReq(utf8("  {}  "));
         assertEquals(ShimLogic.HYD1_SNAP_FMT_PNG, sEmptyObj.formatCode, "snap empty obj png");
+        assertNull(sEmptyObj.crop, "snap empty obj crop null");
+
+        ShimLogic.SnapshotReq sNullCrop = ShimLogic.parseSnapshotReq(utf8("{\"crop\":null}"));
+        assertNull(sNullCrop.crop, "snap explicit null crop");
 
         ShimLogic.SnapshotReq sJpg = ShimLogic.parseSnapshotReq(
                 utf8("{\"display_id\":2,\"format\":\"jpg\",\"quality\":75,\"max_size\":1024}"));
@@ -630,7 +636,26 @@ public final class ShimUnitTests {
         ShimLogic.SnapshotReq sRgbaUpper = ShimLogic.parseSnapshotReq(utf8("{\"format\":\"RGBA\"}"));
         assertEquals(ShimLogic.HYD1_SNAP_FMT_RGBA, sRgbaUpper.formatCode, "snap RGBA case-insensitive");
 
-        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"format\":\"webp\"}")), "snap reject webp");
+        ShimLogic.SnapshotReq sWebp = ShimLogic.parseSnapshotReq(
+                utf8("{\"format\":\"webp\",\"quality\":82,\"crop\":{\"x\":10,\"y\":20,\"w\":300,\"h\":400},\"max_size\":200}"));
+        assertEquals(ShimLogic.HYD1_SNAP_FMT_WEBP, sWebp.formatCode, "snap webp code");
+        assertEquals(82, sWebp.quality, "snap webp quality");
+        assertEquals(200, sWebp.maxSize, "snap webp maxSize");
+        assertTrue(sWebp.crop != null, "snap webp crop present");
+        assertEquals(10, sWebp.crop.x, "snap crop x");
+        assertEquals(20, sWebp.crop.y, "snap crop y");
+        assertEquals(300, sWebp.crop.w, "snap crop w");
+        assertEquals(400, sWebp.crop.h, "snap crop h");
+
+        ShimLogic.SnapshotReq sWebpUpper = ShimLogic.parseSnapshotReq(utf8("{\"format\":\"WEBP\"}"));
+        assertEquals(ShimLogic.HYD1_SNAP_FMT_WEBP, sWebpUpper.formatCode, "snap WEBP case-insensitive");
+
+        ShimLogic.SnapshotReq sTinyCrop = ShimLogic.parseSnapshotReq(
+                utf8("{\"crop\":{\"x\":0,\"y\":0,\"w\":1,\"h\":1}}"));
+        assertTrue(sTinyCrop.crop != null && sTinyCrop.crop.x == 0 && sTinyCrop.crop.y == 0
+                && sTinyCrop.crop.w == 1 && sTinyCrop.crop.h == 1, "snap zero-origin 1x1 crop");
+
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"format\":\"avif\"}")), "snap reject avif");
         expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"quality\":0}")), "snap reject quality 0");
         expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"quality\":101}")), "snap reject quality 101");
         expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"display_id\":-1}")), "snap reject negative display_id");
@@ -638,6 +663,176 @@ public final class ShimUnitTests {
         expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"quality\":90.5}")), "snap reject float quality");
         expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("[]")), "snap reject json array");
         expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{} trailing")), "snap reject trailing garbage");
+
+        // Snapshot crop validation
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"crop\":[]}")), "crop reject array");
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"crop\":\"10,20,30,40\"}")), "crop reject string");
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"crop\":123}")), "crop reject int");
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"crop\":true}")), "crop reject bool");
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"crop\":{\"y\":0,\"w\":10,\"h\":10}}")), "crop reject missing x");
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"crop\":{\"x\":0,\"w\":10,\"h\":10}}")), "crop reject missing y");
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"crop\":{\"x\":0,\"y\":0,\"h\":10}}")), "crop reject missing w");
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"crop\":{\"x\":0,\"y\":0,\"w\":10}}")), "crop reject missing h");
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"crop\":{\"x\":0,\"y\":0,\"w\":10,\"h\":10,\"z\":1}}")), "crop reject unknown key");
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"crop\":{\"x\":-1,\"y\":0,\"w\":10,\"h\":10}}")), "crop reject negative x");
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"crop\":{\"x\":0,\"y\":-1,\"w\":10,\"h\":10}}")), "crop reject negative y");
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"crop\":{\"x\":0,\"y\":0,\"w\":0,\"h\":10}}")), "crop reject zero w");
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"crop\":{\"x\":0,\"y\":0,\"w\":-5,\"h\":10}}")), "crop reject negative w");
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"crop\":{\"x\":0,\"y\":0,\"w\":10,\"h\":0}}")), "crop reject zero h");
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"crop\":{\"x\":0,\"y\":0,\"w\":10,\"h\":-5}}")), "crop reject negative h");
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"crop\":{\"x\":10.5,\"y\":0,\"w\":10,\"h\":10}}")), "crop reject float x");
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"crop\":{\"x\":0,\"y\":true,\"w\":10,\"h\":10}}")), "crop reject bool y");
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"crop\":{\"x\":0,\"y\":0,\"w\":\"10\",\"h\":10}}")), "crop reject string w");
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"crop\":{\"x\":0,\"y\":0,\"w\":10,\"h\":null}}")), "crop reject null h");
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"crop\":{\"x\":2147483647,\"y\":0,\"w\":1,\"h\":1}}")), "crop reject x+w overflow");
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"crop\":{\"x\":0,\"y\":2000000000,\"w\":1,\"h\":147483648}}")), "crop reject y+h overflow");
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"crop\":{\"x\":2147483648,\"y\":0,\"w\":1,\"h\":1}}")), "crop reject x out of int32");
+
+        // Duplicate JSON keys rejected (including escaped keys and nested objects)
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"format\":\"png\",\"format\":\"webp\"}")), "reject duplicate key");
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"format\":\"png\",\"for\\u006dat\":\"webp\"}")), "reject escaped duplicate key");
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"format\":null,\"format\":\"png\"}")), "reject duplicate key after null");
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"crop\":{\"x\":1,\"y\":2,\"w\":3,\"h\":4,\"x\":5}}")), "reject duplicate nested crop key");
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"crop\":{\"x\":1,\"\\u0078\":1,\"y\":2,\"w\":3,\"h\":4}}")), "reject escaped duplicate crop key");
+        expectThrows(() -> ShimLogic.parseUiTreeReq(utf8("{\"display_id\":0,\"display_id\":1}")), "ui reject duplicate key");
+
+        // validateCropBounds
+        ShimLogic.validateCropBounds(null, 0, 0);
+        ShimLogic.SnapshotReq fullCropReq = ShimLogic.parseSnapshotReq(
+                utf8("{\"crop\":{\"x\":0,\"y\":0,\"w\":1080,\"h\":2400}}"));
+        ShimLogic.validateCropBounds(fullCropReq.crop, 1080, 2400);
+        passed++;
+        ShimLogic.SnapshotReq edgeCropReq = ShimLogic.parseSnapshotReq(
+                utf8("{\"crop\":{\"x\":100,\"y\":200,\"w\":980,\"h\":2200}}"));
+        ShimLogic.validateCropBounds(edgeCropReq.crop, 1080, 2400);
+        passed++;
+        ShimLogic.SnapshotReq overRightReq = ShimLogic.parseSnapshotReq(
+                utf8("{\"crop\":{\"x\":100,\"y\":200,\"w\":981,\"h\":2200}}"));
+        expectThrows(() -> ShimLogic.validateCropBounds(overRightReq.crop, 1080, 2400), "crop bounds reject +1px right");
+        ShimLogic.SnapshotReq overBottomReq = ShimLogic.parseSnapshotReq(
+                utf8("{\"crop\":{\"x\":100,\"y\":200,\"w\":980,\"h\":2201}}"));
+        expectThrows(() -> ShimLogic.validateCropBounds(overBottomReq.crop, 1080, 2400), "crop bounds reject +1px bottom");
+        expectThrows(() -> ShimLogic.validateCropBounds(edgeCropReq.crop, 0, 2400), "crop bounds reject zero displayW");
+        expectThrows(() -> ShimLogic.validateCropBounds(edgeCropReq.crop, 1080, 0), "crop bounds reject zero displayH");
+        expectThrows(() -> ShimLogic.validateCropBounds(edgeCropReq.crop, -1, 2400), "crop bounds reject negative displayW");
+
+        // computeFrameScale edge cases
+        assertNear(1.0, ShimLogic.computeFrameScale(1080, 2400, 0), "frameScale maxSize=0");
+        assertNear(1.0, ShimLogic.computeFrameScale(1080, 2400, -10), "frameScale maxSize<0");
+        assertNear(1.0, ShimLogic.computeFrameScale(1080, 2400, 2400), "frameScale maxSize==maxDim");
+        assertNear(1.0, ShimLogic.computeFrameScale(800, 600, 1200), "frameScale maxSize>maxDim");
+        assertNear(0.5, ShimLogic.computeFrameScale(1080, 2400, 1200), "frameScale portrait 0.5");
+        assertNear(0.25, ShimLogic.computeFrameScale(2400, 1080, 600), "frameScale landscape 0.25");
+        float nonExactScale = ShimLogic.computeFrameScale(1000, 500, 333);
+        assertTrue(nonExactScale > 0.0f && nonExactScale <= 1.0f, "frameScale non-exact in (0, 1]");
+        assertNear(333.0 / 1000.0, nonExactScale, "frameScale non-exact value");
+        float tinyEdgeScale = ShimLogic.computeFrameScale(1, 1_000_000, 1);
+        assertTrue(tinyEdgeScale > 0.0f && tinyEdgeScale < 1.0f, "frameScale 1px tiny edge in (0, 1)");
+        assertNear(1.0 / 1_000_000.0, tinyEdgeScale, "frameScale 1px tiny edge value");
+        expectThrows(() -> ShimLogic.computeFrameScale(0, 100, 50), "frameScale reject zero srcW");
+        expectThrows(() -> ShimLogic.computeFrameScale(100, 0, 50), "frameScale reject zero srcH");
+        expectThrows(() -> ShimLogic.computeFrameScale(-10, 100, 50), "frameScale reject negative srcW");
+
+        // B4: planSnapshotCapture across portrait, rotated landscape, crop-only, crop+scale, and bounds checks
+        expectThrows(() -> ShimLogic.planSnapshotCapture(1080, 2400, null), "plan rejects null req");
+
+        ShimLogic.SnapshotCapturePlan portUnscaled = ShimLogic.planSnapshotCapture(
+                1080, 2400, ShimLogic.parseSnapshotReq(utf8("{}")));
+        assertTrue(!portUnscaled.cropped && !portUnscaled.scaled, "plan portrait unscaled flags");
+        assertEquals(1080, portUnscaled.srcW, "plan portrait unscaled srcW");
+        assertEquals(2400, portUnscaled.srcH, "plan portrait unscaled srcH");
+        assertEquals(1080, portUnscaled.targetW, "plan portrait unscaled targetW");
+        assertEquals(2400, portUnscaled.targetH, "plan portrait unscaled targetH");
+        assertNear(1.0, portUnscaled.frameScale, "plan portrait unscaled frameScale");
+
+        ShimLogic.SnapshotCapturePlan portScaled = ShimLogic.planSnapshotCapture(
+                1080, 2400, ShimLogic.parseSnapshotReq(utf8("{\"max_size\":1024}")));
+        assertTrue(!portScaled.cropped && portScaled.scaled, "plan portrait scaled flags");
+        assertEquals(1080, portScaled.srcW, "plan portrait scaled srcW");
+        assertEquals(2400, portScaled.srcH, "plan portrait scaled srcH");
+        assertEquals(461, portScaled.targetW, "plan portrait scaled targetW");
+        assertEquals(1024, portScaled.targetH, "plan portrait scaled targetH");
+        assertNear(1024.0 / 2400.0, portScaled.frameScale, "plan portrait scaled frameScale");
+
+        ShimLogic.SnapshotCapturePlan cropOnly = ShimLogic.planSnapshotCapture(
+                1080, 2400, ShimLogic.parseSnapshotReq(
+                        utf8("{\"crop\":{\"x\":100,\"y\":200,\"w\":400,\"h\":600}}")));
+        assertTrue(cropOnly.cropped && !cropOnly.scaled, "plan crop-only flags");
+        assertEquals(400, cropOnly.srcW, "plan crop-only srcW");
+        assertEquals(600, cropOnly.srcH, "plan crop-only srcH");
+        assertEquals(400, cropOnly.targetW, "plan crop-only targetW");
+        assertEquals(600, cropOnly.targetH, "plan crop-only targetH");
+        assertNear(1.0, cropOnly.frameScale, "plan crop-only frameScale");
+
+        ShimLogic.SnapshotCapturePlan cropScaled = ShimLogic.planSnapshotCapture(
+                1080, 2400, ShimLogic.parseSnapshotReq(
+                        utf8("{\"crop\":{\"x\":100,\"y\":200,\"w\":800,\"h\":1200},\"max_size\":600}")));
+        assertTrue(cropScaled.cropped && cropScaled.scaled, "plan crop+scale flags");
+        assertEquals(800, cropScaled.srcW, "plan crop+scale srcW");
+        assertEquals(1200, cropScaled.srcH, "plan crop+scale srcH");
+        assertEquals(400, cropScaled.targetW, "plan crop+scale targetW");
+        assertEquals(600, cropScaled.targetH, "plan crop+scale targetH");
+        assertNear(0.5, cropScaled.frameScale, "plan crop+scale frameScale");
+
+        ShimLogic.SnapshotCapturePlan landCropOnly = ShimLogic.planSnapshotCapture(
+                2400, 1080, ShimLogic.parseSnapshotReq(
+                        utf8("{\"crop\":{\"x\":1400,\"y\":100,\"w\":900,\"h\":600}}")));
+        assertTrue(landCropOnly.cropped && !landCropOnly.scaled, "plan landscape crop-only flags");
+        assertEquals(900, landCropOnly.targetW, "plan landscape crop-only targetW");
+        assertEquals(600, landCropOnly.targetH, "plan landscape crop-only targetH");
+        assertNear(1.0, landCropOnly.frameScale, "plan landscape crop-only frameScale");
+
+        ShimLogic.SnapshotCapturePlan landCropScaled = ShimLogic.planSnapshotCapture(
+                2400, 1080, ShimLogic.parseSnapshotReq(
+                        utf8("{\"crop\":{\"x\":400,\"y\":80,\"w\":1600,\"h\":800},\"max_size\":800}")));
+        assertTrue(landCropScaled.cropped && landCropScaled.scaled, "plan landscape crop+scale flags");
+        assertEquals(800, landCropScaled.targetW, "plan landscape crop+scale targetW");
+        assertEquals(400, landCropScaled.targetH, "plan landscape crop+scale targetH");
+        assertNear(0.5, landCropScaled.frameScale, "plan landscape crop+scale frameScale");
+
+        ShimLogic.SnapshotReq portraitBadCrop = ShimLogic.parseSnapshotReq(
+                utf8("{\"crop\":{\"x\":100,\"y\":200,\"w\":981,\"h\":600}}"));
+        expectThrows(() -> ShimLogic.planSnapshotCapture(1080, 2400, portraitBadCrop),
+                "plan rejects out-of-bounds crop on portrait display");
+        ShimLogic.SnapshotReq landscapeBadCrop = ShimLogic.parseSnapshotReq(
+                utf8("{\"crop\":{\"x\":100,\"y\":200,\"w\":400,\"h\":881}}"));
+        expectThrows(() -> ShimLogic.planSnapshotCapture(2400, 1080, landscapeBadCrop),
+                "plan rejects out-of-bounds crop on rotated landscape display");
+        ShimLogic.SnapshotCapturePlan unknownDisplayCrop = ShimLogic.planSnapshotCapture(
+                0, 0, ShimLogic.parseSnapshotReq(
+                        utf8("{\"crop\":{\"x\":100,\"y\":200,\"w\":800,\"h\":1200},\"max_size\":600}")));
+        assertTrue(unknownDisplayCrop.cropped && unknownDisplayCrop.scaled
+                && unknownDisplayCrop.targetW == 400 && unknownDisplayCrop.targetH == 600,
+                "plan defers display bounds check when display size unknown");
+        ShimLogic.SnapshotCapturePlan unknownDisplayFull = ShimLogic.planSnapshotCapture(
+                0, 0, ShimLogic.parseSnapshotReq(utf8("{\"max_size\":600}")));
+        assertTrue(!unknownDisplayFull.cropped && !unknownDisplayFull.scaled
+                && unknownDisplayFull.targetW == 0 && unknownDisplayFull.targetH == 0,
+                "plan leaves target 0x0 when uncropped and display size unknown");
+
+        // B4: isSnapshotBufferDimsValid
+        assertFalse(ShimLogic.isSnapshotBufferDimsValid(0, 600, 400, 600, false), "dims reject actualW=0");
+        assertFalse(ShimLogic.isSnapshotBufferDimsValid(400, 0, 400, 600, true), "dims reject actualH=0");
+        assertFalse(ShimLogic.isSnapshotBufferDimsValid(400, 600, -1, 600, false), "dims reject expectedW<=0");
+        assertFalse(ShimLogic.isSnapshotBufferDimsValid(400, 600, 400, 0, true), "dims reject expectedH<=0");
+
+        assertTrue(ShimLogic.isSnapshotBufferDimsValid(400, 600, 400, 600, false), "dims exact match unscaled");
+        assertTrue(ShimLogic.isSnapshotBufferDimsValid(400, 600, 400, 600, true), "dims exact match scaled");
+
+        assertTrue(ShimLogic.isSnapshotBufferDimsValid(401, 599, 400, 600, true), "dims +1/-1px allowed when scaled");
+        assertTrue(ShimLogic.isSnapshotBufferDimsValid(402, 598, 400, 600, true), "dims +2/-2px allowed when scaled");
+        assertFalse(ShimLogic.isSnapshotBufferDimsValid(403, 600, 400, 600, true), "dims +3px rejected when scaled");
+        assertFalse(ShimLogic.isSnapshotBufferDimsValid(401, 600, 400, 600, false), "dims +1px rejected when unscaled");
+        assertFalse(ShimLogic.isSnapshotBufferDimsValid(400, 599, 400, 600, false), "dims -1px rejected when unscaled");
+
+        assertFalse(ShimLogic.isSnapshotBufferDimsValid(1080, 2400, 400, 600, false), "dims full-display buffer fails crop-only");
+        assertFalse(ShimLogic.isSnapshotBufferDimsValid(1080, 2400, 400, 600, true), "dims full-display buffer fails crop+scale");
+        assertFalse(ShimLogic.isSnapshotBufferDimsValid(200, 300, 400, 600, true), "dims double-scaled buffer fails");
+        assertFalse(ShimLogic.isSnapshotBufferDimsValid(600, 400, 400, 600, true), "dims rotated aspect ratio fails");
+        assertFalse(ShimLogic.isSnapshotBufferDimsValid(3, 5, 5, 3, true), "dims orientation mismatch fails when > 4");
+        assertTrue(ShimLogic.isSnapshotBufferDimsValid(4, 3, 3, 4, true), "dims tiny <=4x4 skips orientation check");
+        assertFalse(ShimLogic.isSnapshotBufferDimsValid(102, 16, 100, 16, true), "dims aspect drift > 0.05 fails when min>=16");
+        assertTrue(ShimLogic.isSnapshotBufferDimsValid(100, 16, 100, 16, true), "dims exact wide thin strip passes when min>=16");
 
         // Snapshot 12-byte big-endian response header encoding
         byte[] img = new byte[]{(byte) 0x89, 0x50, 0x4E, 0x47};
@@ -652,8 +847,16 @@ public final class ShimUnitTests {
         byte[] rgbaEncoded = ShimLogic.encodeSnapshotResponse(1, 1, ShimLogic.HYD1_SNAP_FMT_RGBA, new byte[]{1, 2, 3, 4});
         assertEquals(16, rgbaEncoded.length, "snap rgba resp len");
         assertEquals(ShimLogic.HYD1_SNAP_FMT_RGBA, rgbaEncoded[8] & 0xFF, "snap rgba resp format");
+        byte[] webpPayload = new byte[]{'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'E', 'B', 'P'};
+        byte[] webpEncoded = ShimLogic.encodeSnapshotResponse(320, 240, ShimLogic.HYD1_SNAP_FMT_WEBP, webpPayload);
+        assertEquals(12 + webpPayload.length, webpEncoded.length, "snap webp resp len");
+        assertEquals(320, ShimLogic.getI32Be(webpEncoded, 0), "snap webp resp width BE");
+        assertEquals(240, ShimLogic.getI32Be(webpEncoded, 4), "snap webp resp height BE");
+        assertEquals(ShimLogic.HYD1_SNAP_FMT_WEBP, webpEncoded[8] & 0xFF, "snap webp resp format");
+        assertEquals('R', webpEncoded[12] & 0xFF, "snap webp resp payload byte 0");
         expectThrows(() -> ShimLogic.encodeSnapshotResponse(-1, 100, 1, img), "snap encode negative width");
-        expectThrows(() -> ShimLogic.encodeSnapshotResponse(100, 100, 4, img), "snap encode bad fmt");
+        expectThrows(() -> ShimLogic.encodeSnapshotResponse(100, 100, 0, img), "snap encode bad fmt 0");
+        expectThrows(() -> ShimLogic.encodeSnapshotResponse(100, 100, 5, img), "snap encode bad fmt 5");
 
         // M6: HYD1_MAX_RPC_BODY_LEN boundary (HYD1_MAX_PAYLOAD_LEN - 4 succeeds, - 3 fails).
         int maxSnapImgLen = ShimLogic.HYD1_MAX_RPC_BODY_LEN - ShimLogic.HYD1_SNAP_HEADER_LEN;

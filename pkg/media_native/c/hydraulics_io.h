@@ -165,13 +165,99 @@ void hyd_usb_close(uint64_t handle);
 
 /* --- POSIX IPC Directory & Socket Permission Hardening --- */
 
-/* Verifies via lstat that `path` is a non-symlink directory owned by geteuid(),
- * then sets its permissions to 0700. Returns 0 or HYD_IO_ERR_*. */
+/* Explicit connect error codes returned via `out_err` from
+ * `hyd_ipc_connect_unix_timeout`. */
+#define HYD_IPC_CONNECT_OK        0
+#define HYD_IPC_CONNECT_NOT_FOUND (-10)
+#define HYD_IPC_CONNECT_REFUSED   (-11)
+#define HYD_IPC_CONNECT_TIMED_OUT (-12)
+#define HYD_IPC_CONNECT_BAD_PEER  (-13)
+#define HYD_IPC_CONNECT_FAILED    (-14)
+
+/* Atomically opens `path` with O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+ * verifies via fstat that it is a directory owned by geteuid(), then sets its
+ * permissions to 0700 via fchmod. Returns 0 or HYD_IO_ERR_*. */
 int32_t hyd_ipc_harden_dir(const char *path);
+
+/* Atomically opens `path` with O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+ * and verifies via fstat that it is a directory owned by geteuid() WITHOUT
+ * calling chmod. Returns 0 or HYD_IO_ERR_*. */
+int32_t hyd_ipc_verify_dir_no_symlink(const char *path);
 
 /* Verifies via lstat that `path` is not a symlink and is owned by geteuid(),
  * then sets its permissions to 0600. Returns 0 or HYD_IO_ERR_*. */
 int32_t hyd_ipc_chmod_0600(const char *path);
+
+/* Atomically opens the parent directory of `path` with
+ * O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, verifies via fstat that it
+ * is owned by geteuid() (and has exact mode 0700 when
+ * `require_parent_0700 != 0`), then verifies via fstatat(AT_SYMLINK_NOFOLLOW)
+ * that `path` is a non-symlink Unix domain socket owned by geteuid() with
+ * exact mode 0600. Returns 0 or HYD_IO_ERR_*. */
+int32_t hyd_ipc_verify_private_socket_0600(const char *path,
+                                           int32_t require_parent_0700);
+
+/* Probes `path` via non-symlink parent dir + fstatat(AT_SYMLINK_NOFOLLOW).
+ * Returns HYD_IO_ERR_UNAVAILABLE on ENOENT, 0 if and only if `path` is a
+ * non-symlink Unix socket owned by geteuid() (writing st_dev/st_ino when
+ * non-NULL), or HYD_IO_ERR_FAILED for regular files, FIFOs, device nodes,
+ * directories, symlinks, or other UIDs. */
+int32_t hyd_ipc_probe_owned_socket(const char *path,
+                                   uint64_t *out_dev,
+                                   uint64_t *out_ino);
+
+/* Opens the parent directory of `path` with
+ * O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, verifies `path` via
+ * fstatat(AT_SYMLINK_NOFOLLOW) is a non-symlink Unix socket owned by geteuid()
+ * with matching `(expected_dev, expected_ino)`, and only then calls unlinkat.
+ * Returns 0 on match+unlink or ENOENT, or HYD_IO_ERR_FAILED on mismatch. */
+int32_t hyd_ipc_unlink_if_same_socket(const char *path,
+                                      uint64_t expected_dev,
+                                      uint64_t expected_ino);
+
+/* Opens `lock_path` with O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC (mode 0600)
+ * inside a non-symlink owned parent dir, verifies fstat S_ISREG and
+ * st_uid == geteuid(), and calls flock(LOCK_EX | LOCK_NB). Returns fd >= 0 on
+ * success, HYD_IO_ERR_TIMEOUT on EWOULDBLOCK/EAGAIN, or HYD_IO_ERR_FAILED. */
+int32_t hyd_ipc_lock_file_nb(const char *lock_path);
+
+/* Releases flock and closes `lock_fd`. Safe on negative fds. */
+void hyd_ipc_unlock_file(int32_t lock_fd);
+
+/* Connects a non-blocking, CLOEXEC (and SO_NOSIGPIPE on macOS) Unix domain
+ * stream socket to `path` within monotonic `timeout_ms`, handling EINPROGRESS
+ * and full-backlog EAGAIN, and verifies peer EUID via
+ * hyd_ipc_verify_peer_euid(). Returns fd >= 0 on success (with
+ * `*out_err == HYD_IPC_CONNECT_OK`), or -1 with HYD_IPC_CONNECT_*. */
+int32_t hyd_ipc_connect_unix_timeout(const char *path,
+                                     uint32_t timeout_ms,
+                                     int32_t *out_err);
+
+/* Sends all `len` bytes over non-blocking `fd` within monotonic `timeout_ms`
+ * (using MSG_NOSIGNAL where available). Always writes progress to `*out_sent`
+ * when non-NULL. Returns 0 or HYD_IO_ERR_*. */
+int32_t hyd_ipc_send_all_timeout(int32_t fd,
+                                 const uint8_t *buf,
+                                 size_t len,
+                                 uint32_t timeout_ms,
+                                 size_t *out_sent);
+
+/* Receives up to `cap` bytes from non-blocking `fd` within monotonic
+ * `timeout_ms`. Writes byte count (0 on clean EOF) to `*out_len` when
+ * non-NULL. Returns 0 or HYD_IO_ERR_*. */
+int32_t hyd_ipc_recv_chunk_timeout(int32_t fd,
+                                   uint8_t *buf,
+                                   size_t cap,
+                                   uint32_t timeout_ms,
+                                   size_t *out_len);
+
+/* Closes a raw IPC fd if `fd >= 0`. */
+void hyd_ipc_close_fd(int32_t fd);
+
+/* Verifies that the peer connected to Unix domain socket `fd` has effective
+ * UID equal to geteuid() (SO_PEERCRED on Linux, getpeereid on macOS).
+ * Returns 0 or HYD_IO_ERR_*. */
+int32_t hyd_ipc_verify_peer_euid(int32_t fd);
 
 /* Atomically opens `path` with O_RDONLY | O_NOFOLLOW | O_CLOEXEC, verifies via
  * fstat that it is a regular file owned by geteuid() with exact mode 0600 and
@@ -183,6 +269,10 @@ int32_t hyd_ipc_read_private_file_0600(const char *path, uint8_t *out_buf, uint3
  * into `out_buf` (NUL-terminated; `out_cap` must include space for the NUL).
  * Returns byte length excluding NUL (> 0), or HYD_IO_ERR_* (<= 0) on error. */
 int32_t hyd_resolve_exe_dir(char *out_buf, uint32_t out_cap);
+
+/* Resolves the process current working directory into `out_buf` (NUL-terminated).
+ * Returns byte length excluding NUL (> 0), or HYD_IO_ERR_* (<= 0) on error. */
+int32_t hyd_resolve_cwd(char *out_buf, uint32_t out_cap);
 
 /* --- Fast PNG RGBA8 Encoder (dlopen libz, zero link-time -lz dependency) --- */
 

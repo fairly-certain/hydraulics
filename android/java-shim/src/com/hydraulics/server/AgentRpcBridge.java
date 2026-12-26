@@ -175,31 +175,96 @@ final class AgentRpcBridge {
         if (info == null && req.displayId != 0) {
             return RpcOutcome.err(ShimLogic.HYD1_ERR_DISPLAY_GONE, "display unavailable: " + req.displayId);
         }
-        int targetW = 0;
-        int targetH = 0;
-        if (info != null && info.width > 0 && info.height > 0) {
-            int[] scaled = ShimLogic.computeScaledSize(info.width, info.height, req.maxSize);
-            targetW = scaled[0];
-            targetH = scaled[1];
-        }
+        int displayW = (info != null && info.width > 0) ? info.width : 0;
+        int displayH = (info != null && info.height > 0) ? info.height : 0;
+        ShimLogic.SnapshotCapturePlan plan = ShimLogic.planSnapshotCapture(displayW, displayH, req);
 
         if (req.displayId == 0 && Build.VERSION.SDK_INT >= 29) {
-            byte[] fast = capturePrimarySurfaceControl(req, targetW, targetH);
+            byte[] fast = capturePrimarySurfaceControl(req, displayW, displayH, plan);
             if (fast != null) {
                 return RpcOutcome.ok(fast);
             }
         }
 
-        if (info == null || info.width <= 0 || info.height <= 0) {
+        if (displayW <= 0 || displayH <= 0) {
             return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED,
                     "display info unavailable for snapshot: " + req.displayId);
         }
-        byte[] fallback = captureViaVirtualDisplay(req, targetW, targetH);
+        byte[] fallback = captureViaVirtualDisplay(req, displayW, displayH, plan.targetW, plan.targetH);
         return RpcOutcome.ok(fallback);
     }
 
+    private static Method findMethod(Class<?> cls, String name, Class<?>... paramTypes) {
+        try {
+            return cls.getMethod(name, paramTypes);
+        } catch (NoSuchMethodException ignored) {}
+        for (Class<?> cur = cls; cur != null; cur = cur.getSuperclass()) {
+            try {
+                Method m = cur.getDeclaredMethod(name, paramTypes);
+                m.setAccessible(true);
+                return m;
+            } catch (NoSuchMethodException ignored) {}
+        }
+        return null;
+    }
+
     @TargetApi(29)
-    private byte[] capturePrimarySurfaceControl(ShimLogic.SnapshotReq req, int targetW, int targetH) {
+    private static Bitmap captureDisplayBitmap(Class<?> capCls, Class<?> argsCls, Class<?> builderCls,
+                                               IBinder token, Rect sourceCrop,
+                                               int reqW, int reqH, float frameScale)
+            throws ReflectiveOperationException {
+        Constructor<?> builderCtor = builderCls.getConstructor(IBinder.class);
+        Object builder = builderCtor.newInstance(token);
+        if (sourceCrop != null) {
+            Method setSourceCrop = findMethod(builderCls, "setSourceCrop", Rect.class);
+            if (setSourceCrop != null) {
+                setSourceCrop.invoke(builder, sourceCrop);
+            }
+        }
+        if (frameScale < 1.0f) {
+            Method setFrameScale = findMethod(builderCls, "setFrameScale", float.class);
+            if (setFrameScale != null) {
+                setFrameScale.invoke(builder, frameScale);
+            }
+        }
+        if (reqW > 0 && reqH > 0) {
+            Method setSize = findMethod(builderCls, "setSize", int.class, int.class);
+            if (setSize != null) {
+                setSize.invoke(builder, reqW, reqH);
+            }
+        }
+        Object captureArgs = builderCls.getMethod("build").invoke(builder);
+        Object shot = invokeCaptureDisplay(capCls, argsCls, captureArgs);
+        if (shot == null) {
+            return null;
+        }
+        HardwareBuffer hb = null;
+        Bitmap hwBmp = null;
+        try {
+            hb = (HardwareBuffer) shot.getClass().getMethod("getHardwareBuffer").invoke(shot);
+            if (hb == null) {
+                return null;
+            }
+            ColorSpace cs = null;
+            try {
+                cs = (ColorSpace) shot.getClass().getMethod("getColorSpace").invoke(shot);
+            } catch (NoSuchMethodException ignored) {}
+            hwBmp = Bitmap.wrapHardwareBuffer(hb, cs);
+            if (hwBmp == null) {
+                return null;
+            }
+            return hwBmp.copy(Bitmap.Config.ARGB_8888, false);
+        } finally {
+            if (hwBmp != null) { hwBmp.recycle(); }
+            if (hb != null) {
+                try { hb.close(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    @TargetApi(29)
+    private byte[] capturePrimarySurfaceControl(ShimLogic.SnapshotReq req, int displayW, int displayH,
+                                                ShimLogic.SnapshotCapturePlan plan) {
         IBinder token = primaryPhysicalDisplayToken();
         if (token == null) {
             return null;
@@ -208,54 +273,120 @@ final class AgentRpcBridge {
                 ? new String[]{"android.window.ScreenCapture", "android.view.SurfaceControl"}
                 : new String[]{"android.view.SurfaceControl", "android.window.ScreenCapture"};
         for (String clsName : classes) {
-            HardwareBuffer hb = null;
-            Bitmap hwBmp = null;
             Bitmap swBmp = null;
+            Bitmap fullBmp = null;
+            Bitmap croppedBmp = null;
             Bitmap outBmp = null;
             try {
                 Class<?> capCls = Class.forName(clsName);
                 Class<?> argsCls = Class.forName(clsName + "$DisplayCaptureArgs");
                 Class<?> builderCls = Class.forName(clsName + "$DisplayCaptureArgs$Builder");
-                Constructor<?> builderCtor = builderCls.getConstructor(IBinder.class);
-                Object builder = builderCtor.newInstance(token);
-                if (targetW > 0 && targetH > 0) {
-                    try {
-                        builderCls.getMethod("setSize", int.class, int.class).invoke(builder, targetW, targetH);
-                    } catch (NoSuchMethodException ignored) {}
+                boolean hasSourceCrop = req.crop != null
+                        && displayW > 0 && displayH > 0
+                        && findMethod(builderCls, "setSourceCrop", Rect.class) != null;
+                boolean gpuConfigured = hasSourceCrop || (req.crop == null && plan.scaled);
+                Rect sourceCrop = hasSourceCrop
+                        ? new Rect(req.crop.x, req.crop.y,
+                                req.crop.x + req.crop.w, req.crop.y + req.crop.h)
+                        : null;
+                int reqW;
+                int reqH;
+                float reqScale;
+                if (req.crop == null || hasSourceCrop) {
+                    reqW = plan.targetW;
+                    reqH = plan.targetH;
+                    reqScale = plan.frameScale;
+                } else {
+                    reqW = displayW;
+                    reqH = displayH;
+                    reqScale = 1.0f;
                 }
-                Object captureArgs = builderCls.getMethod("build").invoke(builder);
-                Object shot = invokeCaptureDisplay(capCls, argsCls, captureArgs);
-                if (shot == null) {
-                    continue;
-                }
-                hb = (HardwareBuffer) shot.getClass().getMethod("getHardwareBuffer").invoke(shot);
-                if (hb == null) {
-                    continue;
-                }
-                ColorSpace cs = null;
-                try {
-                    cs = (ColorSpace) shot.getClass().getMethod("getColorSpace").invoke(shot);
-                } catch (NoSuchMethodException ignored) {}
-                hwBmp = Bitmap.wrapHardwareBuffer(hb, cs);
-                if (hwBmp == null) {
-                    continue;
-                }
-                swBmp = hwBmp.copy(Bitmap.Config.ARGB_8888, false);
+
+                swBmp = captureDisplayBitmap(capCls, argsCls, builderCls, token,
+                        sourceCrop, reqW, reqH, reqScale);
                 if (swBmp == null) {
                     continue;
                 }
-                outBmp = maybeScaleBitmap(swBmp, req.maxSize);
+
+                if (req.crop == null || hasSourceCrop) {
+                    if (plan.targetW > 0 && plan.targetH > 0) {
+                        if (ShimLogic.isSnapshotBufferDimsValid(
+                                swBmp.getWidth(), swBmp.getHeight(),
+                                plan.targetW, plan.targetH, plan.scaled)) {
+                            outBmp = maybeScaleBitmap(swBmp, req.maxSize);
+                            return encodeBitmapResponse(outBmp, req.formatCode, req.quality);
+                        }
+                        Log.d("Snapshot GPU path " + clsName + " returned "
+                                + swBmp.getWidth() + "x" + swBmp.getHeight()
+                                + " expected " + plan.targetW + "x" + plan.targetH
+                                + " (scaled=" + plan.scaled + ")");
+                        swBmp.recycle();
+                        swBmp = null;
+                        if (!gpuConfigured || displayW <= 0 || displayH <= 0) {
+                            continue;
+                        }
+                        fullBmp = captureDisplayBitmap(capCls, argsCls, builderCls, token,
+                                null, displayW, displayH, 1.0f);
+                        if (fullBmp == null) {
+                            continue;
+                        }
+                    } else {
+                        if (swBmp.getWidth() <= 0 || swBmp.getHeight() <= 0) {
+                            continue;
+                        }
+                        outBmp = maybeScaleBitmap(swBmp, req.maxSize);
+                        return encodeBitmapResponse(outBmp, req.formatCode, req.quality);
+                    }
+                } else {
+                    fullBmp = swBmp;
+                    swBmp = null;
+                }
+
+                if (displayW > 0 && displayH > 0
+                        && !ShimLogic.isSnapshotBufferDimsValid(
+                                fullBmp.getWidth(), fullBmp.getHeight(),
+                                displayW, displayH, false)) {
+                    Log.d("Snapshot uncropped fallback " + clsName + " returned "
+                            + fullBmp.getWidth() + "x" + fullBmp.getHeight()
+                            + " expected " + displayW + "x" + displayH);
+                    continue;
+                }
+                if (req.crop != null) {
+                    ShimLogic.validateCropBounds(req.crop, fullBmp.getWidth(), fullBmp.getHeight());
+                    croppedBmp = Bitmap.createBitmap(
+                            fullBmp, req.crop.x, req.crop.y, req.crop.w, req.crop.h);
+                } else {
+                    croppedBmp = fullBmp;
+                }
+                outBmp = maybeScaleBitmap(croppedBmp, req.maxSize);
+                if (plan.targetW > 0 && plan.targetH > 0
+                        && !ShimLogic.isSnapshotBufferDimsValid(
+                                outBmp.getWidth(), outBmp.getHeight(),
+                                plan.targetW, plan.targetH, false)) {
+                    Log.d("Snapshot CPU fallback " + clsName + " produced "
+                            + outBmp.getWidth() + "x" + outBmp.getHeight()
+                            + " expected " + plan.targetW + "x" + plan.targetH);
+                    continue;
+                }
                 return encodeBitmapResponse(outBmp, req.formatCode, req.quality);
+            } catch (IllegalArgumentException e) {
+                throw e;
             } catch (Throwable t) {
                 Throwable cause = (t instanceof InvocationTargetException && t.getCause() != null)
                         ? t.getCause() : t;
                 Log.d("Snapshot fast path " + clsName + " unavailable: " + cause.getMessage());
             } finally {
-                if (outBmp != null && outBmp != swBmp) { outBmp.recycle(); }
-                if (swBmp != null) { swBmp.recycle(); }
-                if (hwBmp != null) { hwBmp.recycle(); }
-                if (hb != null) {
-                    try { hb.close(); } catch (Throwable ignored) {}
+                if (outBmp != null && outBmp != croppedBmp && outBmp != fullBmp && outBmp != swBmp) {
+                    outBmp.recycle();
+                }
+                if (croppedBmp != null && croppedBmp != fullBmp && croppedBmp != swBmp) {
+                    croppedBmp.recycle();
+                }
+                if (fullBmp != null && fullBmp != swBmp) {
+                    fullBmp.recycle();
+                }
+                if (swBmp != null) {
+                    swBmp.recycle();
                 }
             }
         }
@@ -291,7 +422,13 @@ final class AgentRpcBridge {
         return BinderShim.SurfaceControl.getBuiltInDisplay();
     }
 
-    private byte[] captureViaVirtualDisplay(ShimLogic.SnapshotReq req, int outW, int outH) {
+    private byte[] captureViaVirtualDisplay(ShimLogic.SnapshotReq req, int displayW, int displayH,
+                                            int outW, int outH) {
+        if (req.crop != null) {
+            ShimLogic.validateCropBounds(req.crop, displayW, displayH);
+        }
+        int captureW = (req.crop != null) ? displayW : outW;
+        int captureH = (req.crop != null) ? displayH : outH;
         synchronized (snapLock) {
             if (closed) {
                 throw new IllegalStateException("daemon shutting down");
@@ -301,12 +438,14 @@ final class AgentRpcBridge {
             VirtualDisplay vd = null;
             Image image = null;
             Bitmap bmp = null;
+            Bitmap croppedBmp = null;
+            Bitmap outBmp = null;
             try {
-                reader = ImageReader.newInstance(outW, outH, PixelFormat.RGBA_8888, 2);
+                reader = ImageReader.newInstance(captureW, captureH, PixelFormat.RGBA_8888, 2);
                 CountDownLatch latch = new CountDownLatch(1);
                 reader.setOnImageAvailableListener(r -> latch.countDown(), handler);
                 vd = BinderShim.displayManager().createVirtualDisplay(
-                        "hyd-snap", outW, outH, req.displayId, reader.getSurface());
+                        "hyd-snap", captureW, captureH, req.displayId, reader.getSurface());
                 if (vd == null) {
                     throw new IllegalStateException("createVirtualDisplay returned null");
                 }
@@ -327,13 +466,23 @@ final class AgentRpcBridge {
                 if (image == null) {
                     throw new IllegalStateException("snapshot timed out waiting for virtual display frame");
                 }
-                bmp = rgbaImageToBitmap(image, outW, outH);
-                return encodeBitmapResponse(bmp, req.formatCode, req.quality);
+                bmp = rgbaImageToBitmap(image, captureW, captureH);
+                if (req.crop != null) {
+                    ShimLogic.validateCropBounds(req.crop, bmp.getWidth(), bmp.getHeight());
+                    croppedBmp = Bitmap.createBitmap(bmp, req.crop.x, req.crop.y, req.crop.w, req.crop.h);
+                    outBmp = maybeScaleBitmap(croppedBmp, req.maxSize);
+                } else {
+                    croppedBmp = bmp;
+                    outBmp = maybeScaleBitmap(bmp, req.maxSize);
+                }
+                return encodeBitmapResponse(outBmp, req.formatCode, req.quality);
             } catch (RuntimeException e) {
                 throw e;
             } catch (Exception e) {
                 throw new IllegalStateException("virtual display snapshot failed: " + e.getMessage(), e);
             } finally {
+                if (outBmp != null && outBmp != croppedBmp && outBmp != bmp) { outBmp.recycle(); }
+                if (croppedBmp != null && croppedBmp != bmp) { croppedBmp.recycle(); }
                 if (bmp != null) { bmp.recycle(); }
                 if (image != null) {
                     try { image.close(); } catch (Throwable ignored) {}
@@ -453,14 +602,30 @@ final class AgentRpcBridge {
                 }
             }
         }
-        Bitmap.CompressFormat fmt = outFormat == ShimLogic.HYD1_SNAP_FMT_JPEG
-                ? Bitmap.CompressFormat.JPEG : Bitmap.CompressFormat.PNG;
-        int q = outFormat == ShimLogic.HYD1_SNAP_FMT_JPEG ? quality : 100;
+        Bitmap.CompressFormat fmt;
+        int q;
+        if (outFormat == ShimLogic.HYD1_SNAP_FMT_JPEG) {
+            fmt = Bitmap.CompressFormat.JPEG;
+            q = quality;
+        } else if (outFormat == ShimLogic.HYD1_SNAP_FMT_WEBP) {
+            fmt = webpCompressFormat();
+            q = quality;
+        } else {
+            fmt = Bitmap.CompressFormat.PNG;
+            q = 100;
+        }
         ByteArrayOutputStream baos = new ByteArrayOutputStream(65536);
         if (!bmp.compress(fmt, q, baos)) {
             throw new IllegalStateException("Bitmap.compress failed");
         }
         return ShimLogic.encodeSnapshotResponse(bmp.getWidth(), bmp.getHeight(), outFormat, baos.toByteArray());
+    }
+
+    @SuppressWarnings("deprecation")
+    private static Bitmap.CompressFormat webpCompressFormat() {
+        return Build.VERSION.SDK_INT >= 30
+                ? Bitmap.CompressFormat.WEBP_LOSSY
+                : Bitmap.CompressFormat.WEBP;
     }
 
     // ---------- HYD1_RPC_UI_TREE (11) ----------

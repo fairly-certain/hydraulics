@@ -1,0 +1,180 @@
+namespace hydraulics.client
+
+test "mux_ipc resolve_mux_socket_path uses override or defaults to sessions_dir/mux.sock" {
+    assert resolve_mux_socket_path("/run/user/1000/hydraulics", .None) == "/run/user/1000/hydraulics/mux.sock"
+    assert resolve_mux_socket_path("/run/user/1000/hydraulics", .Some("")) == "/run/user/1000/hydraulics/mux.sock"
+    assert resolve_mux_socket_path("/run/user/1000/hydraulics", .Some("/tmp/custom.sock")) == "/tmp/custom.sock"
+}
+
+test "mux_ipc round-trips ping, status, shutdown, and rpc requests" {
+    let ping_wire = encode_mux_request(.Ping)
+    assert ping_wire.ends_with("\n")
+    assert decode_mux_request(ping_wire) == .Ok(.Ping)
+
+    let status_wire = encode_mux_request(.Status)
+    assert status_wire.ends_with("\n")
+    assert decode_mux_request(status_wire) == .Ok(.Status)
+
+    let shutdown_wire = encode_mux_request(.Shutdown)
+    assert shutdown_wire.ends_with("\n")
+    assert decode_mux_request(shutdown_wire) == .Ok(.Shutdown)
+
+    let rpc_req: MuxRequest = .Rpc {
+        opcode: 10
+        body_json: "{\"display_id\":0,\"format\":\"webp\",\"crop\":{\"x\":1,\"y\":2,\"w\":30,\"h\":40}}"
+        serial: "emulator-5554"
+        peer: "mac"
+        adb_endpoint: "127.0.0.1:5038"
+        select_usb: false
+        select_tcpip: true
+        timeout_ms: 5_000
+        cold_timeout_ms: 10_000
+        daemon_idle_ms: 300_000
+        server_jar: "/tmp/hydraulics-server.jar"
+    }
+    let rpc_wire = encode_mux_request(rpc_req)
+    assert rpc_wire.ends_with("\n")
+    assert decode_mux_request(rpc_wire) == .Ok(rpc_req)
+
+    // Backward-compatibility: omitted adb_endpoint decodes as "".
+    assert decode_mux_request("{\"op\":\"rpc\",\"opcode\":10}\n") == .Ok(.Rpc {
+        opcode: 10
+        body_json: "{}"
+        serial: ""
+        peer: ""
+        adb_endpoint: ""
+        select_usb: false
+        select_tcpip: false
+        timeout_ms: 5_000
+        cold_timeout_ms: 10_000
+        daemon_idle_ms: 300_000
+        server_jar: ""
+    })
+    // Control bytes in adb_endpoint rejected.
+    assert decode_mux_request("{\"op\":\"rpc\",\"opcode\":10,\"adb_endpoint\":\"127.0.0.1:5037\\n\"}\n") is .Err(_)
+}
+
+test "mux_ipc round-trips response with base64 binary payload and error metadata" {
+    let raw_bin: Vec<u8> = [0x52, 0x49, 0x46, 0x46, 0x00, 0x00, 0x00, 0x04, 0x57, 0x45, 0x42, 0x50, 0xff]
+    let ok_wire = encode_mux_ok_bytes(raw_bin.view_of(), MuxResponseMeta { warm: true, mux_hit: true, elapsed_ms: 7 })
+    assert ok_wire.ends_with("\n")
+    let ok_resp = match decode_mux_response(ok_wire) {
+        .Ok(r) => r
+        .Err(msg) => {
+            dbg(msg)
+            assert false
+            return
+        }
+    }
+    assert ok_resp.ok
+    assert ok_resp.warm
+    assert ok_resp.mux_hit
+    assert !ok_resp.dispatched
+    assert ok_resp.elapsed_ms == 7
+    let decoded = match ok_resp.decode_payload() {
+        .Ok(b) => b
+        .Err(msg) => {
+            dbg(msg)
+            assert false
+            return
+        }
+    }
+    assert std.bytes.eq(decoded.view_of(), raw_bin.view_of())
+
+    let err_wire = encode_mux_err("timeout", MuxResponseMeta { dispatched: true, warm: true, mux_hit: true, elapsed_ms: 5001 }, "timed out after dispatch")
+    let err_resp = match decode_mux_response(err_wire) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert !err_resp.ok
+    assert err_resp.code == "timeout"
+    assert err_resp.dispatched
+    assert err_resp.warm
+    assert err_resp.mux_hit
+    assert err_resp.elapsed_ms == 5001
+    assert err_resp.error == "timed out after dispatch"
+}
+
+test "mux_ipc round-trips status snapshot without tokens" {
+    let st = MuxStatus {
+        ok: true
+        running: true
+        pid: 4242
+        socket: "/tmp/mux.sock"
+        uptime_ms: 12_345
+        idle_ttl_ms: MUX_DEFAULT_IDLE_TTL_MS
+        connections: [
+            MuxConnInfo { peer: "mac", serial: "pixel9", rpc_count: 17, idle_ms: 250 },
+        ]
+        peer_tunnels: [
+            MuxPeerInfo { peer: "mac", port: 51037, idle_ms: 250 },
+        ]
+    }
+    let wire = encode_mux_status(st)
+    assert wire.ends_with("\n")
+    assert !wire.contains("token")
+    assert decode_mux_status(wire) == .Ok(st)
+}
+
+test "mux_ipc rejects duplicate keys including unicode-escaped duplicates, trailing tokens, bad UTF-8, and oversized lines" {
+    // Plain duplicate top-level key
+    assert decode_mux_request("{\"op\":\"ping\",\"op\":\"status\"}\n") is .Err(_)
+    // Unicode-escaped duplicate key ("o\u0070" == "op")
+    assert decode_mux_request("{\"op\":\"ping\",\"o\\u0070\":\"shutdown\"}\n") is .Err(_)
+    assert decode_mux_response("{\"ok\":true,\"\\u006fk\":false}\n") is .Err(_)
+    assert decode_mux_status("{\"ok\":true,\"running\":true,\"\\u0072unning\":false}\n") is .Err(_)
+    // Trailing tokens / non-object / embedded newline
+    assert decode_mux_request("{\"op\":\"ping\"} {}\n") is .Err(_)
+    assert decode_mux_request("[]\n") is .Err(_)
+    assert decode_mux_request("{\"op\":\"ping\"}\n{\"op\":\"status\"}\n") is .Err(_)
+    assert decode_mux_request("") is .Err(_)
+    assert decode_mux_request("{") is .Err(_)
+    assert decode_mux_request("{\"op\":\"unknown\"}\n") is .Err(_)
+    assert decode_mux_request("{\"op\":\"rpc\",\"opcode\":0}\n") is .Err(_)
+    assert decode_mux_request("{\"op\":\"rpc\",\"opcode\":15,\"peer\":\"-badhost\"}\n") is .Err(_)
+    assert decode_mux_request("{\"op\":\"rpc\",\"opcode\":15,\"select_usb\":true,\"select_tcpip\":true}\n") is .Err(_)
+    // Invalid UTF-8 bytes
+    assert decode_mux_request_bytes(b"{\"op\":\"\xff\"}\n") is .Err(_)
+    // Invalid base64 payload in response
+    let bad_b64 = MuxResponse {
+        ok: true
+        code: ""
+        dispatched: false
+        warm: true
+        mux_hit: true
+        elapsed_ms: 1
+        payload_b64: "!!!not-base64!!!"
+        error: ""
+    }
+    assert bad_b64.decode_payload() is .Err(_)
+    // Oversized request (> 256 KiB)
+    let big = std.bytes.Bytes.with_capacity(MUX_MAX_REQ_BYTES + 2)
+    big.push_str("{\"op\":\"ping\",\"pad\":\"")
+    while big.len() <= MUX_MAX_REQ_BYTES {
+        big.push_byte('a')
+    }
+    big.push_str("\"}")
+    assert decode_mux_request_bytes(big.view_of()) is .Err(_)
+}
+
+test "B1 mux_ipc rejects error responses missing dispatched boolean" {
+    assert decode_mux_response("{\"ok\":false,\"code\":\"daemon_unavailable\"}\n") is .Err(_)
+    assert decode_mux_response("{\"ok\":false,\"code\":\"timeout\",\"dispatched\":\"no\"}\n") is .Err(_)
+    let ok_missing_dispatched = decode_mux_response("{\"ok\":true}\n")
+    assert ok_missing_dispatched is .Ok(_)
+    let err_with_false = decode_mux_response("{\"ok\":false,\"code\":\"daemon_unavailable\",\"dispatched\":false}\n")
+    assert err_with_false is .Ok(MuxResponse { ok: false, dispatched: false, .. })
+    let err_with_true = decode_mux_response("{\"ok\":false,\"code\":\"timeout\",\"dispatched\":true}\n")
+    assert err_with_true is .Ok(MuxResponse { ok: false, dispatched: true, .. })
+}
+
+test "M5 mux_ipc MUX_MAX_RESP_BYTES fits base64-encoded 64 MiB HYD1 payload and rejects overflow" {
+    let hyd1_b64_max = ((67_108_864u64 + 2u64) / 3u64) * 4u64 + 4_096u64
+    assert MUX_MAX_RESP_BYTES == 100_663_296
+    assert MUX_MAX_RESP_BYTES > hyd1_b64_max
+    let over: Vec<u8> = Vec.filled(MUX_MAX_RESP_BYTES + 1, 'a')
+    assert decode_mux_response_bytes(over.view_of()) is .Err(_)
+}

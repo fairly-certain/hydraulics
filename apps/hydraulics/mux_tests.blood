@@ -1,0 +1,1075 @@
+namespace hydraulics
+
+priv fn mux_test_wait_ready_net(sock_path: str) -> bool needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Clock,
+} {
+    let dl = std.sys.Clock.now().saturating_add(2_000_000_000)
+    while std.sys.Clock.now() < dl {
+        if (try std.sys.Unix.connect(sock_path)) is .Ok(fd) {
+            std.sys.Net.close_quiet(move fd)
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+priv fn fake_hyd1_serve_one(
+    move fd: std.os.Fd,
+    mode: u64,
+    sha: str,
+    rpc_count: std.sync.Atomic<u64>,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move fd)
+    let dl = std.sys.Clock.now().saturating_add(3_000_000_000)
+    let rx = std.bytes.Bytes.with_capacity(512)
+    let hdr = hydraulics.proto.Hyd1FrameHeader { frame_type: 0, flags: 0, stream_id: 0, payload_len: 0 }
+    let pay = std.bytes.Bytes.with_capacity(512)
+    hyd1_recv_frame(fd, mut rx, mut hdr, mut pay, dl)?
+    if hdr.frame_type != hydraulics.proto.HYD1_FRAME_CLIENT_HELLO {
+        return .Err("expected CLIENT_HELLO")
+    }
+    let sh_buf = std.bytes.Bytes.with_capacity(128)
+    hydraulics.proto.encode_hyd1_server_hello(
+        hydraulics.proto.Hyd1ServerHello {
+            proto_ver: hydraulics.proto.HYD1_PROTO_VERSION
+            status: 0
+            server_caps: hydraulics.proto.HYD1_CAP_RPC_ONLY
+            device_sdk: 35
+            display_w: 0
+            display_h: 0
+            video_codec: 0
+            audio_codec: 0
+            model: "Mux-Sim"
+            abi: "arm64-v8a"
+            jar_hash: sha.clone()
+        },
+        mut sh_buf,
+    ) catch {
+        e => return .Err("encode sh: ${e}"),
+    }
+    hyd1_send_frame(
+        fd,
+        hydraulics.proto.HYD1_FRAME_SERVER_HELLO,
+        0,
+        hydraulics.proto.HYD1_STREAM_CTRL_ID,
+        sh_buf.view_of(),
+        dl,
+    )?
+
+    loop {
+        let rdl = std.sys.Clock.now().saturating_add(2_000_000_000)
+        if hyd1_recv_frame(fd, mut rx, mut hdr, mut pay, rdl) is .Err(_) {
+            break
+        }
+        if hdr.frame_type != hydraulics.proto.HYD1_FRAME_RPC_REQ {
+            break
+        }
+        let rh = hydraulics.proto.decode_hyd1_rpc_header(pay.view_of()) catch {
+            e => return .Err("bad rpc hdr: ${e}"),
+        }
+        let seq = rpc_count.fetch_add(1, .AcqRel) + 1
+        // mode 1: post-dispatch drop after reading RPC_REQ on the first RPC
+        if mode == 1 {
+            return .Ok(())
+        }
+        let rbuf = std.bytes.Bytes.with_capacity(64)
+        hydraulics.proto.encode_hyd1_rpc_header(
+            hydraulics.proto.Hyd1RpcHeader { opcode: rh.opcode, status: 0 },
+            mut rbuf,
+        )
+        rbuf.push_str("{\"seq\":$seq}")
+        hyd1_send_frame(
+            fd,
+            hydraulics.proto.HYD1_FRAME_RPC_RESP,
+            0,
+            hdr.stream_id,
+            rbuf.view_of(),
+            rdl,
+        )?
+        // mode 2: serve first RPC, then close so next call sees pre-dispatch dead socket
+        if mode == 2 && seq == 1 {
+            return .Ok(())
+        }
+    }
+    .Ok(())
+}
+
+priv fn fake_hyd1_peer_loop(
+    listener: std.os.Fd,
+    stop: std.sync.Atomic<bool>,
+    mode: u64,
+    sha: str,
+    handshakes: std.sync.Atomic<u64>,
+    rpc_count: std.sync.Atomic<u64>,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    while !stop.load(.Acquire) {
+        match try std.sys.Net.accept(listener) {
+            .Ok(fd) => {
+                let _ = handshakes.fetch_add(1, .AcqRel)
+                let _ = fake_hyd1_serve_one(move fd, mode, sha, rpc_count)
+            }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            .Err(_) => break,
+        }
+    }
+    .Ok(())
+}
+
+priv fn mux_send_raw_net(
+    sock_path: str,
+    req_line: str,
+) -> Result<str, str> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let fd = std.sys.Unix.connect(sock_path) catch {
+        e => return .Err("connect sock: ${e}"),
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let dl = std.sys.Clock.now().saturating_add(4_000_000_000)
+    let _ = send_all_unix_deadline(fd, std.bytes.of_str(req_line).view_of(), dl)?
+    let resp = recv_line_unix_deadline(fd, hydraulics.client.MUX_MAX_RESP_BYTES, dl)?
+    .Ok(resp.into_str_lossy())
+}
+
+priv fn mux_rpc_net_ep(
+    sock_path: str,
+    serial: str,
+    adb_endpoint: str,
+    opcode: u16,
+    body_json: str,
+) -> Result<hydraulics.client.MuxResponse, str> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let req = hydraulics.client.encode_mux_request(.Rpc {
+        opcode
+        body_json: body_json.clone()
+        serial: serial.clone()
+        peer: ""
+        adb_endpoint: adb_endpoint.clone()
+        select_usb: false
+        select_tcpip: false
+        timeout_ms: 2_000
+        cold_timeout_ms: 3_000
+        daemon_idle_ms: 120_000
+        server_jar: ""
+    })
+    let raw = mux_send_raw_net(sock_path, req)?
+    hydraulics.client.decode_mux_response(raw)
+}
+
+priv fn mux_rpc_net(
+    sock_path: str,
+    serial: str,
+    opcode: u16,
+    body_json: str,
+) -> Result<hydraulics.client.MuxResponse, str> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    mux_rpc_net_ep(sock_path, serial, "", opcode, body_json)
+}
+
+priv fn mux_client_warm_scenario(
+    sock_path: str,
+    tok_hex: str,
+) -> Result<(), str> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    if !mux_test_wait_ready_net(sock_path) {
+        return .Err("mux socket did not become ready")
+    }
+    let ping_raw = mux_send_raw_net(sock_path, hydraulics.client.encode_mux_request(.Ping))?
+    let ping_resp = hydraulics.client.decode_mux_response(ping_raw)?
+    if !ping_resp.ok {
+        let _ = mux_send_raw_net(sock_path, hydraulics.client.encode_mux_request(.Shutdown))
+        return .Err("ping failed")
+    }
+    let r1 = mux_rpc_net(sock_path, "emu-mux", hydraulics.proto.HYD1_RPC_DEVICE_INFO, "{}")?
+    if !r1.ok || !r1.warm || r1.mux_hit {
+        let _ = mux_send_raw_net(sock_path, hydraulics.client.encode_mux_request(.Shutdown))
+        return .Err("unexpected first RPC response: ${r1}")
+    }
+    let p1 = r1.decode_payload()?
+    if std.text.from_utf8_lossy(p1) != "{\"seq\":1}" {
+        let _ = mux_send_raw_net(sock_path, hydraulics.client.encode_mux_request(.Shutdown))
+        return .Err("unexpected first RPC payload")
+    }
+    let r2 = mux_rpc_net(sock_path, "emu-mux", hydraulics.proto.HYD1_RPC_DEVICE_INFO, "{}")?
+    if !r2.ok || !r2.warm || !r2.mux_hit {
+        let _ = mux_send_raw_net(sock_path, hydraulics.client.encode_mux_request(.Shutdown))
+        return .Err("expected mux_hit on second RPC: ${r2}")
+    }
+    let p2 = r2.decode_payload()?
+    if std.text.from_utf8_lossy(p2) != "{\"seq\":2}" {
+        let _ = mux_send_raw_net(sock_path, hydraulics.client.encode_mux_request(.Shutdown))
+        return .Err("unexpected second RPC payload")
+    }
+    let st_raw = mux_send_raw_net(sock_path, hydraulics.client.encode_mux_request(.Status))?
+    if st_raw.contains(tok_hex) {
+        let _ = mux_send_raw_net(sock_path, hydraulics.client.encode_mux_request(.Shutdown))
+        return .Err("status leaked auth token")
+    }
+    let st = hydraulics.client.decode_mux_status(st_raw)?
+    if !st.ok || !st.running || st.connections.len() != 1 || st.connections[0].rpc_count != 2 {
+        let _ = mux_send_raw_net(sock_path, hydraulics.client.encode_mux_request(.Shutdown))
+        return .Err("unexpected status snapshot")
+    }
+    let sd_raw = mux_send_raw_net(sock_path, hydraulics.client.encode_mux_request(.Shutdown))?
+    let sd = hydraulics.client.decode_mux_response(sd_raw)?
+    if !sd.ok {
+        return .Err("shutdown failed")
+    }
+    .Ok(())
+}
+
+priv fn mux_client_ping_responder(
+    listener: std.os.Fd,
+) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let c = std.sys.Unix.accept(listener) catch {
+        std.sys.IoError { .. } => return false
+    }
+    defer std.sys.Net.close_quiet(move c)
+    let _ = try std.sys.Net.set_nonblocking(c, true)
+    let dl = std.sys.Clock.now().saturating_add(1_000_000_000)
+    let _ = recv_line_unix_deadline(c, 4_096, dl)
+    let reply = hydraulics.client.encode_mux_response(hydraulics.client.MuxResponse {
+        ok: true
+        code: ""
+        dispatched: false
+        warm: false
+        mux_hit: false
+        elapsed_ms: 0
+        payload_b64: ""
+        error: ""
+    })
+    let _ = send_all_unix_deadline(c, std.bytes.of_str(reply).view_of(), dl)
+    true
+}
+
+priv fn mux_client_ttl_scenario(
+    sock_path: str,
+) -> Result<(), str> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    if !mux_test_wait_ready_net(sock_path) {
+        return .Err("mux socket did not become ready")
+    }
+    let r1 = mux_rpc_net(sock_path, "emu-ttl", hydraulics.proto.HYD1_RPC_DEVICE_INFO, "{}")?
+    if !r1.ok || r1.mux_hit {
+        let _ = mux_send_raw_net(sock_path, hydraulics.client.encode_mux_request(.Shutdown))
+        return .Err("expected fresh conn on r1")
+    }
+    std.sys.Clock.sleep(std.time.millis(1_200))
+    let st_raw = mux_send_raw_net(sock_path, hydraulics.client.encode_mux_request(.Status))?
+    let st = hydraulics.client.decode_mux_status(st_raw)?
+    if !st.connections.is_empty() {
+        let _ = mux_send_raw_net(sock_path, hydraulics.client.encode_mux_request(.Shutdown))
+        return .Err("expected idle conn evicted")
+    }
+    let r2 = mux_rpc_net(sock_path, "emu-ttl", hydraulics.proto.HYD1_RPC_DEVICE_INFO, "{}")?
+    if !r2.ok || r2.mux_hit {
+        let _ = mux_send_raw_net(sock_path, hydraulics.client.encode_mux_request(.Shutdown))
+        return .Err("expected fresh conn after TTL eviction")
+    }
+    let _ = mux_send_raw_net(sock_path, hydraulics.client.encode_mux_request(.Shutdown))
+    .Ok(())
+}
+
+priv fn mux_client_dead_socket_scenario(
+    sock_path: str,
+) -> Result<(), str> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    if !mux_test_wait_ready_net(sock_path) {
+        return .Err("mux socket not ready")
+    }
+    let r1 = mux_rpc_net(sock_path, "emu-dead", hydraulics.proto.HYD1_RPC_DEVICE_INFO, "{}")?
+    if !r1.ok || r1.mux_hit {
+        let _ = mux_send_raw_net(sock_path, hydraulics.client.encode_mux_request(.Shutdown))
+        return .Err("unexpected r1")
+    }
+    std.sys.Clock.sleep(std.time.millis(50))
+    let r2 = mux_rpc_net(sock_path, "emu-dead", hydraulics.proto.HYD1_RPC_DEVICE_INFO, "{}")?
+    if !r2.ok || r2.mux_hit {
+        let _ = mux_send_raw_net(sock_path, hydraulics.client.encode_mux_request(.Shutdown))
+        return .Err("expected transparent reconnect on dead socket")
+    }
+    let _ = mux_send_raw_net(sock_path, hydraulics.client.encode_mux_request(.Shutdown))
+    .Ok(())
+}
+
+priv fn mux_client_empty_serial_scenario(
+    sock_path: str,
+) -> Result<(), str> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    if !mux_test_wait_ready_net(sock_path) {
+        return .Err("es mux socket not ready")
+    }
+    let a = mux_rpc_net(sock_path, "", hydraulics.proto.HYD1_RPC_DEVICE_INFO, "{}")?
+    if !a.ok || a.mux_hit {
+        let _ = mux_send_raw_net(sock_path, hydraulics.client.encode_mux_request(.Shutdown))
+        return .Err("expected miss on first empty-serial rpc")
+    }
+    let b = mux_rpc_net(sock_path, "", hydraulics.proto.HYD1_RPC_DEVICE_INFO, "{}")?
+    if !b.ok || !b.mux_hit {
+        let _ = mux_send_raw_net(sock_path, hydraulics.client.encode_mux_request(.Shutdown))
+        return .Err("expected mux_hit on second empty-serial rpc")
+    }
+    let st_raw = mux_send_raw_net(sock_path, hydraulics.client.encode_mux_request(.Status))?
+    let st = hydraulics.client.decode_mux_status(st_raw)?
+    let _ = mux_send_raw_net(sock_path, hydraulics.client.encode_mux_request(.Shutdown))
+    if st.connections.len() != 1 || st.connections[0].rpc_count != 2 {
+        return .Err("expected single deduplicated connection with rpc_count=2")
+    }
+    .Ok(())
+}
+
+priv fn mux_client_post_dispatch_scenario(
+    sock_path: str,
+) -> Result<(), str> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    if !mux_test_wait_ready_net(sock_path) {
+        return .Err("mux socket not ready")
+    }
+    let r1 = mux_rpc_net(
+        sock_path,
+        "emu-post",
+        hydraulics.proto.HYD1_RPC_INPUT,
+        "{\"kind\":\"tap\",\"x\":1,\"y\":2}",
+    )?
+    if r1.ok || !r1.dispatched {
+        let _ = mux_send_raw_net(sock_path, hydraulics.client.encode_mux_request(.Shutdown))
+        return .Err("expected ok:false dispatched:true on post-dispatch drop")
+    }
+    let _ = mux_send_raw_net(sock_path, hydraulics.client.encode_mux_request(.Shutdown))
+    .Ok(())
+}
+
+test "ipc_verify_private_socket_0600 and ipc_verify_peer_euid verify real Unix socket pair" {
+    provide { std.sys.Host, hydraulics.media.native.IoSinkSys } {
+        let pid = std.os.current_pid()
+        let nonce = std.sys.Clock.now() & 0xffff_ffff
+        let dir = "/tmp/hyd-msock-${pid}-${nonce}"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        defer {
+            let _ = try std.sys.Fs.remove(dir)
+        }
+        hydraulics.media.native.ipc_harden_dir(dir)?
+        let sock_path = "$dir/mux.sock"
+        let listener = std.sys.Unix.listen(sock_path, 4)?
+        defer {
+            let _ = try std.sys.Fs.remove(sock_path)
+        }
+        defer std.sys.Net.close_quiet(move listener)
+
+        hydraulics.media.native.ipc_chmod_0600(sock_path)?
+        hydraulics.media.native.ipc_verify_private_socket_0600(sock_path, true)?
+
+        let link_path = "$dir/link.sock"
+        std.sys.Fs.symlink(sock_path, link_path)?
+        defer {
+            let _ = try std.sys.Fs.remove(link_path)
+        }
+        assert (try hydraulics.media.native.ipc_verify_private_socket_0600(link_path, true)) is .Err(_)
+
+        let client = std.sys.Unix.connect(sock_path)?
+        defer std.sys.Net.close_quiet(move client)
+        let server = std.sys.Unix.accept(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        hydraulics.media.native.ipc_verify_peer_euid(server.borrow().raw_fd())?
+        hydraulics.media.native.ipc_verify_peer_euid(client.borrow().raw_fd())?
+    }
+}
+
+test "mux loopback reuses warm HYD1 connection, reports status, verifies 0600 socket, and shuts down cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks, hydraulics.media.native.IoSinkSys } {
+        let pid = std.os.current_pid()
+        let nonce = std.sys.Clock.now() & 0xffff_ffff
+        let dir = "/tmp/hyd-mwarm-${pid}-${nonce}"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        defer {
+            let _ = try std.sys.Fs.remove(dir)
+        }
+        let sock_path = "$dir/mux.sock"
+        let sha = make_test_hash64('a')
+        let tok_hex = make_test_tok32('b')
+
+        let hyd_listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { reuse_addr: true, backlog: 8 },
+        )?
+        defer std.sys.Net.close_quiet(move hyd_listener)
+        let hyd_port = std.sys.Net.local_port(hyd_listener)?
+
+        let stop_hyd = std.sync.Atomic.new<bool>(false)
+        let handshakes = std.sync.Atomic.new<u64>(0)
+        let rpc_count = std.sync.Atomic.new<u64>(0)
+
+        let no_sig: Option<std.sys.SignalWatcher> = .None
+        defer if move no_sig is .Some(w) {
+            let _ = try std.sys.Signals.close(move w)
+        }
+        let (mux_rc, client_res): (u8, Result<(), str>) = scope {
+            let hyd_task = fork {
+                fake_hyd1_peer_loop(hyd_listener, stop_hyd, 0, sha, handshakes, rpc_count)
+            }
+            let client_task = fork {
+                mux_client_warm_scenario(sock_path, tok_hex)
+            }
+            let rc = run_mux_serve_with_backend(
+                sock_path,
+                120_000,
+                300_000,
+                "",
+                no_sig,
+                .TcpLoopback { port: hyd_port, token_hex: tok_hex.clone(), jar_sha256: sha.clone() },
+                false,
+            )
+            let cr = std.tasks.Task.join_ok(move client_task)
+            stop_hyd.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move hyd_task)
+            (rc, cr)
+        }
+        assert mux_rc == 0
+        assert client_res is .Ok(())
+        assert handshakes.load(.Acquire) == 1
+        assert rpc_count.load(.Acquire) == 2
+
+        // Regression test: empty-serial ("") RPCs reuse the warm pooled connection without duplicating entries,
+        // and serve refuses to remove/overwrite an existing regular file at sock_path.
+        {
+            let reg_path = "$dir/keep.txt"
+            std.sys.Fs.write(reg_path, b"do-not-delete")?
+            defer {
+                let _ = try std.sys.Fs.remove(reg_path)
+            }
+            let no_sig_reg: Option<std.sys.SignalWatcher> = .None
+            defer if move no_sig_reg is .Some(w) {
+                let _ = try std.sys.Signals.close(move w)
+            }
+            let reg_rc = run_mux_serve_with_backend(
+                reg_path,
+                120_000,
+                300_000,
+                "",
+                no_sig_reg,
+                .TcpLoopback { port: hyd_port, token_hex: tok_hex.clone(), jar_sha256: sha.clone() },
+                false,
+            )
+            assert reg_rc == 1
+            assert std.sys.Fs.read_text(reg_path)? == "do-not-delete"
+        }
+
+        // Empty-serial warm reuse check (handshakes stays 1, connections.len() == 1).
+        {
+            let es_sock = "$dir/mux-empty.sock"
+            let es_stop = std.sync.Atomic.new<bool>(false)
+            let es_hs = std.sync.Atomic.new<u64>(0)
+            let es_rpc = std.sync.Atomic.new<u64>(0)
+            let no_sig_es: Option<std.sys.SignalWatcher> = .None
+            defer if move no_sig_es is .Some(w) {
+                let _ = try std.sys.Signals.close(move w)
+            }
+            let (es_rc, es_client_res): (u8, Result<(), str>) = scope {
+                let ht = fork {
+                    fake_hyd1_peer_loop(hyd_listener, es_stop, 0, sha, es_hs, es_rpc)
+                }
+                let ct = fork {
+                    mux_client_empty_serial_scenario(es_sock)
+                }
+                let rc = run_mux_serve_with_backend(
+                    es_sock,
+                    120_000,
+                    300_000,
+                    "",
+                    no_sig_es,
+                    .TcpLoopback { port: hyd_port, token_hex: tok_hex.clone(), jar_sha256: sha.clone() },
+                    false,
+                )
+                let cr = std.tasks.Task.join_ok(move ct)
+                es_stop.store(true, .Release)
+                let _ = std.tasks.Task.join_ok(move ht)
+                (rc, cr)
+            }
+            assert es_rc == 0
+            assert es_client_res is .Ok(())
+            assert es_hs.load(.Acquire) == 1
+            assert es_rpc.load(.Acquire) == 2
+        }
+
+        // Live-mux collision refusal: second `serve` fails with exit 1 instead of clobbering.
+        let dup_stop = std.sync.Atomic.new<bool>(false)
+        let dup_hs = std.sync.Atomic.new<u64>(0)
+        let dup_rpc = std.sync.Atomic.new<u64>(0)
+        let no_sig2: Option<std.sys.SignalWatcher> = .None
+        defer if move no_sig2 is .Some(w) {
+            let _ = try std.sys.Signals.close(move w)
+        }
+        let live_sock = sock_path.clone()
+        let listener2 = std.sys.Unix.listen(live_sock, 4)?
+        defer {
+            let _ = try std.sys.Fs.remove(live_sock)
+        }
+        defer std.sys.Net.close_quiet(move listener2)
+        hydraulics.media.native.ipc_chmod_0600(live_sock)?
+        let (dup_rc, live_ok): (u8, bool) = scope {
+            let hyd_task2 = fork {
+                fake_hyd1_peer_loop(hyd_listener, dup_stop, 0, sha, dup_hs, dup_rpc)
+            }
+            let responder = fork {
+                mux_client_ping_responder(listener2)
+            }
+            let rc2 = run_mux_serve_with_backend(
+                live_sock,
+                120_000,
+                300_000,
+                "",
+                no_sig2,
+                .TcpLoopback { port: hyd_port, token_hex: tok_hex.clone(), jar_sha256: sha.clone() },
+                false,
+            )
+            let ok2 = std.tasks.Task.join_ok(move responder)
+            dup_stop.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move hyd_task2)
+            (rc2, ok2)
+        }
+        assert live_ok
+        assert dup_rc == 1
+    }
+}
+
+test "mux loopback evicts idle connection after TTL and reconnects cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks, hydraulics.media.native.IoSinkSys } {
+        let pid = std.os.current_pid()
+        let nonce = std.sys.Clock.now() & 0xffff_ffff
+        let dir = "/tmp/hyd-mttl-${pid}-${nonce}"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        defer {
+            let _ = try std.sys.Fs.remove(dir)
+        }
+        let sock_path = "$dir/mux.sock"
+        let sha = make_test_hash64('c')
+        let tok_hex = make_test_tok32('d')
+
+        let hyd_listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { reuse_addr: true, backlog: 8 },
+        )?
+        defer std.sys.Net.close_quiet(move hyd_listener)
+        let hyd_port = std.sys.Net.local_port(hyd_listener)?
+
+        let stop_hyd = std.sync.Atomic.new<bool>(false)
+        let handshakes = std.sync.Atomic.new<u64>(0)
+        let rpc_count = std.sync.Atomic.new<u64>(0)
+
+        let no_sig: Option<std.sys.SignalWatcher> = .None
+        defer if move no_sig is .Some(w) {
+            let _ = try std.sys.Signals.close(move w)
+        }
+        let (mux_rc, client_res): (u8, Result<(), str>) = scope {
+            let hyd_task = fork {
+                fake_hyd1_peer_loop(hyd_listener, stop_hyd, 0, sha, handshakes, rpc_count)
+            }
+            let client_task = fork {
+                mux_client_ttl_scenario(sock_path)
+            }
+            let rc = run_mux_serve_with_backend(
+                sock_path,
+                1_000,
+                1_000,
+                "",
+                no_sig,
+                .TcpLoopback { port: hyd_port, token_hex: tok_hex.clone(), jar_sha256: sha.clone() },
+                false,
+            )
+            let cr = std.tasks.Task.join_ok(move client_task)
+            stop_hyd.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move hyd_task)
+            (rc, cr)
+        }
+        assert mux_rc == 0
+        assert client_res is .Ok(())
+        assert handshakes.load(.Acquire) == 2
+        assert rpc_count.load(.Acquire) == 2
+    }
+}
+
+test "mux loopback recovers pre-dispatch dead socket transparently and never replays post-dispatch failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks, hydraulics.media.native.IoSinkSys } {
+        // Case A: pre-dispatch dead socket (server closed after RPC #1) -> evicted and reconnected cleanly on RPC #2.
+        {
+            let pid = std.os.current_pid()
+            let nonce = std.sys.Clock.now() & 0xffff_ffff
+            let dir = "/tmp/hyd-mdead-${pid}-${nonce}"
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+            defer {
+                let _ = try std.sys.Fs.remove(dir)
+            }
+            let sock_path = "$dir/mux.sock"
+            let sha = make_test_hash64('e')
+            let tok_hex = make_test_tok32('f')
+            let hyd_listener = std.sys.Net.listen(
+                std.sys.SocketAddr.localhost(0),
+                std.sys.ListenOptions { reuse_addr: true, backlog: 8 },
+            )?
+            defer std.sys.Net.close_quiet(move hyd_listener)
+            let hyd_port = std.sys.Net.local_port(hyd_listener)?
+            let stop_hyd = std.sync.Atomic.new<bool>(false)
+            let handshakes = std.sync.Atomic.new<u64>(0)
+            let rpc_count = std.sync.Atomic.new<u64>(0)
+
+            let no_sig: Option<std.sys.SignalWatcher> = .None
+        defer if move no_sig is .Some(w) {
+            let _ = try std.sys.Signals.close(move w)
+        }
+            let (mux_rc, client_res): (u8, Result<(), str>) = scope {
+                let hyd_task = fork {
+                    fake_hyd1_peer_loop(hyd_listener, stop_hyd, 2, sha, handshakes, rpc_count)
+                }
+                let client_task = fork {
+                    mux_client_dead_socket_scenario(sock_path)
+                }
+                let rc = run_mux_serve_with_backend(
+                    sock_path,
+                    120_000,
+                    300_000,
+                    "",
+                    no_sig,
+                    .TcpLoopback { port: hyd_port, token_hex: tok_hex.clone(), jar_sha256: sha.clone() },
+                    false,
+                )
+                let cr = std.tasks.Task.join_ok(move client_task)
+                stop_hyd.store(true, .Release)
+                let _ = std.tasks.Task.join_ok(move hyd_task)
+                (rc, cr)
+            }
+            assert mux_rc == 0
+            assert client_res is .Ok(())
+            assert handshakes.load(.Acquire) == 2
+            assert rpc_count.load(.Acquire) == 2
+        }
+
+        // Case B: post-dispatch drop after reading HYD1_FRAME_RPC_REQ -> NEVER replays, returns dispatched: true!
+        {
+            let pid = std.os.current_pid()
+            let nonce = std.sys.Clock.now() & 0xffff_ffff
+            let dir = "/tmp/hyd-mpost-${pid}-${nonce}"
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+            defer {
+                let _ = try std.sys.Fs.remove(dir)
+            }
+            let sock_path = "$dir/mux.sock"
+            let sha = make_test_hash64('1')
+            let tok_hex = make_test_tok32('2')
+            let hyd_listener = std.sys.Net.listen(
+                std.sys.SocketAddr.localhost(0),
+                std.sys.ListenOptions { reuse_addr: true, backlog: 8 },
+            )?
+            defer std.sys.Net.close_quiet(move hyd_listener)
+            let hyd_port = std.sys.Net.local_port(hyd_listener)?
+            let stop_hyd = std.sync.Atomic.new<bool>(false)
+            let handshakes = std.sync.Atomic.new<u64>(0)
+            let rpc_count = std.sync.Atomic.new<u64>(0)
+
+            let no_sig: Option<std.sys.SignalWatcher> = .None
+        defer if move no_sig is .Some(w) {
+            let _ = try std.sys.Signals.close(move w)
+        }
+            let (mux_rc, client_res): (u8, Result<(), str>) = scope {
+                let hyd_task = fork {
+                    fake_hyd1_peer_loop(hyd_listener, stop_hyd, 1, sha, handshakes, rpc_count)
+                }
+                let client_task = fork {
+                    mux_client_post_dispatch_scenario(sock_path)
+                }
+                let rc = run_mux_serve_with_backend(
+                    sock_path,
+                    120_000,
+                    300_000,
+                    "",
+                    no_sig,
+                    .TcpLoopback { port: hyd_port, token_hex: tok_hex.clone(), jar_sha256: sha.clone() },
+                    false,
+                )
+                let cr = std.tasks.Task.join_ok(move client_task)
+                stop_hyd.store(true, .Release)
+                let _ = std.tasks.Task.join_ok(move hyd_task)
+                (rc, cr)
+            }
+            assert mux_rc == 0
+            assert client_res is .Ok(())
+            assert handshakes.load(.Acquire) == 1
+            assert rpc_count.load(.Acquire) == 1
+        }
+    }
+}
+
+priv fn fake_mux_missing_dispatched_server(
+    listener: std.os.Fd,
+) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let c = std.sys.Unix.accept(listener) catch {
+        std.sys.IoError { .. } => return false
+    }
+    defer std.sys.Net.close_quiet(move c)
+    let _ = try std.sys.Net.set_nonblocking(c, true)
+    let dl = std.sys.Clock.now().saturating_add(1_000_000_000)
+    let _ = recv_line_unix_deadline(c, 65_536, dl)
+    let _ = send_all_unix_deadline(c, b"{\"ok\":false,\"code\":\"daemon_unavailable\"}\n", dl)
+    true
+}
+
+test "B1 try_run_rpc_via_mux fails closed with dispatched:true when mux error omits dispatched" {
+    provide { std.sys.Host, std.tasks.PoolTasks, hydraulics.media.native.IoSinkSys } {
+        let pid = std.os.current_pid()
+        let nonce = std.sys.Clock.now() & 0xffff_ffff
+        let dir = "/tmp/hyd-mb1-${pid}-${nonce}"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        defer {
+            let _ = try std.sys.Fs.remove(dir)
+        }
+        let sock_path = "$dir/mux.sock"
+        let listener = std.sys.Unix.listen_with_mode(sock_path, 4, 0o600)?
+        defer {
+            let _ = try std.sys.Fs.remove(sock_path)
+        }
+        defer std.sys.Net.close_quiet(move listener)
+
+        let opts = hydraulics.core.Options.default()
+        opts.mux_socket = sock_path.clone()
+        let (call_res, srv_ok): (MuxClientCallResult, bool) = scope {
+            let srv = fork { fake_mux_missing_dispatched_server(listener) }
+            let cr = try_run_rpc_via_mux(opts, hydraulics.proto.HYD1_RPC_INPUT, "{}", 1_000, 1_000)
+            let ok = std.tasks.Task.join_ok(move srv)
+            (cr, ok)
+        }
+        assert srv_ok
+        assert call_res is .RpcErr { code: "io_error", dispatched: true, .. }
+    }
+}
+
+test "B3 resolve_caller_server_jar_from preserves HYDRAULICS_SERVER_JAR, absolutises relative paths, and fails closed without CWD" {
+    assert resolve_caller_server_jar_from(.None, .None, .Some("/work/app")) == .Ok("")
+    assert resolve_caller_server_jar_from(.None, .None, .None) == .Ok("")
+    assert resolve_caller_server_jar_from(.None, .Some("custom/hydraulics-server.jar"), .Some("/work/app"))
+        == .Ok("/work/app/custom/hydraulics-server.jar")
+    assert resolve_caller_server_jar_from(.Some("rel.jar"), .Some("/env/other.jar"), .Some("/work/app"))
+        == .Ok("/work/app/rel.jar")
+    assert resolve_caller_server_jar_from(.Some("/abs/cli.jar"), .Some("rel_env.jar"), .Some("/work/app"))
+        == .Ok("/abs/cli.jar")
+    assert resolve_caller_server_jar_from(.None, .Some("/abs/env.jar"), .None)
+        == .Ok("/abs/env.jar")
+    assert resolve_caller_server_jar_from(.Some("  "), .Some("  env/rel.jar  "), .Some("/work/app"))
+        == .Ok("/work/app/env/rel.jar")
+    // Missing or non-absolute CWD fails closed for relative overrides.
+    assert resolve_caller_server_jar_from(.Some("  "), .Some("env/rel.jar"), .None).is_err()
+    assert resolve_caller_server_jar_from(.Some("rel.jar"), .None, .Some("")).is_err()
+    assert resolve_caller_server_jar_from(.Some("rel.jar"), .None, .Some("relative/cwd")).is_err()
+    // Exercise live CWD probe for whitespace-only CLI override with relative env fallback.
+    provide { hydraulics.media.native.IoSinkSys } {
+        let live = resolve_caller_server_jar_with_env(.Some("   "), .Some("sub/hydraulics-server.jar"))
+        match live {
+            .Ok(p) => {
+                assert p.starts_with("/")
+                assert p.ends_with("/sub/hydraulics-server.jar")
+            }
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "M1 explicit mux socket does not chmod 0700 parent directory and B2 refuses FIFO, lock contention, and busy socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks, hydraulics.media.native.IoSinkSys } {
+        let pid = std.os.current_pid()
+        let nonce = std.sys.Clock.now() & 0xffff_ffff
+        let dir = "/tmp/hyd-mm1-${pid}-${nonce}"
+        std.sys.Fs.create_dir_mode(dir, 0o755)?
+        defer {
+            let _ = try std.sys.Fs.remove(dir)
+        }
+        let sock_path = "$dir/mux.sock"
+        let lock_path = "$sock_path.lock"
+        defer {
+            let _ = try std.sys.Fs.remove(lock_path)
+        }
+        let sha = make_test_hash64('7')
+        let tok_hex = make_test_tok32('8')
+        let hyd_listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { reuse_addr: true, backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move hyd_listener)
+        let hyd_port = std.sys.Net.local_port(hyd_listener)?
+
+        let no_sig: Option<std.sys.SignalWatcher> = .None
+        defer if move no_sig is .Some(w) {
+            let _ = try std.sys.Signals.close(move w)
+        }
+        let (mux_rc, sd_ok): (u8, bool) = scope {
+            let ct = fork {
+                if !mux_test_wait_ready_net(sock_path) {
+                    false
+                } else {
+                    match mux_send_raw_net(sock_path, hydraulics.client.encode_mux_request(.Shutdown)) {
+                        .Ok(raw) => match hydraulics.client.decode_mux_response(raw) {
+                            .Ok(r) => r.ok
+                            .Err(_) => false
+                        }
+                        .Err(_) => false
+                    }
+                }
+            }
+            let rc = run_mux_serve_with_backend(
+                sock_path,
+                120_000,
+                300_000,
+                "",
+                no_sig,
+                .TcpLoopback { port: hyd_port, token_hex: tok_hex.clone(), jar_sha256: sha.clone() },
+                false,
+            )
+            let ok = std.tasks.Task.join_ok(move ct)
+            (rc, ok)
+        }
+        assert mux_rc == 0
+        assert sd_ok
+        let st = std.sys.Fs.stat(dir)?
+        assert (st.mode & 0o7777u16) == 0o755u16
+
+        // B2: owned FIFO is refused and NOT unlinked.
+        let fifo_path = "$dir/owned.fifo"
+        let mkfifo_cmd = std.sys.command("mkfifo")
+        std.sys.arg(mut mkfifo_cmd, fifo_path)
+        let _ = std.sys.Process.run(mkfifo_cmd)?
+        defer {
+            let _ = try std.sys.Fs.remove(fifo_path)
+        }
+        let fifo_lock = "$fifo_path.lock"
+        defer {
+            let _ = try std.sys.Fs.remove(fifo_lock)
+        }
+        let no_sig_f: Option<std.sys.SignalWatcher> = .None
+        defer if move no_sig_f is .Some(w) {
+            let _ = try std.sys.Signals.close(move w)
+        }
+        let fifo_rc = run_mux_serve_with_backend(
+            fifo_path,
+            120_000,
+            300_000,
+            "",
+            no_sig_f,
+            .TcpLoopback { port: hyd_port, token_hex: tok_hex.clone(), jar_sha256: sha.clone() },
+            false,
+        )
+        assert fifo_rc == 1
+        assert (try std.sys.Fs.lstat(fifo_path)) is .Ok(_)
+
+        // B2: owned lockfile held by another process causes serve to refuse cleanly.
+        let held = hydraulics.media.native.IpcFileLock.try_lock(lock_path)?
+        let no_sig_l: Option<std.sys.SignalWatcher> = .None
+        defer if move no_sig_l is .Some(w) {
+            let _ = try std.sys.Signals.close(move w)
+        }
+        let lock_rc = run_mux_serve_with_backend(
+            sock_path,
+            120_000,
+            300_000,
+            "",
+            no_sig_l,
+            .TcpLoopback { port: hyd_port, token_hex: tok_hex.clone(), jar_sha256: sha.clone() },
+            false,
+        )
+        assert lock_rc == 1
+        held.unlock()
+
+        // B2: busy listening socket is refused and NOT unlinked.
+        let busy_lsn = std.sys.Unix.listen_with_mode(sock_path, 1, 0o600)?
+        defer {
+            let _ = try std.sys.Fs.remove(sock_path)
+        }
+        defer std.sys.Net.close_quiet(move busy_lsn)
+        let id_before = hydraulics.media.native.ipc_probe_owned_socket(sock_path)?
+        let no_sig_b: Option<std.sys.SignalWatcher> = .None
+        defer if move no_sig_b is .Some(w) {
+            let _ = try std.sys.Signals.close(move w)
+        }
+        let busy_rc = run_mux_serve_with_backend(
+            sock_path,
+            120_000,
+            300_000,
+            "",
+            no_sig_b,
+            .TcpLoopback { port: hyd_port, token_hex: tok_hex.clone(), jar_sha256: sha.clone() },
+            false,
+        )
+        assert busy_rc == 1
+        let id_after = hydraulics.media.native.ipc_probe_owned_socket(sock_path)?
+        assert id_after == id_before
+    }
+}
+
+priv fn mux_client_adb_endpoint_isolation_scenario(
+    sock_path: str,
+) -> Result<(), str> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    if !mux_test_wait_ready_net(sock_path) {
+        return .Err("ep mux socket not ready")
+    }
+    let a1 = mux_rpc_net_ep(sock_path, "emulator-5554", "127.0.0.1:5037", hydraulics.proto.HYD1_RPC_DEVICE_INFO, "{}")?
+    if !a1.ok || a1.mux_hit {
+        let _ = mux_send_raw_net(sock_path, hydraulics.client.encode_mux_request(.Shutdown))
+        return .Err("expected miss on endpoint 5037")
+    }
+    let b1 = mux_rpc_net_ep(sock_path, "emulator-5554", "127.0.0.1:5038", hydraulics.proto.HYD1_RPC_DEVICE_INFO, "{}")?
+    if !b1.ok || b1.mux_hit {
+        let _ = mux_send_raw_net(sock_path, hydraulics.client.encode_mux_request(.Shutdown))
+        return .Err("expected miss on endpoint 5038 (must not share conn with 5037)")
+    }
+    let a2 = mux_rpc_net_ep(sock_path, "emulator-5554", "127.0.0.1:5037", hydraulics.proto.HYD1_RPC_DEVICE_INFO, "{}")?
+    if !a2.ok || !a2.mux_hit {
+        let _ = mux_send_raw_net(sock_path, hydraulics.client.encode_mux_request(.Shutdown))
+        return .Err("expected hit on repeat endpoint 5037")
+    }
+    let st_raw = mux_send_raw_net(sock_path, hydraulics.client.encode_mux_request(.Status))?
+    let st = hydraulics.client.decode_mux_status(st_raw)?
+    let _ = mux_send_raw_net(sock_path, hydraulics.client.encode_mux_request(.Shutdown))
+    if st.connections.len() != 2 {
+        return .Err("expected 2 isolated connections for 5037 vs 5038, got ${st.connections.len()}")
+    }
+    .Ok(())
+}
+
+priv fn fake_hyd1_accept_and_serve_one(
+    listener: std.os.Fd,
+    sha: str,
+    handshakes: std.sync.Atomic<u64>,
+    rpc_count: std.sync.Atomic<u64>,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let fd = std.sys.Net.accept(listener) catch {
+        e => return .Err("accept failed: ${e}"),
+    }
+    let _ = handshakes.fetch_add(1, .AcqRel)
+    fake_hyd1_serve_one(move fd, 0, sha, rpc_count)
+}
+
+test "B3 mux isolates pooled connections by adb_endpoint and invalidates JAR cache on disk change" {
+    provide { std.sys.Host, std.tasks.PoolTasks, hydraulics.media.native.IoSinkSys } {
+        let pid = std.os.current_pid()
+        let nonce = std.sys.Clock.now() & 0xffff_ffff
+        let dir = "/tmp/hyd-mb3-${pid}-${nonce}"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        defer {
+            let _ = try std.sys.Fs.remove(dir)
+        }
+        let sock_path = "$dir/mux.sock"
+        let lock_path = "$sock_path.lock"
+        defer {
+            let _ = try std.sys.Fs.remove(lock_path)
+        }
+        let sha = make_test_hash64('9')
+        let tok_hex = make_test_tok32('0')
+        let hyd_listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { reuse_addr: true, backlog: 8 },
+        )?
+        defer std.sys.Net.close_quiet(move hyd_listener)
+        let hyd_port = std.sys.Net.local_port(hyd_listener)?
+        let stop_hyd = std.sync.Atomic.new<bool>(false)
+        let handshakes = std.sync.Atomic.new<u64>(0)
+        let rpc_count = std.sync.Atomic.new<u64>(0)
+        let no_sig: Option<std.sys.SignalWatcher> = .None
+        defer if move no_sig is .Some(w) {
+            let _ = try std.sys.Signals.close(move w)
+        }
+        let (mux_rc, client_res): (u8, Result<(), str>) = scope {
+            let ht1 = fork { fake_hyd1_accept_and_serve_one(hyd_listener, sha, handshakes, rpc_count) }
+            let ht2 = fork { fake_hyd1_accept_and_serve_one(hyd_listener, sha, handshakes, rpc_count) }
+            let ct = fork { mux_client_adb_endpoint_isolation_scenario(sock_path) }
+            let rc = run_mux_serve_with_backend(
+                sock_path,
+                120_000,
+                300_000,
+                "",
+                no_sig,
+                .TcpLoopback { port: hyd_port, token_hex: tok_hex.clone(), jar_sha256: sha.clone() },
+                false,
+            )
+            let cr = std.tasks.Task.join_ok(move ct)
+            stop_hyd.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move ht1)
+            let _ = std.tasks.Task.join_ok(move ht2)
+            (rc, cr)
+        }
+        assert mux_rc == 0
+        assert client_res is .Ok(())
+        assert handshakes.load(.Acquire) == 2
+        assert rpc_count.load(.Acquire) == 3
+
+        assert parse_mux_adb_endpoint("127.0.0.1:5037") == .Ok(hydraulics.adb.Endpoint { host: "127.0.0.1", port: 5037 })
+        assert parse_mux_adb_endpoint("[::1]:5038") == .Ok(hydraulics.adb.Endpoint { host: "::1", port: 5038 })
+        assert parse_mux_adb_endpoint("bad") is .Err(_)
+        assert parse_mux_adb_endpoint("127.0.0.1:0") is .Err(_)
+        assert parse_mux_adb_endpoint("127.0.0.1:70000") is .Err(_)
+
+        let dex_v1: [u8; 4] = [0x64, 0x65, 0x78, 0x0a]
+        let dex_v2: [u8; 10] = [0x64, 0x65, 0x78, 0x0a, 0x30, 0x33, 0x35, 0x00, 0x01, 0x02]
+        let so_bytes: [u8; 4] = [0x7f, 0x45, 0x4c, 0x46]
+        let marker: [u8; 2] = [0x76, 0x32]
+        let v1_bytes = build_test_zip([
+            ("classes.dex", dex_v1),
+            ("META-INF/hydraulics-server-v2.marker", marker),
+            ("lib/arm64-v8a/libhydraulics_server.so", so_bytes),
+        ])
+        let v2_bytes = build_test_zip([
+            ("classes.dex", dex_v2),
+            ("META-INF/hydraulics-server-v2.marker", marker),
+            ("lib/arm64-v8a/libhydraulics_server.so", so_bytes),
+        ])
+        let alt_bytes = build_test_zip([
+            ("classes.dex", dex_v2),
+            ("META-INF/hydraulics-server-v2.marker", marker),
+            ("lib/x86_64/libhydraulics_server.so", so_bytes),
+        ])
+
+        let jar_path = "$dir/test-server.jar"
+        defer {
+            let _ = try std.sys.Fs.remove(jar_path)
+        }
+        let pool = MuxPool.new(120_000, 300_000, jar_path)
+        defer pool.close_all()
+        std.sys.Fs.write(jar_path, v1_bytes)?
+        let (_, _, sha1) = match load_jar_cached_in_pool(mut pool, "") {
+            .Ok(t) => t
+            .Err(m) => {
+                dbg(m)
+                assert false
+                return
+            }
+        }
+        std.sys.Fs.write(jar_path, v2_bytes)?
+        let (_, _, sha2) = match load_jar_cached_in_pool(mut pool, "") {
+            .Ok(t) => t
+            .Err(m) => {
+                dbg(m)
+                assert false
+                return
+            }
+        }
+        assert sha1 != sha2
+        assert sha2 == full_sha256_hex(v2_bytes.view_of())
+
+        let alt_jar_path = "$dir/alt-server.jar"
+        defer {
+            let _ = try std.sys.Fs.remove(alt_jar_path)
+        }
+        std.sys.Fs.write(alt_jar_path, alt_bytes)?
+        let (_, _, sha_alt) = match load_jar_cached_in_pool(mut pool, alt_jar_path) {
+            .Ok(t) => t
+            .Err(m) => {
+                dbg(m)
+                assert false
+                return
+            }
+        }
+        assert sha_alt != sha2
+        let (_, _, sha_def_again) = match load_jar_cached_in_pool(mut pool, "") {
+            .Ok(t) => t
+            .Err(m) => {
+                dbg(m)
+                assert false
+                return
+            }
+        }
+        assert sha_def_again == sha2
+    }
+}

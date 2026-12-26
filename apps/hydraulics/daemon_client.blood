@@ -1512,7 +1512,7 @@ pub enum Hyd1RpcOutcome {
     PostDispatchErr { code: str, message: str }
 }
 
-priv fn hyd1_err_code_to_json_code(code: u32) -> str {
+pub fn hyd1_err_code_to_json_code(code: u32) -> str {
     if code == hydraulics.proto.HYD1_ERR_INVALID_CONFIG {
         "invalid_config"
     } else {
@@ -2808,8 +2808,8 @@ pub struct ParsedSnapshot {
     pub image_bytes: Vec<u8>
 }
 
-/// Parses `[width: u32 BE][height: u32 BE][fmt_code: u8 (1=png, 2=jpeg, 3=rgba)][0][0: u16][image_bytes]`
-/// and verifies PNG (`\x89PNG`), JPEG (`\xff\xd8`), or exact `width * height * 4` RGBA8 payload lengths.
+/// Parses `[width: u32 BE][height: u32 BE][fmt_code: u8 (1=png, 2=jpeg, 3=rgba, 4=webp)][0][0: u16][image_bytes]`
+/// and verifies PNG (`\x89PNG`), JPEG (`\xff\xd8`), WebP (`RIFF....WEBP`), or exact `width * height * 4` RGBA8 payload lengths.
 pub fn parse_snapshot_response(raw: [u8]) -> Result<ParsedSnapshot, str> {
     if raw.len() < HYD1_SNAPSHOT_HEADER_LEN {
         return .Err("truncated snapshot response header (${raw.len()} bytes, expected at least 12)")
@@ -2827,6 +2827,7 @@ pub fn parse_snapshot_response(raw: [u8]) -> Result<ParsedSnapshot, str> {
         1 => ("png", "png")
         2 => ("jpeg", "jpg")
         hydraulics.proto.HYD1_SNAP_FMT_RGBA => ("rgba", "rgba")
+        hydraulics.proto.HYD1_SNAP_FMT_WEBP => ("webp", "webp")
         _ => return .Err("unknown snapshot format code: $fmt_code"),
     }
     let img_len = raw.len() - HYD1_SNAPSHOT_HEADER_LEN
@@ -2846,6 +2847,19 @@ pub fn parse_snapshot_response(raw: [u8]) -> Result<ParsedSnapshot, str> {
     } else if fmt_code == 2 {
         if img_view.len() < 2 || img_view[0] != 0xFF || img_view[1] != 0xD8 {
             return .Err("snapshot payload does not start with JPEG magic bytes")
+        }
+    } else if fmt_code == hydraulics.proto.HYD1_SNAP_FMT_WEBP {
+        if img_view.len() < 12
+            || img_view[0] != 'R'
+            || img_view[1] != 'I'
+            || img_view[2] != 'F'
+            || img_view[3] != 'F'
+            || img_view[8] != 'W'
+            || img_view[9] != 'E'
+            || img_view[10] != 'B'
+            || img_view[11] != 'P'
+        {
+            return .Err("snapshot payload does not start with WebP RIFF magic bytes")
         }
     } else {
         let max_pixels = std.u64.MAX / 4
@@ -2870,16 +2884,40 @@ pub fn parse_snapshot_response(raw: [u8]) -> Result<ParsedSnapshot, str> {
     })
 }
 
-/// Builds the `HYD1_RPC_SNAPSHOT` JSON request body.
-pub fn build_rpc_snapshot_json(display_id: u32, format: str, quality: u32, max_size: u16) -> str {
-    let w = std.json.Writer.with_capacity(128)
+/// Builds the `HYD1_RPC_SNAPSHOT` JSON request body with optional crop rectangle.
+pub fn build_rpc_snapshot_json_with_crop(
+    display_id: u32,
+    format: str,
+    quality: u32,
+    max_size: u16,
+    crop_set: bool,
+    crop_x: u32,
+    crop_y: u32,
+    crop_w: u32,
+    crop_h: u32,
+) -> str {
+    let w = std.json.Writer.with_capacity(192)
     w.begin_object()
     w.field_u64("display_id", display_id.to_u64())
     w.field_str("format", format)
     w.field_u64("quality", quality.to_u64())
     w.field_u64("max_size", max_size.to_u64())
+    if crop_set {
+        w.key("crop")
+        w.begin_object()
+        w.field_u64("x", crop_x.to_u64())
+        w.field_u64("y", crop_y.to_u64())
+        w.field_u64("w", crop_w.to_u64())
+        w.field_u64("h", crop_h.to_u64())
+        w.end_object()
+    }
     w.end_object()
     w.finish()
+}
+
+/// Builds the `HYD1_RPC_SNAPSHOT` JSON request body.
+pub fn build_rpc_snapshot_json(display_id: u32, format: str, quality: u32, max_size: u16) -> str {
+    build_rpc_snapshot_json_with_crop(display_id, format, quality, max_size, false, 0, 0, 0, 0)
 }
 
 /// Builds the `HYD1_RPC_UI_TREE` JSON request body.
@@ -3327,36 +3365,126 @@ pub fn validate_rpc_json_payload(raw: [u8]) -> Result<str, str> {
     .Ok(trimmed)
 }
 
-/// Implements `hydraulics shot`.
-pub fn run_rpc_shot(options: hydraulics.core.Options) -> u8 needs {
+/// Reports whether an RPC command should try routing through the local `hydraulics-mux` daemon.
+pub fn should_try_mux(options: hydraulics.core.Options) -> bool needs { std.sys.Env } {
+    !options.no_mux
+        && options.use_daemon
+        && !options.direct_usb
+        && std.sys.Env.var_non_empty("HYDRAULICS_NO_MUX") != .Some("1")
+}
+
+priv fn close_mux_fallback_tunnel(
+    move opt: Option<hydraulics.adb.SshPeerTunnel>,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    if move opt is .Some(t) {
+        if t.close() is .Err(msg) {
+            std.sys.Stdio.eprintln("[hydraulics] warn: SSH peer tunnel teardown failed: $msg")
+        }
+    }
+}
+
+/// Runs one `HYD1` RPC via `mux.sock` when available, lazily opening `SshPeerTunnel`
+/// and falling back to direct daemon execution strictly when mux is not running or bypassed.
+pub fn run_rpc_with_mux_or_direct(
+    options: hydraulics.core.Options,
+    opcode: u16,
+    req_json: str,
+    warm_timeout_ns: u64,
+    cold_timeout_ns: u64,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
+) -> Hyd1RpcOutcome needs {
     std.sys.Net,
     std.sys.Poll,
+    std.sys.Signals,
     std.sys.Env,
     std.sys.Fs,
+    std.sys.Process,
     std.sys.Clock,
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
 } {
-    let endpoint = resolve_adb_endpoint_for(options)
-    let serial = match select_device_serial(endpoint, options) {
-        .Ok(s) => s
-        .Err(msg) => return emit_rpc_error(options.json_output, "daemon_unavailable", .PreDispatch, msg),
+    if should_try_mux(options) {
+        match try_run_rpc_via_mux(
+            options,
+            opcode,
+            req_json,
+            warm_timeout_ns / 1_000_000,
+            cold_timeout_ns / 1_000_000,
+        ) {
+            .Ok { payload, warm, mux_hit: _, elapsed_ms } => {
+                return .Ok { payload, warm, elapsed_ms }
+            }
+            .RpcErr { code, dispatched: true, message } => {
+                return .PostDispatchErr { code, message }
+            }
+            .RpcErr { code, dispatched: false, message } => {
+                return .PreDispatchErr { code, message }
+            }
+            .NotRunning => (),
+        }
     }
-    let req = build_rpc_snapshot_json(
-        options.display_id,
-        options.rpc_format,
-        options.rpc_quality,
-        options.max_size,
-    )
+    let direct_opts = options.clone()
+    let tunnel_opt: Option<hydraulics.adb.SshPeerTunnel> = if !direct_opts.peer.is_empty() && direct_opts.peer_adb_port == 0 {
+        let cancelled_by: Option<std.sys.Signal> = .None
+        match hydraulics.adb.SshPeerTunnel.open_with_signals(direct_opts.peer, sig_watcher_opt, mut cancelled_by) {
+            .Ok(t) => {
+                direct_opts.peer_adb_port = t.port
+                .Some(move t)
+            }
+            .Err(msg) => {
+                return .PreDispatchErr { code: "daemon_unavailable", message: msg }
+            }
+        }
+    } else {
+        .None
+    }
+    defer close_mux_fallback_tunnel(move tunnel_opt)
+    ensure_and_run_hyd1_rpc(direct_opts, opcode, req_json, warm_timeout_ns, cold_timeout_ns)
+}
+
+/// Implements `hydraulics shot`.
+pub fn run_rpc_shot(
+    options: hydraulics.core.Options,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
+) -> u8 needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+} {
+    let req = if options.rpc_crop_set {
+        build_rpc_snapshot_json_with_crop(
+            options.display_id,
+            options.rpc_format,
+            options.rpc_quality,
+            options.max_size,
+            true,
+            options.rpc_crop_x,
+            options.rpc_crop_y,
+            options.rpc_crop_w,
+            options.rpc_crop_h,
+        )
+    } else {
+        build_rpc_snapshot_json(
+            options.display_id,
+            options.rpc_format,
+            options.rpc_quality,
+            options.max_size,
+        )
+    }
     let t_shot_start = std.sys.Clock.now()
-    let (resp_bytes, warm_hit, _rpc_elapsed_ms) = match ensure_and_run_hyd1_rpc_on(
-        endpoint,
-        serial,
+    let (resp_bytes, warm_hit, _rpc_elapsed_ms) = match run_rpc_with_mux_or_direct(
         options,
         hydraulics.proto.HYD1_RPC_SNAPSHOT,
         req,
         DAEMON_AGENT_RPC_TIMEOUT_NS,
         DAEMON_AGENT_COLD_RPC_TIMEOUT_NS,
+        sig_watcher_opt,
     ) {
         .Ok { payload, warm, elapsed_ms } => (payload, warm, elapsed_ms)
         .PreDispatchErr { code, message } => {
@@ -3373,7 +3501,8 @@ pub fn run_rpc_shot(options: hydraulics.core.Options) -> u8 needs {
     let out_ext = if parsed.format == "rgba" { "png" } else { parsed.ext }
     let out_fmt = if parsed.format == "rgba" { "png" } else { parsed.format }
     let out_path = if options.rpc_out_path.is_empty() {
-        "/tmp/hydraulics-shot-${sanitize_serial_for_filename(serial)}.$out_ext"
+        let name_serial = options.serial.clone().unwrap_or("device")
+        "/tmp/hydraulics-shot-${sanitize_serial_for_filename(name_serial)}.$out_ext"
     } else {
         options.rpc_out_path.clone()
     }
@@ -3434,11 +3563,16 @@ pub fn run_rpc_shot(options: hydraulics.core.Options) -> u8 needs {
 }
 
 /// Implements `hydraulics ui`.
-pub fn run_rpc_ui(options: hydraulics.core.Options) -> u8 needs {
+pub fn run_rpc_ui(
+    options: hydraulics.core.Options,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
+) -> u8 needs {
     std.sys.Net,
     std.sys.Poll,
+    std.sys.Signals,
     std.sys.Env,
     std.sys.Fs,
+    std.sys.Process,
     std.sys.Clock,
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
@@ -3449,12 +3583,13 @@ pub fn run_rpc_ui(options: hydraulics.core.Options) -> u8 needs {
         options.rpc_max_nodes,
         options.rpc_include_invisible,
     )
-    let (resp_bytes, _warm_hit, _elapsed_ms) = match ensure_and_run_hyd1_rpc(
+    let (resp_bytes, _warm_hit, _elapsed_ms) = match run_rpc_with_mux_or_direct(
         options,
         hydraulics.proto.HYD1_RPC_UI_TREE,
         req,
         DAEMON_AGENT_RPC_TIMEOUT_NS,
         DAEMON_AGENT_COLD_RPC_TIMEOUT_NS,
+        sig_watcher_opt,
     ) {
         .Ok { payload, warm, elapsed_ms } => (payload, warm, elapsed_ms)
         .PreDispatchErr { code, message } => {
@@ -3472,11 +3607,16 @@ pub fn run_rpc_ui(options: hydraulics.core.Options) -> u8 needs {
 }
 
 /// Implements `hydraulics input <tap|swipe|text|key>`.
-pub fn run_rpc_input(options: hydraulics.core.Options) -> u8 needs {
+pub fn run_rpc_input(
+    options: hydraulics.core.Options,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
+) -> u8 needs {
     std.sys.Net,
     std.sys.Poll,
+    std.sys.Signals,
     std.sys.Env,
     std.sys.Fs,
+    std.sys.Process,
     std.sys.Clock,
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
@@ -3495,12 +3635,13 @@ pub fn run_rpc_input(options: hydraulics.core.Options) -> u8 needs {
     }
     let warm_timeout_ns = compute_input_rpc_timeout_ns(options.rpc_input_kind, options.rpc_duration_ms, false)
     let cold_timeout_ns = compute_input_rpc_timeout_ns(options.rpc_input_kind, options.rpc_duration_ms, true)
-    let (_resp_bytes, warm_hit, elapsed_ms) = match ensure_and_run_hyd1_rpc(
+    let (_resp_bytes, warm_hit, elapsed_ms) = match run_rpc_with_mux_or_direct(
         options,
         hydraulics.proto.HYD1_RPC_INPUT,
         req,
         warm_timeout_ns,
         cold_timeout_ns,
+        sig_watcher_opt,
     ) {
         .Ok { payload, warm, elapsed_ms } => (payload, warm, elapsed_ms)
         .PreDispatchErr { code, message } => {
@@ -3529,11 +3670,16 @@ pub fn run_rpc_input(options: hydraulics.core.Options) -> u8 needs {
 }
 
 /// Implements `hydraulics open <URL>`, redacting query strings and fragments in human logs and errors.
-pub fn run_rpc_open_url(options: hydraulics.core.Options) -> u8 needs {
+pub fn run_rpc_open_url(
+    options: hydraulics.core.Options,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
+) -> u8 needs {
     std.sys.Net,
     std.sys.Poll,
+    std.sys.Signals,
     std.sys.Env,
     std.sys.Fs,
+    std.sys.Process,
     std.sys.Clock,
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
@@ -3547,12 +3693,13 @@ pub fn run_rpc_open_url(options: hydraulics.core.Options) -> u8 needs {
         )
     }
     let req = build_rpc_open_url_json(options.rpc_text, options.display_id)
-    let (_resp_bytes, warm_hit, elapsed_ms) = match ensure_and_run_hyd1_rpc(
+    let (_resp_bytes, warm_hit, elapsed_ms) = match run_rpc_with_mux_or_direct(
         options,
         hydraulics.proto.HYD1_RPC_OPEN_URL,
         req,
         DAEMON_AGENT_RPC_TIMEOUT_NS,
         DAEMON_AGENT_COLD_RPC_TIMEOUT_NS,
+        sig_watcher_opt,
     ) {
         .Ok { payload, warm, elapsed_ms } => (payload, warm, elapsed_ms)
         .PreDispatchErr { code, message } => {
@@ -3577,11 +3724,16 @@ pub fn run_rpc_open_url(options: hydraulics.core.Options) -> u8 needs {
 }
 
 /// Implements `hydraulics launch <PACKAGE>`.
-pub fn run_rpc_launch_app(options: hydraulics.core.Options) -> u8 needs {
+pub fn run_rpc_launch_app(
+    options: hydraulics.core.Options,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
+) -> u8 needs {
     std.sys.Net,
     std.sys.Poll,
+    std.sys.Signals,
     std.sys.Env,
     std.sys.Fs,
+    std.sys.Process,
     std.sys.Clock,
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
@@ -3595,12 +3747,13 @@ pub fn run_rpc_launch_app(options: hydraulics.core.Options) -> u8 needs {
         )
     }
     let req = build_rpc_launch_app_json(options.rpc_text, options.rpc_force_stop, options.display_id)
-    let (_resp_bytes, warm_hit, elapsed_ms) = match ensure_and_run_hyd1_rpc(
+    let (_resp_bytes, warm_hit, elapsed_ms) = match run_rpc_with_mux_or_direct(
         options,
         hydraulics.proto.HYD1_RPC_LAUNCH_APP,
         req,
         DAEMON_AGENT_RPC_TIMEOUT_NS,
         DAEMON_AGENT_COLD_RPC_TIMEOUT_NS,
+        sig_watcher_opt,
     ) {
         .Ok { payload, warm, elapsed_ms } => (payload, warm, elapsed_ms)
         .PreDispatchErr { code, message } => {
@@ -3629,22 +3782,28 @@ pub fn run_rpc_launch_app(options: hydraulics.core.Options) -> u8 needs {
 }
 
 /// Implements `hydraulics device-info`.
-pub fn run_rpc_device_info(options: hydraulics.core.Options) -> u8 needs {
+pub fn run_rpc_device_info(
+    options: hydraulics.core.Options,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
+) -> u8 needs {
     std.sys.Net,
     std.sys.Poll,
+    std.sys.Signals,
     std.sys.Env,
     std.sys.Fs,
+    std.sys.Process,
     std.sys.Clock,
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
 } {
     let req = build_rpc_device_info_json()
-    let (resp_bytes, _warm_hit, _elapsed_ms) = match ensure_and_run_hyd1_rpc(
+    let (resp_bytes, _warm_hit, _elapsed_ms) = match run_rpc_with_mux_or_direct(
         options,
         hydraulics.proto.HYD1_RPC_DEVICE_INFO,
         req,
         DAEMON_AGENT_RPC_TIMEOUT_NS,
         DAEMON_AGENT_COLD_RPC_TIMEOUT_NS,
+        sig_watcher_opt,
     ) {
         .Ok { payload, warm, elapsed_ms } => (payload, warm, elapsed_ms)
         .PreDispatchErr { code, message } => {

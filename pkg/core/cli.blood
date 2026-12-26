@@ -927,6 +927,17 @@ priv fn apply_long_option(
             if eq_val is .Some(_) { return .Err("--no-daemon does not take a value") }
             opts.use_daemon = false
         }
+        "no-mux" => {
+            if eq_val is .Some(_) { return .Err("--no-mux does not take a value") }
+            opts.no_mux = true
+        }
+        "mux-socket" => {
+            let path = take_value(args, mut idx, move eq_val, "--mux-socket")?
+            if path.is_empty() || !has_no_ascii_ctrl(path) {
+                return .Err("invalid --mux-socket path")
+            }
+            opts.mux_socket = path
+        }
         "no-abr" => {
             if eq_val is .Some(_) { return .Err("--no-abr does not take a value") }
             opts.abr_enabled = false
@@ -1164,7 +1175,8 @@ pub fn resolve_android_keycode(spec: str) -> Option<i32> {
 priv fn is_subcommand_name(s: str) -> bool {
     match s {
         "mirror" | "sessions" | "focus" | "doctor" | "version"
-        | "shot" | "ui" | "input" | "open" | "launch" | "device-info" | "daemon" => true
+        | "shot" | "ui" | "input" | "open" | "launch" | "device-info"
+        | "daemon" | "serve" | "mux" => true
         _ => false
     }
 }
@@ -1174,8 +1186,45 @@ priv fn parse_shot_format(s: str) -> Result<str, str> {
     match lower {
         "png" => .Ok("png")
         "jpeg" => .Ok("jpeg")
-        _ => .Err("unsupported snapshot format '$s' (expected png or jpeg)")
+        "webp" => .Ok("webp")
+        _ => .Err("unsupported snapshot format '$s' (expected png, jpeg, or webp)")
     }
+}
+
+priv fn parse_strict_crop_u32(s: view str) -> Result<u32, str> {
+    if s.is_empty() || s.len() > 10 {
+        return .Err("invalid --crop value (expected X,Y,W,H)")
+    }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .Err("invalid --crop value (expected X,Y,W,H)")
+        }
+        acc = acc * 10 + (b - '0').to_u64()
+        if acc > 0x7FFF_FFFFu64 {
+            return .Err("--crop coordinate out of range (max 2147483647)")
+        }
+    }
+    .Ok(acc.to_u32())
+}
+
+priv fn parse_shot_crop(s: str) -> Result<(u32, u32, u32, u32), str> {
+    let parts = s.split(",")
+    if parts.len() != 4 {
+        return .Err("invalid --crop '$s' (expected X,Y,W,H)")
+    }
+    let x = parse_strict_crop_u32(parts[0])?
+    let y = parse_strict_crop_u32(parts[1])?
+    let w = parse_strict_crop_u32(parts[2])?
+    let h = parse_strict_crop_u32(parts[3])?
+    if w == 0 || h == 0 {
+        return .Err("invalid --crop '$s': width and height must be positive")
+    }
+    if x.to_u64() + w.to_u64() > 0x7FFF_FFFFu64 || y.to_u64() + h.to_u64() > 0x7FFF_FFFFu64 {
+        return .Err("invalid --crop '$s': x+w and y+h must not exceed 2147483647")
+    }
+    .Ok((x, y, w, h))
 }
 
 priv fn apply_subcmd_long_option(
@@ -1209,6 +1258,52 @@ priv fn apply_subcmd_long_option(
         }
         return .Ok(())
     }
+    if cmd == "serve" || cmd == "mux" {
+        match name {
+            "help" => {
+                if eq_val is .Some(_) { return .Err("--help does not take a value") }
+                help = true
+            }
+            "json" => {
+                if eq_val is .Some(_) { return .Err("--json does not take a value") }
+                opts.json_output = true
+            }
+            "socket" => {
+                let path = take_value(args, mut idx, move eq_val, "--socket")?
+                if path.is_empty() || !has_no_ascii_ctrl(path) {
+                    return .Err("invalid --socket path")
+                }
+                opts.mux_socket = path
+            }
+            "idle-ttl-ms" => {
+                opts.mux_idle_ttl_ms = parse_integer_arg(
+                    take_value(args, mut idx, move eq_val, "--idle-ttl-ms")?,
+                    false,
+                    1_000,
+                    3_600_000,
+                    "idle-ttl-ms",
+                )?.to_u64()
+            }
+            "peer-ttl-ms" => {
+                opts.mux_peer_ttl_ms = parse_integer_arg(
+                    take_value(args, mut idx, move eq_val, "--peer-ttl-ms")?,
+                    false,
+                    1_000,
+                    3_600_000,
+                    "peer-ttl-ms",
+                )?.to_u64()
+            }
+            "server-jar" => {
+                let path = take_value(args, mut idx, move eq_val, "--server-jar")?
+                if path.is_empty() || !has_no_ascii_ctrl(path) {
+                    return .Err("invalid --server-jar path")
+                }
+                opts.server_jar = .Some(path)
+            }
+            _ => return .Err("unknown option for $cmd: --$name")
+        }
+        return .Ok(())
+    }
     if cmd == "doctor" {
         match name {
             "help" => {
@@ -1225,6 +1320,13 @@ priv fn apply_subcmd_long_option(
                     return .Err("invalid --server-jar path")
                 }
                 opts.server_jar = .Some(path)
+            }
+            "mux-socket" => {
+                let path = take_value(args, mut idx, move eq_val, "--mux-socket")?
+                if path.is_empty() || !has_no_ascii_ctrl(path) {
+                    return .Err("invalid --mux-socket path")
+                }
+                opts.mux_socket = path
             }
             _ => return .Err("unknown option for doctor: --$name")
         }
@@ -1314,6 +1416,34 @@ priv fn apply_subcmd_long_option(
                 return .Err("unknown option for $cmd: --format")
             }
             opts.rpc_format = parse_shot_format(take_value(args, mut idx, move eq_val, "--format")?)?
+        }
+        "crop" => {
+            if cmd != "shot" {
+                return .Err("unknown option for $cmd: --crop")
+            }
+            let (cx, cy, cw, ch) = parse_shot_crop(take_value(args, mut idx, move eq_val, "--crop")?)?
+            opts.rpc_crop_set = true
+            opts.rpc_crop_x = cx
+            opts.rpc_crop_y = cy
+            opts.rpc_crop_w = cw
+            opts.rpc_crop_h = ch
+        }
+        "no-mux" => {
+            if cmd == "daemon" {
+                return .Err("unknown option for daemon: --no-mux")
+            }
+            if eq_val is .Some(_) { return .Err("--no-mux does not take a value") }
+            opts.no_mux = true
+        }
+        "mux-socket" => {
+            if cmd == "daemon" {
+                return .Err("unknown option for daemon: --mux-socket")
+            }
+            let path = take_value(args, mut idx, move eq_val, "--mux-socket")?
+            if path.is_empty() || !has_no_ascii_ctrl(path) {
+                return .Err("invalid --mux-socket path")
+            }
+            opts.mux_socket = path
         }
         "quality" => {
             if cmd != "shot" {
@@ -1412,7 +1542,7 @@ priv fn apply_subcmd_short_group(
             break
         }
         let ch = arg.byte(pos)
-        if cmd == "version" || cmd == "sessions" || cmd == "doctor" {
+        if cmd == "version" || cmd == "sessions" || cmd == "doctor" || cmd == "serve" || cmd == "mux" {
             if ch == 'h' {
                 help = true
                 continue(pos + 1)
@@ -1492,8 +1622,17 @@ priv fn parse_subcommand_args(
     mut version: bool,
 ) -> Result<(), str> {
     if cmd == "daemon" {
-        if !opts.rpc_cmd.is_empty() {
+        if !opts.rpc_cmd.is_empty() || !opts.mux_cmd.is_empty() {
             return .Err("conflicting subcommand: daemon")
+        }
+    } else if cmd == "serve" {
+        if !opts.rpc_cmd.is_empty() || !opts.daemon_cmd.is_empty() {
+            return .Err("conflicting subcommand: serve")
+        }
+        opts.mux_cmd = "serve"
+    } else if cmd == "mux" {
+        if !opts.rpc_cmd.is_empty() || !opts.daemon_cmd.is_empty() {
+            return .Err("conflicting subcommand: mux")
         }
     } else if cmd == "sessions" {
         opts.list_sessions = true
@@ -1504,8 +1643,8 @@ priv fn parse_subcommand_args(
     } else if cmd == "version" {
         version = true
     } else {
-        if !opts.daemon_cmd.is_empty() {
-            return .Err("cannot combine daemon command with subcommand '$cmd'")
+        if !opts.daemon_cmd.is_empty() || !opts.mux_cmd.is_empty() {
+            return .Err("cannot combine daemon/mux command with subcommand '$cmd'")
         }
         opts.rpc_cmd = cmd.clone()
     }
@@ -1548,10 +1687,23 @@ priv fn parse_subcommand_args(
     }
 
     match cmd {
-        "version" | "sessions" | "doctor" | "shot" | "ui" | "device-info" => {
+        "version" | "sessions" | "doctor" | "serve" | "shot" | "ui" | "device-info" => {
             if !positionals.is_empty() {
                 return .Err("unexpected argument for $cmd: ${positionals[0]}")
             }
+        }
+        "mux" => {
+            if positionals.len() != 1 {
+                return .Err("usage: hydraulics mux <start|stop|status>")
+            }
+            let action = positionals[0]
+            if action != "start" && action != "stop" && action != "status" {
+                return .Err("unknown mux action '$action' (expected start, stop, or status)")
+            }
+            if !opts.mux_cmd.is_empty() && opts.mux_cmd != action {
+                return .Err("conflicting mux commands")
+            }
+            opts.mux_cmd = action.clone()
         }
         "focus" => {
             if positionals.len() > 1 {
@@ -1684,8 +1836,8 @@ priv fn validate_and_resolve(mut opts: Options) -> Result<(), str> {
         if opts.no_control && (opts.rpc_cmd == "input" || opts.rpc_cmd == "open" || opts.rpc_cmd == "launch") {
             return .Err("--no-control cannot be combined with mutating RPC '${opts.rpc_cmd}'")
         }
-        if !opts.daemon_cmd.is_empty() {
-            return .Err("cannot combine daemon command with subcommand '${opts.rpc_cmd}'")
+        if !opts.daemon_cmd.is_empty() || !opts.mux_cmd.is_empty() {
+            return .Err("cannot combine daemon/mux command with subcommand '${opts.rpc_cmd}'")
         }
         if opts.direct_usb || opts.otg {
             return .Err("subcommand '${opts.rpc_cmd}' does not support --direct-usb or --otg")
@@ -1698,6 +1850,10 @@ priv fn validate_and_resolve(mut opts: Options) -> Result<(), str> {
         if selectors > 1 {
             return .Err("at most one device selector (-s, -d, -e, --tcpip=<addr>) may be passed")
         }
+        return .Ok(())
+    }
+
+    if !opts.mux_cmd.is_empty() {
         return .Ok(())
     }
 

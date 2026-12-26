@@ -15,6 +15,46 @@ pub const IO_ERR_TIMEOUT: i32 = -4
 pub const IO_ERR_DISCONNECTED: i32 = -5
 pub const IO_ERR_FAILED: i32 = -6
 
+/// Negative connect status codes mirroring `HYD_IPC_CONNECT_*` in `c/hydraulics_io.h`.
+pub const IPC_CONNECT_OK: i32 = 0
+pub const IPC_CONNECT_NOT_FOUND: i32 = -10
+pub const IPC_CONNECT_REFUSED: i32 = -11
+pub const IPC_CONNECT_TIMED_OUT: i32 = -12
+pub const IPC_CONNECT_BAD_PEER: i32 = -13
+pub const IPC_CONNECT_FAILED: i32 = -14
+
+/// Device and inode identity returned by `ipc_probe_owned_socket`.
+@derive(Copy, Eq, Show)
+pub struct SocketIdentity {
+    pub dev: u64
+    pub ino: u64
+}
+
+/// Typed connect errors returned by `PrivateUnixConn.connect`.
+@derive(Copy, Eq, Show)
+pub enum IpcConnectError {
+    NotFound
+    Refused
+    TimedOut
+    BadPeer
+    InteriorNul
+    InvalidArg
+    Failed { code: i32 }
+}
+
+/// Returns a diagnostic message for an `IpcConnectError`.
+pub fn IpcConnectError.message(e: IpcConnectError) -> str {
+    match e {
+        .NotFound => "IPC socket not found"
+        .Refused => "IPC socket connection refused"
+        .TimedOut => "IPC socket connect timed out"
+        .BadPeer => "IPC peer UID verification failed"
+        .InteriorNul => "interior NUL byte in socket path"
+        .InvalidArg => "invalid socket path"
+        .Failed { code } => "IPC socket connect failed (code $code)"
+    }
+}
+
 /// Direct USB open error codes mirroring `HYD_USB_ERR_*` in `c/hydraulics_io.h`.
 pub const USB_ERR_OK: i32 = 0
 pub const USB_ERR_NO_LIBUSB: i32 = 1
@@ -125,9 +165,21 @@ pub extern service IoSinkSys {
     fn v4l2_close(handle: u64) = "hyd_v4l2_close"
 
     fn ipc_harden_dir(path: std.ffi.CStr) -> i32 = "hyd_ipc_harden_dir"
+    fn ipc_verify_dir_no_symlink(path: std.ffi.CStr) -> i32 = "hyd_ipc_verify_dir_no_symlink"
     fn ipc_chmod_0600(path: std.ffi.CStr) -> i32 = "hyd_ipc_chmod_0600"
+    fn ipc_verify_private_socket_0600(path: std.ffi.CStr, require_parent_0700: i32) -> i32 = "hyd_ipc_verify_private_socket_0600"
+    fn ipc_probe_owned_socket(path: std.ffi.CStr, @ptr mut out_dev: [u64], @ptr mut out_ino: [u64]) -> i32 = "hyd_ipc_probe_owned_socket"
+    fn ipc_unlink_if_same_socket(path: std.ffi.CStr, expected_dev: u64, expected_ino: u64) -> i32 = "hyd_ipc_unlink_if_same_socket"
+    fn ipc_lock_file_nb(lock_path: std.ffi.CStr) -> i32 = "hyd_ipc_lock_file_nb"
+    fn ipc_unlock_file(lock_fd: i32) = "hyd_ipc_unlock_file"
+    fn ipc_connect_unix_timeout(path: std.ffi.CStr, timeout_ms: u32, @ptr mut out_err: [i32]) -> i32 = "hyd_ipc_connect_unix_timeout"
+    fn ipc_send_all_timeout(fd: i32, @ptr buf: [u8], len: u64, timeout_ms: u32, @ptr mut out_sent: [u64]) -> i32 = "hyd_ipc_send_all_timeout"
+    fn ipc_recv_chunk_timeout(fd: i32, @ptr mut buf: [u8], cap: u64, timeout_ms: u32, @ptr mut out_len: [u64]) -> i32 = "hyd_ipc_recv_chunk_timeout"
+    fn ipc_close_fd(fd: i32) = "hyd_ipc_close_fd"
+    fn ipc_verify_peer_euid(fd: i32) -> i32 = "hyd_ipc_verify_peer_euid"
     fn ipc_read_private_file_0600(path: std.ffi.CStr, @ptr mut out_buf: [u8], out_cap: u32) -> i32 = "hyd_ipc_read_private_file_0600"
     fn resolve_exe_dir(@ptr mut out_buf: [u8], out_cap: u32) -> i32 = "hyd_resolve_exe_dir"
+    fn resolve_cwd(@ptr mut out_buf: [u8], out_cap: u32) -> i32 = "hyd_resolve_cwd"
     fn png_encode_bound(width: u32, height: u32) -> u64 = "hyd_png_encode_bound"
     fn png_encode_rgba(
         @ptr rgba: [u8],
@@ -594,6 +646,20 @@ pub fn ipc_harden_dir(path: str) needs { IoSinkSys } fails { IoSinkError } {
     check_io_status(rc)?
 }
 
+/// Verifies `path` is a non-symlink directory owned by the effective user without calling `chmod`.
+pub fn ipc_verify_dir_no_symlink(path: str) needs { IoSinkSys } fails { IoSinkError } {
+    if path.is_empty() {
+        fail .InvalidArg
+    }
+    let rc = provide { std.mem.Arena } {
+        let c_path = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => fail .InteriorNul
+        }
+        IoSinkSys.ipc_verify_dir_no_symlink(c_path)
+    }
+    check_io_status(rc)?
+}
+
 /// Verifies `path` is not a symlink and is owned by the effective user, then sets mode `0600`.
 pub fn ipc_chmod_0600(path: str) needs { IoSinkSys } fails { IoSinkError } {
     if path.is_empty() {
@@ -605,6 +671,190 @@ pub fn ipc_chmod_0600(path: str) needs { IoSinkSys } fails { IoSinkError } {
         }
         IoSinkSys.ipc_chmod_0600(c_path)
     }
+    check_io_status(rc)?
+}
+
+/// Atomically verifies that the parent directory of `path` is a non-symlink directory owned by
+/// the effective UID (requiring exact mode `0700` when `require_parent_0700` is `true`) and that
+/// `path` itself is a non-symlink `0600` Unix socket owned by the effective UID.
+pub fn ipc_verify_private_socket_0600(
+    path: str,
+    require_parent_0700: bool,
+) needs { IoSinkSys } fails { IoSinkError } {
+    if path.is_empty() {
+        fail .InvalidArg
+    }
+    let req_flag: i32 = if require_parent_0700 { 1 } else { 0 }
+    let rc = provide { std.mem.Arena } {
+        let c_path = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => fail .InteriorNul
+        }
+        IoSinkSys.ipc_verify_private_socket_0600(c_path, req_flag)
+    }
+    check_io_status(rc)?
+}
+
+/// Probes `path` via a non-symlink owned parent directory and `fstatat(AT_SYMLINK_NOFOLLOW)`.
+/// Returns `SocketIdentity` iff `path` is a non-symlink Unix socket owned by the effective UID,
+/// fails with `.Unavailable` on `ENOENT`, and fails with `.Failed` for regular files, FIFOs,
+/// device nodes, directories, symlinks, or other UIDs.
+pub fn ipc_probe_owned_socket(path: str) -> SocketIdentity needs { IoSinkSys } fails { IoSinkError } {
+    if path.is_empty() {
+        fail .InvalidArg
+    }
+    let dev: Vec<u64> = [0]
+    let ino: Vec<u64> = [0]
+    let rc = provide { std.mem.Arena } {
+        let c_path = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => fail .InteriorNul
+        }
+        IoSinkSys.ipc_probe_owned_socket(c_path, mut dev, mut ino)
+    }
+    check_io_status(rc)?
+    SocketIdentity { dev: dev[0], ino: ino[0] }
+}
+
+/// Unlinks `path` only if it is still a non-symlink Unix socket owned by the effective UID
+/// matching `expected`. Returns ok if already absent (`ENOENT`), fails on mismatch.
+pub fn ipc_unlink_if_same_socket(
+    path: str,
+    expected: SocketIdentity,
+) needs { IoSinkSys } fails { IoSinkError } {
+    if path.is_empty() {
+        fail .InvalidArg
+    }
+    let rc = provide { std.mem.Arena } {
+        let c_path = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => fail .InteriorNul
+        }
+        IoSinkSys.ipc_unlink_if_same_socket(c_path, expected.dev, expected.ino)
+    }
+    check_io_status(rc)?
+}
+
+/// Linear non-blocking exclusive `flock(LOCK_EX | LOCK_NB)` lockfile handle.
+pub linear struct IpcFileLock {
+    priv fd: i32
+}
+
+/// Acquires a non-blocking exclusive flock on `lock_path` (mode `0600`, `O_NOFOLLOW`, owned regular file).
+/// Fails with `.Timeout` when another process already holds the lock.
+pub fn IpcFileLock.try_lock(lock_path: str) -> IpcFileLock needs { IoSinkSys } fails { IoSinkError } {
+    if lock_path.is_empty() {
+        fail .InvalidArg
+    }
+    let fd = provide { std.mem.Arena } {
+        let c_path = std.ffi.CStr.from_str(lock_path) catch {
+            std.Malformed { .. } => fail .InteriorNul
+        }
+        IoSinkSys.ipc_lock_file_nb(c_path)
+    }
+    if fd < 0 {
+        check_io_status(fd)?
+    }
+    IpcFileLock { fd }
+}
+
+/// Releases the flock and closes the lockfile descriptor.
+pub fn IpcFileLock.unlock(move l: IpcFileLock) needs { IoSinkSys } {
+    let IpcFileLock { fd } = l
+    if fd >= 0 {
+        IoSinkSys.ipc_unlock_file(fd)
+    }
+}
+
+priv fn map_connect_err(code: i32) -> IpcConnectError {
+    if code == IPC_CONNECT_NOT_FOUND { return .NotFound }
+    if code == IPC_CONNECT_REFUSED { return .Refused }
+    if code == IPC_CONNECT_TIMED_OUT { return .TimedOut }
+    if code == IPC_CONNECT_BAD_PEER { return .BadPeer }
+    .Failed { code }
+}
+
+/// Linear non-blocking Unix domain socket connection verified to share our effective UID.
+pub linear struct PrivateUnixConn {
+    priv fd: i32
+}
+
+/// Connects to Unix domain socket `path` within monotonic `timeout_ms` and verifies peer EUID.
+pub fn PrivateUnixConn.connect(
+    path: str,
+    timeout_ms: u32,
+) -> PrivateUnixConn needs { IoSinkSys } fails { IpcConnectError } {
+    if path.is_empty() {
+        fail .InvalidArg
+    }
+    let err_buf: Vec<i32> = [IPC_CONNECT_FAILED]
+    let fd = provide { std.mem.Arena } {
+        let c_path = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => fail .InteriorNul
+        }
+        IoSinkSys.ipc_connect_unix_timeout(c_path, timeout_ms, mut err_buf)
+    }
+    if fd < 0 {
+        fail map_connect_err(err_buf[0])
+    }
+    PrivateUnixConn { fd }
+}
+
+/// Returns the underlying raw descriptor (`-1` once closed).
+pub fn PrivateUnixConn.raw_fd(c: PrivateUnixConn) -> i32 {
+    c.fd
+}
+
+/// Sends all bytes of `data` within monotonic `timeout_ms`, returning bytes sent (or `(err, sent)` on failure).
+pub fn PrivateUnixConn.send_all(
+    c: PrivateUnixConn,
+    data: [u8],
+    timeout_ms: u32,
+) -> Result<u64, (IoSinkError, u64)> needs { IoSinkSys } {
+    if c.fd < 0 {
+        return .Err((.InvalidHandle, 0))
+    }
+    let sent_buf: Vec<u64> = [0]
+    let rc = IoSinkSys.ipc_send_all_timeout(c.fd, data, data.len(), timeout_ms, mut sent_buf)
+    if rc == 0 {
+        return .Ok(sent_buf[0])
+    }
+    let err: IoSinkError = match try check_io_status(rc) {
+        .Ok(()) => .Failed { code: rc }
+        .Err(e) => e
+    }
+    .Err((err, sent_buf[0]))
+}
+
+/// Receives up to `buf.len()` bytes within monotonic `timeout_ms`. Returns `0` on clean EOF.
+pub fn PrivateUnixConn.recv_chunk(
+    c: PrivateUnixConn,
+    mut buf: [u8],
+    timeout_ms: u32,
+) -> u64 needs { IoSinkSys } fails { IoSinkError } {
+    if c.fd < 0 {
+        fail .InvalidHandle
+    }
+    if buf.is_empty() {
+        fail .InvalidArg
+    }
+    let out_len: Vec<u64> = [0]
+    let rc = IoSinkSys.ipc_recv_chunk_timeout(c.fd, mut buf, buf.len(), timeout_ms, mut out_len)
+    check_io_status(rc)?
+    out_len[0]
+}
+
+/// Closes the underlying Unix domain socket descriptor.
+pub fn PrivateUnixConn.close(move c: PrivateUnixConn) needs { IoSinkSys } {
+    let PrivateUnixConn { fd } = c
+    if fd >= 0 {
+        IoSinkSys.ipc_close_fd(fd)
+    }
+}
+
+/// Verifies that the connected Unix socket peer has effective UID matching the current process.
+pub fn ipc_verify_peer_euid(fd: i32) needs { IoSinkSys } fails { IoSinkError } {
+    if fd < 0 {
+        fail .InvalidArg
+    }
+    let rc = IoSinkSys.ipc_verify_peer_euid(fd)
     check_io_status(rc)?
 }
 
@@ -634,6 +884,19 @@ pub fn ipc_read_private_file_0600(path: str, max_bytes: u64) -> Option<std.bytes
 pub fn current_exe_dir() -> Option<str> needs { IoSinkSys } {
     let buf: [u8; 4096] = [0; 4096]
     let n = IoSinkSys.resolve_exe_dir(mut buf, 4096u32)
+    if n <= 0 || n.to_u64() >= 4096 {
+        return .None
+    }
+    match try std.text.from_utf8_slice(buf[0..n.to_u64()]) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+/// Resolves the process current working directory.
+pub fn current_working_dir() -> Option<str> needs { IoSinkSys } {
+    let buf: [u8; 4096] = [0; 4096]
+    let n = IoSinkSys.resolve_cwd(mut buf, 4096u32)
     if n <= 0 || n.to_u64() >= 4096 {
         return .None
     }

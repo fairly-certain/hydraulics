@@ -858,3 +858,270 @@ test "M4 SessionIpcServer suspends listener poll registration while request slot
         assert server.listener_registered
     }
 }
+
+test "ipc parse_ipc_command rejects duplicate top-level JSON keys including unicode escapes" {
+    assert parse_ipc_command("{\"op\":\"ping\",\"op\":\"quit\"}") is .Invalid { json_reply: true, .. }
+    assert parse_ipc_command("{\"op\":\"ping\",\"o\\u0070\":\"quit\"}") is .Invalid { json_reply: true, .. }
+    assert parse_ipc_command("{\"op\":\"open_url\",\"url\":\"https://a.example\",\"\\u0075rl\":\"https://b.example\"}") is .Invalid { json_reply: true, .. }
+}
+
+test "mirror HYD1_RPC_OPEN_URL helpers allocate stream IDs, match responses, redact errors, and handle error frames" {
+    let empty_pending: Vec<PendingMirrorRpc> = Vec.new_linear()
+    let next_id: u16 = hydraulics.proto.HYD1_STREAM_RPC_MIN_ID
+    let s1 = allocate_mirror_rpc_stream_id(empty_pending, mut next_id)
+    assert s1 == .Some(hydraulics.proto.HYD1_STREAM_RPC_MIN_ID)
+    assert next_id == hydraulics.proto.HYD1_STREAM_RPC_MIN_ID + 1
+    provide { std.sys.Host } {
+        drain_pending_mirror_rpcs(move empty_pending)
+    }
+
+    // Ok RPC_RESP (N2 structured envelope)
+    let ok_buf = std.bytes.Bytes.with_capacity(16)
+    hydraulics.proto.encode_hyd1_rpc_header(
+        hydraulics.proto.Hyd1RpcHeader { opcode: hydraulics.proto.HYD1_RPC_OPEN_URL, status: 0 },
+        mut ok_buf,
+    )
+    let (ok_flag, ok_reply) = format_mirror_rpc_resp_reply(hydraulics.proto.HYD1_RPC_OPEN_URL, ok_buf.view_of())
+    assert ok_flag
+    assert ok_reply == "{\"ok\":true,\"status\":\"ok\",\"code\":\"\",\"dispatched\":true,\"error\":\"\"}\n"
+
+    // Opcode mismatch fails closed with dispatched: true
+    let (mm_flag, mm_reply) = format_mirror_rpc_resp_reply(hydraulics.proto.HYD1_RPC_STATUS, ok_buf.view_of())
+    assert !mm_flag
+    assert mm_reply.contains("\"dispatched\":true")
+    assert mm_reply.contains("opcode mismatch")
+
+    // Non-zero status redacts URL secrets
+    let err_buf = std.bytes.Bytes.with_capacity(128)
+    hydraulics.proto.encode_hyd1_rpc_header(
+        hydraulics.proto.Hyd1RpcHeader { opcode: hydraulics.proto.HYD1_RPC_OPEN_URL, status: hydraulics.proto.HYD1_ERR_RPC_FAILED.to_u16() },
+        mut err_buf,
+    )
+    err_buf.push_str("unable to resolve https://example.com/x?token=SECRET123#frag")
+    let (er_flag, er_reply) = format_mirror_rpc_resp_reply(hydraulics.proto.HYD1_RPC_OPEN_URL, err_buf.view_of())
+    assert !er_flag
+    assert er_reply.contains("\"dispatched\":true")
+    assert er_reply.contains("https://example.com/x?<redacted>")
+    assert !er_reply.contains("SECRET123")
+    assert !er_reply.contains("frag")
+
+    // HYD1_FRAME_ERROR payload redacts secrets and marks dispatched: true
+    let ef_buf = std.bytes.Bytes.with_capacity(128)
+    hydraulics.proto.encode_hyd1_error(
+        hydraulics.proto.Hyd1ErrorFrame {
+            code: hydraulics.proto.HYD1_ERR_INVALID_CONFIG
+            message: "bad url https://example.com/cb?code=TOPSECRET"
+        },
+        mut ef_buf,
+    )?
+    let ef_reply = format_mirror_rpc_error_frame_reply(ef_buf.view_of())
+    assert ef_reply.contains("\"code\":\"invalid_config\"")
+    assert ef_reply.contains("\"dispatched\":true")
+    assert !ef_reply.contains("TOPSECRET")
+
+    // Real socket round-trip for resolve_pending_mirror_rpc
+    provide { std.sys.Host, hydraulics.media.native.IoSinkSys } {
+        let pid = std.os.current_pid()
+        let nonce = std.sys.Clock.now() & 0xffff_ffff
+        let dir = "/tmp/hyd-mrpc-${pid}-${nonce}"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        defer {
+            let _ = try std.sys.Fs.remove(dir)
+        }
+        let sock_path = "$dir/r.sock"
+        let listener = std.sys.Unix.listen(sock_path, 4)?
+        defer {
+            let _ = try std.sys.Fs.remove(sock_path)
+        }
+        defer std.sys.Net.close_quiet(move listener)
+        let cli = std.sys.Unix.connect(sock_path)?
+        defer std.sys.Net.close_quiet(move cli)
+        let srv = std.sys.Unix.accept(listener)?
+        let _ = try std.sys.Net.set_nonblocking(srv, true)
+        let pending: Vec<PendingMirrorRpc> = Vec.new_linear()
+        pending.push_linear(PendingMirrorRpc {
+            stream_id: 7
+            opcode: hydraulics.proto.HYD1_RPC_OPEN_URL
+            deadline_ns: std.sys.Clock.now().saturating_add(5_000_000_000)
+            reply_fd: .Some(move srv)
+            safe_url: "https://example.com/path?<redacted>"
+        })
+        assert !resolve_pending_mirror_rpc(mut pending, 99, hydraulics.proto.HYD1_FRAME_RPC_RESP, ok_buf.view_of())
+        assert pending.len() == 1
+        assert resolve_pending_mirror_rpc(mut pending, 7, hydraulics.proto.HYD1_FRAME_RPC_RESP, ok_buf.view_of())
+        assert pending.is_empty()
+        drain_pending_mirror_rpcs(move pending)
+        let got = std.bytes.Bytes.with_capacity(128)
+        let n = std.sys.Net.recv_upto(cli, mut got, 128)?
+        assert n > 0
+        assert got.into_str_lossy() == "{\"ok\":true,\"status\":\"ok\",\"code\":\"\",\"dispatched\":true,\"error\":\"\"}\n"
+    }
+}
+
+test "B5 Hyd1TxQueue handles backpressure via writable Poll wakeup, preserves framing, and latches fatal errors" {
+    provide { std.sys.Host } {
+        let (tx_fd, rx_fd) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move tx_fd)
+        defer std.sys.Net.close_quiet(move rx_fd)
+
+        let poller = std.sys.Poll.open()?
+        defer {
+            let _ = try std.sys.Poll.close(mut poller)
+        }
+        std.sys.Poll.register_fd(
+            mut poller,
+            tx_fd.borrow(),
+            std.sys.Token { raw: TOK_VIDEO },
+            std.sys.Interest.of(.Readable),
+        )?
+        defer deregister_quiet(mut poller, tx_fd)
+
+        let q = Hyd1TxQueue.new(HYD1_TX_QUEUE_MAX_BYTES)
+        let chunk_pay: Vec<u8> = Vec.filled(16_384, 0x5au8)
+        let expected_wire = std.bytes.Bytes.with_capacity(262_144)
+        let frames_sent: u64 = 0
+        // Enqueue and flush until socket send buffer fills (WouldBlock leaves pending bytes + registers Writable).
+        while frames_sent < 64 {
+            chunk_pay[0] = frames_sent.to_u8()
+            hydraulics.proto.encode_hyd1_frame_header(
+                hydraulics.proto.Hyd1FrameHeader {
+                    frame_type: hydraulics.proto.HYD1_FRAME_RPC_REQ
+                    flags: 0
+                    stream_id: (hydraulics.proto.HYD1_STREAM_RPC_MIN_ID + frames_sent.to_u16())
+                    payload_len: chunk_pay.len().to_u32()
+                },
+                mut expected_wire,
+            )
+            expected_wire.push_bytes(chunk_pay.view_of())
+            match q.enqueue_frame(
+                hydraulics.proto.HYD1_FRAME_RPC_REQ,
+                0,
+                hydraulics.proto.HYD1_STREAM_RPC_MIN_ID + frames_sent.to_u16(),
+                chunk_pay.view_of(),
+            ) {
+                .Ok(()) => ()
+                .Err(m) => {
+                    dbg(m)
+                    assert false
+                    return
+                }
+            }
+            match q.flush_nonblocking(tx_fd, mut poller, TOK_VIDEO) {
+                .Ok(()) => ()
+                .Err(m) => {
+                    dbg(m)
+                    assert false
+                    return
+                }
+            }
+            frames_sent += 1
+            if q.pending_bytes() > 0 {
+                break
+            }
+        }
+        assert q.pending_bytes() > 0
+        assert q.writable_registered
+
+        // Enqueue one more frame while backpressured (must succeed without blocking!).
+        let tail_pay = b"tail-frame-ok"
+        hydraulics.proto.encode_hyd1_frame_header(
+            hydraulics.proto.Hyd1FrameHeader {
+                frame_type: hydraulics.proto.HYD1_FRAME_PING
+                flags: 0
+                stream_id: hydraulics.proto.HYD1_STREAM_CTRL_ID
+                payload_len: tail_pay.len().to_u32()
+            },
+            mut expected_wire,
+        )
+        expected_wire.push_bytes(tail_pay)
+        assert q.enqueue_frame(
+            hydraulics.proto.HYD1_FRAME_PING,
+            0,
+            hydraulics.proto.HYD1_STREAM_CTRL_ID,
+            tail_pay,
+        ) is .Ok(())
+
+        // Reject overflow cleanly without corrupting queued bytes.
+        let small_q = Hyd1TxQueue.new(16)
+        assert small_q.enqueue_frame(hydraulics.proto.HYD1_FRAME_PING, 0, 0, b"123456789") is .Err(_)
+        assert small_q.pending_bytes() == 0
+
+        // Drain peer read end and flush via Poll writable wakeups until completely drained.
+        let received = std.bytes.Bytes.with_capacity(expected_wire.len())
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+        let deadline = std.sys.Clock.now().saturating_add(3_000_000_000)
+        while received.len() < expected_wire.len() || q.pending_bytes() > 0 {
+            assert std.sys.Clock.now() < deadline
+            loop {
+                match try std.sys.Net.recv_upto(rx_fd, mut received, 65_536) {
+                    .Ok(0) => break
+                    .Ok(_) => continue
+                    .Err(std.sys.IoError { kind: .WouldBlock, .. }) => break
+                    .Err(e) => fail e
+                }
+            }
+            if q.pending_bytes() > 0 {
+                events.clear()
+                let _ = std.sys.Poll.wait(mut poller, mut events, .Some(50_000_000))?
+                let saw_writable = false
+                for ev in events {
+                    if ev.token.raw == TOK_VIDEO && ev.writable {
+                        saw_writable = true
+                    }
+                }
+                if saw_writable {
+                    assert q.flush_nonblocking(tx_fd, mut poller, TOK_VIDEO) is .Ok(())
+                }
+            }
+        }
+        assert !q.writable_registered
+        assert q.pending_bytes() == 0
+        assert std.bytes.eq(received.view_of(), expected_wire.view_of())
+
+        // Fatal write error after closing peer latches fatal_partial_write.
+        let (ftx, frx) = std.sys.Unix.pair_nonblocking()?
+        std.sys.Net.close_quiet(move frx)
+        defer std.sys.Net.close_quiet(move ftx)
+        let fpoller = std.sys.Poll.open()?
+        defer {
+            let _ = try std.sys.Poll.close(mut fpoller)
+        }
+        std.sys.Poll.register_fd(
+            mut fpoller,
+            ftx.borrow(),
+            std.sys.Token { raw: TOK_VIDEO },
+            std.sys.Interest.of(.Readable),
+        )?
+        defer deregister_quiet(mut fpoller, ftx)
+        let fq = Hyd1TxQueue.new(HYD1_TX_QUEUE_MAX_BYTES)
+        assert fq.enqueue_frame(hydraulics.proto.HYD1_FRAME_PING, 0, 0, b"12345678") is .Ok(())
+        assert fq.flush_nonblocking(ftx, mut fpoller, TOK_VIDEO) is .Err(_)
+        assert fq.fatal_partial_write
+        assert fq.enqueue_frame(hydraulics.proto.HYD1_FRAME_PING, 0, 0, b"12345678") is .Err(_)
+
+        // B5: Poll.modify_fd failure after buffering bytes latches fatal_partial_write so callers fail closed.
+        let (ptx, prx) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move ptx)
+        defer std.sys.Net.close_quiet(move prx)
+        let ppoller = std.sys.Poll.open()?
+        defer {
+            let _ = try std.sys.Poll.close(mut ppoller)
+        }
+        // Intentionally do NOT register ptx in ppoller so modify_fd fails once backpressured.
+        let pq = Hyd1TxQueue.new(HYD1_TX_QUEUE_MAX_BYTES)
+        let pchunk: Vec<u8> = Vec.filled(16_384, 0x33u8)
+        let mod_failed = false
+        let piter: u64 = 0
+        while piter < 64 {
+            assert pq.enqueue_frame(hydraulics.proto.HYD1_FRAME_CONTROL, 0, 0, pchunk.view_of()) is .Ok(())
+            if pq.flush_nonblocking(ptx, mut ppoller, TOK_VIDEO) is .Err(msg) {
+                assert msg.contains("poll modify failed")
+                mod_failed = true
+                break
+            }
+            piter += 1
+        }
+        assert mod_failed
+        assert pq.fatal_partial_write
+    }
+}
