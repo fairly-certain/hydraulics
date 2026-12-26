@@ -97,3 +97,13 @@ timestamp	phase	subject	version_or_commit	metric	value	unit	baseline_ref	delta_p
 2026-12-26T12:38:00Z	w3	hydraulics-w3-native-server	ca535cb+w3	server_x86_64_device_ready_ms	203.25	ms	hydraulics-w3-java-server:server_x86_64_device_ready_ms	-18.3	Pixel_5_API_35 x86_64 1080x2336 1w+3r 3s multi-ABI hydraulics-server.jar (arm64-v8a+x86_64)
 2026-12-26T12:38:00Z	w3	hydraulics-w3-native-server	ca535cb+w3	server_x86_64_first_texture_ms	370.08	ms	hydraulics-w3-java-server:server_x86_64_first_texture_ms	-17.3	Pixel_5_API_35 x86_64 1080x2336 1w+3r 3s multi-ABI hydraulics-server.jar (-77.6ms vs Java)
 2026-12-26T12:38:00Z	w3	hydraulics-w3-native-server	ca535cb+w3	server_x86_64_cpu_ms	276.47	ms	hydraulics-w3-java-server:server_x86_64_cpu_ms	-11.8	Pixel_5_API_35 x86_64 1080x2336 1w+3r 3s multi-ABI hydraulics-server.jar
+2026-12-26T13:33:11Z	w5r3	hydraulics-w5r3-cold	d9cb22e+w5r3	device_ready_ms	188.80	ms	w3-java-server:device_ready_ms	-24.1	emulator-5554,1w+3r,no-audio,native-csd,zipalign-mmap
+2026-12-26T13:33:11Z	w5r3	hydraulics-w5r3-cold	d9cb22e+w5r3	renderer_ready_ms	240.81	ms	-	0.0	emulator-5554,1w+3r,no-audio,native-csd,zipalign-mmap
+2026-12-26T13:33:11Z	w5r3	hydraulics-w5r3-cold	d9cb22e+w5r3	first_texture_ms	384.41	ms	w3-java-server:first_texture_ms	-14.1	emulator-5554,1w+3r,no-audio,native-csd,zipalign-mmap
+2026-12-26T13:33:11Z	w5r3	hydraulics-w5r3-cold	d9cb22e+w5r3	cpu_ms	50.00	ms	w3-java-server:cpu_ms	-84.1	emulator-5554,1w+3r,no-audio,native-csd,zipalign-mmap
+2026-12-26T13:33:11Z	w5r3	hydraulics-w5r3-cold	d9cb22e+w5r3	peak_rss_mib	93.73	MiB	w2-libdecor:client_rss_mib	-25.3	emulator-5554,1w+3r,no-audio,native-csd,zipalign-mmap
+2026-12-26T13:33:11Z	w5r3	hydraulics-w5r3-warm	d9cb22e+w5r3	device_ready_ms	182.93	ms	w3-java-server:device_ready_ms	-26.5	emulator-5554,1w+3r,no-audio,native-csd,zipalign-mmap
+2026-12-26T13:33:11Z	w5r3	hydraulics-w5r3-warm	d9cb22e+w5r3	renderer_ready_ms	242.46	ms	-	0.0	emulator-5554,1w+3r,no-audio,native-csd,zipalign-mmap
+2026-12-26T13:33:11Z	w5r3	hydraulics-w5r3-warm	d9cb22e+w5r3	first_texture_ms	384.72	ms	w3-java-server:first_texture_ms	-14.1	emulator-5554,1w+3r,no-audio,native-csd,zipalign-mmap
+2026-12-26T13:33:11Z	w5r3	hydraulics-w5r3-warm	d9cb22e+w5r3	cpu_ms	50.00	ms	w3-java-server:cpu_ms	-84.1	emulator-5554,1w+3r,no-audio,native-csd,zipalign-mmap
+2026-12-26T13:33:11Z	w5r3	hydraulics-w5r3-warm	d9cb22e+w5r3	peak_rss_mib	93.68	MiB	w2-libdecor:client_rss_mib	-25.3	emulator-5554,1w+3r,no-audio,native-csd,zipalign-mmap

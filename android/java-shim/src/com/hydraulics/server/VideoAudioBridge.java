@@ -54,6 +54,7 @@ final class VideoAudioBridge {
         final boolean cameraHighSpeed;
         final boolean cameraTorch;
         final float cameraZoom;
+        private volatile int cachedVideoAlignment;
 
         VideoConfig(long[] p, String[] s, boolean sendStreamMeta, boolean sendFrameMeta) {
             this.codecId = (int) p[NativeBridge.P_VIDEO_CODEC_ID];
@@ -1200,15 +1201,28 @@ final class VideoAudioBridge {
     }
 
     static int resolveVideoAlignment(VideoConfig cfg) {
-        int minAlign = Math.max(1, cfg.minSizeAlignment);
-        if (cfg.ignoreVideoEncoderConstraints) {
-            return minAlign;
+        int cached = cfg.cachedVideoAlignment;
+        if (cached > 0) {
+            return cached;
         }
-        int effCodec = cfg.codecId == 0 ? NativeBridge.CODEC_ID_H264 : cfg.codecId;
-        int codecAlign = queryCodecAlignment(videoMime(effCodec), cfg.encoderName);
-        int effAlign = Math.max(codecAlign, minAlign);
-        Log.d("Video codec size alignment: codec=" + codecAlign + "px, effective=" + effAlign + "px");
-        return effAlign;
+        synchronized (cfg) {
+            cached = cfg.cachedVideoAlignment;
+            if (cached > 0) {
+                return cached;
+            }
+            int minAlign = Math.max(1, cfg.minSizeAlignment);
+            int effAlign;
+            if (cfg.ignoreVideoEncoderConstraints) {
+                effAlign = minAlign;
+            } else {
+                int effCodec = cfg.codecId == 0 ? NativeBridge.CODEC_ID_H264 : cfg.codecId;
+                int codecAlign = queryCodecAlignment(videoMime(effCodec), cfg.encoderName);
+                effAlign = Math.max(codecAlign, minAlign);
+                Log.d("Video codec size alignment: codec=" + codecAlign + "px, effective=" + effAlign + "px");
+            }
+            cfg.cachedVideoAlignment = effAlign;
+            return effAlign;
+        }
     }
 
     private static int queryCodecAlignment(String mime, String encoderName) {
