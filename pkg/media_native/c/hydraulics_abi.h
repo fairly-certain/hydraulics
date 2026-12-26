@@ -29,6 +29,7 @@ enum HydEventKind {
     HYD_EV_GAMEPAD_REMOVED = 17,
     HYD_EV_GAMEPAD_BUTTON = 18,
     HYD_EV_GAMEPAD_AXIS = 19,
+    HYD_EV_DROP_FILE = 20,
 };
 
 /* Unified codec IDs matching scrcpy v5.2 wire protocol. */

@@ -4,6 +4,9 @@ const TOK_WAYLAND: u64 = 5
 const SDL_POLL_INTERVAL_NS: u64 = 8_000_000
 const DEFAULT_MAX_WINDOW_EDGE: u32 = 960
 const INPUT_EVENT_BATCH: u64 = 32
+const MAX_DROP_PUSH_BYTES: u64 = 268_435_456
+const DROP_QUEUE_CAP: u64 = 64
+const DROP_TRANSFER_TIMEOUT_NS: u64 = 30_000_000_000
 const EV_FLAG_REPEAT: u32 = 1
 const EV_FLAG_FROM_TOUCH: u32 = 4
 const EV_FLAG_CLIPBOARD_OWNER: u32 = 1
@@ -139,24 +142,29 @@ priv fn compute_initial_window_size(
     if req_w > 0 && req_h > 0 {
         return (req_w, req_h)
     }
-    if video_w == 0 || video_h == 0 {
+    let (eff_w, eff_h) = if options.display_orientation.is_swap() {
+        (video_h, video_w)
+    } else {
+        (video_w, video_h)
+    }
+    if eff_w == 0 || eff_h == 0 {
         let w = if req_w > 0 { req_w } else { 640 }
         let h = if req_h > 0 { req_h } else { 480 }
         return (w, h)
     }
     if req_w > 0 {
-        let h = std.num.max(1, (video_h.to_u64() * req_w.to_u64()) / video_w.to_u64()).to_u32()
+        let h = std.num.max(1, (eff_h.to_u64() * req_w.to_u64()) / eff_w.to_u64()).to_u32()
         return (req_w, std.num.min(h, 16_384))
     }
     if req_h > 0 {
-        let w = std.num.max(1, (video_w.to_u64() * req_h.to_u64()) / video_h.to_u64()).to_u32()
+        let w = std.num.max(1, (eff_w.to_u64() * req_h.to_u64()) / eff_h.to_u64()).to_u32()
         return (std.num.min(w, 16_384), req_h)
     }
     let max_edge = DEFAULT_MAX_WINDOW_EDGE.to_u64()
-    let vw = video_w.to_u64()
-    let vh = video_h.to_u64()
+    let vw = eff_w.to_u64()
+    let vh = eff_h.to_u64()
     if vw <= max_edge && vh <= max_edge {
-        return (video_w, video_h)
+        return (eff_w, eff_h)
     }
     if vw >= vh {
         let h = std.num.max(1, (vh * max_edge) / vw).to_u32()
@@ -167,21 +175,27 @@ priv fn compute_initial_window_size(
     }
 }
 
-priv fn compute_fit_rect(
+priv fn compute_oriented_fit_rect(
     src_w: u32,
     src_h: u32,
     dst_w: u32,
     dst_h: u32,
+    orient: hydraulics.core.Orientation,
 ) -> hydraulics.core.Rect {
-    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+    let (eff_w, eff_h) = if orient.is_swap() {
+        (src_h, src_w)
+    } else {
+        (src_w, src_h)
+    }
+    if eff_w == 0 || eff_h == 0 || dst_w == 0 || dst_h == 0 {
         return hydraulics.core.Rect { x: 0, y: 0, width: dst_w, height: dst_h }
     }
-    let lhs = dst_w.to_u64() * src_h.to_u64()
-    let rhs = dst_h.to_u64() * src_w.to_u64()
+    let lhs = dst_w.to_u64() * eff_h.to_u64()
+    let rhs = dst_h.to_u64() * eff_w.to_u64()
     let (rw, rh) = if lhs > rhs {
-        (std.num.max(1, rhs / src_h.to_u64()).to_u32(), dst_h)
+        (std.num.max(1, rhs / eff_h.to_u64()).to_u32(), dst_h)
     } else {
-        (dst_w, std.num.max(1, lhs / src_w.to_u64()).to_u32())
+        (dst_w, std.num.max(1, lhs / eff_w.to_u64()).to_u32())
     }
     let x = ((dst_w.to_i64() - rw.to_i64()) / 2).to_i32()
     let y = ((dst_h.to_i64() - rh.to_i64()) / 2).to_i32()
@@ -626,10 +640,169 @@ priv fn write_host_clipboard(window: ActiveWindow, text: str) -> bool needs {
     }
 }
 
+priv fn set_window_orientation(
+    window: ActiveWindow,
+    orient: hydraulics.core.Orientation,
+) -> Result<(), str> needs {
+    hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.Sdl3Sys,
+} {
+    let raw = orient.to_u8().to_u32()
+    match window {
+        .None => .Ok(())
+        .Wayland(win) => match try win.set_orientation(raw) {
+            .Ok(()) => .Ok(())
+            .Err(e) => .Err("wayland set_orientation failed: ${e}")
+        }
+        .Sdl3(win) => match try win.set_orientation(raw) {
+            .Ok(()) => .Ok(())
+            .Err(e) => .Err("sdl3 set_orientation failed: ${e}")
+        }
+    }
+}
+
+priv fn pop_window_drop_path(window: ActiveWindow) -> Option<str> needs {
+    std.sys.Stdio,
+    hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.Sdl3Sys,
+} {
+    match window {
+        .None => .None
+        .Wayland(win) => match try win.pop_drop_path() {
+            .Ok(opt) => opt
+            .Err(e) => {
+                std.sys.Stdio.eprintln("[hydraulics] warn: wayland pop_drop_path failed: ${e}")
+                .None
+            }
+        }
+        .Sdl3(win) => match try win.pop_drop_path() {
+            .Ok(opt) => opt
+            .Err(e) => {
+                std.sys.Stdio.eprintln("[hydraulics] warn: sdl3 pop_drop_path failed: ${e}")
+                .None
+            }
+        }
+    }
+}
+
+priv struct DropWorkItem {
+    local_path: str
+    kind: hydraulics.core.DropKind
+    remote_path: str
+}
+
+priv fn enqueue_drop_payload(
+    drop_ch: std.sync.Channel<DropWorkItem>,
+    push_target: str,
+    raw_payload: str,
+    is_wayland: bool,
+) needs { std.sys.Stdio } {
+    if is_wayland {
+        let items = hydraulics.core.parse_uri_list_drop(raw_payload, push_target)
+        for item in move items {
+            let work = DropWorkItem {
+                local_path: move item.local_path
+                kind: item.kind
+                remote_path: move item.remote_path
+            }
+            if drop_ch.try_send(move work) is .Err(err) {
+                match err {
+                    .Full { item: dropped } => {
+                        std.sys.Stdio.eprintln("[hydraulics] warn: drop transfer queue full, skipping '${dropped.local_path}'")
+                    }
+                    .Closed { .. } => break
+                }
+            }
+        }
+    } else if hydraulics.core.parse_raw_path_drop(raw_payload, push_target) is .Some(item) {
+        let work = DropWorkItem {
+            local_path: move item.local_path
+            kind: item.kind
+            remote_path: move item.remote_path
+        }
+        if drop_ch.try_send(move work) is .Err(err) {
+            match err {
+                .Full { item: dropped } => {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: drop transfer queue full, skipping '${dropped.local_path}'")
+                }
+                .Closed { .. } => ()
+            }
+        }
+    }
+}
+
+priv fn drop_worker_loop(
+    drop_ch: std.sync.Channel<DropWorkItem>,
+    cancel: std.sync.Atomic<bool>,
+    endpoint: hydraulics.adb.Endpoint,
+    adb_program: str,
+    serial: str,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    loop {
+        if cancel.load(.Acquire) {
+            break
+        }
+        let item = drop_ch.recv() catch {
+            std.sync.ChannelClosed {} => break
+        }
+        if cancel.load(.Acquire) {
+            break
+        }
+        match item.kind {
+            .Apk => {
+                write_line("INFO: Installing ${item.local_path}...")
+                match try hydraulics.adb.adb_install_apk_with_program(
+                    adb_program,
+                    serial,
+                    item.local_path,
+                    DROP_TRANSFER_TIMEOUT_NS,
+                ) {
+                    .Ok(()) => write_line("INFO: ${item.local_path} successfully installed")
+                    .Err(e) => std.sys.Stdio.eprintln("[hydraulics] warn: failed installing '${item.local_path}': ${e}")
+                }
+            }
+            .PushFile => {
+                write_line("INFO: Pushing ${item.local_path} -> ${item.remote_path}...")
+                let file_bytes = std.sys.Fs.read_regular_bounded(item.local_path, MAX_DROP_PUSH_BYTES) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("[hydraulics] warn: failed reading '${item.local_path}': ${e}")
+                        continue
+                    }
+                }
+                if cancel.load(.Acquire) {
+                    break
+                }
+                match try hydraulics.adb.smart_push_bytes_with_timeout(
+                    endpoint,
+                    serial,
+                    item.remote_path,
+                    0o644,
+                    file_bytes.view_of(),
+                    DROP_TRANSFER_TIMEOUT_NS,
+                ) {
+                    .Ok(()) => write_line("INFO: ${item.local_path} pushed to ${item.remote_path}")
+                    .Err(e) => std.sys.Stdio.eprintln("[hydraulics] warn: failed pushing '${item.local_path}': ${e}")
+                }
+            }
+        }
+    }
+}
+
 priv fn apply_input_actions(
     move actions: Vec<hydraulics.core.InputAction>,
     mut input_state: hydraulics.core.InputState,
     prev_orientation: hydraulics.core.Orientation,
+    session_w: u32,
+    session_h: u32,
+    win_w: u32,
+    win_h: u32,
     mut sender: hydraulics.client.ControlSender,
     control_open: bool,
     control_fd_opt: Option<std.os.Fd>,
@@ -692,8 +865,21 @@ priv fn apply_input_actions(
             | .RotateClientRight
             | .FlipClientHorizontal
             | .FlipClientVertical => {
-                input_state.orientation = prev_orientation
-                write_line("INFO: client-side rotation/flip is not yet supported by renderer; keeping displayed orientation")
+                let next_orient = input_state.orientation
+                match set_window_orientation(window, next_orient) {
+                    .Ok(()) => {
+                        let fit = compute_oriented_fit_rect(session_w, session_h, win_w, win_h, next_orient)
+                        let vsize = hydraulics.core.Size { width: session_w, height: session_h }
+                        input_state.set_geometry(fit, vsize, next_orient)
+                        if has_decoded_frame {
+                            needs_represent = true
+                        }
+                    }
+                    .Err(msg) => {
+                        input_state.orientation = prev_orientation
+                        std.sys.Stdio.eprintln("[hydraulics] warn: $msg")
+                    }
+                }
             }
             .PauseDisplay { paused } => {
                 if display_paused && !paused && has_decoded_frame {
@@ -728,6 +914,8 @@ priv fn pump_window_events(
     mut decoder: ActiveDecoder,
     mut ev_buf: Vec<hydraulics.media.native.InputEvent>,
     mut input_state: hydraulics.core.InputState,
+    drop_ch: std.sync.Channel<DropWorkItem>,
+    push_target: str,
     session_w: u32,
     session_h: u32,
     mut win_w: u32,
@@ -784,13 +972,29 @@ priv fn pump_window_events(
                 stop_loop = true
                 return
             }
+            if kind == hydraulics.media.native.EV_DROP_FILE {
+                let ignore_drop = !control_open || !input_state.control
+                let logged_ignore = false
+                loop {
+                    let .Some(raw_drop) = pop_window_drop_path(window) else { break }
+                    if ignore_drop {
+                        if !logged_ignore {
+                            write_line("INFO: ignoring file drop (--no-control)")
+                            logged_ignore = true
+                        }
+                        continue
+                    }
+                    enqueue_drop_payload(drop_ch, push_target, raw_drop, is_wayland)
+                }
+                continue
+            }
             if kind == hydraulics.media.native.EV_RESIZE {
                 if ev.x > 0 && ev.y > 0 {
                     win_w = ev.x.to_u32()
                     win_h = ev.y.to_u32()
-                    let fit = compute_fit_rect(session_w, session_h, win_w, win_h)
-                    let vsize = hydraulics.core.Size { width: session_w, height: session_h }
                     let orient = input_state.orientation
+                    let fit = compute_oriented_fit_rect(session_w, session_h, win_w, win_h, orient)
+                    let vsize = hydraulics.core.Size { width: session_w, height: session_h }
                     input_state.set_geometry(fit, vsize, orient)
                     if flex_display && control_open {
                         resizer.request(hydraulics.core.Size { width: win_w, height: win_h }, mono_ms())
@@ -836,6 +1040,10 @@ priv fn pump_window_events(
                     move actions,
                     mut input_state,
                     prev_orientation,
+                    session_w,
+                    session_h,
+                    win_w,
+                    win_h,
                     mut sender,
                     control_open,
                     control_fd_opt,
@@ -863,6 +1071,10 @@ priv fn pump_window_events(
                         move actions,
                         mut input_state,
                         prev_orientation,
+                        session_w,
+                        session_h,
+                        win_w,
+                        win_h,
                         mut sender,
                         control_open,
                         control_fd_opt,
@@ -901,6 +1113,10 @@ priv fn pump_window_events(
                     move actions,
                     mut input_state,
                     prev_orientation,
+                    session_w,
+                    session_h,
+                    win_w,
+                    win_h,
                     mut sender,
                     control_open,
                     control_fd_opt,
@@ -934,6 +1150,10 @@ priv fn pump_window_events(
                     move actions,
                     mut input_state,
                     prev_orientation,
+                    session_w,
+                    session_h,
+                    win_w,
+                    win_h,
                     mut sender,
                     control_open,
                     control_fd_opt,
@@ -965,6 +1185,10 @@ priv fn pump_window_events(
                     move actions,
                     mut input_state,
                     prev_orientation,
+                    session_w,
+                    session_h,
+                    win_w,
+                    win_h,
                     mut sender,
                     control_open,
                     control_fd_opt,
@@ -1007,6 +1231,10 @@ priv fn pump_window_events(
                     move actions,
                     mut input_state,
                     prev_orientation,
+                    session_w,
+                    session_h,
+                    win_w,
+                    win_h,
                     mut sender,
                     control_open,
                     control_fd_opt,
@@ -1085,6 +1313,11 @@ pub fn open_window_for_session(
     if std.os.target() is .Linux && !(options.video_backend is .Sdl3) {
         match try hydraulics.media.native.WaylandWindow.open_with_options(title, win_w, win_h, options.window_borderless) {
             .Ok(wl_win) => {
+                if !(options.display_orientation is .Orient0) {
+                    if (try wl_win.set_orientation(options.display_orientation.to_u8().to_u32())) is .Err(e) {
+                        std.sys.Stdio.eprintln("[hydraulics] warn: failed setting Wayland orientation: ${e}")
+                    }
+                }
                 if options.fullscreen {
                     if (try wl_win.set_fullscreen(true)) is .Err(e) {
                         std.sys.Stdio.eprintln("[hydraulics] warn: failed entering fullscreen: ${e}")
@@ -1109,6 +1342,11 @@ pub fn open_window_for_session(
         }
     }
     let sdl_win = open_sdl3_window_with_icon(title, win_w, win_h, options.fullscreen)?
+    if !(options.display_orientation is .Orient0) {
+        if (try sdl_win.set_orientation(options.display_orientation.to_u8().to_u32())) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] warn: failed setting SDL3 orientation: ${e}")
+        }
+    }
     .Ok((.Sdl3(move sdl_win), -1))
 }
 
@@ -1318,30 +1556,52 @@ priv fn decode_and_present_frame(
     }
 }
 
+@derive(Copy, Eq, Show)
+priv enum FocusOutcome {
+    Activated
+    Fallback
+    Failed
+}
+
 priv fn raise_active_window(
     mut window: ActiveWindow,
     mut decoder: ActiveDecoder,
     device_title: str,
     has_decoded_frame: bool,
-) -> u32 needs {
+    token_opt: Option<str>,
+) -> (u32, FocusOutcome) needs {
     std.sys.Stdio,
     hydraulics.media.native.VkWlSys,
     hydraulics.media.native.Sdl3Sys,
 } {
     match window {
         .Sdl3(win) => {
-            if (try win.raise()) is .Err(e) {
-                std.sys.Stdio.eprintln("[hydraulics] warn: sdl3 raise failed: ${e}")
+            let outcome: FocusOutcome = match try win.raise() {
+                .Ok(()) => .Activated
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: sdl3 raise failed: ${e}")
+                    .Failed
+                }
             }
-            win.present_backend()
+            (win.present_backend(), outcome)
         }
         .Wayland(win) => {
+            let outcome: FocusOutcome = match try win.raise_with_token(token_opt) {
+                .Ok(()) => .Activated
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: wayland xdg_activation raise failed: ${e}")
+                    match e {
+                        .ActivationUnavailable | .ActivationTimedOut => .Fallback
+                        _ => .Failed
+                    }
+                }
+            }
             if (try win.set_title(device_title)) is .Err(e) {
                 std.sys.Stdio.eprintln("[hydraulics] warn: wayland set_title failed during focus: ${e}")
             }
-            if has_decoded_frame {
+            let tag = if has_decoded_frame {
                 match present_last_frame(mut decoder, mut window) {
-                    .Ok(tag) => tag
+                    .Ok(t) => t
                     .Err(msg) => {
                         std.sys.Stdio.eprintln("[hydraulics] warn: $msg")
                         window_backend_tag(window)
@@ -1350,8 +1610,9 @@ priv fn raise_active_window(
             } else {
                 win.present_backend()
             }
+            (tag, outcome)
         }
-        .None => hydraulics.media.native.PRESENT_NONE
+        .None => (hydraulics.media.native.PRESENT_NONE, .Failed)
     }
 }
 
@@ -1364,6 +1625,7 @@ pub fn run_mirror(
     options: hydraulics.core.Options,
     server_path_arg: Option<str>,
 ) -> u8 needs {
+    std.tasks.Tasks,
     std.sys.Net,
     std.sys.Unix,
     std.sys.Poll,
@@ -1636,10 +1898,18 @@ pub fn run_mirror(
         shortcut_mods: options.shortcut_mods
         content_rect: hydraulics.core.Rect { x: 0, y: 0, width: 0, height: 0 }
         video_size: hydraulics.core.Size { width: 0, height: 0 }
-        orientation: .Orient0
+        orientation: options.display_orientation
     })
-    if !(options.display_orientation is .Orient0) {
-        std.sys.Stdio.eprintln("[hydraulics] warn: client-side --display-orientation is not yet applied by renderer; keeping .Orient0 for coordinate parity")
+    let push_target = match options.push_target {
+        .Some(t) => t.clone()
+        .None => ""
+    }
+    let adb_program = hydraulics.adb.resolve_adb_program()
+    let drop_ch = std.sync.Channel.new<DropWorkItem>(DROP_QUEUE_CAP)
+    defer std.sync.Channel.release(move drop_ch)
+    let drop_cancel = std.sync.Atomic.new<bool>(!control_open)
+    if !control_open {
+        std.sync.Channel.close(drop_ch)
     }
 
     let start_ns = std.sys.Clock.now()
@@ -1675,6 +1945,15 @@ pub fn run_mirror(
     let exit_code: u8 = 0
     let stop_loop = false
 
+    scope {
+    let drop_worker = fork {
+        drop_worker_loop(drop_ch, drop_cancel, endpoint, adb_program, serial)
+    }
+    defer {
+        drop_cancel.store(true, .Release)
+        std.sync.Channel.close(drop_ch)
+        std.tasks.Task.cancel(move drop_worker)
+    }
     while !stop_loop {
         let now_ns = std.sys.Clock.now()
         if has_limit && now_ns >= limit_deadline_ns {
@@ -1950,9 +2229,9 @@ pub fn run_mirror(
                                 stop_loop = true
                                 break
                             }
-                            let fit = compute_fit_rect(session_w, session_h, win_w, win_h)
-                            let vsize = hydraulics.core.Size { width: session_w, height: session_h }
                             let orient = input_state.orientation
+                            let fit = compute_oriented_fit_rect(session_w, session_h, win_w, win_h, orient)
+                            let vsize = hydraulics.core.Size { width: session_w, height: session_h }
                             input_state.set_geometry(fit, vsize, orient)
                         }
                         .Packet { config, key_frame, pts_us, .. } => {
@@ -2046,6 +2325,8 @@ pub fn run_mirror(
                 mut decoder,
                 mut ev_buf,
                 mut input_state,
+                drop_ch,
+                push_target,
                 session_w,
                 session_h,
                 mut win_w,
@@ -2071,8 +2352,13 @@ pub fn run_mirror(
 
         if !stop_loop && options.flex_display && control_open && control_fd_opt is .Some(cfd) {
             if resizer.poll_due(mono_ms()) is .Some(sz) {
-                let rw = std.num.min(sz.width, 65_535).to_u16()
-                let rh = std.num.min(sz.height, 65_535).to_u16()
+                let oriented = hydraulics.core.flex_resize_for_orientation(
+                    sz.width,
+                    sz.height,
+                    input_state.orientation,
+                )
+                let rw = std.num.min(oriented.width, 65_535).to_u16()
+                let rh = std.num.min(oriented.height, 65_535).to_u16()
                 if rw > 0 && rh > 0 {
                     if (try sender.send_msg(cfd, .ResizeDisplay { width: rw, height: rh })) is .Err(e) {
                         std.sys.Stdio.eprintln("[hydraulics] warn: failed sending ResizeDisplay: ${e}")
@@ -2086,16 +2372,56 @@ pub fn run_mirror(
         }
         if !stop_loop && ipc_client_ready {
             if ipc_server.poll_client_command(mut poller) is .Some(cmd) {
-                if cmd == "focus" {
-                    let tag = raise_active_window(mut window, mut decoder, device_title, has_decoded_frame)
-                    if tag != hydraulics.media.native.PRESENT_NONE {
-                        active_pres_tag = tag
+                match parse_ipc_command(cmd) {
+                    .Focus(token_opt) => {
+                        let (tag, focus_outcome) = raise_active_window(
+                            mut window,
+                            mut decoder,
+                            device_title,
+                            has_decoded_frame,
+                            token_opt,
+                        )
+                        if tag != hydraulics.media.native.PRESENT_NONE {
+                            active_pres_tag = tag
+                        }
+                        match focus_outcome {
+                            .Activated => ipc_server.reply_and_close(mut poller, b"ok\n")
+                            .Fallback => ipc_server.reply_and_close(mut poller, b"ok_fallback\n")
+                            .Failed => ipc_server.reply_and_close(mut poller, b"err\n")
+                        }
+                        if window is .Wayland(_) {
+                            pump_window_events(
+                                mut window,
+                                mut decoder,
+                                mut ev_buf,
+                                mut input_state,
+                                drop_ch,
+                                push_target,
+                                session_w,
+                                session_h,
+                                mut win_w,
+                                mut win_h,
+                                mut sender,
+                                control_open,
+                                control_fd_opt,
+                                mut is_fullscreen,
+                                mut display_paused,
+                                has_decoded_frame,
+                                mut active_pres_tag,
+                                mut last_clipboard,
+                                mut fps_enabled,
+                                mut fps_counter,
+                                mut resizer,
+                                options.flex_display,
+                                mut stop_loop,
+                            )
+                            if stop_loop {
+                                break
+                            }
+                        }
                     }
-                    ipc_server.reply_and_close(mut poller, b"ok\n")
-                } else if cmd == "ping" {
-                    ipc_server.reply_and_close(mut poller, b"ok\n")
-                } else {
-                    ipc_server.reply_and_close(mut poller, b"err\n")
+                    .Ping => ipc_server.reply_and_close(mut poller, b"ok\n")
+                    .Invalid => ipc_server.reply_and_close(mut poller, b"err\n")
                 }
             }
         }
@@ -2236,6 +2562,7 @@ pub fn run_mirror(
                 }
             }
         }
+    }
     }
 
     let steady_allocs: u64 = if steady_armed {

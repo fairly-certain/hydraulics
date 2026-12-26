@@ -26,6 +26,30 @@ int32_t hyd_vdec_decode_packet(
     int32_t is_config,
     HydFrameMetrics *out_metrics);
 
+/* Borrowed frame descriptor for direct-plane / zero-copy presentation.
+ * kind:
+ *   0 = unsupported (fall back to hyd_vdec_get_bgra)
+ *   1 = NV12 planar (planes[0]=Y, planes[1]=UV)
+ *   2 = YUV420P planar (planes[0]=Y, planes[1]=U, planes[2]=V)
+ *   3 = macOS CVPixelBufferRef (cv_pixel_buffer holds the borrowed buffer)
+ */
+typedef struct HydRawFrame {
+    uint32_t kind;
+    uint32_t width;
+    uint32_t height;
+    int32_t full_range;
+    int32_t bt709;
+    uint32_t dec_backend;
+    uint64_t frame_index;
+    const uint8_t *planes[3];
+    int32_t linesize[3];
+    void *cv_pixel_buffer;
+} HydRawFrame;
+
+int32_t hyd_vdec_get_raw_frame(
+    uint64_t handle,
+    HydRawFrame *out_frame);
+
 int32_t hyd_vdec_get_bgra(
     uint64_t handle,
     uint8_t **out_ptr,
@@ -69,8 +93,12 @@ int32_t hyd_wl_present_decoder_frame(
 int32_t hyd_wl_set_title(uint64_t handle, const char *title);
 int32_t hyd_wl_set_fullscreen(uint64_t handle, int32_t fullscreen);
 int32_t hyd_wl_set_relative_pointer(uint64_t handle, int32_t enabled);
+int32_t hyd_wl_set_orientation(uint64_t handle, uint32_t orientation);
+int32_t hyd_wl_raise_window(uint64_t handle);
+int32_t hyd_wl_raise_window_with_token(uint64_t handle, const char *token_or_null);
 int32_t hyd_wl_get_clipboard(uint64_t handle, uint8_t *out_buf, uint32_t cap);
 int32_t hyd_wl_set_clipboard(uint64_t handle, const char *text);
+int32_t hyd_wl_pop_drop_path(uint64_t handle, uint8_t *out_buf, uint32_t cap);
 void hyd_wl_close(uint64_t handle);
 
 #ifdef __cplusplus

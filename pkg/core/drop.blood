@@ -1,0 +1,321 @@
+namespace hydraulics.core
+
+/// Default Android destination directory matching scrcpy v5.2 (`DEFAULT_PUSH_TARGET`).
+pub const DEFAULT_PUSH_TARGET: str = "/sdcard/Download/"
+
+/// Upper bound on items parsed from a single drag-and-drop payload.
+pub const MAX_DROP_ITEMS: u64 = 64
+
+/// Classification of a dropped file entry.
+@derive(Copy, Eq, Show)
+pub enum DropKind {
+    Apk
+    PushFile
+}
+
+/// A validated drag-and-drop entry ready for APK install or adb file push.
+@derive(Eq, Show)
+pub struct DropItem {
+    pub local_path: str
+    pub kind: DropKind
+    pub remote_path: str
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32
+    } else {
+        b
+    }
+}
+
+priv fn trim_ascii_ws(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0
+    while start < n && is_ascii_ws(s.byte(start)) {
+        start += 1
+    }
+    let end = n
+    while end > start && is_ascii_ws(s.byte(end - 1)) {
+        end -= 1
+    }
+    if start == end {
+        ""
+    } else {
+        s[start..end].clone()
+    }
+}
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+priv fn contains_nul(s: str) -> bool {
+    let n = s.len()
+    for i in 0..n {
+        if s.byte(i) == 0 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn contains_control_byte(s: str) -> bool {
+    let n = s.len()
+    for i in 0..n {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7f {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_localhost_authority(s: str, start: u64, end: u64) -> bool {
+    let len = end - start
+    if len == 0 {
+        return true
+    }
+    if len != 9 {
+        return false
+    }
+    let target = "localhost"
+    for i in 0..9 {
+        if ascii_lower(s.byte(start + i)) != target.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn decode_percent_utf8(s: str, start: u64) -> Option<str> {
+    let n = s.len()
+    let out: Vec<u8> = Vec.with_capacity(n - start)
+    let i = start
+    while i < n {
+        let b = s.byte(i)
+        if b == 0 {
+            return .None
+        }
+        if b == '%' {
+            if i + 2 >= n {
+                return .None
+            }
+            let .Some(hi) = hex_digit(s.byte(i + 1)) else {
+                return .None
+            }
+            let .Some(lo) = hex_digit(s.byte(i + 2)) else {
+                return .None
+            }
+            let decoded: u8 = (hi << 4) | lo
+            if decoded == 0 {
+                return .None
+            }
+            out.push(decoded)
+            i += 3
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    let text = std.text.from_utf8(out) catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(text)
+}
+
+/// Decodes a single `text/uri-list` entry into a local UTF-8 filesystem path.
+///
+/// Strictly requires a `file://` URI with an empty or case-insensitive `localhost` authority.
+/// Rejects comments, blank strings, bare/relative paths, remote authorities, other URI schemes,
+/// malformed percent escapes, NUL bytes, and invalid UTF-8.
+pub fn decode_file_uri(raw: str) -> Option<str> {
+    let trimmed = trim_ascii_ws(raw)
+    if trimmed.is_empty() || trimmed.byte(0) == '#' {
+        return .None
+    }
+    if !trimmed.starts_with("file://") {
+        return .None
+    }
+    let n = trimmed.len()
+    let slash: u64 = 7
+    while slash < n && trimmed.byte(slash) != '/' {
+        slash += 1
+    }
+    if slash >= n {
+        return .None
+    }
+    if !is_localhost_authority(trimmed, 7, slash) {
+        return .None
+    }
+    decode_percent_utf8(trimmed, slash)
+}
+
+priv fn last_slash_index(s: str) -> Option<u64> {
+    let n = s.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == '/' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Returns true when `path` has a case-insensitive `.apk` extension and a non-empty stem.
+/// Rejects trailing slashes and bare `.apk` basenames.
+pub fn is_apk_path(path: str) -> bool {
+    let n = path.len()
+    let base_start: u64 = match last_slash_index(path) {
+        .Some(idx) => idx + 1
+        .None => 0
+    }
+    let base_len = n - base_start
+    if base_len <= 4 {
+        return false
+    }
+    path.byte(n - 4) == '.'
+        && ascii_lower(path.byte(n - 3)) == 'a'
+        && ascii_lower(path.byte(n - 2)) == 'p'
+        && ascii_lower(path.byte(n - 1)) == 'k'
+}
+
+priv fn build_remote_push_path(
+    local_path: str,
+    push_target: str,
+    allow_raw_basename_ctrl: bool,
+) -> Option<str> {
+    let n = local_path.len()
+    if n == 0 {
+        return .None
+    }
+    let base_start: u64 = match last_slash_index(local_path) {
+        .Some(idx) => idx + 1
+        .None => 0
+    }
+    if base_start >= n {
+        return .None
+    }
+    let base_len = n - base_start
+    if base_len == 1 && local_path.byte(base_start) == '.' {
+        return .None
+    }
+    if base_len == 2
+        && local_path.byte(base_start) == '.'
+        && local_path.byte(base_start + 1) == '.'
+    {
+        return .None
+    }
+    let basename = local_path[base_start..n].clone()
+    if allow_raw_basename_ctrl {
+        if contains_nul(basename) {
+            return .None
+        }
+    } else if contains_control_byte(basename) {
+        return .None
+    }
+
+    let trimmed_target = trim_ascii_ws(push_target)
+    let target = if trimmed_target.is_empty() {
+        DEFAULT_PUSH_TARGET
+    } else {
+        trimmed_target
+    }
+    if contains_control_byte(target) {
+        return .None
+    }
+
+    let target_end = target.len()
+    while target_end > 0 && target.byte(target_end - 1) == '/' {
+        target_end -= 1
+    }
+
+    let out = if target_end == 0 {
+        ""
+    } else {
+        target[0..target_end].clone()
+    }
+    out.push("/")
+    out.push(basename)
+    .Some(out)
+}
+
+/// Joins the target directory and `local_path`'s basename into a clean remote Android path.
+///
+/// Falls back to `DEFAULT_PUSH_TARGET` when `push_target` is empty or whitespace-only.
+/// Rejects empty, `.`, `..`, trailing-slash basenames, and control bytes (`< 0x20` or `0x7f`).
+pub fn derive_remote_push_path(local_path: str, push_target: str) -> Option<str> {
+    build_remote_push_path(local_path, push_target, false)
+}
+
+/// Parses a Wayland `text/uri-list` drop payload into classified `DropItem` entries.
+///
+/// Splits on `\n`, handles `\r\n`, ignores blank lines and `#` comments, requires valid local
+/// `file://` URIs via `decode_file_uri`, classifies `.apk` vs push files, and caps output at
+/// `MAX_DROP_ITEMS`.
+pub fn parse_uri_list_drop(payload: str, push_target: str) -> Vec<DropItem> {
+    let items: Vec<DropItem> = []
+    let lines = payload.split("\n")
+    for line in lines {
+        if items.len() >= MAX_DROP_ITEMS {
+            break
+        }
+        let .Some(local_path) = decode_file_uri(line) else {
+            continue
+        }
+        if is_apk_path(local_path) {
+            items.push(DropItem {
+                local_path: move local_path
+                kind: .Apk
+                remote_path: ""
+            })
+        } else {
+            let .Some(remote_path) = derive_remote_push_path(local_path, push_target) else {
+                continue
+            }
+            items.push(DropItem {
+                local_path: move local_path
+                kind: .PushFile
+                remote_path: move remote_path
+            })
+        }
+    }
+    items
+}
+
+/// Parses a single raw filesystem path from SDL3 `SDL_EVENT_DROP_FILE` without trimming trailing
+/// spaces or splitting on `\n`. Preserves spaces and newlines verbatim; only rejects empty
+/// strings, interior NUL bytes, and invalid remote push targets/basenames (`.`, `..`, trailing `/`).
+pub fn parse_raw_path_drop(path: str, push_target: str) -> Option<DropItem> {
+    if path.is_empty() || contains_nul(path) {
+        return .None
+    }
+    if is_apk_path(path) {
+        return .Some(DropItem {
+            local_path: path.clone()
+            kind: .Apk
+            remote_path: ""
+        })
+    }
+    let .Some(remote_path) = build_remote_push_path(path, push_target, true) else {
+        return .None
+    }
+    .Some(DropItem {
+        local_path: path.clone()
+        kind: .PushFile
+        remote_path: move remote_path
+    })
+}

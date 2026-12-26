@@ -485,7 +485,7 @@ pub fn connect_tunnel_forward(
     connect_forward_with_backoff(endpoint, local_port, dummy_mode_for(spec), max_attempts)?
 }
 
-priv fn resolve_adb_program() -> str needs { std.sys.Env } {
+pub fn resolve_adb_program() -> str needs { std.sys.Env } {
     match std.sys.Env.var_non_empty("ADB") {
         .Some(path) => path,
         .None => "adb",
@@ -620,20 +620,38 @@ pub fn adb_start_server_if_needed(
     }
 }
 
-/// Runs `adb -s <serial> install -r <apk_path>` in its own process group with bounded timeout.
-pub fn adb_install_apk(
+/// Runs `<adb_program> -s <serial> install -r <apk_path>` in its own process group with a
+/// bounded timeout, without reading `std.sys.Env` (safe to run inside scoped worker forks).
+pub fn adb_install_apk_with_program(
+    adb_program: str,
     serial: str,
     apk_path: str,
     timeout_ns: u64,
-) needs { std.sys.Process, std.sys.Env } fails { AdbSmartError } {
+) needs { std.sys.Process } fails { AdbSmartError } {
+    if adb_program.is_empty() {
+        fail .Protocol("empty adb program for adb install")
+    }
     if serial.is_empty() {
         fail .Protocol("empty serial for adb install")
     }
     if apk_path.is_empty() {
         fail .Protocol("empty apk_path for adb install")
     }
-    let (exit, stderr_text) = run_adb_subprocess(["-s", serial.clone(), "install", "-r", apk_path.clone()], timeout_ns)?
+    let (exit, stderr_text) = run_program_subprocess(
+        adb_program,
+        ["-s", serial.clone(), "install", "-r", apk_path.clone()],
+        timeout_ns,
+    )?
     if !(exit is .Code { code: 0 }) {
         fail .Protocol(format_adb_failure("adb install", exit, stderr_text))
     }
+}
+
+/// Runs `adb -s <serial> install -r <apk_path>` in its own process group with bounded timeout.
+pub fn adb_install_apk(
+    serial: str,
+    apk_path: str,
+    timeout_ns: u64,
+) needs { std.sys.Process, std.sys.Env } fails { AdbSmartError } {
+    adb_install_apk_with_program(resolve_adb_program(), serial, apk_path, timeout_ns)?
 }

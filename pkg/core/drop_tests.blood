@@ -1,0 +1,159 @@
+namespace hydraulics.core
+
+test "drop decode_file_uri handles file URIs, localhost, percent escapes, and UTF-8" {
+    assert decode_file_uri("file:///tmp/app.apk") == .Some("/tmp/app.apk")
+    assert decode_file_uri("  file:///tmp/My%20App.apk\r\n") == .Some("/tmp/My App.apk")
+    assert decode_file_uri("file:///tmp/100%25.txt") == .Some("/tmp/100%.txt")
+    assert decode_file_uri("file:///tmp/caf%C3%A9.png") == .Some("/tmp/café.png")
+    assert decode_file_uri("file://localhost/tmp/a.apk") == .Some("/tmp/a.apk")
+    assert decode_file_uri("file://LocalHost/tmp/b.apk") == .Some("/tmp/b.apk")
+    assert decode_file_uri("file://LOCALHOST/tmp/c.apk") == .Some("/tmp/c.apk")
+    assert decode_file_uri("file:///tmp/lower%2f%c3%a9.txt") == .Some("/tmp/lower/é.txt")
+}
+
+test "drop decode_file_uri rejects comments, blank lines, bare paths, remote hosts, schemes, NUL, and bad UTF-8" {
+    assert decode_file_uri("") == .None
+    assert decode_file_uri("   \t\r\n") == .None
+    assert decode_file_uri("# comment line") == .None
+    assert decode_file_uri("  # indented comment") == .None
+    assert decode_file_uri("foo.apk") == .None
+    assert decode_file_uri("/tmp/foo.apk") == .None
+    assert decode_file_uri("/tmp/app.APK") == .None
+    assert decode_file_uri("/home/user/My Photo.jpg") == .None
+    assert decode_file_uri("shot_12:30.png") == .None
+    assert decode_file_uri("file://remotehost/evil.apk") == .None
+    assert decode_file_uri("file://127.0.0.1/tmp/a.apk") == .None
+    assert decode_file_uri("file://localhost") == .None
+    assert decode_file_uri("file://") == .None
+    assert decode_file_uri("file:///tmp/nul%00.png") == .None
+    assert decode_file_uri("file:///tmp/bad%2") == .None
+    assert decode_file_uri("file:///tmp/bad%") == .None
+    assert decode_file_uri("file:///tmp/bad%ZZ.png") == .None
+    assert decode_file_uri("file:///tmp/bad%FF.png") == .None
+    assert decode_file_uri("file:///tmp/bad%C3%28.png") == .None
+    assert decode_file_uri("http://example.com/a.apk") == .None
+    assert decode_file_uri("https://example.com/a.apk") == .None
+    assert decode_file_uri("ftp://example.com/a.apk") == .None
+    assert decode_file_uri("content://provider/item") == .None
+    assert decode_file_uri("mailto:user@example.com") == .None
+    assert decode_file_uri("/tmp/raw\0nul.apk") == .None
+    assert decode_file_uri("file:///tmp/raw\0nul.apk") == .None
+}
+
+test "drop is_apk_path checks case-insensitive suffix and non-empty stem" {
+    assert is_apk_path("app.apk")
+    assert is_apk_path("/tmp/app.APK")
+    assert is_apk_path("/tmp/My.App.Apk")
+    assert !is_apk_path("")
+    assert !is_apk_path(".apk")
+    assert !is_apk_path(".APK")
+    assert !is_apk_path("/.apk")
+    assert !is_apk_path("/tmp/.apk")
+    assert !is_apk_path("/tmp/app.apk/")
+    assert !is_apk_path("/tmp/app.apk.zip")
+    assert !is_apk_path("/tmp/appapk")
+}
+
+test "drop derive_remote_push_path handles defaults, slashes, and invalid inputs" {
+    assert derive_remote_push_path("/tmp/photo.jpg", "") == .Some("/sdcard/Download/photo.jpg")
+    assert derive_remote_push_path("/tmp/photo.jpg", "   ") == .Some("/sdcard/Download/photo.jpg")
+    assert derive_remote_push_path("/tmp/photo.jpg", "/sdcard/Movies") == .Some("/sdcard/Movies/photo.jpg")
+    assert derive_remote_push_path("/tmp/photo.jpg", "/sdcard/Movies/") == .Some("/sdcard/Movies/photo.jpg")
+    assert derive_remote_push_path("/tmp/photo.jpg", "/sdcard/Movies///") == .Some("/sdcard/Movies/photo.jpg")
+    assert derive_remote_push_path("/tmp/photo.jpg", "/") == .Some("/photo.jpg")
+    assert derive_remote_push_path("notes.txt", "/data/local/tmp") == .Some("/data/local/tmp/notes.txt")
+    assert derive_remote_push_path("", "") == .None
+    assert derive_remote_push_path(".", "") == .None
+    assert derive_remote_push_path("..", "") == .None
+    assert derive_remote_push_path("/tmp/.", "") == .None
+    assert derive_remote_push_path("/tmp/..", "") == .None
+    assert derive_remote_push_path("/tmp/dir/", "") == .None
+    assert derive_remote_push_path("/", "") == .None
+    assert derive_remote_push_path("/tmp/bad\x01.txt", "") == .None
+    assert derive_remote_push_path("/tmp/del\x7f.txt", "") == .None
+    assert derive_remote_push_path("/tmp/ok.txt", "/sdcard/\nDownload") == .None
+    assert derive_remote_push_path("/tmp/ok.txt", "/sdcard/bad\x7f") == .None
+}
+
+test "drop parse_uri_list_drop parses mixed RFC 2483 uri-list and rejects bare paths" {
+    let payload = "# Dragged from file manager\r\n"
+    payload.push("\r\n")
+    payload.push("file:///tmp/my%20app.apk\r\n")
+    payload.push("file://localhost/tmp/caf%C3%A9.png\r\n")
+    payload.push("file://remotehost/evil.apk\r\n")
+    payload.push("http://example.com/a.apk\r\n")
+    payload.push("file:///tmp/bad%00.bin\r\n")
+    payload.push("file:///tmp/dir/\r\n")
+    payload.push("file:///tmp/..\r\n")
+    payload.push("foo.apk\r\n")
+    payload.push("/tmp/foo.apk\r\n")
+    payload.push("/home/user/My Photo.jpg\r\n")
+    payload.push("/tmp/tool.APK\r\n")
+    payload.push("file:///tmp/.apk\r\n")
+    payload.push("file:///tmp/tool.APK\r\n")
+
+    let items = parse_uri_list_drop(payload, "/sdcard/Drop")
+    assert items.len() == 4
+
+    assert items[0] == DropItem {
+        local_path: "/tmp/my app.apk"
+        kind: .Apk
+        remote_path: ""
+    }
+    assert items[1] == DropItem {
+        local_path: "/tmp/café.png"
+        kind: .PushFile
+        remote_path: "/sdcard/Drop/café.png"
+    }
+    assert items[2] == DropItem {
+        local_path: "/tmp/.apk"
+        kind: .PushFile
+        remote_path: "/sdcard/Drop/.apk"
+    }
+    assert items[3] == DropItem {
+        local_path: "/tmp/tool.APK"
+        kind: .Apk
+        remote_path: ""
+    }
+}
+
+test "drop parse_uri_list_drop caps at MAX_DROP_ITEMS" {
+    let big = ""
+    for i in 0..80 {
+        big.push("file:///tmp/file_$i.txt\n")
+    }
+    let capped = parse_uri_list_drop(big, "")
+    assert capped.len() == MAX_DROP_ITEMS
+    assert capped[0].local_path == "/tmp/file_0.txt"
+    assert capped[0].remote_path == "/sdcard/Download/file_0.txt"
+    assert capped[63].local_path == "/tmp/file_63.txt"
+    assert capped[63].remote_path == "/sdcard/Download/file_63.txt"
+}
+
+test "drop parse_raw_path_drop preserves trailing spaces and embedded newlines verbatim" {
+    assert parse_raw_path_drop("/tmp/demo.Apk", "") == .Some(DropItem {
+        local_path: "/tmp/demo.Apk"
+        kind: .Apk
+        remote_path: ""
+    })
+    assert parse_raw_path_drop("/tmp/file.txt ", "") == .Some(DropItem {
+        local_path: "/tmp/file.txt "
+        kind: .PushFile
+        remote_path: "/sdcard/Download/file.txt "
+    })
+    assert parse_raw_path_drop("/tmp/a\nb.txt", "") == .Some(DropItem {
+        local_path: "/tmp/a\nb.txt"
+        kind: .PushFile
+        remote_path: "/sdcard/Download/a\nb.txt"
+    })
+    assert parse_raw_path_drop("shot_12:30.png", "/sdcard/Drop") == .Some(DropItem {
+        local_path: "shot_12:30.png"
+        kind: .PushFile
+        remote_path: "/sdcard/Drop/shot_12:30.png"
+    })
+    assert parse_raw_path_drop("", "") == .None
+    assert parse_raw_path_drop("/tmp/raw\0nul.apk", "") == .None
+    assert parse_raw_path_drop("/tmp/raw\0nul.txt", "") == .None
+    assert parse_raw_path_drop("/tmp/dir/", "") == .None
+    assert parse_raw_path_drop("/tmp/..", "") == .None
+}

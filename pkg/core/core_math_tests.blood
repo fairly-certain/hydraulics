@@ -436,3 +436,14 @@ test "packet merger caches config and merges without memmove" {
     merger.clear()
     assert !merger.has_pending_config()
 }
+
+test "flex_resize_for_orientation swaps dimensions for all 90 and 270 degree orientations" {
+    assert flex_resize_for_orientation(960, 540, .Orient0) == Size { width: 960, height: 540 }
+    assert flex_resize_for_orientation(960, 540, .Orient90) == Size { width: 540, height: 960 }
+    assert flex_resize_for_orientation(960, 540, .Orient180) == Size { width: 960, height: 540 }
+    assert flex_resize_for_orientation(960, 540, .Orient270) == Size { width: 540, height: 960 }
+    assert flex_resize_for_orientation(960, 540, .Flip0) == Size { width: 960, height: 540 }
+    assert flex_resize_for_orientation(960, 540, .Flip90) == Size { width: 540, height: 960 }
+    assert flex_resize_for_orientation(960, 540, .Flip180) == Size { width: 960, height: 540 }
+    assert flex_resize_for_orientation(960, 540, .Flip270) == Size { width: 540, height: 960 }
+}

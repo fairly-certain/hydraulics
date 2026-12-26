@@ -302,6 +302,20 @@ pub fn scale_max_size(size: Size, max_size: u32, alignment: u32) -> Size {
     }
 }
 
+/// Maps host window dimensions to virtual display dimensions for `--flex-display`,
+/// swapping width and height when `orientation` rotates by 90° or 270°.
+pub fn flex_resize_for_orientation(
+    win_w: u32,
+    win_h: u32,
+    orientation: Orientation,
+) -> Size {
+    if orientation.is_swap() {
+        Size { width: win_h, height: win_w }
+    } else {
+        Size { width: win_w, height: win_h }
+    }
+}
+
 /// Maps a client window point `(px, py)` inside `content_rect` back to device video pixel coordinates
 /// in `[0, video_size.width) x [0, video_size.height)`, inverting `orientation` (hflip then CW rotation).
 /// Returns `.None` when the point lies outside `content_rect` (such as letterbox bars) or dimensions are zero.

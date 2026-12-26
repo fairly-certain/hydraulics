@@ -568,3 +568,357 @@ pub fn smart_push_bytes(
     encode_sync_quit(mut quit_pkt)
     send_all_bytes(fd, quit_pkt)?
 }
+
+priv const TOK_SYNC_WAIT: u64 = 1
+
+priv fn remaining_deadline_ns(deadline_ns: u64, now_ns: u64) -> u64 {
+    if deadline_ns > now_ns { deadline_ns - now_ns } else { 0 }
+}
+
+priv fn timespec_from_ns(ns: u64) -> std.os.Timespec {
+    let sec = ns / 1_000_000_000
+    let nsec = ns % 1_000_000_000
+    std.os.Timespec {
+        sec: std.num.min(sec, std.i64.MAX.to_u64()).to_i64(),
+        nsec: nsec.to_i64(),
+    }
+}
+
+priv fn smart_connect_deadline(
+    endpoint: Endpoint,
+    deadline_ns: u64,
+) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { AdbSmartError } {
+    let now_ns = std.sys.Clock.now()
+    if now_ns >= deadline_ns {
+        fail .Io(std.sys.io(.TimedOut, "adb connect"))
+    }
+    let rem_ns = remaining_deadline_ns(deadline_ns, now_ns)
+    let addr = endpoint.to_socket_addr()?
+    try {
+        std.sys.Net.connect(addr, .Some(timespec_from_ns(rem_ns)))?
+    } catch {
+        e => fail .Io(e),
+    }
+}
+
+priv fn wait_sync_fd(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    mut interest_write: bool,
+    want_write: bool,
+    deadline_ns: u64,
+) needs { std.sys.Poll, std.sys.Clock } fails { AdbSmartError } {
+    if interest_write != want_write {
+        let interest = if want_write {
+            std.sys.Interest.of(.Writable)
+        } else {
+            std.sys.Interest.of(.Readable)
+        }
+        try {
+            std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: TOK_SYNC_WAIT }, interest)?
+        } catch {
+            e => fail .Io(e),
+        }
+        interest_write = want_write
+    }
+    loop {
+        if std.tasks.scope_cancelled() {
+            fail .Protocol("adb sync cancelled")
+        }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            fail .Io(std.sys.io(.TimedOut, "adb sync"))
+        }
+        let rem_ns = remaining_deadline_ns(deadline_ns, now_ns)
+        events.clear()
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns))?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0) => {
+                if std.tasks.scope_cancelled() {
+                    fail .Protocol("adb sync cancelled")
+                }
+                if std.sys.Clock.now() >= deadline_ns {
+                    fail .Io(std.sys.io(.TimedOut, "adb sync"))
+                }
+            },
+            .Ok(_) => break,
+            .Err(err) => {
+                if std.tasks.scope_cancelled() {
+                    fail .Protocol("adb sync cancelled")
+                }
+                if err.kind is .Other { code } && code == std.os.EINTR {
+                    continue
+                }
+                fail .Io(err.clone())
+            },
+        }
+    }
+}
+
+priv fn send_all_bytes_deadline(
+    fd: std.os.Fd,
+    tx: std.bytes.Bytes,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    mut interest_write: bool,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AdbSmartError } {
+    let total = tx.len()
+    loop (off: u64 = 0) {
+        if off >= total {
+            break
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            fail .Io(std.sys.io(.TimedOut, "adb sync"))
+        }
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(fd, tx, off)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0) => fail .Truncated,
+            .Ok(sent) => continue(off + sent),
+            .Err(err) => {
+                if is_retryable_io(err) {
+                    wait_sync_fd(fd, mut poller, mut events, mut interest_write, true, deadline_ns)?
+                    continue(off)
+                }
+                fail .Io(err.clone())
+            },
+        }
+    }
+}
+
+priv fn recv_exact_deadline(
+    fd: std.os.Fd,
+    want: u64,
+    mut out: std.bytes.Bytes,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    mut interest_write: bool,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AdbSmartError } {
+    if want == 0 {
+        return
+    }
+    loop (got: u64 = 0) {
+        if got >= want {
+            break
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            fail .Io(std.sys.io(.TimedOut, "adb sync"))
+        }
+        let rem = want - got
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut out, rem)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0) => fail .Truncated,
+            .Ok(n) => continue(got + n),
+            .Err(err) => {
+                if is_retryable_io(err) {
+                    wait_sync_fd(fd, mut poller, mut events, mut interest_write, false, deadline_ns)?
+                    continue(got)
+                }
+                fail .Io(err.clone())
+            },
+        }
+    }
+}
+
+priv fn send_smart_cmd_deadline(
+    fd: std.os.Fd,
+    cmd: str,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    mut interest_write: bool,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AdbSmartError } {
+    let tx = std.bytes.Bytes.with_capacity(4 + cmd.len())
+    try {
+        encode_smart_request(cmd, mut tx)?
+    } catch {
+        AdbWireError.InvalidService => fail .Protocol("empty adb smart-socket command"),
+        AdbWireError.PayloadTooLarge => fail .TooLarge,
+        e => fail .Protocol("failed to encode smart-socket command: $e"),
+    }
+    send_all_bytes_deadline(fd, tx, mut poller, mut events, mut interest_write, deadline_ns)?
+}
+
+priv fn read_smart_payload_deadline(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    mut interest_write: bool,
+    deadline_ns: u64,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AdbSmartError } {
+    let hdr = std.bytes.Bytes.with_capacity(4)
+    recv_exact_deadline(fd, 4, mut hdr, mut poller, mut events, mut interest_write, deadline_ns)?
+    let len = decode_hex4(hdr.view_of())?
+    if len > SMART_PAYLOAD_MAX {
+        fail .TooLarge
+    }
+    if len == 0 {
+        return ""
+    }
+    let body = std.bytes.Bytes.with_capacity(len)
+    recv_exact_deadline(fd, len, mut body, mut poller, mut events, mut interest_write, deadline_ns)?
+    try {
+        body.to_str()?
+    } catch {
+        std.Malformed { .. } => fail .Protocol("invalid utf-8 in adb payload"),
+    }
+}
+
+priv fn read_smart_status_deadline(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    mut interest_write: bool,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AdbSmartError } {
+    let tag = std.bytes.Bytes.with_capacity(4)
+    recv_exact_deadline(fd, 4, mut tag, mut poller, mut events, mut interest_write, deadline_ns)?
+    let view = tag.view_of()
+    if bytes_eq4(view, b"OKAY") {
+        return
+    }
+    if bytes_eq4(view, b"FAIL") {
+        let msg = read_smart_payload_deadline(fd, mut poller, mut events, mut interest_write, deadline_ns)?
+        fail .ServerFail(msg)
+    }
+    fail .Protocol("expected OKAY or FAIL status from adb server")
+}
+
+priv fn read_sync_response_deadline(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    mut interest_write: bool,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AdbSmartError } {
+    let hdr = std.bytes.Bytes.with_capacity(8)
+    recv_exact_deadline(fd, 8, mut hdr, mut poller, mut events, mut interest_write, deadline_ns)?
+    let tag: [u8] = hdr.view_of()[0..4]
+    let msg_len: u64 = std.bytes.load_u32_le(hdr.view_of(), 4).to_u64()
+    if msg_len > SMART_PAYLOAD_MAX {
+        fail .TooLarge
+    }
+    if bytes_eq4(tag, b"OKAY") {
+        if msg_len > 0 {
+            let drain = std.bytes.Bytes.with_capacity(msg_len)
+            recv_exact_deadline(fd, msg_len, mut drain, mut poller, mut events, mut interest_write, deadline_ns)?
+        }
+        return
+    }
+    if bytes_eq4(tag, b"FAIL") {
+        let body = std.bytes.Bytes.with_capacity(msg_len)
+        recv_exact_deadline(fd, msg_len, mut body, mut poller, mut events, mut interest_write, deadline_ns)?
+        let msg = try {
+            body.to_str()?
+        } catch {
+            std.Malformed { .. } => fail .Protocol("invalid utf-8 in sync fail message"),
+        }
+        fail .ServerFail(msg)
+    }
+    fail .Protocol("unexpected sync response id")
+}
+
+/// Pushes `payload` to `remote_path` on `serial` via the ADB `sync:` protocol using a
+/// non-blocking socket bounded by a hard monotonic deadline (`timeout_ns`, defaulting to
+/// `DEFAULT_ADB_TIMEOUT_NS` when `0`) so a hung device or server can never block forever.
+pub fn smart_push_bytes_with_timeout(
+    endpoint: Endpoint,
+    serial: str,
+    remote_path: str,
+    mode_octal: u32,
+    payload: [u8],
+    timeout_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AdbSmartError } {
+    validate_non_empty_no_nul(serial, "serial")?
+    validate_non_empty_no_nul(remote_path, "remote_path")?
+    let send_pkt = std.bytes.Bytes.with_capacity(8 + remote_path.len() + 12)
+    try {
+        encode_sync_send_header(remote_path, mode_octal, mut send_pkt)?
+    } catch {
+        AdbWireError.InvalidService => fail .Protocol("empty remote_path"),
+        AdbWireError.PayloadTooLarge => fail .TooLarge,
+        e => fail .Protocol("failed to encode sync SEND header: $e"),
+    }
+
+    let eff_timeout_ns = if timeout_ns == 0 { DEFAULT_ADB_TIMEOUT_NS } else { timeout_ns }
+    let deadline_ns = std.sys.Clock.now().saturating_add(eff_timeout_ns)
+    let fd = smart_connect_deadline(endpoint, deadline_ns)?
+    defer std.sys.Net.close_quiet(move fd)
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch {
+        e => fail .Io(e),
+    }
+
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        e => fail .Io(e),
+    }
+    defer {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            fd.borrow(),
+            std.sys.Token { raw: TOK_SYNC_WAIT },
+            std.sys.Interest.of(.Writable),
+        )?
+    } catch {
+        e => fail .Io(e),
+    }
+    let interest_write = true
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+
+    send_smart_cmd_deadline(fd, "host:transport:$serial", mut poller, mut events, mut interest_write, deadline_ns)?
+    read_smart_status_deadline(fd, mut poller, mut events, mut interest_write, deadline_ns)?
+    send_smart_cmd_deadline(fd, "sync:", mut poller, mut events, mut interest_write, deadline_ns)?
+    read_smart_status_deadline(fd, mut poller, mut events, mut interest_write, deadline_ns)?
+    send_all_bytes_deadline(fd, send_pkt, mut poller, mut events, mut interest_write, deadline_ns)?
+
+    let total = payload.len()
+    let max_chunk = if total < SYNC_DATA_MAX { total } else { SYNC_DATA_MAX }
+    let chunk_buf = std.bytes.Bytes.with_capacity(8 + max_chunk)
+    loop (off: u64 = 0) {
+        if off >= total {
+            break
+        }
+        let rem = total - off
+        let take = if rem < SYNC_DATA_MAX { rem } else { SYNC_DATA_MAX }
+        chunk_buf.clear()
+        try {
+            encode_sync_data_chunk(payload[off..off + take], mut chunk_buf)?
+        } catch {
+            AdbWireError.SyncDataTooLarge => fail .TooLarge,
+            e => fail .Protocol("failed to encode sync DATA chunk: $e"),
+        }
+        send_all_bytes_deadline(fd, chunk_buf, mut poller, mut events, mut interest_write, deadline_ns)?
+        continue(off + take)
+    }
+
+    let done_pkt = std.bytes.Bytes.with_capacity(8)
+    encode_sync_done(0u32, mut done_pkt)
+    send_all_bytes_deadline(fd, done_pkt, mut poller, mut events, mut interest_write, deadline_ns)?
+
+    read_sync_response_deadline(fd, mut poller, mut events, mut interest_write, deadline_ns)?
+
+    let quit_pkt = std.bytes.Bytes.with_capacity(8)
+    encode_sync_quit(mut quit_pkt)
+    send_all_bytes_deadline(fd, quit_pkt, mut poller, mut events, mut interest_write, deadline_ns)?
+}

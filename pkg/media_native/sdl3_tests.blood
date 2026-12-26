@@ -30,9 +30,17 @@ test "sdl3 invalid and zero handles fail safely without crashing" {
         assert Sdl3Sys.set_icon_rgba(0, bgra, 4, 4) == -1
         assert Sdl3Sys.set_fullscreen(0, 1) == -1
         assert Sdl3Sys.set_relative_mouse(0, 1) == -1
+        assert Sdl3Sys.raise_window(0) == -1
+        assert Sdl3Sys.set_orientation(0, 0) == -1
+        assert Sdl3Sys.set_orientation(0xDEAD_BEEF, 0) == -1
+        assert Sdl3Sys.set_orientation(0, 8) == -2
+        assert Sdl3Sys.set_orientation(0xDEAD_BEEF, 99) == -2
 
         let clip_buf: Vec<u8> = Vec.filled(64, 0)
         assert Sdl3Sys.get_clipboard(0, mut clip_buf, 64) == -1
+        assert Sdl3Sys.pop_drop_path(0, mut clip_buf, 64) == -1
+        assert Sdl3Sys.pop_drop_path(0xDEAD_BEEF, mut clip_buf, 64) == -1
+        assert Sdl3Sys.pop_drop_path(0, mut clip_buf, 0) == -2
         assert Sdl3Sys.set_title(0, c"hydraulics") == -1
         assert Sdl3Sys.set_clipboard(0, c"hello") == -1
 

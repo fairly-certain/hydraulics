@@ -31,6 +31,9 @@
 #if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
 #include <immintrin.h>
 #endif
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #if defined(__linux__)
 #  include <linux/input-event-codes.h>
@@ -65,6 +68,7 @@
 #  include "pointer-constraints-unstable-v1-client-protocol.h"
 #  include "relative-pointer-unstable-v1-client-protocol.h"
 #  include "viewporter-client-protocol.h"
+#  include "xdg-activation-v1-client-protocol.h"
 #  include "xdg-shell-client-protocol.h"
 #endif
 
@@ -90,6 +94,10 @@
 #define HYD_MAX_TOUCH_POINTS 16u
 #define HYD_MAX_PENDING_OFFERS 4u
 #define HYD_CLIPBOARD_TIMEOUT_MS 200
+#define HYD_DND_TIMEOUT_MS 250
+#define HYD_ACTIVATE_TIMEOUT_MS 50
+#define HYD_DROP_QUEUE_CAP 64u
+#define HYD_DROP_PATH_MAX 4096u
 #endif
 
 /* -------------------------------------------------------------------------- */
@@ -1735,21 +1743,10 @@ static int hyd_vdec_send_and_drain(
         } else
 #elif defined(__APPLE__)
         if (dec->hw_frame->format == AV_PIX_FMT_VIDEOTOOLBOX) {
+            /* Zero-copy path: defer av_hwframe_transfer_data until a CPU consumer asks. */
             dec->hw_direct_vk = 0;
-            g_av.av_frame_unref(dec->sw_frame);
-            int tr = g_av.av_hwframe_transfer_data(dec->sw_frame, dec->hw_frame, 0);
-            if (tr < 0) {
-                return tr;
-            }
-            dec->sw_frame->pts = dec->hw_frame->pts;
-            if (dec->sw_frame->colorspace == AVCOL_SPC_UNSPECIFIED) {
-                dec->sw_frame->colorspace = dec->hw_frame->colorspace;
-            }
-            if (dec->sw_frame->color_range == AVCOL_RANGE_UNSPECIFIED) {
-                dec->sw_frame->color_range = dec->hw_frame->color_range;
-            }
-            dec->sw_dirty = 0;
-            dec->latest_frame = dec->sw_frame;
+            dec->sw_dirty = 1;
+            dec->latest_frame = dec->hw_frame;
         } else
 #endif
         {
@@ -2145,6 +2142,190 @@ static void hyd_convert_yuv420p_to_bgra_avx2(
 }
 #endif
 
+#if defined(__aarch64__)
+static inline void hyd_store_16_yuv_q4_neon(
+    uint8_t *d,
+    int16x8_t yy_lo,
+    int16x8_t yy_hi,
+    int16x8_t ub_lo,
+    int16x8_t ub_hi,
+    int16x8_t ugvg_lo,
+    int16x8_t ugvg_hi,
+    int16x8_t vr_lo,
+    int16x8_t vr_hi,
+    uint8x16_t va) {
+    uint8x16_t b = vcombine_u8(
+        vqshrun_n_s16(vaddq_s16(yy_lo, ub_lo), 4),
+        vqshrun_n_s16(vaddq_s16(yy_hi, ub_hi), 4));
+    uint8x16_t g = vcombine_u8(
+        vqshrun_n_s16(vaddq_s16(yy_lo, ugvg_lo), 4),
+        vqshrun_n_s16(vaddq_s16(yy_hi, ugvg_hi), 4));
+    uint8x16_t r = vcombine_u8(
+        vqshrun_n_s16(vaddq_s16(yy_lo, vr_lo), 4),
+        vqshrun_n_s16(vaddq_s16(yy_hi, vr_hi), 4));
+    uint8x16x4_t px = { { b, g, r, va } };
+    vst4q_u8(d, px);
+}
+
+static void hyd_convert_nv12_to_bgra_neon(
+    const uint8_t *yp,
+    int y_stride,
+    const uint8_t *uvp,
+    int uv_stride,
+    uint8_t *dst,
+    uint32_t dst_stride,
+    int w,
+    int h,
+    int32_t y_off,
+    int32_t cy,
+    int32_t crv,
+    int32_t cgu,
+    int32_t cgv,
+    int32_t cbu) {
+    /* Q4 fixed-point via vqdmulhq_s16: (a * b * 2) >> 16 == (a * b) >> 15.
+     *   ((y - y_off) << 6) * (cy * 32) >> 15 == ((y - y_off) * cy) >> 4
+     *   ((u - 128) << 7)   * (c * 16)  >> 15 == ((u - 128) * c) >> 4 */
+    const int16x8_t vy_off = vdupq_n_s16((int16_t)y_off);
+    const int16x8_t vcy = vdupq_n_s16((int16_t)(cy * 32));
+    const int16x8_t vcrv = vdupq_n_s16((int16_t)(crv * 16));
+    const int16x8_t vncgu = vdupq_n_s16((int16_t)(-cgu * 16));
+    const int16x8_t vncgv = vdupq_n_s16((int16_t)(-cgv * 16));
+    const int16x8_t vcbu = vdupq_n_s16((int16_t)(cbu * 16));
+    const int16x8_t v128 = vdupq_n_s16(128);
+    const int16x8_t v8 = vdupq_n_s16(8);
+    const uint8x16_t va = vdupq_n_u8(255u);
+
+    int y = 0;
+    for (; y + 1 < h; y += 2) {
+        const uint8_t *y0 = yp + (size_t)y * (size_t)y_stride;
+        const uint8_t *y1 = y0 + (size_t)y_stride;
+        const uint8_t *uv = uvp + (size_t)(y >> 1) * (size_t)uv_stride;
+        uint8_t *d0 = dst + (size_t)y * (size_t)dst_stride;
+        uint8_t *d1 = d0 + (size_t)dst_stride;
+
+        int x = 0;
+        for (; x + 16 <= w; x += 16) {
+            uint8x8x2_t uv8 = vld2_u8(uv + x);
+            int16x8_t u = vshlq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(uv8.val[0])), v128), 7);
+            int16x8_t v = vshlq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(uv8.val[1])), v128), 7);
+            int16x8_t ub8 = vqdmulhq_s16(u, vcbu);
+            int16x8_t ugvg8 = vaddq_s16(vqdmulhq_s16(u, vncgu), vqdmulhq_s16(v, vncgv));
+            int16x8_t vr8 = vqdmulhq_s16(v, vcrv);
+            int16x8_t ub_lo = vzip1q_s16(ub8, ub8);
+            int16x8_t ub_hi = vzip2q_s16(ub8, ub8);
+            int16x8_t ugvg_lo = vzip1q_s16(ugvg8, ugvg8);
+            int16x8_t ugvg_hi = vzip2q_s16(ugvg8, ugvg8);
+            int16x8_t vr_lo = vzip1q_s16(vr8, vr8);
+            int16x8_t vr_hi = vzip2q_s16(vr8, vr8);
+
+            int16x8_t y0_lo = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(y0 + x))), vy_off);
+            int16x8_t y0_hi = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(y0 + x + 8))), vy_off);
+            int16x8_t yy0_lo = vaddq_s16(vqdmulhq_s16(vshlq_n_s16(y0_lo, 6), vcy), v8);
+            int16x8_t yy0_hi = vaddq_s16(vqdmulhq_s16(vshlq_n_s16(y0_hi, 6), vcy), v8);
+
+            int16x8_t y1_lo = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(y1 + x))), vy_off);
+            int16x8_t y1_hi = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(y1 + x + 8))), vy_off);
+            int16x8_t yy1_lo = vaddq_s16(vqdmulhq_s16(vshlq_n_s16(y1_lo, 6), vcy), v8);
+            int16x8_t yy1_hi = vaddq_s16(vqdmulhq_s16(vshlq_n_s16(y1_hi, 6), vcy), v8);
+
+            size_t doff = (size_t)x * 4u;
+            hyd_store_16_yuv_q4_neon(d0 + doff, yy0_lo, yy0_hi, ub_lo, ub_hi, ugvg_lo, ugvg_hi, vr_lo, vr_hi, va);
+            hyd_store_16_yuv_q4_neon(d1 + doff, yy1_lo, yy1_hi, ub_lo, ub_hi, ugvg_lo, ugvg_hi, vr_lo, vr_hi, va);
+        }
+        if (x < w) {
+            hyd_convert_nv12_row_scalar(y0, uv, d0, x, w, y_off, cy, crv, cgu, cgv, cbu);
+            hyd_convert_nv12_row_scalar(y1, uv, d1, x, w, y_off, cy, crv, cgu, cgv, cbu);
+        }
+    }
+    if (y < h) {
+        const uint8_t *y0 = yp + (size_t)y * (size_t)y_stride;
+        const uint8_t *uv = uvp + (size_t)(y >> 1) * (size_t)uv_stride;
+        uint8_t *d0 = dst + (size_t)y * (size_t)dst_stride;
+        hyd_convert_nv12_row_scalar(y0, uv, d0, 0, w, y_off, cy, crv, cgu, cgv, cbu);
+    }
+}
+
+static void hyd_convert_yuv420p_to_bgra_neon(
+    const uint8_t *yp,
+    int y_stride,
+    const uint8_t *up,
+    int u_stride,
+    const uint8_t *vp,
+    int v_stride,
+    uint8_t *dst,
+    uint32_t dst_stride,
+    int w,
+    int h,
+    int32_t y_off,
+    int32_t cy,
+    int32_t crv,
+    int32_t cgu,
+    int32_t cgv,
+    int32_t cbu) {
+    const int16x8_t vy_off = vdupq_n_s16((int16_t)y_off);
+    const int16x8_t vcy = vdupq_n_s16((int16_t)(cy * 32));
+    const int16x8_t vcrv = vdupq_n_s16((int16_t)(crv * 16));
+    const int16x8_t vncgu = vdupq_n_s16((int16_t)(-cgu * 16));
+    const int16x8_t vncgv = vdupq_n_s16((int16_t)(-cgv * 16));
+    const int16x8_t vcbu = vdupq_n_s16((int16_t)(cbu * 16));
+    const int16x8_t v128 = vdupq_n_s16(128);
+    const int16x8_t v8 = vdupq_n_s16(8);
+    const uint8x16_t va = vdupq_n_u8(255u);
+
+    int y = 0;
+    for (; y + 1 < h; y += 2) {
+        const uint8_t *y0 = yp + (size_t)y * (size_t)y_stride;
+        const uint8_t *y1 = y0 + (size_t)y_stride;
+        const uint8_t *ur = up + (size_t)(y >> 1) * (size_t)u_stride;
+        const uint8_t *vr_row = vp + (size_t)(y >> 1) * (size_t)v_stride;
+        uint8_t *d0 = dst + (size_t)y * (size_t)dst_stride;
+        uint8_t *d1 = d0 + (size_t)dst_stride;
+
+        int x = 0;
+        for (; x + 16 <= w; x += 16) {
+            uint8x8_t u8 = vld1_u8(ur + (x >> 1));
+            uint8x8_t v8_in = vld1_u8(vr_row + (x >> 1));
+            int16x8_t u = vshlq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(u8)), v128), 7);
+            int16x8_t v = vshlq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(v8_in)), v128), 7);
+            int16x8_t ub8 = vqdmulhq_s16(u, vcbu);
+            int16x8_t ugvg8 = vaddq_s16(vqdmulhq_s16(u, vncgu), vqdmulhq_s16(v, vncgv));
+            int16x8_t vr8 = vqdmulhq_s16(v, vcrv);
+            int16x8_t ub_lo = vzip1q_s16(ub8, ub8);
+            int16x8_t ub_hi = vzip2q_s16(ub8, ub8);
+            int16x8_t ugvg_lo = vzip1q_s16(ugvg8, ugvg8);
+            int16x8_t ugvg_hi = vzip2q_s16(ugvg8, ugvg8);
+            int16x8_t vr_lo = vzip1q_s16(vr8, vr8);
+            int16x8_t vr_hi = vzip2q_s16(vr8, vr8);
+
+            int16x8_t y0_lo = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(y0 + x))), vy_off);
+            int16x8_t y0_hi = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(y0 + x + 8))), vy_off);
+            int16x8_t yy0_lo = vaddq_s16(vqdmulhq_s16(vshlq_n_s16(y0_lo, 6), vcy), v8);
+            int16x8_t yy0_hi = vaddq_s16(vqdmulhq_s16(vshlq_n_s16(y0_hi, 6), vcy), v8);
+
+            int16x8_t y1_lo = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(y1 + x))), vy_off);
+            int16x8_t y1_hi = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(y1 + x + 8))), vy_off);
+            int16x8_t yy1_lo = vaddq_s16(vqdmulhq_s16(vshlq_n_s16(y1_lo, 6), vcy), v8);
+            int16x8_t yy1_hi = vaddq_s16(vqdmulhq_s16(vshlq_n_s16(y1_hi, 6), vcy), v8);
+
+            size_t doff = (size_t)x * 4u;
+            hyd_store_16_yuv_q4_neon(d0 + doff, yy0_lo, yy0_hi, ub_lo, ub_hi, ugvg_lo, ugvg_hi, vr_lo, vr_hi, va);
+            hyd_store_16_yuv_q4_neon(d1 + doff, yy1_lo, yy1_hi, ub_lo, ub_hi, ugvg_lo, ugvg_hi, vr_lo, vr_hi, va);
+        }
+        if (x < w) {
+            hyd_convert_yuv420p_row_scalar(y0, ur, vr_row, d0, x, w, y_off, cy, crv, cgu, cgv, cbu);
+            hyd_convert_yuv420p_row_scalar(y1, ur, vr_row, d1, x, w, y_off, cy, crv, cgu, cgv, cbu);
+        }
+    }
+    if (y < h) {
+        const uint8_t *y0 = yp + (size_t)y * (size_t)y_stride;
+        const uint8_t *ur = up + (size_t)(y >> 1) * (size_t)u_stride;
+        const uint8_t *vr_row = vp + (size_t)(y >> 1) * (size_t)v_stride;
+        uint8_t *d0 = dst + (size_t)y * (size_t)dst_stride;
+        hyd_convert_yuv420p_row_scalar(y0, ur, vr_row, d0, 0, w, y_off, cy, crv, cgu, cgv, cbu);
+    }
+}
+#endif
+
 static int hyd_convert_frame_to_bgra_impl(
     const AVFrame *f,
     uint8_t *dst,
@@ -2173,6 +2354,13 @@ static int hyd_convert_frame_to_bgra_impl(
                 dst, dst_stride, w, h, y_off, cy, crv, cgu, cgv, cbu);
             return 0;
         }
+#elif defined(__aarch64__)
+        if (use_simd) {
+            hyd_convert_nv12_to_bgra_neon(
+                yp, f->linesize[0], uvp, f->linesize[1],
+                dst, dst_stride, w, h, y_off, cy, crv, cgu, cgv, cbu);
+            return 0;
+        }
 #else
         (void)use_simd;
 #endif
@@ -2193,6 +2381,13 @@ static int hyd_convert_frame_to_bgra_impl(
 #if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
         if (use_simd && hyd_cpu_has_avx2()) {
             hyd_convert_yuv420p_to_bgra_avx2(
+                yp, f->linesize[0], up, f->linesize[1], vp, f->linesize[2],
+                dst, dst_stride, w, h, y_off, cy, crv, cgu, cgv, cbu);
+            return 0;
+        }
+#elif defined(__aarch64__)
+        if (use_simd) {
+            hyd_convert_yuv420p_to_bgra_neon(
                 yp, f->linesize[0], up, f->linesize[1], vp, f->linesize[2],
                 dst, dst_stride, w, h, y_off, cy, crv, cgu, cgv, cbu);
             return 0;
@@ -2457,8 +2652,82 @@ static const AVFrame *hyd_vdec_ensure_sw_frame(HydVideoDecoder *dec) {
         }
         return dec->sw_frame;
     }
+#elif defined(__APPLE__)
+    if (dec->latest_frame->format == AV_PIX_FMT_VIDEOTOOLBOX) {
+        if (dec->sw_dirty) {
+            g_av.av_frame_unref(dec->sw_frame);
+            if (g_av.av_hwframe_transfer_data(dec->sw_frame, dec->hw_frame, 0) < 0) {
+                return NULL;
+            }
+            dec->sw_frame->pts = dec->hw_frame->pts;
+            if (dec->sw_frame->colorspace == AVCOL_SPC_UNSPECIFIED) {
+                dec->sw_frame->colorspace = dec->hw_frame->colorspace;
+            }
+            if (dec->sw_frame->color_range == AVCOL_RANGE_UNSPECIFIED) {
+                dec->sw_frame->color_range = dec->hw_frame->color_range;
+            }
+            dec->sw_dirty = 0;
+        }
+        return dec->sw_frame;
+    }
 #endif
     return dec->latest_frame;
+}
+
+int32_t hyd_vdec_get_raw_frame(
+    uint64_t handle,
+    HydRawFrame *out_frame) {
+    if (out_frame == NULL) {
+        return -1;
+    }
+    memset(out_frame, 0, sizeof(*out_frame));
+    HydVideoDecoder *dec = (HydVideoDecoder *)(uintptr_t)handle;
+    if (dec == NULL || !dec->has_frame || dec->latest_frame == NULL) {
+        return -1;
+    }
+    const AVFrame *f = dec->latest_frame;
+    if (f->width <= 0 || f->height <= 0 ||
+        (uint32_t)f->width > HYD_MAX_DIM || (uint32_t)f->height > HYD_MAX_DIM) {
+        return -1;
+    }
+    out_frame->width = (uint32_t)f->width;
+    out_frame->height = (uint32_t)f->height;
+    out_frame->full_range = (f->color_range == AVCOL_RANGE_JPEG ||
+                             f->format == AV_PIX_FMT_YUVJ420P) ? 1 : 0;
+    out_frame->bt709 = (f->colorspace == AVCOL_SPC_BT709) ? 1 : 0;
+    out_frame->dec_backend = dec->active_backend;
+    out_frame->frame_index = dec->frame_index;
+
+#if defined(__APPLE__)
+    if (f->format == AV_PIX_FMT_VIDEOTOOLBOX && f->data[3] != NULL) {
+        out_frame->kind = 3u;
+        out_frame->cv_pixel_buffer = (void *)f->data[3];
+        return 0;
+    }
+#endif
+    if (f->format == AV_PIX_FMT_NV12 && f->data[0] != NULL && f->data[1] != NULL &&
+        f->linesize[0] > 0 && f->linesize[1] > 0) {
+        out_frame->kind = 1u;
+        out_frame->planes[0] = f->data[0];
+        out_frame->planes[1] = f->data[1];
+        out_frame->linesize[0] = f->linesize[0];
+        out_frame->linesize[1] = f->linesize[1];
+        return 0;
+    }
+    if ((f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_YUVJ420P) &&
+        f->data[0] != NULL && f->data[1] != NULL && f->data[2] != NULL &&
+        f->linesize[0] > 0 && f->linesize[1] > 0 && f->linesize[2] > 0) {
+        out_frame->kind = 2u;
+        out_frame->planes[0] = f->data[0];
+        out_frame->planes[1] = f->data[1];
+        out_frame->planes[2] = f->data[2];
+        out_frame->linesize[0] = f->linesize[0];
+        out_frame->linesize[1] = f->linesize[1];
+        out_frame->linesize[2] = f->linesize[2];
+        return 0;
+    }
+    out_frame->kind = 0u;
+    return 0;
 }
 
 int32_t hyd_vdec_get_bgra(
@@ -2521,6 +2790,7 @@ int32_t hyd_vdec_reset(uint64_t handle) {
     dec->latest_frame = NULL;
     dec->has_frame = 0;
     dec->has_decoded_any = 0;
+    dec->sw_dirty = 0;
     dec->bgra_dirty = 1;
     dec->config_len = 0;
     return 0;
@@ -2740,14 +3010,23 @@ typedef struct HydPendingOffer {
     struct wl_data_offer *offer;
     int has_utf8;
     int has_plain;
+    int has_uri_list;
     int mime_seen;
 } HydPendingOffer;
+
+typedef struct HydDropQueue {
+    uint8_t slots[HYD_DROP_QUEUE_CAP][HYD_DROP_PATH_MAX];
+    uint32_t lens[HYD_DROP_QUEUE_CAP];
+    uint32_t head;
+    uint32_t tail;
+} HydDropQueue;
 
 typedef struct HydWaylandWin {
     struct wl_display *display;
     struct wl_registry *registry;
     struct wl_compositor *compositor;
     struct xdg_wm_base *wm_base;
+    struct xdg_activation_v1 *xdg_activation;
     struct wl_seat *seat;
     struct wl_shm *shm;
     struct wp_viewporter *viewporter;
@@ -2773,6 +3052,9 @@ typedef struct HydWaylandWin {
     int current_offer_has_utf8;
     int current_offer_has_plain;
     int current_offer_mime_seen;
+    struct wl_data_offer *dnd_offer;
+    int dnd_offer_has_uri_list;
+    uint32_t dnd_serial;
     HydPendingOffer pending_offers[HYD_MAX_PENDING_OFFERS];
     struct wl_data_source *clipboard_source;
     char *clipboard_text;
@@ -2793,6 +3075,7 @@ typedef struct HydWaylandWin {
     uint32_t pending_w;
     uint32_t pending_h;
     uint32_t scale_120;
+    uint32_t orientation;
     int configured;
     int should_close;
     int relative_enabled;
@@ -2814,6 +3097,10 @@ typedef struct HydWaylandWin {
     HydInputEvent ev_queue[HYD_EV_QUEUE_CAP];
     uint32_t ev_head;
     uint32_t ev_tail;
+    HydDropQueue drop_queue;
+
+    uint8_t *rot_scratch;
+    size_t rot_scratch_cap;
 
     uint32_t present_backend;
 
@@ -2930,6 +3217,112 @@ static void hyd_ev_push(HydWaylandWin *w, const HydInputEvent *ev) {
     }
     w->ev_queue[w->ev_head] = *ev;
     w->ev_head = next;
+}
+
+static int hyd_drop_push(HydDropQueue *q, const uint8_t *data, size_t len) {
+    if (len == 0u) {
+        return 0;
+    }
+    size_t n = len;
+    if (n > HYD_DROP_PATH_MAX - 1u) {
+        n = HYD_DROP_PATH_MAX - 1u;
+    }
+    n = hyd_utf8_safe_buf_len(data, n);
+    if (n == 0u) {
+        return 0;
+    }
+    uint32_t next = (q->head + 1u) % HYD_DROP_QUEUE_CAP;
+    if (next == q->tail) {
+        /* Queue full: reject excess item rather than silently clobbering unread entries. */
+        return 0;
+    }
+    memcpy(q->slots[q->head], data, n);
+    q->slots[q->head][n] = 0u;
+    q->lens[q->head] = (uint32_t)n;
+    q->head = next;
+    return 1;
+}
+
+static int32_t hyd_drop_pop(HydDropQueue *q, uint8_t *out_buf, uint32_t cap) {
+    if (q->tail == q->head) {
+        out_buf[0] = 0u;
+        return 0;
+    }
+    uint32_t src_len = q->lens[q->tail];
+    size_t max_copy = (size_t)(cap - 1u);
+    if (max_copy > (size_t)INT32_MAX) {
+        max_copy = (size_t)INT32_MAX;
+    }
+    size_t n = (src_len <= max_copy) ? (size_t)src_len : max_copy;
+    n = hyd_utf8_safe_buf_len(q->slots[q->tail], n);
+    if (n > 0u) {
+        memcpy(out_buf, q->slots[q->tail], n);
+    }
+    out_buf[n] = 0u;
+    q->lens[q->tail] = 0u;
+    q->tail = (q->tail + 1u) % HYD_DROP_QUEUE_CAP;
+    return (int32_t)n;
+}
+
+/* Inverse D4 orientation transform matrix/offset matching Orientation.to_u8() (0..7):
+ * bit 2 (& 4) is horizontal mirror applied BEFORE clockwise rotation by (orient & 3) * 90 deg. */
+static void hyd_d4_params(
+    uint32_t orient,
+    float *m00, float *m01, float *m10, float *m11,
+    float *ox, float *oy) {
+    switch (orient & 7u) {
+        case 0u: *m00 =  1.0f; *m01 =  0.0f; *m10 =  0.0f; *m11 =  1.0f; *ox = 0.0f; *oy = 0.0f; break;
+        case 1u: *m00 =  0.0f; *m01 =  1.0f; *m10 = -1.0f; *m11 =  0.0f; *ox = 0.0f; *oy = 1.0f; break;
+        case 2u: *m00 = -1.0f; *m01 =  0.0f; *m10 =  0.0f; *m11 = -1.0f; *ox = 1.0f; *oy = 1.0f; break;
+        case 3u: *m00 =  0.0f; *m01 = -1.0f; *m10 =  1.0f; *m11 =  0.0f; *ox = 1.0f; *oy = 0.0f; break;
+        case 4u: *m00 = -1.0f; *m01 =  0.0f; *m10 =  0.0f; *m11 =  1.0f; *ox = 1.0f; *oy = 0.0f; break;
+        case 5u: *m00 =  0.0f; *m01 = -1.0f; *m10 = -1.0f; *m11 =  0.0f; *ox = 1.0f; *oy = 1.0f; break;
+        case 6u: *m00 =  1.0f; *m01 =  0.0f; *m10 =  0.0f; *m11 = -1.0f; *ox = 0.0f; *oy = 1.0f; break;
+        default: *m00 =  0.0f; *m01 =  1.0f; *m10 =  1.0f; *m11 =  0.0f; *ox = 0.0f; *oy = 0.0f; break;
+    }
+}
+
+static inline void hyd_d4_map_src(
+    uint32_t orient,
+    uint32_t sw,
+    uint32_t sh,
+    uint32_t dx,
+    uint32_t dy,
+    uint32_t *out_sx,
+    uint32_t *out_sy) {
+    switch (orient & 7u) {
+        case 0u: *out_sx = dx;            *out_sy = dy;            break;
+        case 1u: *out_sx = dy;            *out_sy = sh - 1u - dx;  break;
+        case 2u: *out_sx = sw - 1u - dx;  *out_sy = sh - 1u - dy;  break;
+        case 3u: *out_sx = sw - 1u - dy;  *out_sy = dx;            break;
+        case 4u: *out_sx = sw - 1u - dx;  *out_sy = dy;            break;
+        case 5u: *out_sx = sw - 1u - dy;  *out_sy = sh - 1u - dx;  break;
+        case 6u: *out_sx = dx;            *out_sy = sh - 1u - dy;  break;
+        default: *out_sx = dy;            *out_sy = dx;            break;
+    }
+}
+
+static void hyd_rotate_bgra(
+    const uint8_t *src,
+    uint32_t sw,
+    uint32_t sh,
+    uint32_t sstride,
+    uint32_t orient,
+    uint8_t *dst,
+    uint32_t dstride) {
+    uint32_t is_swap = (orient & 1u) != 0u;
+    uint32_t dw = is_swap ? sh : sw;
+    uint32_t dh = is_swap ? sw : sh;
+    for (uint32_t dy = 0u; dy < dh; dy++) {
+        uint8_t *drow = dst + (size_t)dy * (size_t)dstride;
+        for (uint32_t dx = 0u; dx < dw; dx++) {
+            uint32_t sx = 0u, sy = 0u;
+            hyd_d4_map_src(orient, sw, sh, dx, dy, &sx, &sy);
+            memcpy(drow + (size_t)dx * 4u,
+                   src + (size_t)sy * (size_t)sstride + (size_t)sx * 4u,
+                   4u);
+        }
+    }
 }
 
 static uint32_t hyd_current_mods(const HydWaylandWin *w) {
@@ -3669,20 +4062,23 @@ static const struct wl_touch_listener g_touch_listener = {
     .orientation = on_touch_orient,
 };
 
-/* Clipboard / data device */
+/* Clipboard / drag-and-drop data device */
 static void hyd_pending_offer_remove(
     HydWaylandWin *w,
     struct wl_data_offer *offer,
     int *out_has_utf8,
     int *out_has_plain,
+    int *out_has_uri_list,
     int *out_mime_seen) {
     if (out_has_utf8 != NULL) *out_has_utf8 = 0;
     if (out_has_plain != NULL) *out_has_plain = 0;
+    if (out_has_uri_list != NULL) *out_has_uri_list = 0;
     if (out_mime_seen != NULL) *out_mime_seen = 0;
     for (uint32_t i = 0; i < HYD_MAX_PENDING_OFFERS; i++) {
         if (w->pending_offers[i].offer == offer) {
             if (out_has_utf8 != NULL) *out_has_utf8 = w->pending_offers[i].has_utf8;
             if (out_has_plain != NULL) *out_has_plain = w->pending_offers[i].has_plain;
+            if (out_has_uri_list != NULL) *out_has_uri_list = w->pending_offers[i].has_uri_list;
             if (out_mime_seen != NULL) *out_mime_seen = w->pending_offers[i].mime_seen;
             memset(&w->pending_offers[i], 0, sizeof(w->pending_offers[i]));
             return;
@@ -3697,10 +4093,15 @@ static void on_data_offer_mime(void *data, struct wl_data_offer *offer, const ch
     }
     int is_utf8 = (strcmp(mime_type, "text/plain;charset=utf-8") == 0);
     int is_plain = (strcmp(mime_type, "text/plain") == 0);
+    int is_uri_list = (strcmp(mime_type, "text/uri-list") == 0);
     if (w->current_offer == offer) {
         w->current_offer_mime_seen = 1;
         if (is_utf8) w->current_offer_has_utf8 = 1;
         if (is_plain) w->current_offer_has_plain = 1;
+        return;
+    }
+    if (w->dnd_offer == offer) {
+        if (is_uri_list) w->dnd_offer_has_uri_list = 1;
         return;
     }
     for (uint32_t i = 0; i < HYD_MAX_PENDING_OFFERS; i++) {
@@ -3708,6 +4109,7 @@ static void on_data_offer_mime(void *data, struct wl_data_offer *offer, const ch
             w->pending_offers[i].mime_seen = 1;
             if (is_utf8) w->pending_offers[i].has_utf8 = 1;
             if (is_plain) w->pending_offers[i].has_plain = 1;
+            if (is_uri_list) w->pending_offers[i].has_uri_list = 1;
             return;
         }
     }
@@ -3738,6 +4140,7 @@ static void on_data_offer(void *data, struct wl_data_device *dd, struct wl_data_
             w->pending_offers[i].offer = offer;
             w->pending_offers[i].has_utf8 = 0;
             w->pending_offers[i].has_plain = 0;
+            w->pending_offers[i].has_uri_list = 0;
             w->pending_offers[i].mime_seen = 0;
             return;
         }
@@ -3752,19 +4155,163 @@ static void on_data_enter(
     wl_fixed_t x,
     wl_fixed_t y,
     struct wl_data_offer *offer) {
-    (void)dd; (void)serial; (void)surface; (void)x; (void)y;
+    (void)dd; (void)surface; (void)x; (void)y;
     HydWaylandWin *w = (HydWaylandWin *)data;
+    int has_uri_list = 0;
     if (offer != NULL) {
-        hyd_pending_offer_remove(w, offer, NULL, NULL, NULL);
-        if (offer != w->current_offer) {
-            wl_data_offer_destroy(offer);
+        hyd_pending_offer_remove(w, offer, NULL, NULL, &has_uri_list, NULL);
+    }
+    if (w->dnd_offer != NULL && w->dnd_offer != offer && w->dnd_offer != w->current_offer) {
+        wl_data_offer_destroy(w->dnd_offer);
+    }
+    w->dnd_offer = (offer != w->current_offer) ? offer : NULL;
+    w->dnd_offer_has_uri_list = has_uri_list;
+    w->dnd_serial = serial;
+    if (w->dnd_offer != NULL) {
+        if (w->dnd_offer_has_uri_list) {
+            wl_data_offer_accept(w->dnd_offer, serial, "text/uri-list");
+            if (wl_proxy_get_version((struct wl_proxy *)w->dnd_offer) >= 3u) {
+                wl_data_offer_set_actions(
+                    w->dnd_offer,
+                    WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY,
+                    WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+            }
+        } else {
+            wl_data_offer_accept(w->dnd_offer, serial, NULL);
         }
     }
 }
 
-static void on_data_leave(void *data, struct wl_data_device *dd) { (void)data; (void)dd; }
-static void on_data_motion(void *data, struct wl_data_device *dd, uint32_t time, wl_fixed_t x, wl_fixed_t y) { (void)data; (void)dd; (void)time; (void)x; (void)y; }
-static void on_data_drop(void *data, struct wl_data_device *dd) { (void)data; (void)dd; }
+static void on_data_leave(void *data, struct wl_data_device *dd) {
+    (void)dd;
+    HydWaylandWin *w = (HydWaylandWin *)data;
+    if (w->dnd_offer != NULL && w->dnd_offer != w->current_offer) {
+        wl_data_offer_destroy(w->dnd_offer);
+    }
+    w->dnd_offer = NULL;
+    w->dnd_offer_has_uri_list = 0;
+}
+
+static void on_data_motion(void *data, struct wl_data_device *dd, uint32_t time, wl_fixed_t x, wl_fixed_t y) {
+    (void)dd; (void)time; (void)x; (void)y;
+    HydWaylandWin *w = (HydWaylandWin *)data;
+    if (w->dnd_offer == NULL) {
+        return;
+    }
+    if (w->dnd_offer_has_uri_list) {
+        wl_data_offer_accept(w->dnd_offer, w->dnd_serial, "text/uri-list");
+        if (wl_proxy_get_version((struct wl_proxy *)w->dnd_offer) >= 3u) {
+            wl_data_offer_set_actions(
+                w->dnd_offer,
+                WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY,
+                WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+        }
+    } else {
+        wl_data_offer_accept(w->dnd_offer, w->dnd_serial, NULL);
+    }
+}
+
+static void on_data_drop(void *data, struct wl_data_device *dd) {
+    (void)dd;
+    HydWaylandWin *w = (HydWaylandWin *)data;
+    struct wl_data_offer *offer = w->dnd_offer;
+    int has_uri = w->dnd_offer_has_uri_list;
+    w->dnd_offer = NULL;
+    w->dnd_offer_has_uri_list = 0;
+    if (offer == NULL) {
+        return;
+    }
+    if (has_uri && w->display != NULL) {
+        int fds[2] = { -1, -1 };
+        if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) == 0) {
+            wl_data_offer_receive(offer, "text/uri-list", fds[1]);
+            close(fds[1]);
+            fds[1] = -1;
+            wl_display_flush(w->display);
+
+            uint8_t buf[HYD_DROP_PATH_MAX];
+            size_t total = 0u;
+            size_t max_read = HYD_DROP_PATH_MAX - 1u;
+            int got_eof = 0;
+            int had_error = 0;
+            int overflow = 0;
+            uint64_t deadline = hyd_now_us() + (uint64_t)HYD_DND_TIMEOUT_MS * 1000ull;
+            for (;;) {
+                uint64_t now = hyd_now_us();
+                if (now >= deadline) {
+                    break;
+                }
+                int timeout_ms = (int)((deadline - now) / 1000ull);
+                if (timeout_ms <= 0) timeout_ms = 1;
+                struct pollfd pfd = { .fd = fds[0], .events = POLLIN, .revents = 0 };
+                int pr = poll(&pfd, 1, timeout_ms);
+                if (pr < 0) {
+                    if (errno == EINTR) continue;
+                    had_error = 1;
+                    break;
+                }
+                if (pr == 0) {
+                    break;
+                }
+                if ((pfd.revents & POLLNVAL) != 0) {
+                    had_error = 1;
+                    break;
+                }
+                if ((pfd.revents & (POLLIN | POLLHUP)) != 0) {
+                    if (total < max_read) {
+                        ssize_t r = read(fds[0], buf + total, max_read - total);
+                        if (r > 0) {
+                            total += (size_t)r;
+                        } else if (r == 0) {
+                            got_eof = 1;
+                            break;
+                        } else if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                            continue;
+                        } else {
+                            had_error = 1;
+                            break;
+                        }
+                    } else {
+                        uint8_t extra = 0u;
+                        ssize_t r = read(fds[0], &extra, 1u);
+                        if (r > 0) {
+                            overflow = 1;
+                            break;
+                        } else if (r == 0) {
+                            got_eof = 1;
+                            break;
+                        } else if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                            continue;
+                        } else {
+                            had_error = 1;
+                            break;
+                        }
+                    }
+                } else if ((pfd.revents & POLLERR) != 0) {
+                    had_error = 1;
+                    break;
+                }
+            }
+            close(fds[0]);
+            if (got_eof && !had_error && !overflow && total > 0u &&
+                hyd_drop_push(&w->drop_queue, buf, total)) {
+                HydInputEvent ev = {0};
+                ev.kind = HYD_EV_DROP_FILE;
+                hyd_ev_push(w, &ev);
+                if (wl_proxy_get_version((struct wl_proxy *)offer) >= 3u) {
+                    wl_data_offer_finish(offer);
+                }
+            }
+        }
+    }
+    if (offer != w->current_offer) {
+        wl_data_offer_destroy(offer);
+    }
+    if (w->display != NULL) {
+        wl_display_flush(w->display);
+    }
+}
+
 static void on_data_selection(void *data, struct wl_data_device *dd, struct wl_data_offer *offer) {
     (void)dd;
     HydWaylandWin *w = (HydWaylandWin *)data;
@@ -3772,7 +4319,7 @@ static void on_data_selection(void *data, struct wl_data_device *dd, struct wl_d
     int has_plain = 0;
     int mime_seen = 0;
     if (offer != NULL) {
-        hyd_pending_offer_remove(w, offer, &has_utf8, &has_plain, &mime_seen);
+        hyd_pending_offer_remove(w, offer, &has_utf8, &has_plain, NULL, &mime_seen);
     }
     if (w->current_offer != NULL && w->current_offer != offer) {
         wl_data_offer_destroy(w->current_offer);
@@ -3968,6 +4515,9 @@ static void on_registry_global(
     } else if (strcmp(iface, wl_data_device_manager_interface.name) == 0) {
         w->data_dev_mgr = (struct wl_data_device_manager *)wl_registry_bind(
             reg, name, &wl_data_device_manager_interface, hyd_min_u32(version, 3u));
+    } else if (strcmp(iface, xdg_activation_v1_interface.name) == 0) {
+        w->xdg_activation = (struct xdg_activation_v1 *)wl_registry_bind(
+            reg, name, &xdg_activation_v1_interface, 1u);
     }
 }
 
@@ -4424,7 +4974,7 @@ static int hyd_vk_ensure_nv12_pipeline(HydWaylandWin *w) {
     VkPushConstantRange pcr = {0};
     pcr.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     pcr.offset = 0;
-    pcr.size = 32;
+    pcr.size = 64;
 
     VkPipelineLayoutCreateInfo plci = {0};
     plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
@@ -5095,7 +5645,17 @@ typedef struct HydYuvPush {
     float cbu;
     float uv_sx;
     float uv_sy;
+    float m00;
+    float m01;
+    float m10;
+    float m11;
+    float ox;
+    float oy;
+    float pad0;
+    float pad1;
 } HydYuvPush;
+
+_Static_assert(sizeof(HydYuvPush) == 64, "HydYuvPush must match WGSL YuvParams");
 
 static int hyd_vk_ensure_nv12_slot(HydWaylandWin *w, uint32_t slot, uint32_t width, uint32_t height) {
     if (w->vk_nv12_img[slot] != VK_NULL_HANDLE &&
@@ -5413,7 +5973,10 @@ static int hyd_wl_present_vk_zerocopy(HydWaylandWin *w, HydVideoDecoder *dec) {
     w->vk_dp.cmd_begin_render_pass(cb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
 
     int32_t dx = 0, dy = 0, dw = 0, dh = 0;
-    hyd_compute_fit_rect(fw, fh, w->vk_sc_extent.width, w->vk_sc_extent.height, &dx, &dy, &dw, &dh);
+    uint32_t is_swap = (w->orientation & 1u) != 0u;
+    uint32_t disp_w = is_swap ? fh : fw;
+    uint32_t disp_h = is_swap ? fw : fh;
+    hyd_compute_fit_rect(disp_w, disp_h, w->vk_sc_extent.width, w->vk_sc_extent.height, &dx, &dy, &dw, &dh);
     VkViewport viewport = {
         .x = (float)dx,
         .y = (float)dy,
@@ -5436,6 +5999,8 @@ static int hyd_wl_present_vk_zerocopy(HydWaylandWin *w, HydVideoDecoder *dec) {
     int bt709 = (f->colorspace == AVCOL_SPC_BT709);
     int32_t y_off_i, cy_i, crv_i, cgu_i, cgv_i, cbu_i;
     hyd_yuv_coeffs(full_range, bt709, &y_off_i, &cy_i, &crv_i, &cgu_i, &cgv_i, &cbu_i);
+    float m00 = 1.0f, m01 = 0.0f, m10 = 0.0f, m11 = 1.0f, ox = 0.0f, oy = 0.0f;
+    hyd_d4_params(w->orientation, &m00, &m01, &m10, &m11, &ox, &oy);
     HydYuvPush push = {
         .y_off = (float)y_off_i,
         .cy = (float)cy_i,
@@ -5445,6 +6010,14 @@ static int hyd_wl_present_vk_zerocopy(HydWaylandWin *w, HydVideoDecoder *dec) {
         .cbu = (float)cbu_i,
         .uv_sx = (float)fw / (float)img_w,
         .uv_sy = (float)fh / (float)img_h,
+        .m00 = m00,
+        .m01 = m01,
+        .m10 = m10,
+        .m11 = m11,
+        .ox = ox,
+        .oy = oy,
+        .pad0 = 0.0f,
+        .pad1 = 0.0f,
     };
     w->vk_dp.cmd_push_constants(
         cb, w->vk_nv12_pl,
@@ -5567,6 +6140,11 @@ static int hyd_wl_present_vk(HydWaylandWin *w, HydVideoDecoder *dec) {
     uint32_t fh = (uint32_t)frame_h;
     uint32_t fstride = fw * 4u;
     size_t fbytes = (size_t)fstride * (size_t)fh;
+    uint32_t orient = w->orientation;
+    uint32_t is_swap = (orient & 1u) != 0u;
+    uint32_t out_w = is_swap ? fh : fw;
+    uint32_t out_h = is_swap ? fw : fh;
+    uint32_t out_stride = out_w * 4u;
 
     uint32_t slot = w->vk_frame_slot;
     VkFence fence = w->vk_fences[slot];
@@ -5578,11 +6156,27 @@ static int hyd_wl_present_vk(HydWaylandWin *w, HydVideoDecoder *dec) {
     }
 
     /* Prepare per-slot staging/upload resources and convert frame BEFORE acquire_next_image. */
-    if (!hyd_vk_ensure_staging(w, slot, fbytes) || !hyd_vk_ensure_upload_img(w, slot, fw, fh)) {
+    if (!hyd_vk_ensure_staging(w, slot, fbytes) || !hyd_vk_ensure_upload_img(w, slot, out_w, out_h)) {
         return -1;
     }
-    if (hyd_convert_frame_to_bgra(sw, (uint8_t *)w->vk_staging_map[slot], fstride) < 0) {
-        return -1;
+    if (orient == 0u) {
+        if (hyd_convert_frame_to_bgra(sw, (uint8_t *)w->vk_staging_map[slot], fstride) < 0) {
+            return -1;
+        }
+    } else {
+        if (w->rot_scratch_cap < fbytes) {
+            uint8_t *nb = (uint8_t *)realloc(w->rot_scratch, fbytes);
+            if (nb == NULL) {
+                return -1;
+            }
+            w->rot_scratch = nb;
+            w->rot_scratch_cap = fbytes;
+        }
+        if (hyd_convert_frame_to_bgra(sw, w->rot_scratch, fstride) < 0) {
+            return -1;
+        }
+        hyd_rotate_bgra(w->rot_scratch, fw, fh, fstride, orient,
+                        (uint8_t *)w->vk_staging_map[slot], out_stride);
     }
 
     uint32_t img_idx = 0;
@@ -5659,14 +6253,14 @@ static int hyd_wl_present_vk(HydWaylandWin *w, HydVideoDecoder *dec) {
     VkBufferImageCopy region = {0};
     region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     region.imageSubresource.layerCount = 1;
-    region.imageExtent.width = fw;
-    region.imageExtent.height = fh;
+    region.imageExtent.width = out_w;
+    region.imageExtent.height = out_h;
     region.imageExtent.depth = 1;
     w->vk_dp.cmd_copy_buf_to_img(
         cb, w->vk_staging_buf[slot], w->vk_upload_img[slot], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 
     int32_t dx = 0, dy = 0, dw = 0, dh = 0;
-    hyd_compute_fit_rect(fw, fh, w->vk_sc_extent.width, w->vk_sc_extent.height, &dx, &dy, &dw, &dh);
+    hyd_compute_fit_rect(out_w, out_h, w->vk_sc_extent.width, w->vk_sc_extent.height, &dx, &dy, &dw, &dh);
     int full_cover = (dx == 0 && dy == 0 &&
                       dw == (int32_t)w->vk_sc_extent.width &&
                       dh == (int32_t)w->vk_sc_extent.height);
@@ -5713,8 +6307,8 @@ static int hyd_wl_present_vk(HydWaylandWin *w, HydVideoDecoder *dec) {
     VkImageBlit blit = {0};
     blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     blit.srcSubresource.layerCount = 1;
-    blit.srcOffsets[1].x = (int32_t)fw;
-    blit.srcOffsets[1].y = (int32_t)fh;
+    blit.srcOffsets[1].x = (int32_t)out_w;
+    blit.srcOffsets[1].y = (int32_t)out_h;
     blit.srcOffsets[1].z = 1;
     blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     blit.dstSubresource.layerCount = 1;
@@ -5820,15 +6414,30 @@ static int hyd_wl_present_shm(HydWaylandWin *w, HydVideoDecoder *dec) {
     }
     memset(sb->map, 0, sb->size);
 
+    uint32_t orient = w->orientation;
+    uint32_t is_swap = (orient & 1u) != 0u;
+    uint32_t out_w = is_swap ? sh : sw;
+    uint32_t out_h = is_swap ? sw : sh;
     int32_t ox = 0, oy = 0, rw = 0, rh = 0;
-    hyd_compute_fit_rect(sw, sh, dw, dh, &ox, &oy, &rw, &rh);
+    hyd_compute_fit_rect(out_w, out_h, dw, dh, &ox, &oy, &rw, &rh);
     for (int32_t y = 0; y < rh; y++) {
-        uint32_t sy = ((uint32_t)y * sh) / (uint32_t)rh;
-        const uint8_t *srow = src + (size_t)sy * (size_t)sstride;
+        uint32_t oy_i = ((uint32_t)y * out_h) / (uint32_t)rh;
         uint8_t *drow = sb->map + (size_t)(oy + y) * (size_t)sb->stride + (size_t)ox * 4u;
-        for (int32_t x = 0; x < rw; x++) {
-            uint32_t sx = ((uint32_t)x * sw) / (uint32_t)rw;
-            memcpy(drow + (size_t)x * 4u, srow + (size_t)sx * 4u, 4u);
+        if (orient == 0u) {
+            const uint8_t *srow = src + (size_t)oy_i * (size_t)sstride;
+            for (int32_t x = 0; x < rw; x++) {
+                uint32_t sx = ((uint32_t)x * sw) / (uint32_t)rw;
+                memcpy(drow + (size_t)x * 4u, srow + (size_t)sx * 4u, 4u);
+            }
+        } else {
+            for (int32_t x = 0; x < rw; x++) {
+                uint32_t ox_i = ((uint32_t)x * out_w) / (uint32_t)rw;
+                uint32_t sx = 0u, sy = 0u;
+                hyd_d4_map_src(orient, sw, sh, ox_i, oy_i, &sx, &sy);
+                memcpy(drow + (size_t)x * 4u,
+                       src + (size_t)sy * (size_t)sstride + (size_t)sx * 4u,
+                       4u);
+            }
         }
     }
 
@@ -6175,6 +6784,145 @@ int32_t hyd_wl_set_relative_pointer(uint64_t handle, int32_t enabled) {
     return 0;
 }
 
+int32_t hyd_wl_set_orientation(uint64_t handle, uint32_t orientation) {
+    HydWaylandWin *w = (HydWaylandWin *)(uintptr_t)handle;
+    if (w == NULL || orientation >= 8u) {
+        return -1;
+    }
+    w->orientation = orientation;
+    return 0;
+}
+
+typedef struct HydActivationWait {
+    char *token;
+    int done;
+} HydActivationWait;
+
+static void on_activation_token_done(
+    void *data,
+    struct xdg_activation_token_v1 *tok,
+    const char *token) {
+    (void)tok;
+    HydActivationWait *st = (HydActivationWait *)data;
+    st->done = 1;
+    if (token != NULL && token[0] != '\0') {
+        size_t len = strlen(token);
+        char *copy = (char *)malloc(len + 1u);
+        if (copy != NULL) {
+            memcpy(copy, token, len + 1u);
+            free(st->token);
+            st->token = copy;
+        }
+    }
+}
+
+static const struct xdg_activation_token_v1_listener g_activation_token_listener = {
+    .done = on_activation_token_done,
+};
+
+int32_t hyd_wl_raise_window_with_token(uint64_t handle, const char *token_or_null) {
+    HydWaylandWin *w = (HydWaylandWin *)(uintptr_t)handle;
+    if (w == NULL || w->display == NULL) {
+        return -1;
+    }
+    if (w->xdg_activation == NULL || w->surface == NULL) {
+        return -4;
+    }
+    if (token_or_null != NULL && token_or_null[0] != '\0') {
+        xdg_activation_v1_activate(w->xdg_activation, token_or_null, w->surface);
+        if (wl_display_flush(w->display) < 0 && errno != EAGAIN) {
+            return -3;
+        }
+        return 0;
+    }
+    struct xdg_activation_token_v1 *tok =
+        xdg_activation_v1_get_activation_token(w->xdg_activation);
+    if (tok == NULL) {
+        return -4;
+    }
+    HydActivationWait st = { .token = NULL, .done = 0 };
+    xdg_activation_token_v1_add_listener(tok, &g_activation_token_listener, &st);
+    xdg_activation_token_v1_set_surface(tok, w->surface);
+    if (w->seat != NULL && w->last_input_serial != 0u) {
+        xdg_activation_token_v1_set_serial(tok, w->last_input_serial, w->seat);
+    }
+    xdg_activation_token_v1_commit(tok);
+
+    int wl_fd = wl_display_get_fd(w->display);
+    int timed_out = 0;
+    uint64_t deadline = hyd_now_us() + (uint64_t)HYD_ACTIVATE_TIMEOUT_MS * 1000ull;
+    while (!st.done) {
+        uint64_t now = hyd_now_us();
+        if (now >= deadline) {
+            timed_out = 1;
+            break;
+        }
+        int timeout_ms = (int)((deadline - now) / 1000ull);
+        if (timeout_ms <= 0) timeout_ms = 1;
+
+        int wl_err = 0;
+        while (wl_display_prepare_read(w->display) != 0) {
+            if (wl_display_dispatch_pending(w->display) < 0) {
+                wl_err = 1;
+                break;
+            }
+            if (st.done) {
+                break;
+            }
+        }
+        if (wl_err || st.done) {
+            break;
+        }
+        if (wl_display_flush(w->display) < 0 && errno != EAGAIN) {
+            wl_display_cancel_read(w->display);
+            break;
+        }
+        struct pollfd pfd = { .fd = wl_fd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1, timeout_ms);
+        if (pr > 0 && (pfd.revents & POLLIN) != 0) {
+            if (wl_display_read_events(w->display) >= 0) {
+                (void)wl_display_dispatch_pending(w->display);
+            }
+        } else {
+            wl_display_cancel_read(w->display);
+            if (pr < 0 && errno == EINTR) {
+                continue;
+            }
+            if (pr == 0) {
+                timed_out = 1;
+            }
+            break;
+        }
+    }
+
+    int had_token = (st.token != NULL && st.token[0] != '\0');
+    if (had_token) {
+        xdg_activation_v1_activate(w->xdg_activation, st.token, w->surface);
+    }
+    free(st.token);
+    xdg_activation_token_v1_destroy(tok);
+    int flush_ok = (wl_display_flush(w->display) >= 0 || errno == EAGAIN);
+    if (!st.done) {
+        return timed_out ? -5 : -3;
+    }
+    if (!had_token) {
+        return -4;
+    }
+    return flush_ok ? 0 : -3;
+}
+
+int32_t hyd_wl_raise_window(uint64_t handle) {
+    return hyd_wl_raise_window_with_token(handle, NULL);
+}
+
+int32_t hyd_wl_pop_drop_path(uint64_t handle, uint8_t *out_buf, uint32_t cap) {
+    HydWaylandWin *w = (HydWaylandWin *)(uintptr_t)handle;
+    if (w == NULL || out_buf == NULL || cap == 0u) {
+        return -1;
+    }
+    return hyd_drop_pop(&w->drop_queue, out_buf, cap);
+}
+
 int32_t hyd_wl_get_clipboard(uint64_t handle, uint8_t *out_buf, uint32_t cap) {
     if (out_buf == NULL || cap == 0u) {
         return -1;
@@ -6349,6 +7097,10 @@ void hyd_wl_close(uint64_t handle) {
             w->pending_offers[i].offer = NULL;
         }
     }
+    if (w->dnd_offer != NULL && w->dnd_offer != w->current_offer) {
+        wl_data_offer_destroy(w->dnd_offer);
+    }
+    w->dnd_offer = NULL;
     if (w->current_offer != NULL) wl_data_offer_destroy(w->current_offer);
     if (w->clipboard_source != NULL) wl_data_source_destroy(w->clipboard_source);
     free(w->clipboard_text);
@@ -6380,6 +7132,7 @@ void hyd_wl_close(uint64_t handle) {
     if (w->viewporter != NULL) wp_viewporter_destroy(w->viewporter);
     if (w->shm != NULL) wl_shm_destroy(w->shm);
     if (w->seat != NULL) wl_seat_destroy(w->seat);
+    if (w->xdg_activation != NULL) xdg_activation_v1_destroy(w->xdg_activation);
     if (w->wm_base != NULL) xdg_wm_base_destroy(w->wm_base);
     if (w->compositor != NULL) wl_compositor_destroy(w->compositor);
     if (w->registry != NULL) wl_registry_destroy(w->registry);
@@ -6389,6 +7142,9 @@ void hyd_wl_close(uint64_t handle) {
     if (w->xkb_keymap != NULL) xkb_keymap_unref(w->xkb_keymap);
     if (w->xkb_ctx != NULL) xkb_context_unref(w->xkb_ctx);
 
+    free(w->rot_scratch);
+    w->rot_scratch = NULL;
+    w->rot_scratch_cap = 0u;
     free(w);
 }
 
@@ -6466,6 +7222,30 @@ int32_t hyd_wl_set_fullscreen(uint64_t handle, int32_t fullscreen) {
 int32_t hyd_wl_set_relative_pointer(uint64_t handle, int32_t enabled) {
     (void)handle;
     (void)enabled;
+    return -1;
+}
+
+int32_t hyd_wl_set_orientation(uint64_t handle, uint32_t orientation) {
+    (void)handle;
+    (void)orientation;
+    return -1;
+}
+
+int32_t hyd_wl_raise_window(uint64_t handle) {
+    (void)handle;
+    return -1;
+}
+
+int32_t hyd_wl_raise_window_with_token(uint64_t handle, const char *token_or_null) {
+    (void)handle;
+    (void)token_or_null;
+    return -1;
+}
+
+int32_t hyd_wl_pop_drop_path(uint64_t handle, uint8_t *out_buf, uint32_t cap) {
+    (void)handle;
+    (void)out_buf;
+    (void)cap;
     return -1;
 }
 

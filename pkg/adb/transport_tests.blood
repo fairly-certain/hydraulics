@@ -1335,3 +1335,82 @@ test "tunnel lifecycle model proves zero leaked resources and Closing ~> CleanCl
         verify.breaks("leak_reverse_on_listen_fail", listen_fail.verdict, op: .Some("tunnel"), kind: .Some(.Custom("reverse_leaked_into_forward"))),
     ])
 }
+
+test "smart_push_bytes_with_timeout times out against a hung loopback peer and completes valid multi-chunk pushes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = std.sys.SocketAddr.localhost(0)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 4, reuse_addr: true })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let ep = Endpoint { host: "127.0.0.1", port }
+
+        let hung_done = std.sync.Channel.new<u8>(1)
+        defer std.sync.Channel.release(move hung_done)
+        let timeout_res: Result<(), AdbSmartError> = scope {
+            let srv = fork {
+                let peer = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move peer)
+                let _ = try hung_done.recv()
+            }
+            let r: Result<(), AdbSmartError> = try {
+                smart_push_bytes_with_timeout(ep, "dev1", "/data/local/tmp/hung", 0o644, b"hello", 100_000_000)?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            }
+            std.sync.Channel.close(hung_done)
+            let _ = std.tasks.Task.join(move srv)
+            r
+        }
+        assert timeout_res is .Err(.Io(std.sys.IoError { kind: .TimedOut, .. }))
+
+        // Real loopback mock ADB server verifying multi-chunk > 64 KiB push completes cleanly.
+        let payload: Vec<u8> = Vec.with_capacity(80_000)
+        for i in 0..80_000 {
+            payload.push(((i * 17 + 3) & 0xff).to_u8())
+        }
+        let rec = std.sync.Shared.new_mutex<MockAdbRecord>(MockAdbRecord {})
+        defer std.sync.Shared.release_mutex<MockAdbRecord>(move rec)
+        let (srv_res, push_res) = scope {
+            let srv = fork {
+                let rec_w = rec.share()
+                defer std.sync.Shared.release_mutex<MockAdbRecord>(move rec_w)
+                let peer = std.sys.Net.accept(listener) catch {
+                    e => fail AdbSmartError.Io(e)
+                }
+                defer std.sys.Net.close_quiet(move peer)
+                let req_transport = mock_read_cmd(peer)?
+                assert req_transport == "host:transport:dev1"
+                mock_send_okay(peer)?
+                let req_sync = mock_read_cmd(peer)?
+                assert req_sync == "sync:"
+                mock_handle_sync(peer, MockAdbConfig {}, rec_w)?
+            }
+            let r: Result<(), AdbSmartError> = try {
+                smart_push_bytes_with_timeout(
+                    ep,
+                    "dev1",
+                    "/data/local/tmp/ok.bin",
+                    0o644,
+                    payload.view_of(),
+                    5_000_000_000,
+                )?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            }
+            (std.tasks.Task.join(move srv), r)
+        }
+        assert srv_res is .Ok(())
+        assert push_res is .Ok(())
+        let ok_data = false
+        let ok_spec = false
+        let ok_quit = false
+        std.sync.Shared.with_mutex<MockAdbRecord, ()>(rec) { mut r =>
+            ok_spec = r.pushed_spec == "/data/local/tmp/ok.bin,420"
+            ok_data = r.pushed_data == payload
+            ok_quit = r.saw_quit
+        }
+        assert ok_spec && ok_data && ok_quit
+    }
+}

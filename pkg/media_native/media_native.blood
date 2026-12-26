@@ -21,6 +21,7 @@ pub const EV_GAMEPAD_ADDED: u32 = 16
 pub const EV_GAMEPAD_REMOVED: u32 = 17
 pub const EV_GAMEPAD_BUTTON: u32 = 18
 pub const EV_GAMEPAD_AXIS: u32 = 19
+pub const EV_DROP_FILE: u32 = 20
 
 /// Decode backend tags mirroring `HydDecBackend`.
 pub const DEC_NONE: u32 = 0

@@ -59,6 +59,14 @@ int32_t hyd_sdl3_set_fullscreen(uint64_t handle, int32_t fullscreen);
 /* Toggles relative mouse mode (non-zero enables). Returns 0 or negative. */
 int32_t hyd_sdl3_set_relative_mouse(uint64_t handle, int32_t enabled);
 
+/* Sets client-side D4 orientation (0..7 matching hydraulics.core.Orientation).
+ * Returns 0 on success, -2 for invalid orientation, -1 for invalid handle. */
+int32_t hyd_sdl3_set_orientation(uint64_t handle, uint32_t orientation);
+
+/* Pops the next dropped UTF-8 file path from the window's drop queue.
+ * Returns byte length written (> 0), 0 if empty, or negative on error. */
+int32_t hyd_sdl3_pop_drop_path(uint64_t handle, uint8_t *out_buf, uint32_t cap);
+
 /* Reads UTF-8 clipboard text into out_buf (up to cap - 1 bytes plus NUL when
  * cap > 0, never splitting a UTF-8 codepoint). Returns byte length copied
  * (>= 0), or a negative error code on failure. */

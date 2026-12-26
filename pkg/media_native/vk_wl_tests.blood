@@ -122,6 +122,45 @@ test "wayland window opens Vulkan swapchain and presents decoded H264 frame" {
             assert win.fd() >= 0
 
             win.set_title("hydraulics-smoke-updated")?
+            for orient in 0u32..8u32 {
+                win.set_orientation(orient)?
+            }
+            let bad_orient = try {
+                win.set_orientation(8)?
+                false
+            } catch {
+                VkWlError.ControlFailed => true
+                VkWlError.ProbeFailed => false
+                VkWlError.InvalidTitle => false
+                VkWlError.OpenFailed => false
+                VkWlError.DecodeFailed => false
+                VkWlError.NoFrame => false
+                VkWlError.WindowFailed => false
+                VkWlError.PollFailed => false
+                VkWlError.PresentFailed => false
+                VkWlError.ActivationUnavailable => false
+                VkWlError.ActivationTimedOut => false
+            }
+            assert bad_orient
+            win.set_orientation(0)?
+            let raise_ok = try {
+                win.raise()?
+                true
+            } catch {
+                VkWlError.ActivationUnavailable => true
+                VkWlError.ActivationTimedOut => false
+                VkWlError.ProbeFailed => false
+                VkWlError.InvalidTitle => false
+                VkWlError.OpenFailed => false
+                VkWlError.DecodeFailed => false
+                VkWlError.NoFrame => false
+                VkWlError.WindowFailed => false
+                VkWlError.PollFailed => false
+                VkWlError.PresentFailed => false
+                VkWlError.ControlFailed => false
+            }
+            assert raise_ok
+            assert win.pop_drop_path()?.is_none()
             let evs: Vec<InputEvent> = []
             for _ in 0..16 {
                 evs.push(empty_input_event())
@@ -217,5 +256,18 @@ test "shared vulkan device supports opening window before decoder" {
             assert bgra.width == 128
             assert bgra.height == 128
         }
+    }
+}
+
+test "wayland control rejects invalid handle orientation raise and drop path" {
+    assert EV_DROP_FILE == 20
+    provide { VkWlSys } {
+        assert VkWlSys.wl_set_orientation(0, 0) < 0
+        assert VkWlSys.wl_set_orientation(0, 8) < 0
+        assert VkWlSys.wl_raise_window(0) < 0
+        assert VkWlSys.wl_raise_window_with_token(0, c"tok123") < 0
+        let drop_buf: Vec<u8> = Vec.filled(64, 0)
+        assert VkWlSys.wl_pop_drop_path(0, mut drop_buf, 64) < 0
+        assert VkWlSys.wl_pop_drop_path(0, mut drop_buf, 0) < 0
     }
 }

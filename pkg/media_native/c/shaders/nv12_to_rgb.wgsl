@@ -3,6 +3,10 @@ struct YuvParams {
     c0: vec4<f32>,
     // x = cgv, y = cbu, z = uv_scale_x, w = uv_scale_y
     c1: vec4<f32>,
+    // D4 orientation inverse 2x2 matrix: x = m00, y = m01, z = m10, w = m11
+    c2: vec4<f32>,
+    // D4 orientation inverse offset: x = ox, y = oy, z = 0.0, w = 0.0
+    c3: vec4<f32>,
 }
 
 var<immediate> params: YuvParams;
@@ -21,7 +25,9 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
     var out: VsOut;
     let x = f32((idx << 1u) & 2u);
     let y = f32(idx & 2u);
-    out.uv = vec2<f32>(x * params.c1.z, y * params.c1.w);
+    let rot_u = x * params.c2.x + y * params.c2.y + params.c3.x;
+    let rot_v = x * params.c2.z + y * params.c2.w + params.c3.y;
+    out.uv = vec2<f32>(rot_u * params.c1.z, rot_v * params.c1.w);
     out.pos = vec4<f32>(x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0, 1.0);
     return out;
 }

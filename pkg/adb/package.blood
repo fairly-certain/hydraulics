@@ -4,6 +4,7 @@ Package {
     name: "hydraulics.adb"
     src: "."
     caps: [.Net, .Process, .Env, .Fs, .Clock]
+    test_caps: [.Scheduler]
     deps: [
         Dep { name: "hydraulics.proto" },
         Dep { name: "hydraulics.core" },

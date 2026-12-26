@@ -17,6 +17,7 @@ Package {
         linux: Link {
             c_sources: [
                 "c/protocols/xdg-shell-protocol.c",
+                "c/protocols/xdg-activation-v1-protocol.c",
                 "c/protocols/viewporter-protocol.c",
                 "c/protocols/fractional-scale-v1-protocol.c",
                 "c/protocols/relative-pointer-unstable-v1-protocol.c",

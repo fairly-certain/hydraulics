@@ -3,9 +3,67 @@ namespace hydraulics
 pub const TOK_IPC: u64 = 6
 pub const TOK_IPC_CLIENT: u64 = 7
 const IPC_BACKLOG: i32 = 8
-const IPC_MAX_CMD_BYTES: u64 = 64
+const IPC_MAX_CMD_BYTES: u64 = 512
+const MAX_ACTIVATION_TOKEN_BYTES: u64 = 256
 const FOCUS_TIMEOUT_NS: u64 = 1_500_000_000
 const TOK_FOCUS: u64 = 1
+
+/// Validates a compositor activation token (`XDG_ACTIVATION_TOKEN` / `DESKTOP_STARTUP_ID`):
+/// non-empty, at most 256 bytes, printable non-whitespace ASCII (`0x21..=0x7e`).
+pub fn is_valid_activation_token(tok: str) -> bool {
+    let n = tok.len()
+    if n == 0 || n > MAX_ACTIVATION_TOKEN_BYTES {
+        return false
+    }
+    for i in 0..n {
+        let b = tok.byte(i)
+        if b < 0x21 || b > 0x7e {
+            return false
+        }
+    }
+    true
+}
+
+/// Parsed command received over the local session IPC socket.
+@derive(Eq, Show)
+pub enum IpcCommand {
+    Focus(Option<str>)
+    Ping
+    Invalid
+}
+
+/// Parses a single trimmed IPC command line (`"focus"`, `"focus <token>"`, or `"ping"`).
+pub fn parse_ipc_command(cmd: str) -> IpcCommand {
+    if cmd == "focus" {
+        return .Focus(.None)
+    }
+    if cmd.starts_with("focus ") {
+        let tok: view str = cmd[6..]
+        let tok_owned = tok.to_owned()
+        if is_valid_activation_token(tok_owned) {
+            return .Focus(.Some(tok_owned))
+        }
+        return .Invalid
+    }
+    if cmd == "ping" {
+        return .Ping
+    }
+    .Invalid
+}
+
+priv fn resolve_focus_request() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("XDG_ACTIVATION_TOKEN") is .Some(tok) {
+        if is_valid_activation_token(tok) {
+            return "focus $tok\n"
+        }
+    }
+    if std.sys.Env.var_non_empty("DESKTOP_STARTUP_ID") is .Some(tok) {
+        if is_valid_activation_token(tok) {
+            return "focus $tok\n"
+        }
+    }
+    "focus\n"
+}
 
 /// Creates `sessions_dir` with mode `0700` when absent and validates/hardens ownership,
 /// symlink status, and permissions via `hydraulics.media.native.ipc_harden_dir`.
@@ -366,7 +424,7 @@ pub fn focus_serial_cmd(serial: str) -> u8 needs {
 
     let deadline_ns = std.sys.Clock.now().saturating_add(FOCUS_TIMEOUT_NS)
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
-    let req = std.bytes.Bytes.from_vec(std.bytes.of_str("focus\n"))
+    let req = std.bytes.Bytes.from_vec(std.bytes.of_str(resolve_focus_request()))
     let sent: u64 = 0
     while sent < req.len() {
         let step: Result<u64, std.sys.IoError> = try {
@@ -457,9 +515,13 @@ pub fn focus_serial_cmd(serial: str) -> u8 needs {
             return 1
         }
     }
-    if text != "ok" {
-        std.sys.Stdio.eprintln("[hydraulics] error: focus request rejected for '$serial': '$text'")
-        return 1
+    if text == "ok" {
+        return 0
     }
-    0
+    if text == "ok_fallback" {
+        std.sys.Stdio.eprintln("[hydraulics] warn: session for '$serial' is running, but compositor did not activate focus")
+        return 0
+    }
+    std.sys.Stdio.eprintln("[hydraulics] error: focus request rejected for '$serial': '$text'")
+    1
 }

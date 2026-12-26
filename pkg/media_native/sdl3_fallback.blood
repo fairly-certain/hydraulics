@@ -25,6 +25,8 @@ pub extern service Sdl3Sys {
     fn raise_window(handle: u64) -> i32 = "hyd_sdl3_raise_window"
     fn set_fullscreen(handle: u64, fullscreen: i32) -> i32 = "hyd_sdl3_set_fullscreen"
     fn set_relative_mouse(handle: u64, enabled: i32) -> i32 = "hyd_sdl3_set_relative_mouse"
+    fn set_orientation(handle: u64, orientation: u32) -> i32 = "hyd_sdl3_set_orientation"
+    fn pop_drop_path(handle: u64, @ptr mut out_buf: [u8], cap: u32) -> i32 = "hyd_sdl3_pop_drop_path"
     fn get_clipboard(handle: u64, @ptr mut out_buf: [u8], cap: u32) -> i32 = "hyd_sdl3_get_clipboard"
     fn set_clipboard(handle: u64, text: std.ffi.CStr) -> i32 = "hyd_sdl3_set_clipboard"
     fn close(handle: u64) = "hyd_sdl3_close"
@@ -238,6 +240,39 @@ pub fn Sdl3Window.set_relative_mouse(w: Sdl3Window, enabled: bool) needs { Sdl3S
     let flag: i32 = if enabled { 1 } else { 0 }
     let rc = Sdl3Sys.set_relative_mouse(w.handle, flag)
     check_status(rc)?
+}
+
+/// Sets client-side D4 orientation (`0..=7`, matching `hydraulics.core.Orientation.to_u8()`).
+pub fn Sdl3Window.set_orientation(w: Sdl3Window, orientation: u32) needs { Sdl3Sys } fails { Sdl3Error } {
+    if w.handle == 0 {
+        fail .InvalidHandle
+    }
+    if orientation >= 8 {
+        fail .InvalidArg
+    }
+    let rc = Sdl3Sys.set_orientation(w.handle, orientation)
+    check_status(rc)?
+}
+
+/// Pops the next dropped UTF-8 file path from the window's drop queue.
+pub fn Sdl3Window.pop_drop_path(w: Sdl3Window) -> Option<str> needs { Sdl3Sys } fails { Sdl3Error } {
+    if w.handle == 0 {
+        fail .InvalidHandle
+    }
+    let cap: u32 = 4096
+    let buf: Vec<u8> = Vec.filled(cap.to_u64(), 0)
+    let rc = Sdl3Sys.pop_drop_path(w.handle, mut buf, cap)
+    if rc < 0 {
+        check_status(rc)?
+    }
+    if rc == 0 {
+        return .None
+    }
+    let n = rc.to_u64()
+    let s = std.text.from_utf8_slice(buf.view_of()[0..n]) catch {
+        std.Malformed { .. } => fail .Failed { code: -3 }
+    }
+    .Some(s)
 }
 
 /// Reads UTF-8 text from the system clipboard up to `max_bytes` bytes (including NUL room).

@@ -1,0 +1,30 @@
+namespace hydraulics
+
+test "ipc is_valid_activation_token enforces printable non-whitespace ASCII and 256-byte cap" {
+    assert is_valid_activation_token("tok-123_abc:XYZ/+=.")
+    assert !is_valid_activation_token("")
+    assert !is_valid_activation_token("has space")
+    assert !is_valid_activation_token("has\ttab")
+    assert !is_valid_activation_token("has\nnewline")
+    assert !is_valid_activation_token("has\x7fdel")
+    assert !is_valid_activation_token("has\x1fctrl")
+
+    let exact_256 = ""
+    for _ in 0..256 {
+        exact_256.push("a")
+    }
+    assert is_valid_activation_token(exact_256)
+    exact_256.push("b")
+    assert !is_valid_activation_token(exact_256)
+}
+
+test "ipc parse_ipc_command parses focus, focus token, ping, and rejects malformed inputs" {
+    assert parse_ipc_command("focus") == .Focus(.None)
+    assert parse_ipc_command("focus xdg-token-42") == .Focus(.Some("xdg-token-42"))
+    assert parse_ipc_command("ping") == .Ping
+    assert parse_ipc_command("focus ") == .Invalid
+    assert parse_ipc_command("focus bad token") == .Invalid
+    assert parse_ipc_command("focus bad\ntoken") == .Invalid
+    assert parse_ipc_command("unknown") == .Invalid
+    assert parse_ipc_command("") == .Invalid
+}

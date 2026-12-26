@@ -287,6 +287,7 @@ pub fn main() -> u8 {
                     }
                 }
                 return provide {
+                    std.tasks.PoolTasks,
                     hydraulics.media.native.VkWlSys,
                     hydraulics.media.native.Sdl3Sys,
                     hydraulics.media.native.AudioSys,

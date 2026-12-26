@@ -12,6 +12,8 @@ pub enum VkWlError {
     PollFailed
     PresentFailed
     ControlFailed
+    ActivationUnavailable
+    ActivationTimedOut
 }
 
 /// Borrowed view metadata for the decoder's pooled BGRA8 pixel buffer.
@@ -87,8 +89,12 @@ pub extern service VkWlSys {
     fn wl_set_title(handle: u64, title: std.ffi.CStr) -> i32 = "hyd_wl_set_title"
     fn wl_set_fullscreen(handle: u64, fullscreen: i32) -> i32 = "hyd_wl_set_fullscreen"
     fn wl_set_relative_pointer(handle: u64, enabled: i32) -> i32 = "hyd_wl_set_relative_pointer"
+    fn wl_set_orientation(handle: u64, orientation: u32) -> i32 = "hyd_wl_set_orientation"
+    fn wl_raise_window(handle: u64) -> i32 = "hyd_wl_raise_window"
+    fn wl_raise_window_with_token(handle: u64, token: std.ffi.CStr) -> i32 = "hyd_wl_raise_window_with_token"
     fn wl_get_clipboard(handle: u64, @ptr mut out_buf: [u8], cap: u32) -> i32 = "hyd_wl_get_clipboard"
     fn wl_set_clipboard(handle: u64, text: std.ffi.CStr) -> i32 = "hyd_wl_set_clipboard"
+    fn wl_pop_drop_path(handle: u64, @ptr mut out_buf: [u8], cap: u32) -> i32 = "hyd_wl_pop_drop_path"
     fn wl_close(handle: u64) = "hyd_wl_close"
 }
 
@@ -325,6 +331,79 @@ pub fn WaylandWindow.set_relative_pointer(
     if VkWlSys.wl_set_relative_pointer(w.handle, flag) < 0 {
         fail .ControlFailed
     }
+}
+
+/// Sets client-side D4 orientation (`0..=7`, matching `hydraulics.core.Orientation.to_u8()`).
+pub fn WaylandWindow.set_orientation(
+    w: WaylandWindow,
+    orientation: u32
+) needs { VkWlSys } fails { VkWlError } {
+    if w.handle == 0 || orientation >= 8 {
+        fail .ControlFailed
+    }
+    if VkWlSys.wl_set_orientation(w.handle, orientation) < 0 {
+        fail .ControlFailed
+    }
+}
+
+/// Requests window activation / raise via `xdg_activation_v1`, optionally forwarding
+/// an external compositor activation token. Fails with `ActivationUnavailable` when the
+/// compositor lacks `xdg_activation_v1` or `ActivationTimedOut` if token negotiation expires.
+pub fn WaylandWindow.raise_with_token(
+    w: WaylandWindow,
+    token_opt: Option<str>
+) needs { VkWlSys } fails { VkWlError } {
+    if w.handle == 0 {
+        fail .ControlFailed
+    }
+    let rc: i32 = match token_opt {
+        .Some(tok) if !tok.is_empty() => provide { std.mem.Arena } {
+            let ctok = std.ffi.CStr.from_str(tok) catch {
+                std.Malformed { .. } => fail .ControlFailed
+            }
+            VkWlSys.wl_raise_window_with_token(w.handle, ctok)
+        }
+        _ => VkWlSys.wl_raise_window(w.handle)
+    }
+    if rc == -4 {
+        fail .ActivationUnavailable
+    }
+    if rc == -5 {
+        fail .ActivationTimedOut
+    }
+    if rc < 0 {
+        fail .ControlFailed
+    }
+}
+
+/// Requests window activation / raise via `xdg_activation_v1`.
+pub fn WaylandWindow.raise(
+    w: WaylandWindow
+) needs { VkWlSys } fails { VkWlError } {
+    w.raise_with_token(.None)?
+}
+
+/// Pops the next drag-and-drop `text/uri-list` payload from the window's queue.
+pub fn WaylandWindow.pop_drop_path(
+    w: WaylandWindow
+) -> Option<str> needs { VkWlSys } fails { VkWlError } {
+    if w.handle == 0 {
+        fail .ControlFailed
+    }
+    let cap: u32 = 4096
+    let buf: Vec<u8> = Vec.filled(cap.to_u64(), 0)
+    let rc = VkWlSys.wl_pop_drop_path(w.handle, mut buf, cap)
+    if rc < 0 {
+        fail .ControlFailed
+    }
+    if rc == 0 {
+        return .None
+    }
+    let n = rc.to_u64()
+    let s = std.text.from_utf8_slice(buf.view_of()[0..n]) catch {
+        std.Malformed { .. } => fail .ControlFailed
+    }
+    .Some(s)
 }
 
 /// Reads UTF-8 text from the Wayland clipboard selection (empty string if none).

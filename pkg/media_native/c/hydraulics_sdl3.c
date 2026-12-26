@@ -51,12 +51,19 @@ typedef int SDL_TextureAccess;
 typedef int SDL_ScaleMode;
 typedef int SDL_MouseWheelDirection;
 typedef uint32_t SDL_EventType;
+typedef uint32_t SDL_PropertiesID;
+typedef uint32_t SDL_Colorspace;
+typedef int SDL_FlipMode;
 
 typedef struct SDL_Window SDL_Window;
 typedef struct SDL_Renderer SDL_Renderer;
 typedef struct SDL_Texture SDL_Texture;
 typedef struct SDL_Surface SDL_Surface;
 typedef struct SDL_Gamepad SDL_Gamepad;
+
+typedef struct SDL_FPoint {
+    float x, y;
+} SDL_FPoint;
 
 typedef struct SDL_Rect {
     int x, y;
@@ -77,16 +84,28 @@ typedef struct SDL_FRect {
 #define SDL_PIXELFORMAT_ARGB8888 0x16362004u
 #define SDL_PIXELFORMAT_RGBA8888 0x16462004u
 #define SDL_PIXELFORMAT_ABGR8888 0x16762004u
+#define SDL_PIXELFORMAT_IYUV     0x56555949u
+#define SDL_PIXELFORMAT_NV12     0x3231564eu
 #if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
 #  define SDL_PIXELFORMAT_RGBA32 SDL_PIXELFORMAT_RGBA8888
 #else
 #  define SDL_PIXELFORMAT_RGBA32 SDL_PIXELFORMAT_ABGR8888
 #endif
 
+#define SDL_COLORSPACE_JPEG          0x220004c6u
+#define SDL_COLORSPACE_BT601_LIMITED 0x211018c6u
+#define SDL_COLORSPACE_BT601_FULL    0x221018c6u
+#define SDL_COLORSPACE_BT709_LIMITED 0x21100421u
+#define SDL_COLORSPACE_BT709_FULL    0x22100421u
+
+#define SDL_TEXTUREACCESS_STATIC    0
 #define SDL_TEXTUREACCESS_STREAMING 1
 #define SDL_SCALEMODE_LINEAR        1
 #define SDL_MOUSEWHEEL_FLIPPED      1
 #define SDL_TOUCH_MOUSEID           ((SDL_MouseID)-1)
+
+#define SDL_FLIP_NONE       0
+#define SDL_FLIP_HORIZONTAL 1
 
 #define SDL_KMOD_LSHIFT 0x0001u
 #define SDL_KMOD_RSHIFT 0x0002u
@@ -134,6 +153,7 @@ typedef struct SDL_FRect {
 #define SDL_EVENT_FINGER_UP                 0x701u
 #define SDL_EVENT_FINGER_MOTION             0x702u
 #define SDL_EVENT_CLIPBOARD_UPDATE          0x900u
+#define SDL_EVENT_DROP_FILE                 0x1000u
 
 typedef struct SDL_WindowEvent {
     SDL_EventType type;
@@ -262,6 +282,17 @@ typedef struct SDL_ClipboardEvent {
     const char **mime_types;
 } SDL_ClipboardEvent;
 
+typedef struct SDL_DropEvent {
+    SDL_EventType type;
+    uint32_t reserved;
+    uint64_t timestamp;
+    SDL_WindowID windowID;
+    float x;
+    float y;
+    const char *source;
+    const char *data;
+} SDL_DropEvent;
+
 typedef union SDL_Event {
     uint32_t type;
     SDL_WindowEvent window;
@@ -275,10 +306,30 @@ typedef union SDL_Event {
     SDL_GamepadAxisEvent gaxis;
     SDL_TouchFingerEvent tfinger;
     SDL_ClipboardEvent clipboard;
+    SDL_DropEvent drop;
     uint8_t padding[128];
 } SDL_Event;
 
 _Static_assert(sizeof(SDL_Event) == 128, "SDL_Event ABI size mismatch");
+#endif
+
+#ifndef SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER
+#  define SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER "SDL.texture.create.colorspace"
+#endif
+#ifndef SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER
+#  define SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER "SDL.texture.create.format"
+#endif
+#ifndef SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER
+#  define SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER "SDL.texture.create.access"
+#endif
+#ifndef SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER
+#  define SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER "SDL.texture.create.width"
+#endif
+#ifndef SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER
+#  define SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER "SDL.texture.create.height"
+#endif
+#ifndef SDL_PROP_TEXTURE_CREATE_METAL_PIXELBUFFER_POINTER
+#  define SDL_PROP_TEXTURE_CREATE_METAL_PIXELBUFFER_POINTER "SDL.texture.create.metal.pixelbuffer"
 #endif
 
 /* Host modifier bitmask matching HOST_MOD_* in pkg/core/input_state.blood. */
@@ -304,6 +355,15 @@ _Static_assert(sizeof(SDL_Event) == 128, "SDL_Event ABI size mismatch");
 #define HYD_SDL3_MAX_WINDOWS  64u
 #define HYD_SDL3_MAX_GAMEPADS 16u
 #define HYD_SDL3_MAX_DIM      16384u
+#define HYD_DROP_QUEUE_CAP    64u
+#define HYD_DROP_PATH_MAX     4096u
+
+typedef struct HydDropQueue {
+    uint8_t slots[HYD_DROP_QUEUE_CAP][HYD_DROP_PATH_MAX];
+    uint32_t lens[HYD_DROP_QUEUE_CAP];
+    uint32_t head;
+    uint32_t tail;
+} HydDropQueue;
 
 /* Function pointers resolved dynamically from libSDL3 at runtime. */
 typedef struct HydSdl3Api {
@@ -331,20 +391,37 @@ typedef struct HydSdl3Api {
 
     SDL_Renderer *(*create_renderer)(SDL_Window *window, const char *name);
     void (*destroy_renderer)(SDL_Renderer *renderer);
+    const char *(*get_renderer_name)(SDL_Renderer *renderer);
     bool (*get_current_render_output_size)(SDL_Renderer *renderer, int *w, int *h);
+
+    SDL_PropertiesID (*create_properties)(void);
+    bool (*set_pointer_property)(SDL_PropertiesID props, const char *name, void *value);
+    bool (*set_number_property)(SDL_PropertiesID props, const char *name, int64_t value);
+    void (*destroy_properties)(SDL_PropertiesID props);
 
     SDL_Texture *(*create_texture)(SDL_Renderer *renderer, SDL_PixelFormat format,
                                    SDL_TextureAccess access, int w, int h);
+    SDL_Texture *(*create_texture_with_properties)(SDL_Renderer *renderer, SDL_PropertiesID props);
     void (*destroy_texture)(SDL_Texture *texture);
     bool (*set_texture_scale_mode)(SDL_Texture *texture, SDL_ScaleMode scale_mode);
     bool (*update_texture)(SDL_Texture *texture, const SDL_Rect *rect,
                            const void *pixels, int pitch);
+    bool (*update_nv_texture)(SDL_Texture *texture, const SDL_Rect *rect,
+                              const uint8_t *y_plane, int y_pitch,
+                              const uint8_t *uv_plane, int uv_pitch);
+    bool (*update_yuv_texture)(SDL_Texture *texture, const SDL_Rect *rect,
+                               const uint8_t *y_plane, int y_pitch,
+                               const uint8_t *u_plane, int u_pitch,
+                               const uint8_t *v_plane, int v_pitch);
 
     bool (*set_render_draw_color)(SDL_Renderer *renderer, uint8_t r, uint8_t g,
                                   uint8_t b, uint8_t a);
     bool (*render_clear)(SDL_Renderer *renderer);
     bool (*render_texture)(SDL_Renderer *renderer, SDL_Texture *texture,
                            const SDL_FRect *srcrect, const SDL_FRect *dstrect);
+    bool (*render_texture_rotated)(SDL_Renderer *renderer, SDL_Texture *texture,
+                                   const SDL_FRect *srcrect, const SDL_FRect *dstrect,
+                                   double angle, const SDL_FPoint *center, SDL_FlipMode flip);
     bool (*render_present)(SDL_Renderer *renderer);
 
     bool (*start_text_input)(SDL_Window *window);
@@ -376,14 +453,18 @@ typedef struct HydSdl3Ctx {
     SDL_WindowID window_id;
     SDL_Renderer *renderer;
     SDL_Texture *texture;
+    SDL_PixelFormat tex_fmt;
+    uint32_t tex_cs;
     uint32_t tex_w;
     uint32_t tex_h;
+    uint32_t orientation;
     SDL_InitFlags init_flags;
     bool text_input_started;
     bool relative_mouse;
     uint32_t mouse_buttons;
     uint64_t frame_index;
     HydGamepadSlot gamepads[HYD_SDL3_MAX_GAMEPADS];
+    HydDropQueue drop_queue;
 } HydSdl3Ctx;
 
 static pthread_mutex_t g_sdl_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -475,6 +556,15 @@ static bool ensure_sdl3_loaded_locked(bool require_full) {
         (void)load_sym(g_sdl.lib, "SDL_RaiseWindow", &g_sdl.raise_window);
         (void)load_sym(g_sdl.lib, "SDL_GetError", &g_sdl.get_error);
         (void)load_sym(g_sdl.lib, "SDL_GetCurrentVideoDriver", &g_sdl.get_current_video_driver);
+        (void)load_sym(g_sdl.lib, "SDL_GetRendererName", &g_sdl.get_renderer_name);
+        (void)load_sym(g_sdl.lib, "SDL_CreateProperties", &g_sdl.create_properties);
+        (void)load_sym(g_sdl.lib, "SDL_SetPointerProperty", &g_sdl.set_pointer_property);
+        (void)load_sym(g_sdl.lib, "SDL_SetNumberProperty", &g_sdl.set_number_property);
+        (void)load_sym(g_sdl.lib, "SDL_DestroyProperties", &g_sdl.destroy_properties);
+        (void)load_sym(g_sdl.lib, "SDL_CreateTextureWithProperties", &g_sdl.create_texture_with_properties);
+        (void)load_sym(g_sdl.lib, "SDL_UpdateNVTexture", &g_sdl.update_nv_texture);
+        (void)load_sym(g_sdl.lib, "SDL_UpdateYUVTexture", &g_sdl.update_yuv_texture);
+        (void)load_sym(g_sdl.lib, "SDL_RenderTextureRotated", &g_sdl.render_texture_rotated);
 
         g_sdl.loaded_full_ok = ok ? 1 : 0;
     }
@@ -736,6 +826,275 @@ uint64_t hyd_sdl3_open(const char *title, uint32_t width, uint32_t height,
     return id;
 }
 
+#if defined(__APPLE__)
+typedef void *HydCVPixelBufferRef;
+typedef uint32_t HydOSType;
+typedef int32_t HydCVReturn;
+typedef uint64_t HydCVOptionFlags;
+
+#define HYD_CV_FMT_420V 0x34323076u /* kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange */
+#define HYD_CV_FMT_420F 0x34323066u /* kCVPixelFormatType_420YpCbCr8BiPlanarFullRange */
+#define HYD_CV_LOCK_READ_ONLY UINT64_C(1)
+
+typedef struct HydCoreVideoApi {
+    int tried;
+    int ok;
+    void *lib;
+    HydCVPixelBufferRef (*retain)(HydCVPixelBufferRef pb);
+    void (*release)(HydCVPixelBufferRef pb);
+    HydCVReturn (*lock_base)(HydCVPixelBufferRef pb, HydCVOptionFlags flags);
+    HydCVReturn (*unlock_base)(HydCVPixelBufferRef pb, HydCVOptionFlags flags);
+    HydOSType (*get_pix_fmt)(HydCVPixelBufferRef pb);
+    size_t (*get_plane_count)(HydCVPixelBufferRef pb);
+    void *(*get_plane_base)(HydCVPixelBufferRef pb, size_t plane_index);
+    size_t (*get_plane_bpr)(HydCVPixelBufferRef pb, size_t plane_index);
+} HydCoreVideoApi;
+
+static HydCoreVideoApi g_cv = {0};
+
+static bool ensure_corevideo_loaded_locked(void) {
+    if (g_cv.tried) {
+        return g_cv.ok != 0;
+    }
+    g_cv.tried = 1;
+    g_cv.lib = dlopen("/System/Library/Frameworks/CoreVideo.framework/CoreVideo",
+                      RTLD_LAZY | RTLD_LOCAL);
+    if (g_cv.lib == NULL) {
+        return false;
+    }
+    bool ok = true;
+    ok = load_sym(g_cv.lib, "CVPixelBufferRetain", &g_cv.retain) && ok;
+    ok = load_sym(g_cv.lib, "CVPixelBufferRelease", &g_cv.release) && ok;
+    ok = load_sym(g_cv.lib, "CVPixelBufferLockBaseAddress", &g_cv.lock_base) && ok;
+    ok = load_sym(g_cv.lib, "CVPixelBufferUnlockBaseAddress", &g_cv.unlock_base) && ok;
+    ok = load_sym(g_cv.lib, "CVPixelBufferGetPixelFormatType", &g_cv.get_pix_fmt) && ok;
+    ok = load_sym(g_cv.lib, "CVPixelBufferGetPlaneCount", &g_cv.get_plane_count) && ok;
+    ok = load_sym(g_cv.lib, "CVPixelBufferGetBaseAddressOfPlane", &g_cv.get_plane_base) && ok;
+    ok = load_sym(g_cv.lib, "CVPixelBufferGetBytesPerRowOfPlane", &g_cv.get_plane_bpr) && ok;
+    if (!ok) {
+        dlclose(g_cv.lib);
+        g_cv.lib = NULL;
+        return false;
+    }
+    g_cv.ok = 1;
+    return true;
+}
+#endif
+
+static size_t utf8_safe_buf_len(const uint8_t *buf, size_t len) {
+    if (len == 0u) {
+        return 0u;
+    }
+    if ((buf[len - 1u] & 0x80u) == 0u) {
+        return len;
+    }
+    size_t i = len;
+    while (i > 0u && (buf[i - 1u] & 0xC0u) == 0x80u) {
+        i--;
+    }
+    if (i == 0u) {
+        return 0u;
+    }
+    uint8_t lead = buf[i - 1u];
+    size_t need = 0u;
+    if ((lead & 0xE0u) == 0xC0u) need = 2u;
+    else if ((lead & 0xF0u) == 0xE0u) need = 3u;
+    else if ((lead & 0xF8u) == 0xF0u) need = 4u;
+    else return i - 1u;
+    return ((len - (i - 1u)) < need) ? (i - 1u) : len;
+}
+
+static bool drop_queue_push(HydDropQueue *q, const uint8_t *data, size_t len) {
+    if (len == 0u) {
+        return false;
+    }
+    size_t n = len;
+    if (n > HYD_DROP_PATH_MAX - 1u) {
+        n = HYD_DROP_PATH_MAX - 1u;
+    }
+    n = utf8_safe_buf_len(data, n);
+    if (n == 0u) {
+        return false;
+    }
+    uint32_t next = (q->head + 1u) % HYD_DROP_QUEUE_CAP;
+    if (next == q->tail) {
+        /* Queue full: reject excess item rather than silently clobbering unread entries. */
+        return false;
+    }
+    memcpy(q->slots[q->head], data, n);
+    q->slots[q->head][n] = 0u;
+    q->lens[q->head] = (uint32_t)n;
+    q->head = next;
+    return true;
+}
+
+static int32_t drop_queue_pop(HydDropQueue *q, uint8_t *out_buf, uint32_t cap) {
+    if (q->tail == q->head) {
+        out_buf[0] = 0u;
+        return 0;
+    }
+    uint32_t src_len = q->lens[q->tail];
+    size_t max_copy = (size_t)(cap - 1u);
+    if (max_copy > (size_t)INT32_MAX) {
+        max_copy = (size_t)INT32_MAX;
+    }
+    size_t n = (src_len <= max_copy) ? (size_t)src_len : max_copy;
+    n = utf8_safe_buf_len(q->slots[q->tail], n);
+    if (n > 0u) {
+        memcpy(out_buf, q->slots[q->tail], n);
+    }
+    out_buf[n] = 0u;
+    q->lens[q->tail] = 0u;
+    q->tail = (q->tail + 1u) % HYD_DROP_QUEUE_CAP;
+    return (int32_t)n;
+}
+
+static SDL_Colorspace yuv_to_sdl_colorspace(int32_t full_range, int32_t bt709) {
+    if (bt709) {
+        return full_range ? SDL_COLORSPACE_BT709_FULL : SDL_COLORSPACE_BT709_LIMITED;
+    }
+    return full_range ? SDL_COLORSPACE_BT601_FULL : SDL_COLORSPACE_BT601_LIMITED;
+}
+
+static bool has_texture_props_api(void) {
+    return g_sdl.create_properties != NULL &&
+           g_sdl.set_number_property != NULL &&
+           g_sdl.set_pointer_property != NULL &&
+           g_sdl.destroy_properties != NULL &&
+           g_sdl.create_texture_with_properties != NULL;
+}
+
+static bool ensure_streaming_texture_locked(HydSdl3Ctx *ctx, SDL_PixelFormat fmt,
+                                            SDL_Colorspace cs, uint32_t width,
+                                            uint32_t height) {
+    if (ctx->texture != NULL && ctx->tex_w == width && ctx->tex_h == height &&
+        ctx->tex_fmt == fmt && ctx->tex_cs == cs) {
+        return true;
+    }
+    if (ctx->texture != NULL) {
+        g_sdl.destroy_texture(ctx->texture);
+        ctx->texture = NULL;
+        ctx->tex_w = 0u;
+        ctx->tex_h = 0u;
+        ctx->tex_fmt = 0u;
+        ctx->tex_cs = 0u;
+    }
+    SDL_Texture *tex = NULL;
+    if (cs != 0u && has_texture_props_api()) {
+        SDL_PropertiesID props = g_sdl.create_properties();
+        if (props != 0u) {
+            bool ok = true;
+            ok = g_sdl.set_number_property(props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER, (int64_t)fmt) && ok;
+            ok = g_sdl.set_number_property(props, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER, (int64_t)SDL_TEXTUREACCESS_STREAMING) && ok;
+            ok = g_sdl.set_number_property(props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, (int64_t)width) && ok;
+            ok = g_sdl.set_number_property(props, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, (int64_t)height) && ok;
+            ok = g_sdl.set_number_property(props, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER, (int64_t)cs) && ok;
+            if (ok) {
+                tex = g_sdl.create_texture_with_properties(ctx->renderer, props);
+            }
+            g_sdl.destroy_properties(props);
+        }
+    }
+    if (tex == NULL) {
+        tex = g_sdl.create_texture(
+            ctx->renderer, fmt, SDL_TEXTUREACCESS_STREAMING, (int)width, (int)height);
+    }
+    if (tex == NULL) {
+        return false;
+    }
+    if (g_sdl.set_texture_scale_mode != NULL) {
+        (void)g_sdl.set_texture_scale_mode(tex, SDL_SCALEMODE_LINEAR);
+    }
+    ctx->texture = tex;
+    ctx->tex_fmt = fmt;
+    ctx->tex_cs = cs;
+    ctx->tex_w = width;
+    ctx->tex_h = height;
+    return true;
+}
+
+static int32_t render_and_present_locked(HydSdl3Ctx *ctx, SDL_Texture *tex,
+                                         uint32_t width, uint32_t height,
+                                         uint64_t start_us, uint32_t dec_backend,
+                                         uint64_t frame_index,
+                                         HydFrameMetrics *out_metrics) {
+    if (!g_sdl.set_render_draw_color(ctx->renderer, 0u, 0u, 0u, 255u) ||
+        !g_sdl.render_clear(ctx->renderer)) {
+        return -5;
+    }
+
+    uint32_t orient = ctx->orientation;
+    bool is_swap = (orient & 1u) != 0u;
+    uint32_t disp_w = is_swap ? height : width;
+    uint32_t disp_h = is_swap ? width : height;
+
+    int out_w = 0;
+    int out_h = 0;
+    SDL_FRect geometry;
+    SDL_FRect rot_rect;
+    SDL_FRect *dst_ptr = NULL;
+    if (g_sdl.get_current_render_output_size(ctx->renderer, &out_w, &out_h) &&
+        out_w > 0 && out_h > 0 && disp_w > 0u && disp_h > 0u) {
+        uint64_t lhs = (uint64_t)(uint32_t)out_w * (uint64_t)disp_h;
+        uint64_t rhs = (uint64_t)(uint32_t)out_h * (uint64_t)disp_w;
+        uint32_t rw = 0u;
+        uint32_t rh = 0u;
+        if (lhs > rhs) {
+            uint64_t w64 = rhs / (uint64_t)disp_h;
+            rw = (w64 >= 1u) ? (uint32_t)w64 : 1u;
+            rh = (uint32_t)out_h;
+        } else {
+            rw = (uint32_t)out_w;
+            uint64_t h64 = lhs / (uint64_t)disp_w;
+            rh = (h64 >= 1u) ? (uint32_t)h64 : 1u;
+        }
+        int32_t fx = (int32_t)(((int64_t)out_w - (int64_t)rw) / 2);
+        int32_t fy = (int32_t)(((int64_t)out_h - (int64_t)rh) / 2);
+        geometry.x = (float)fx;
+        geometry.y = (float)fy;
+        geometry.w = (float)rw;
+        geometry.h = (float)rh;
+        dst_ptr = &geometry;
+    }
+
+    bool ok = false;
+    if (orient == 0u) {
+        ok = g_sdl.render_texture(ctx->renderer, tex, NULL, dst_ptr);
+    } else if (g_sdl.render_texture_rotated != NULL) {
+        double angle = 90.0 * (double)(orient & 3u);
+        SDL_FRect *dstrect = dst_ptr;
+        if (dst_ptr != NULL && is_swap) {
+            rot_rect.x = geometry.x + (geometry.w - geometry.h) * 0.5f;
+            rot_rect.y = geometry.y + (geometry.h - geometry.w) * 0.5f;
+            rot_rect.w = geometry.h;
+            rot_rect.h = geometry.w;
+            dstrect = &rot_rect;
+        }
+        SDL_FlipMode flip = ((orient & 4u) != 0u) ? SDL_FLIP_HORIZONTAL : SDL_FLIP_NONE;
+        ok = g_sdl.render_texture_rotated(ctx->renderer, tex, NULL, dstrect, angle, NULL, flip);
+    } else {
+        ok = g_sdl.render_texture(ctx->renderer, tex, NULL, dst_ptr);
+    }
+
+    if (!ok || !g_sdl.render_present(ctx->renderer)) {
+        return -6;
+    }
+
+    uint64_t end_us = monotonic_us();
+    ctx->frame_index++;
+
+    if (out_metrics != NULL) {
+        out_metrics->width = width;
+        out_metrics->height = height;
+        out_metrics->dec_backend = dec_backend;
+        out_metrics->present_backend = HYD_PRESENT_SDL3;
+        out_metrics->decode_us = 0u;
+        out_metrics->upload_present_us = (end_us >= start_us) ? (end_us - start_us) : 0u;
+        out_metrics->frame_index = (frame_index != 0u) ? frame_index : ctx->frame_index;
+    }
+    return 0;
+}
+
 int32_t hyd_sdl3_present_bgra(uint64_t handle, const uint8_t *bgra,
                               uint32_t width, uint32_t height, uint32_t stride,
                               HydFrameMetrics *out_metrics) {
@@ -755,85 +1114,21 @@ int32_t hyd_sdl3_present_bgra(uint64_t handle, const uint8_t *bgra,
         return -1;
     }
 
-    if (ctx->texture == NULL || ctx->tex_w != width || ctx->tex_h != height) {
-        if (ctx->texture != NULL) {
-            g_sdl.destroy_texture(ctx->texture);
-            ctx->texture = NULL;
-            ctx->tex_w = 0u;
-            ctx->tex_h = 0u;
-        }
-        ctx->texture = g_sdl.create_texture(
-            ctx->renderer,
-            SDL_PIXELFORMAT_ARGB8888,
-            SDL_TEXTUREACCESS_STREAMING,
-            (int)width,
-            (int)height);
-        if (ctx->texture == NULL) {
-            pthread_mutex_unlock(&g_sdl_mu);
-            return -3;
-        }
-        if (g_sdl.set_texture_scale_mode != NULL) {
-            (void)g_sdl.set_texture_scale_mode(ctx->texture, SDL_SCALEMODE_LINEAR);
-        }
-        ctx->tex_w = width;
-        ctx->tex_h = height;
+    if (!ensure_streaming_texture_locked(ctx, SDL_PIXELFORMAT_ARGB8888, 0u, width, height)) {
+        pthread_mutex_unlock(&g_sdl_mu);
+        return -3;
     }
 
     uint64_t start_us = monotonic_us();
-
     if (!g_sdl.update_texture(ctx->texture, NULL, bgra, (int)stride)) {
         pthread_mutex_unlock(&g_sdl_mu);
         return -4;
     }
-    if (!g_sdl.set_render_draw_color(ctx->renderer, 0u, 0u, 0u, 255u) ||
-        !g_sdl.render_clear(ctx->renderer)) {
-        pthread_mutex_unlock(&g_sdl_mu);
-        return -5;
-    }
 
-    int out_w = 0;
-    int out_h = 0;
-    SDL_FRect dst;
-    const SDL_FRect *dst_ptr = NULL;
-    if (g_sdl.get_current_render_output_size(ctx->renderer, &out_w, &out_h) &&
-        out_w > 0 && out_h > 0) {
-        double src_aspect = (double)width / (double)height;
-        double dst_aspect = (double)out_w / (double)out_h;
-        if (dst_aspect > src_aspect) {
-            dst.h = (float)out_h;
-            dst.w = (float)((double)out_h * src_aspect);
-            dst.x = ((float)out_w - dst.w) * 0.5f;
-            dst.y = 0.0f;
-        } else {
-            dst.w = (float)out_w;
-            dst.h = (float)((double)out_w / src_aspect);
-            dst.x = 0.0f;
-            dst.y = ((float)out_h - dst.h) * 0.5f;
-        }
-        dst_ptr = &dst;
-    }
-
-    if (!g_sdl.render_texture(ctx->renderer, ctx->texture, NULL, dst_ptr) ||
-        !g_sdl.render_present(ctx->renderer)) {
-        pthread_mutex_unlock(&g_sdl_mu);
-        return -6;
-    }
-
-    uint64_t end_us = monotonic_us();
-    ctx->frame_index++;
-
-    if (out_metrics != NULL) {
-        out_metrics->width = width;
-        out_metrics->height = height;
-        out_metrics->dec_backend = HYD_DEC_NONE;
-        out_metrics->present_backend = HYD_PRESENT_SDL3;
-        out_metrics->decode_us = 0u;
-        out_metrics->upload_present_us = (end_us >= start_us) ? (end_us - start_us) : 0u;
-        out_metrics->frame_index = ctx->frame_index;
-    }
-
+    int32_t rc = render_and_present_locked(
+        ctx, ctx->texture, width, height, start_us, HYD_DEC_NONE, 0u, out_metrics);
     pthread_mutex_unlock(&g_sdl_mu);
-    return 0;
+    return rc;
 }
 
 int32_t hyd_sdl3_present_decoder_frame(uint64_t handle, uint64_t vdec_handle,
@@ -842,15 +1137,177 @@ int32_t hyd_sdl3_present_decoder_frame(uint64_t handle, uint64_t vdec_handle,
     if (vdec_handle == 0u) {
         return -2;
     }
-    uint8_t *bgra = NULL;
-    uint32_t w = 0u;
-    uint32_t h = 0u;
-    uint32_t stride = 0u;
-    if (hyd_vdec_get_bgra(vdec_handle, &bgra, &w, &h, &stride) < 0 ||
-        bgra == NULL || w == 0u || h == 0u || stride == 0u) {
+    HydRawFrame raw;
+    memset(&raw, 0, sizeof(raw));
+    if (hyd_vdec_get_raw_frame(vdec_handle, &raw) < 0) {
         return -2;
     }
-    return hyd_sdl3_present_bgra(handle, bgra, w, h, stride, out_metrics);
+
+    bool even_dims = (raw.width > 0u && raw.height > 0u &&
+                      raw.width <= HYD_SDL3_MAX_DIM && raw.height <= HYD_SDL3_MAX_DIM &&
+                      (raw.width & 1u) == 0u && (raw.height & 1u) == 0u);
+
+#if defined(__APPLE__)
+    if (raw.kind == 3u && raw.cv_pixel_buffer != NULL && even_dims) {
+        pthread_mutex_lock(&g_sdl_mu);
+        HydSdl3Ctx *ctx = lookup_ctx_locked(handle);
+        if (ctx == NULL) {
+            pthread_mutex_unlock(&g_sdl_mu);
+            return -1;
+        }
+        bool have_cv = ensure_corevideo_loaded_locked();
+        if (have_cv) {
+            HydCVPixelBufferRef pb = g_cv.retain((HydCVPixelBufferRef)raw.cv_pixel_buffer);
+            HydOSType pb_fmt = g_cv.get_pix_fmt(pb);
+            if (pb_fmt == HYD_CV_FMT_420V || pb_fmt == HYD_CV_FMT_420F) {
+                /* Only 8-bit NV12 ('420v'/'420f') matches SDL_PIXELFORMAT_NV12;
+                 * 10-bit or other formats fall through to hyd_vdec_get_bgra below. */
+                int32_t full_range = (pb_fmt == HYD_CV_FMT_420F) ? 1 : 0;
+                SDL_Colorspace cs = yuv_to_sdl_colorspace(full_range, raw.bt709);
+                const char *rname = (g_sdl.get_renderer_name != NULL)
+                                        ? g_sdl.get_renderer_name(ctx->renderer)
+                                        : NULL;
+                uint64_t start_us = monotonic_us();
+
+                /* Zero-copy Metal IOSurface wrap: destroy texture right after SDL_RenderPresent
+                 * while pb is retained so VideoToolbox's buffer pool never starves or races. */
+                if (rname != NULL && strcmp(rname, "metal") == 0 && has_texture_props_api()) {
+                    SDL_PropertiesID props = g_sdl.create_properties();
+                    SDL_Texture *vt_tex = NULL;
+                    if (props != 0u) {
+                        bool ok = true;
+                        ok = g_sdl.set_number_property(props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER, (int64_t)SDL_PIXELFORMAT_NV12) && ok;
+                        ok = g_sdl.set_number_property(props, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER, (int64_t)SDL_TEXTUREACCESS_STATIC) && ok;
+                        ok = g_sdl.set_number_property(props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, (int64_t)raw.width) && ok;
+                        ok = g_sdl.set_number_property(props, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, (int64_t)raw.height) && ok;
+                        ok = g_sdl.set_number_property(props, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER, (int64_t)cs) && ok;
+                        ok = g_sdl.set_pointer_property(props, SDL_PROP_TEXTURE_CREATE_METAL_PIXELBUFFER_POINTER, pb) && ok;
+                        if (ok) {
+                            vt_tex = g_sdl.create_texture_with_properties(ctx->renderer, props);
+                        }
+                        g_sdl.destroy_properties(props);
+                    }
+                    if (vt_tex != NULL) {
+                        if (g_sdl.set_texture_scale_mode != NULL) {
+                            (void)g_sdl.set_texture_scale_mode(vt_tex, SDL_SCALEMODE_LINEAR);
+                        }
+                        int32_t rc = render_and_present_locked(
+                            ctx, vt_tex, raw.width, raw.height, start_us,
+                            raw.dec_backend, raw.frame_index, out_metrics);
+                        g_sdl.destroy_texture(vt_tex);
+                        g_cv.release(pb);
+                        pthread_mutex_unlock(&g_sdl_mu);
+                        return rc;
+                    }
+                }
+
+                /* Fallback: lock CVPixelBuffer read-only and feed persistent NV12 texture. */
+                if (g_sdl.update_nv_texture != NULL &&
+                    g_cv.lock_base(pb, HYD_CV_LOCK_READ_ONLY) == 0) {
+                    bool presented = false;
+                    int32_t rc = -4;
+                    if (g_cv.get_plane_count(pb) >= 2u) {
+                        const uint8_t *y_ptr = (const uint8_t *)g_cv.get_plane_base(pb, 0u);
+                        const uint8_t *uv_ptr = (const uint8_t *)g_cv.get_plane_base(pb, 1u);
+                        size_t y_bpr = g_cv.get_plane_bpr(pb, 0u);
+                        size_t uv_bpr = g_cv.get_plane_bpr(pb, 1u);
+                        if (y_ptr != NULL && uv_ptr != NULL &&
+                            y_bpr > 0u && y_bpr <= (size_t)INT_MAX &&
+                            uv_bpr > 0u && uv_bpr <= (size_t)INT_MAX &&
+                            ensure_streaming_texture_locked(ctx, SDL_PIXELFORMAT_NV12, cs, raw.width, raw.height) &&
+                            g_sdl.update_nv_texture(ctx->texture, NULL, y_ptr, (int)y_bpr, uv_ptr, (int)uv_bpr)) {
+                            rc = render_and_present_locked(
+                                ctx, ctx->texture, raw.width, raw.height, start_us,
+                                raw.dec_backend, raw.frame_index, out_metrics);
+                            presented = true;
+                        }
+                    }
+                    (void)g_cv.unlock_base(pb, HYD_CV_LOCK_READ_ONLY);
+                    g_cv.release(pb);
+                    if (presented) {
+                        pthread_mutex_unlock(&g_sdl_mu);
+                        return rc;
+                    }
+                } else {
+                    g_cv.release(pb);
+                }
+            } else {
+                g_cv.release(pb);
+            }
+        }
+        pthread_mutex_unlock(&g_sdl_mu);
+    }
+#endif
+
+    if (raw.kind == 1u && even_dims &&
+        raw.planes[0] != NULL && raw.planes[1] != NULL &&
+        raw.linesize[0] > 0 && raw.linesize[1] > 0) {
+        pthread_mutex_lock(&g_sdl_mu);
+        HydSdl3Ctx *ctx = lookup_ctx_locked(handle);
+        if (ctx == NULL) {
+            pthread_mutex_unlock(&g_sdl_mu);
+            return -1;
+        }
+        if (g_sdl.update_nv_texture != NULL) {
+            SDL_Colorspace cs = yuv_to_sdl_colorspace(raw.full_range, raw.bt709);
+            uint64_t start_us = monotonic_us();
+            if (ensure_streaming_texture_locked(ctx, SDL_PIXELFORMAT_NV12, cs, raw.width, raw.height) &&
+                g_sdl.update_nv_texture(ctx->texture, NULL,
+                                        raw.planes[0], raw.linesize[0],
+                                        raw.planes[1], raw.linesize[1])) {
+                int32_t rc = render_and_present_locked(
+                    ctx, ctx->texture, raw.width, raw.height, start_us,
+                    raw.dec_backend, raw.frame_index, out_metrics);
+                pthread_mutex_unlock(&g_sdl_mu);
+                return rc;
+            }
+        }
+        pthread_mutex_unlock(&g_sdl_mu);
+    }
+
+    if (raw.kind == 2u && even_dims &&
+        raw.planes[0] != NULL && raw.planes[1] != NULL && raw.planes[2] != NULL &&
+        raw.linesize[0] > 0 && raw.linesize[1] > 0 && raw.linesize[2] > 0) {
+        pthread_mutex_lock(&g_sdl_mu);
+        HydSdl3Ctx *ctx = lookup_ctx_locked(handle);
+        if (ctx == NULL) {
+            pthread_mutex_unlock(&g_sdl_mu);
+            return -1;
+        }
+        if (g_sdl.update_yuv_texture != NULL) {
+            SDL_Colorspace cs = yuv_to_sdl_colorspace(raw.full_range, raw.bt709);
+            uint64_t start_us = monotonic_us();
+            if (ensure_streaming_texture_locked(ctx, SDL_PIXELFORMAT_IYUV, cs, raw.width, raw.height) &&
+                g_sdl.update_yuv_texture(ctx->texture, NULL,
+                                         raw.planes[0], raw.linesize[0],
+                                         raw.planes[1], raw.linesize[1],
+                                         raw.planes[2], raw.linesize[2])) {
+                int32_t rc = render_and_present_locked(
+                    ctx, ctx->texture, raw.width, raw.height, start_us,
+                    raw.dec_backend, raw.frame_index, out_metrics);
+                pthread_mutex_unlock(&g_sdl_mu);
+                return rc;
+            }
+        }
+        pthread_mutex_unlock(&g_sdl_mu);
+    }
+
+    {
+        uint8_t *bgra = NULL;
+        uint32_t w = 0u;
+        uint32_t h = 0u;
+        uint32_t stride = 0u;
+        if (hyd_vdec_get_bgra(vdec_handle, &bgra, &w, &h, &stride) < 0 ||
+            bgra == NULL || w == 0u || h == 0u || stride == 0u) {
+            return -2;
+        }
+        int32_t rc = hyd_sdl3_present_bgra(handle, bgra, w, h, stride, out_metrics);
+        if (rc == 0 && out_metrics != NULL) {
+            out_metrics->dec_backend = raw.dec_backend;
+            out_metrics->frame_index = raw.frame_index;
+        }
+        return rc;
+    }
 #else
     (void)handle;
     (void)vdec_handle;
@@ -1144,6 +1601,19 @@ int32_t hyd_sdl3_poll_events(uint64_t handle, HydInputEvent *out_events,
                 emit = true;
                 break;
 
+            case SDL_EVENT_DROP_FILE:
+                if (matches_window(ctx, ev.drop.windowID) && ev.drop.data != NULL) {
+                    size_t dlen = strlen(ev.drop.data);
+                    if (dlen > 0u &&
+                        drop_queue_push(&ctx->drop_queue, (const uint8_t *)ev.drop.data, dlen)) {
+                        out.kind = HYD_EV_DROP_FILE;
+                        out.x = clamp_i32_double((double)ev.drop.x);
+                        out.y = clamp_i32_double((double)ev.drop.y);
+                        emit = true;
+                    }
+                }
+                break;
+
             default:
                 break;
         }
@@ -1214,6 +1684,36 @@ int32_t hyd_sdl3_set_relative_mouse(uint64_t handle, int32_t enabled) {
     }
     pthread_mutex_unlock(&g_sdl_mu);
     return ok ? 0 : -3;
+}
+
+int32_t hyd_sdl3_set_orientation(uint64_t handle, uint32_t orientation) {
+    if (orientation >= 8u) {
+        return -2;
+    }
+    pthread_mutex_lock(&g_sdl_mu);
+    HydSdl3Ctx *ctx = lookup_ctx_locked(handle);
+    if (ctx == NULL) {
+        pthread_mutex_unlock(&g_sdl_mu);
+        return -1;
+    }
+    ctx->orientation = orientation;
+    pthread_mutex_unlock(&g_sdl_mu);
+    return 0;
+}
+
+int32_t hyd_sdl3_pop_drop_path(uint64_t handle, uint8_t *out_buf, uint32_t cap) {
+    if (out_buf == NULL || cap == 0u) {
+        return -2;
+    }
+    pthread_mutex_lock(&g_sdl_mu);
+    HydSdl3Ctx *ctx = lookup_ctx_locked(handle);
+    if (ctx == NULL) {
+        pthread_mutex_unlock(&g_sdl_mu);
+        return -1;
+    }
+    int32_t n = drop_queue_pop(&ctx->drop_queue, out_buf, cap);
+    pthread_mutex_unlock(&g_sdl_mu);
+    return n;
 }
 
 int32_t hyd_sdl3_get_clipboard(uint64_t handle, uint8_t *out_buf, uint32_t cap) {
