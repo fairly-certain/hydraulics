@@ -135,3 +135,146 @@ test "ipc SessionIpcServer.accept_ready preserves in-flight client and serves qu
         assert r4.into_str_lossy() == "ok\n"
     }
 }
+
+test "ipc poll_client_command extends idle deadline on partial reads without moving total deadline" {
+    provide { std.sys.Host, hydraulics.media.native.IoSinkSys } {
+        let pid = std.os.current_pid()
+        let nonce = std.sys.Clock.now() & 0xffff_ffff
+        let dir = "/tmp/hyd-ipc-partial-${pid}-${nonce}"
+        defer {
+            let _ = try std.sys.Fs.remove(dir)
+        }
+        let poller = std.sys.Poll.open() catch { _ => { assert false; return } }
+        defer {
+            let _ = try std.sys.Poll.close(mut poller)
+        }
+        let server = match SessionIpcServer.bind(dir, "ser-partial", pid, mut poller) {
+            .Ok(s) => move s
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        defer server.close(mut poller)
+
+        let sock_path = server.path.clone()
+        let client = std.sys.Unix.connect(sock_path) catch { _ => { assert false; return } }
+        defer std.sys.Net.close_quiet(move client)
+        let _ = try std.sys.Net.set_nonblocking(client, true)
+
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.reset()
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000 })
+            let t0 = std.sys.Clock.Test.reading()
+
+            server.accept_ready(mut poller)
+            let initial_idle = server.client_deadline_ns
+            let total_dl = server.client_total_deadline_ns
+            assert initial_idle == t0 + IPC_CLIENT_IDLE_TIMEOUT_NS
+            assert total_dl == t0 + IPC_CLIENT_TOTAL_TIMEOUT_NS
+
+            // Advance 400 ms (still inside the 500 ms idle window), send first chunk "fo".
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 400_000_000 })
+            std.sys.Net.send(client, b"fo") catch { _ => { assert false; return } }
+            assert server.poll_client_command(mut poller) is .None
+            assert server.client_deadline_ns == t0 + 900_000_000
+            assert server.client_total_deadline_ns == total_dl
+
+            // Advance 400 ms more (t0 + 800 ms, past initial idle deadline t0 + 500 ms).
+            // Client must remain alive because "fo" extended its idle deadline to t0 + 900 ms.
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 400_000_000 })
+            assert server.client_timeout_remaining_ns(std.sys.Clock.Test.reading()) == .Some(100_000_000)
+            assert !server.evict_stale_client(mut poller, std.sys.Clock.Test.reading())
+            assert server.client is .Some(_)
+
+            // Finish command with "cus\n" and verify clean parse + reset on close.
+            std.sys.Net.send(client, b"cus\n") catch { _ => { assert false; return } }
+            let cmd = server.poll_client_command(mut poller)
+            assert cmd == .Some("focus")
+            assert parse_ipc_command("focus") == .Focus(.None)
+
+            server.reply_and_close(mut poller, b"ok\n")
+            assert server.client_deadline_ns == 0
+            assert server.client_total_deadline_ns == 0
+            assert server.client_timeout_remaining_ns(std.sys.Clock.Test.reading()) is .None
+        }
+    }
+}
+
+test "ipc slowloris dribbling 1 byte is capped at total deadline and evicted for queued peer" {
+    provide { std.sys.Host, hydraulics.media.native.IoSinkSys } {
+        let pid = std.os.current_pid()
+        let nonce = std.sys.Clock.now() & 0xffff_ffff
+        let dir = "/tmp/hyd-ipc-slowloris-${pid}-${nonce}"
+        defer {
+            let _ = try std.sys.Fs.remove(dir)
+        }
+        let poller = std.sys.Poll.open() catch { _ => { assert false; return } }
+        defer {
+            let _ = try std.sys.Poll.close(mut poller)
+        }
+        let server = match SessionIpcServer.bind(dir, "ser-slowloris", pid, mut poller) {
+            .Ok(s) => move s
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        defer server.close(mut poller)
+
+        let sock_path = server.path.clone()
+        let slow = std.sys.Unix.connect(sock_path) catch { _ => { assert false; return } }
+        defer std.sys.Net.close_quiet(move slow)
+        let peer = std.sys.Unix.connect(sock_path) catch { _ => { assert false; return } }
+        defer std.sys.Net.close_quiet(move peer)
+        let _ = try std.sys.Net.set_nonblocking(slow, true)
+        let _ = try std.sys.Net.set_nonblocking(peer, true)
+
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.reset()
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000 })
+            let t0 = std.sys.Clock.Test.reading()
+
+            server.accept_ready(mut poller)
+            let total_dl = t0 + IPC_CLIENT_TOTAL_TIMEOUT_NS
+            assert server.client_deadline_ns == t0 + IPC_CLIENT_IDLE_TIMEOUT_NS
+            assert server.client_total_deadline_ns == total_dl
+
+            // Dribble 1 byte every 400 ms (always within the 500 ms idle timeout).
+            // Bytes 1..4 arrive at 400, 800, 1200, 1600 ms; byte 4 caps idle at 2000 ms.
+            let drip = b"focu"
+            for i in 0..drip.len() {
+                std.sys.Clock.Test.advance(std.time.Duration { ns: 400_000_000 })
+                let now = std.sys.Clock.Test.reading()
+                std.sys.Net.send(slow, drip[i..i + 1]) catch { _ => { assert false; return } }
+                // Match production mirror.blood ordering: evict before polling.
+                assert !server.evict_stale_client(mut poller, now)
+                assert server.poll_client_command(mut poller) is .None
+                assert server.client_total_deadline_ns == total_dl
+                let expected_idle = std.num.min(now + IPC_CLIENT_IDLE_TIMEOUT_NS, total_dl)
+                assert server.client_deadline_ns == expected_idle
+            }
+
+            // At t0 + 2000 ms (exact total_dl), even if the 5th byte + '\n' arrives,
+            // evict_stale_client runs BEFORE poll_client_command (matching mirror.blood)
+            // and evicts the slowloris client while accepting the queued peer.
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 400_000_000 })
+            let boundary_now = std.sys.Clock.Test.reading()
+            assert boundary_now == total_dl
+            std.sys.Net.send(slow, b"s\n") catch { _ => { assert false; return } }
+            assert server.client_timeout_remaining_ns(total_dl - 1) == .Some(1)
+            assert server.client_timeout_remaining_ns(total_dl) == .Some(0)
+            assert server.evict_stale_client(mut poller, boundary_now)
+            assert server.client is .Some(_)
+            assert server.client_total_deadline_ns > total_dl
+            // Confirm the evicted client's trailing bytes never leaked into the peer.
+            assert server.poll_client_command(mut poller) is .None
+
+            server.reply_and_close(mut poller, b"ok\n")
+            let reply = std.bytes.Bytes.with_capacity(16)
+            let n = std.sys.Net.recv_upto(peer, mut reply, 16) catch { _ => { assert false; return } }
+            assert n == 3
+            assert reply.into_str_lossy() == "ok\n"
+        }
+    }
+}

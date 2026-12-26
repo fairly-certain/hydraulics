@@ -2138,10 +2138,48 @@ pub fn check_direct_usb_eligibility(
     .None
 }
 
+/// Classifies a `UsbOpenError` into a stable telemetry category slug for fallback logs.
+pub fn classify_direct_usb_open_category(err: hydraulics.media.native.UsbOpenError) -> str {
+    match err {
+        .Ok => "ok"
+        .NoLibusb => "no_libusb"
+        .NoDevice => "no_device"
+        .Ambiguous => "ambiguous"
+        .Access => "access_denied"
+        .Busy => "interface_busy"
+        .Io { code: _ } => "io_error"
+    }
+}
+
+/// Classifies an `IoSinkError` from `UsbDevice.open_adb` into a stable fallback category slug.
+pub fn classify_direct_usb_io_error_category(err: hydraulics.media.native.IoSinkError) -> str {
+    match err {
+        .UsbOpen { code } => classify_direct_usb_open_category(hydraulics.media.native.UsbOpenError.from_code(code))
+        .InteriorNul => "invalid_serial"
+        .InvalidArg => "invalid_arg"
+        .Timeout => "timeout"
+        .Disconnected => "no_device"
+        .Unavailable => "unavailable"
+        .InvalidHandle => "invalid_handle"
+        .Failed { code: _ } => "io_error"
+    }
+}
+
+/// Formats the structured stderr telemetry line emitted when `--direct-usb` falls back.
+pub fn format_direct_usb_fallback_line(category: str, reason: str) -> str {
+    "[hydraulics] direct-usb fallback ($category): $reason"
+}
+
+priv fn emit_direct_usb_fallback(category: str, reason: str) -> DirectUsbStart needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(format_direct_usb_fallback_line(category, reason))
+    .Fallback(reason.clone())
+}
+
 /// Attempts to claim an attached Android ADB USB interface, complete the ADB `A_CNXN` /
 /// `A_AUTH` handshake (1 MiB `MAX_PAYLOAD` + RSA signing via `~/.android/adbkey`), and bind
 /// an ephemeral loopback smart-socket bridge. Returns `.Fallback(reason)` cleanly (releasing
-/// USB if claimed) when direct USB is unavailable, busy, or unauthorized.
+/// USB if claimed) and emits a structured `[hydraulics] direct-usb fallback (<category>): <reason>`
+/// line to stderr when direct USB is requested but unavailable, busy, or unauthorized.
 pub fn DirectUsbBridge.try_start(
     options: hydraulics.core.Options,
 ) -> DirectUsbStart needs {
@@ -2150,23 +2188,30 @@ pub fn DirectUsbBridge.try_start(
     std.sys.Fs,
     std.sys.Process,
     std.sys.Clock,
+    std.sys.Stdio,
     hydraulics.media.native.UsbSys,
 } {
     if !options.direct_usb {
         return .Fallback("--direct-usb not requested")
     }
     if options.select_tcpip {
-        return .Fallback("TCP/IP device selector (-e) requested")
+        return emit_direct_usb_fallback("tcpip_selected", "TCP/IP device selector (-e) requested")
     }
     let usb_ver = hydraulics.media.native.probe_usb_version()
     if usb_ver == 0 {
-        return .Fallback("libusb-1.0.so.0 is unavailable")
+        let lib_name = match std.os.target() {
+            .MacOs => "libusb-1.0.dylib"
+            .Linux => "libusb-1.0.so"
+            .Windows => "libusb-1.0.dll"
+            .Wasm => "libusb-1.0"
+        }
+        return emit_direct_usb_fallback("no_libusb", "$lib_name is unavailable")
     }
     let adb_count = hydraulics.media.native.count_adb_devices() catch {
-        e => return .Fallback("USB ADB enumeration failed: ${e}"),
+        e => return emit_direct_usb_fallback("enum_failed", "USB ADB enumeration failed: ${e.message()}"),
     }
     if check_direct_usb_eligibility(options, usb_ver, adb_count) is .Some(reason) {
-        return .Fallback(reason)
+        return emit_direct_usb_fallback("no_device", reason)
     }
     let serial_opt: Option<str> = match options.serial {
         .Some(s) => if !s.is_empty() { .Some(s.clone()) } else { std.sys.Env.var_non_empty("ANDROID_SERIAL") }
@@ -2174,7 +2219,10 @@ pub fn DirectUsbBridge.try_start(
     }
     let serial = resolve_direct_usb_serial(options)
     let usb = hydraulics.media.native.UsbDevice.open_adb(serial_opt) catch {
-        e => return .Fallback("failed to claim ADB USB interface exclusively (host adb daemon may hold it): ${e}"),
+        e => {
+            let category = classify_direct_usb_io_error_category(e)
+            return emit_direct_usb_fallback(category, e.message())
+        }
     }
     let mps = usb.max_packet_size()
     let keys = resolve_adb_key_paths()
@@ -2188,7 +2236,7 @@ pub fn DirectUsbBridge.try_start(
         .Ok(pair) => pair
         .Err(msg) => {
             hydraulics.media.native.UsbDevice.close(move usb)
-            return .Fallback("direct USB ADB handshake failed: $msg")
+            return emit_direct_usb_fallback("handshake_failed", "direct USB ADB handshake failed: $msg")
         }
     }
     let bound_res = bind_direct_usb_listener()
@@ -2212,7 +2260,7 @@ pub fn DirectUsbBridge.try_start(
         }
         .Err(msg) => {
             hydraulics.media.native.UsbDevice.close(move usb)
-            .Fallback(msg)
+            emit_direct_usb_fallback("listener_failed", msg)
         }
     }
 }

@@ -478,6 +478,7 @@ pub struct Options {
     pub direct_usb: bool = false
     pub telemetry: bool = false
     pub headless_probe: bool = false
+    pub probe_usb: bool = false
 }
 
 /// Returns default scrcpy v5.2 + hydraulics options.

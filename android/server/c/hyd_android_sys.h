@@ -139,12 +139,17 @@ int32_t hyd_srv_send_uhid_output(int32_t control_fd, uint16_t id, const uint8_t 
 
 /* Native POSIX cleanup watchdog (replaces CleanUp.java second ART VM).
  * Args:
- *   jar_path / jar_len: file to unlink when parent exits or watchdog stops (may be empty)
+ *   jar_path / jar_len: file to unlink on startup or (when unlink_jar_on_exit is true)
+ *     after the watchdog child completes restore (may be empty)
  *   stay_awake: restore stay_on_while_plugged_in when restore_stay_on >= 0
  *   restore_stay_on: prior stay_on_while_plugged_in value, or -1 to skip
  *   disable_show_touches: set show_touches back to 0 when true
  *   restore_screen_off_timeout: prior screen_off_timeout value, or -1 to skip
- *   power_off_on_close: issue display power-off keyevent on Android when true */
+ *   power_off_on_close: issue display power-off keyevent on Android when true
+ *   restore_ime_display_id: target display id (> 0) for crash-path IME restore, or <= 0 to skip
+ *   restore_ime_policy: prior display_ime_policy (0..2) for crash-path IME restore, or -1 to skip
+ *   ime_classpath / ime_classpath_len: CLASSPATH for crash-path app_process ImeCleanup invocation
+ *   unlink_jar_on_exit: defer unlinking jar_path until after watchdog restore completes */
 uint64_t hyd_srv_watchdog_start(
     const uint8_t *jar_path,
     size_t jar_len,
@@ -153,7 +158,26 @@ uint64_t hyd_srv_watchdog_start(
     bool disable_show_touches,
     int32_t restore_screen_off_timeout,
     bool power_off_on_close);
+uint64_t hyd_srv_watchdog_start_ex(
+    const uint8_t *jar_path,
+    size_t jar_len,
+    bool stay_awake,
+    int32_t restore_stay_on,
+    bool disable_show_touches,
+    int32_t restore_screen_off_timeout,
+    bool power_off_on_close,
+    int32_t restore_ime_display_id,
+    int32_t restore_ime_policy,
+    const uint8_t *ime_classpath,
+    size_t ime_classpath_len,
+    bool unlink_jar_on_exit);
 int32_t hyd_srv_watchdog_stop(uint64_t handle, bool skip_restore);
+/* Stop codes: 0 = restore all, 1 = skip all, 2 = skip IME restore only. */
+int32_t hyd_srv_watchdog_stop_mode(uint64_t handle, int32_t mode);
+#if !defined(__ANDROID__)
+/* Exposed on host builds for unit tests of exit-code propagation. */
+int hyd_watchdog_exec_wait(char *const argv[], char *const envp[]);
+#endif
 
 /* Native Android NDK AMediaCodec video encoder (dlopen("libmediandk.so")).
  * Returns 0 on host Linux (unavailable) or error. */

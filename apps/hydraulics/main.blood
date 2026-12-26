@@ -1,7 +1,7 @@
 namespace hydraulics
 
 priv fn usage_text() -> str {
-    "Usage: hydraulics [OPTIONS]\n  -h, --help                   Show this help message\n  -v, --version                Show version information\n      --list-sessions          List live hydraulics sessions\n      --focus-serial <serial>  Raise window of live session for <serial>\n      --json                   Format --list-sessions output as JSON\n      --list-encoders          List device video/audio encoders and exit\n      --list-displays          List device displays and exit\n      --list-cameras           List device cameras and exit\n      --list-camera-sizes      List device camera sizes and exit\n      --list-apps              List installed device apps and exit\n      --bench <name> <iters> [--time]\n                               Run paired C-oracle benchmark workload\n      --no-window              Run headless stream loopback\n      --no-playback            Disable video and audio playback\n      --no-video-playback      Disable video playback\n      --no-audio-playback      Disable audio playback\n      --no-video               Disable video capture (audio-only)\n      --no-audio               Disable audio stream\n      --no-control             Disable control socket\n      --probe-stream           Headless stream probe without window playback\n  -s, --serial <serial>        Target ADB device serial\n  -d, --select-usb             Target the single online USB device\n  -e, --select-tcpip           Target the single online TCP/IP/mDNS/emulator device\n      --direct-usb             Use direct USB ADB bulk transport (libusb) with ADB fallback\n      --otg                    Run AOA2 HID keyboard/mouse over direct USB\n      --video-backend=<name>   auto|vulkan|vulkan-wayland|sdl3\n      --video-codec=<codec>    h264|h265|av1|vp8|vp9\n      --audio-backend=<name>   auto|pipewire|sdl3|null\n      --audio-buffer=<ms>      Target audio playback buffer in ms\n      --hwdec=<mode>           auto|vulkan-video|vaapi|disabled\n      --record=<file>          Record stream to file\n      --record-format=<fmt>    auto|mkv|mp4|mka|m4a|opus|flac|wav\n      --v4l2-sink=<path>       Output decoded frames to Linux V4L2 device\n  -x, --flex-display           Resize virtual display with host window\n  -S, --turn-screen-off        Turn device screen off after connecting\n      --power-off-on-close     Turn device screen off on clean exit\n      --telemetry              Print JSON latency summary on exit\n      --time-limit=<secs>      Stop streaming after <secs> seconds\n      --print-fps              Print FPS samples while streaming\n      --server-path=<path>     Path to scrcpy-server jar (or $$SCRCPY_SERVER_PATH)\n"
+    "Usage: hydraulics [OPTIONS]\n  -h, --help                   Show this help message\n  -v, --version                Show version information\n      --list-sessions          List live hydraulics sessions\n      --focus-serial <serial>  Raise window of live session for <serial>\n      --json                   Format --list-sessions output as JSON\n      --list-encoders          List device video/audio encoders and exit\n      --list-displays          List device displays and exit\n      --list-cameras           List device cameras and exit\n      --list-camera-sizes      List device camera sizes and exit\n      --list-apps              List installed device apps and exit\n      --bench <name> <iters> [--time]\n                               Run paired C-oracle benchmark workload\n      --no-window              Run headless stream loopback\n      --no-playback            Disable video and audio playback\n      --no-video-playback      Disable video playback\n      --no-audio-playback      Disable audio playback\n      --no-video               Disable video capture (audio-only)\n      --no-audio               Disable audio stream\n      --no-control             Disable control socket\n      --probe-stream           Headless stream probe without window playback\n      --probe-usb              Probe libusb direct-USB ADB readiness (JSON) and exit\n  -s, --serial <serial>        Target ADB device serial\n  -d, --select-usb             Target the single online USB device\n  -e, --select-tcpip           Target the single online TCP/IP/mDNS/emulator device\n      --direct-usb             Use direct USB ADB bulk transport (libusb) with ADB fallback\n      --otg                    Run AOA2 HID keyboard/mouse over direct USB\n      --video-backend=<name>   auto|vulkan|vulkan-wayland|sdl3\n      --video-codec=<codec>    h264|h265|av1|vp8|vp9\n      --audio-backend=<name>   auto|pipewire|sdl3|null\n      --audio-buffer=<ms>      Target audio playback buffer in ms\n      --hwdec=<mode>           auto|vulkan-video|vaapi|disabled\n      --record=<file>          Record stream to file\n      --record-format=<fmt>    auto|mkv|mp4|mka|m4a|opus|flac|wav\n      --v4l2-sink=<path>       Output decoded frames to Linux V4L2 device\n  -x, --flex-display           Resize virtual display with host window\n  -S, --turn-screen-off        Turn device screen off after connecting\n      --power-off-on-close     Turn device screen off on clean exit\n      --telemetry              Print JSON latency summary on exit\n      --time-limit=<secs>      Stop streaming after <secs> seconds\n      --print-fps              Print FPS samples while streaming\n      --server-path=<path>     Path to scrcpy-server jar (or $$SCRCPY_SERVER_PATH)\n"
 }
 
 pub fn bytes_contains(haystack: [u8], needle: [u8]) -> bool {
@@ -228,6 +228,38 @@ priv fn extract_server_path(args: [str]) -> Result<(Vec<str>, Option<str>), str>
     }
 }
 
+priv fn libusb_library_name() -> str {
+    match std.os.target() {
+        .MacOs => "libusb-1.0.dylib"
+        .Linux => "libusb-1.0.so"
+        .Windows => "libusb-1.0.dll"
+        .Wasm => "libusb-1.0"
+    }
+}
+
+priv fn probe_usb_cmd() -> u8 needs { std.sys.Stdio, hydraulics.media.native.UsbSys } {
+    match try hydraulics.media.native.probe_usb_adb() {
+        .Ok(count) => {
+            let detail = "libusb ready ($count USB ADB device(s) detected)"
+            let line = "{\"ok\":true,\"libusb\":true,\"adb_usb_devices\":$count,\"detail\":\"$detail\"}"
+            if write_out_line(line) { 0 } else { 1 }
+        }
+        .Err(hydraulics.media.native.IoSinkError.Unavailable) => {
+            let detail = "${libusb_library_name()} unavailable"
+            let line = "{\"ok\":false,\"libusb\":false,\"adb_usb_devices\":0,\"detail\":\"$detail\"}"
+            let _ = write_out_line(line)
+            1
+        }
+        .Err(e) => {
+            let detail = "USB ADB enumeration failed: ${e.message()}"
+            let escaped = detail.replace("\\", "\\\\").replace("\"", "\\\"")
+            let line = "{\"ok\":false,\"libusb\":true,\"adb_usb_devices\":0,\"detail\":\"$escaped\"}"
+            let _ = write_out_line(line)
+            1
+        }
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -264,6 +296,11 @@ pub fn main() -> u8 {
                 }
                 if options.focus_serial is .Some(serial) {
                     return focus_serial_cmd(serial)
+                }
+                if options.probe_usb {
+                    return provide { hydraulics.media.native.UsbSys } {
+                        probe_usb_cmd()
+                    }
                 }
                 if options.list_flags() != 0 {
                     return provide { hydraulics.media.native.IoSinkSys } {

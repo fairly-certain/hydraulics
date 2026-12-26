@@ -98,28 +98,28 @@ public final class Server {
 
         Workarounds.apply();
 
-        boolean restoreStay = false, restoreTouches = false, restoreScreenOff = false;
-        int origStay = 0, origTouches = 0, origScreenOff = -1, origImePolicy = -1;
+        boolean cleanupEnabled = p[NativeBridge.P_CLEANUP] != 0;
+        boolean planStay = false, planTouches = false, planScreenOff = false, planImeChange = false;
+        int origStay = 0, origTouches = 0, origScreenOff = -1;
+        int plannedImePolicy = -1, origImePolicy = -1;
+        int stayAwakeMask = BatteryManager.BATTERY_PLUGGED_AC | BatteryManager.BATTERY_PLUGGED_USB | BatteryManager.BATTERY_PLUGGED_WIRELESS;
         if (p[NativeBridge.P_SHOW_TOUCHES] != 0) {
             String old = BinderShim.Settings.getValue(BinderShim.TABLE_SYSTEM, "show_touches");
             Integer oldVal = ShimLogic.parseIntOrNull(old);
             if (oldVal == null || (oldVal != 0 && oldVal != 1)) {
                 Log.w("Could not read current show_touches (value=" + old + "); leaving unchanged");
             } else if (oldVal != 1) {
-                BinderShim.Settings.putValue(BinderShim.TABLE_SYSTEM, "show_touches", "1");
-                restoreTouches = true;
+                planTouches = true;
                 origTouches = oldVal;
             }
         }
         if (p[NativeBridge.P_STAY_AWAKE] != 0) {
-            int mask = BatteryManager.BATTERY_PLUGGED_AC | BatteryManager.BATTERY_PLUGGED_USB | BatteryManager.BATTERY_PLUGGED_WIRELESS;
             String old = BinderShim.Settings.getValue(BinderShim.TABLE_GLOBAL, "stay_on_while_plugged_in");
             Integer oldVal = ShimLogic.parseIntOrNull(old);
             if (oldVal == null || oldVal < 0) {
                 Log.w("Could not read current stay_on_while_plugged_in (value=" + old + "); leaving unchanged");
-            } else if (oldVal != mask) {
-                BinderShim.Settings.putValue(BinderShim.TABLE_GLOBAL, "stay_on_while_plugged_in", String.valueOf(mask));
-                restoreStay = true;
+            } else if (oldVal != stayAwakeMask) {
+                planStay = true;
                 origStay = oldVal;
             }
         }
@@ -130,8 +130,7 @@ public final class Server {
             if (oldVal == null || oldVal < 0) {
                 Log.w("Could not read current screen_off_timeout (value=" + old + "); leaving unchanged");
             } else if (oldVal != reqScreenOff) {
-                BinderShim.Settings.putValue(BinderShim.TABLE_SYSTEM, "screen_off_timeout", String.valueOf(reqScreenOff));
-                restoreScreenOff = true;
+                planScreenOff = true;
                 origScreenOff = oldVal;
             }
         }
@@ -140,26 +139,67 @@ public final class Server {
             if (curIme < 0) {
                 Log.w("Could not read current display_ime_policy for display " + displayId + "; leaving unchanged");
             } else if (curIme != displayImePolicy) {
-                BinderShim.windowManager().setDisplayImePolicy(displayId, displayImePolicy);
-                origImePolicy = curIme;
+                planImeChange = true;
+                plannedImePolicy = curIme;
             }
         }
 
-        long wdHandle = p[NativeBridge.P_CLEANUP] != 0
+        boolean needsImeWatchdog = ShimLogic.shouldArmImeWatchdog(
+                cleanupEnabled, isCamera, displayId, planImeChange, plannedImePolicy, SERVER_PATH);
+        boolean deferJarUnlink = ShimLogic.shouldDeferJarUnlink(cleanupEnabled, needsImeWatchdog, keepJar);
+        long wdHandle = cleanupEnabled
                 ? NativeBridge.nativeStartCleanupWatchdog(
                         keepJar ? "" : SERVER_PATH,
-                        restoreStay,
-                        restoreStay ? origStay : -1,
-                        restoreTouches,
-                        restoreScreenOff ? origScreenOff : -1,
-                        p[NativeBridge.P_POWER_OFF_ON_CLOSE] != 0)
+                        planStay,
+                        planStay ? origStay : -1,
+                        planTouches,
+                        planScreenOff ? origScreenOff : -1,
+                        p[NativeBridge.P_POWER_OFF_ON_CLOSE] != 0,
+                        needsImeWatchdog ? displayId : -1,
+                        needsImeWatchdog ? plannedImePolicy : -1,
+                        needsImeWatchdog ? SERVER_PATH : "",
+                        deferJarUnlink)
                 : 0;
+        if (ShimLogic.shouldImmediateUnlinkOnWatchdogFailure(
+                cleanupEnabled, keepJar, deferJarUnlink, wdHandle, SERVER_PATH)) {
+            File self = new File(SERVER_PATH);
+            if (self.exists() && !self.delete()) { Log.w("Could not unlink " + SERVER_PATH); }
+        }
+        boolean appliedStay = false, appliedTouches = false, appliedScreenOff = false, appliedIme = false;
         long transport = 0;
         VideoAudioBridge bridge = new VideoAudioBridge();
         VideoAudioBridge.VideoConfig videoCfg = new VideoAudioBridge.VideoConfig(p, s, sendStreamMeta, sendFrameMeta);
         BinderCallbacks cb = null;
         List<Thread> threads = new ArrayList<>();
         try {
+            if (!ShimLogic.shouldApplyDeviceMutations(cleanupEnabled, wdHandle)) {
+                Log.e("Cleanup watchdog failed to start; skipping device setting and IME mutations");
+            } else {
+                if (planTouches) {
+                    BinderShim.Settings.putValue(BinderShim.TABLE_SYSTEM, "show_touches", "1");
+                    appliedTouches = true;
+                }
+                if (planStay) {
+                    BinderShim.Settings.putValue(BinderShim.TABLE_GLOBAL, "stay_on_while_plugged_in", String.valueOf(stayAwakeMask));
+                    appliedStay = true;
+                }
+                if (planScreenOff) {
+                    BinderShim.Settings.putValue(BinderShim.TABLE_SYSTEM, "screen_off_timeout", String.valueOf(reqScreenOff));
+                    appliedScreenOff = true;
+                }
+                if (planImeChange) {
+                    if (!ShimLogic.shouldApplyImeMutation(cleanupEnabled, wdHandle, needsImeWatchdog)) {
+                        Log.w("Skipping display_ime_policy mutation for display " + displayId
+                                + ": IME crash recovery watchdog was not armed");
+                    } else if (BinderShim.windowManager().setDisplayImePolicy(displayId, displayImePolicy)) {
+                        origImePolicy = plannedImePolicy;
+                        appliedIme = true;
+                    } else {
+                        Log.w("Failed to set display_ime_policy=" + displayImePolicy
+                                + " for display " + displayId + "; leaving unchanged");
+                    }
+                }
+            }
             transport = NativeBridge.nativeOpenTransport((int) p[NativeBridge.P_SCID], p[NativeBridge.P_TUNNEL_FORWARD] != 0,
                     video, audio, control, sendDummy);
             if (transport == 0) { Log.e("nativeOpenTransport failed"); return 1; }
@@ -212,14 +252,27 @@ public final class Server {
                 if (t.isAlive()) { allExited = false; }
             }
             if (cb != null && !cb.awaitCallbacks(1000)) { allExited = false; }
-            if (origImePolicy >= 0) {
-                BinderShim.windowManager().setDisplayImePolicy(displayId, origImePolicy);
+            boolean imeRestoredInProcess = false;
+            if (appliedIme && origImePolicy >= 0) {
+                try {
+                    boolean setOk = BinderShim.windowManager().setDisplayImePolicy(displayId, origImePolicy);
+                    int readBack = setOk ? BinderShim.windowManager().getDisplayImePolicy(displayId) : -1;
+                    imeRestoredInProcess = ShimLogic.isImeRestoreConfirmed(setOk, readBack, origImePolicy);
+                    if (!imeRestoredInProcess) {
+                        Log.w("In-process display_ime_policy restore unconfirmed for display " + displayId
+                                + " (setOk=" + setOk + ", readBack=" + readBack + ", expected=" + origImePolicy + ")");
+                    }
+                } catch (Throwable t) {
+                    Log.w("In-process display_ime_policy restore failed for display " + displayId, t);
+                }
             }
-            if (wdHandle != 0) { NativeBridge.nativeStopCleanupWatchdog(wdHandle, false); }
-            else {
-                if (restoreTouches) { BinderShim.Settings.putValue(BinderShim.TABLE_SYSTEM, "show_touches", String.valueOf(origTouches)); }
-                if (restoreStay) { BinderShim.Settings.putValue(BinderShim.TABLE_GLOBAL, "stay_on_while_plugged_in", String.valueOf(origStay)); }
-                if (restoreScreenOff) { BinderShim.Settings.putValue(BinderShim.TABLE_SYSTEM, "screen_off_timeout", String.valueOf(origScreenOff)); }
+            if (wdHandle != 0) {
+                boolean skipImeRestore = ShimLogic.shouldSkipWatchdogImeRestore(appliedIme, imeRestoredInProcess);
+                NativeBridge.nativeStopCleanupWatchdog(wdHandle, false, skipImeRestore);
+            } else {
+                if (appliedTouches) { BinderShim.Settings.putValue(BinderShim.TABLE_SYSTEM, "show_touches", String.valueOf(origTouches)); }
+                if (appliedStay) { BinderShim.Settings.putValue(BinderShim.TABLE_GLOBAL, "stay_on_while_plugged_in", String.valueOf(origStay)); }
+                if (appliedScreenOff) { BinderShim.Settings.putValue(BinderShim.TABLE_SYSTEM, "screen_off_timeout", String.valueOf(origScreenOff)); }
             }
             if (transport != 0 && allExited) { NativeBridge.nativeCloseTransport(transport); }
             else if (transport != 0) { Log.w("Skipping nativeCloseTransport: worker or callback still active"); }

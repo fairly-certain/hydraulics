@@ -147,8 +147,8 @@ final class NativeBridge {
     static native int nativeRunControlLoop(long transportHandle, Object callbacks, int displayWidth, int displayHeight);
     static native int nativeSendDeviceClipboard(long transportHandle, String text);
     static native int nativeSendAckClipboard(long transportHandle, long sequence);
-    static native long nativeStartCleanupWatchdog(String jarPath, boolean restoreStayAwake, int origStayAwake, boolean restoreShowTouches, int restoreScreenOffTimeout, boolean restorePowerOff);
-    static native void nativeStopCleanupWatchdog(long wdHandle, boolean skipRestore);
+    static native long nativeStartCleanupWatchdog(String jarPath, boolean restoreStayAwake, int origStayAwake, boolean restoreShowTouches, int restoreScreenOffTimeout, boolean restorePowerOff, int restoreImeDisplayId, int restoreImePolicy, String imeClasspath, boolean unlinkJarOnExit);
+    static native void nativeStopCleanupWatchdog(long wdHandle, boolean skipRestore, boolean skipImeRestore);
     static native void nativeShutdownTransport(long transportHandle);
     static native void nativeCloseTransport(long transportHandle);
     static native int nativeComputeAffineMatrix(int inW, int inH, int rotation, boolean flip, float angleDeg, int cropX, int cropY, int cropW, int cropH, float[] outMat4);

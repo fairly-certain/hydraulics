@@ -19,6 +19,8 @@ public final class ShimUnitTests {
 
     public static void main(String[] args) {
         testParseIntOrNull();
+        testParseImeCleanupArgs();
+        testImeAndWatchdogPolicyHelpers();
         testInverseAffineTouchTransform();
         testAlignmentCachingStateMachine();
         System.out.println("ShimUnitTests: " + passed + " checks passed");
@@ -114,6 +116,91 @@ public final class ShimUnitTests {
         assertNull(ShimLogic.parseIntOrNull("abc"), "reject garbage");
         assertNull(ShimLogic.parseIntOrNull("12.5"), "reject decimal");
         assertNull(ShimLogic.parseIntOrNull("999999999999"), "reject overflow");
+    }
+
+    private static void testParseImeCleanupArgs() {
+        int[] p0 = ShimLogic.parseImeCleanupArgs(new String[]{"2", "0"});
+        assertTrue(p0 != null && p0.length == 2, "valid ime args (2, 0)");
+        assertEquals(2, p0[0], "ime displayId 2");
+        assertEquals(0, p0[1], "ime policy 0");
+
+        int[] p1 = ShimLogic.parseImeCleanupArgs(new String[]{"5", "1"});
+        assertTrue(p1 != null && p1.length == 2, "valid ime args (5, 1)");
+        assertEquals(5, p1[0], "ime displayId 5");
+        assertEquals(1, p1[1], "ime policy 1");
+
+        int[] p2 = ShimLogic.parseImeCleanupArgs(new String[]{"12", "2"});
+        assertTrue(p2 != null && p2.length == 2, "valid ime args (12, 2)");
+        assertEquals(12, p2[0], "ime displayId 12");
+        assertEquals(2, p2[1], "ime policy 2");
+
+        assertNull(ShimLogic.parseImeCleanupArgs(null), "reject null ime args");
+        assertNull(ShimLogic.parseImeCleanupArgs(new String[]{}), "reject empty ime args");
+        assertNull(ShimLogic.parseImeCleanupArgs(new String[]{"2"}), "reject single ime arg");
+        assertNull(ShimLogic.parseImeCleanupArgs(new String[]{"2", "1", "0"}), "reject triple ime args");
+        assertNull(ShimLogic.parseImeCleanupArgs(new String[]{"0", "0"}), "reject displayId 0");
+        assertNull(ShimLogic.parseImeCleanupArgs(new String[]{"-1", "0"}), "reject negative displayId");
+        assertNull(ShimLogic.parseImeCleanupArgs(new String[]{"2", "-1"}), "reject negative policy");
+        assertNull(ShimLogic.parseImeCleanupArgs(new String[]{"2", "3"}), "reject policy > 2");
+        assertNull(ShimLogic.parseImeCleanupArgs(new String[]{"abc", "0"}), "reject non-numeric displayId");
+        assertNull(ShimLogic.parseImeCleanupArgs(new String[]{"2", "hide"}), "reject non-numeric policy");
+        assertNull(ShimLogic.parseImeCleanupArgs(new String[]{"2147483648", "0"}), "reject displayId overflow");
+        assertNull(ShimLogic.parseImeCleanupArgs(new String[]{"", "0"}), "reject empty displayId");
+        assertNull(ShimLogic.parseImeCleanupArgs(new String[]{"2", ""}), "reject empty policy");
+        assertNull(ShimLogic.parseImeCleanupArgs(new String[]{"+2", "0"}), "reject plus-signed displayId");
+        assertNull(ShimLogic.parseImeCleanupArgs(new String[]{" 2 ", "0"}), "reject whitespace-padded displayId");
+        assertNull(ShimLogic.parseImeCleanupArgs(new String[]{null, "0"}), "reject null displayId element");
+        assertNull(ShimLogic.parseImeCleanupArgs(new String[]{"2", null}), "reject null policy element");
+    }
+
+    private static void testImeAndWatchdogPolicyHelpers() {
+        // B1: IME restore confirmation requires setOk AND exact matching read-back (never -1).
+        assertTrue(ShimLogic.isImeRestoreConfirmed(true, 0, 0), "confirmed when readBack matches 0");
+        assertTrue(ShimLogic.isImeRestoreConfirmed(true, 2, 2), "confirmed when readBack matches 2");
+        assertFalse(ShimLogic.isImeRestoreConfirmed(true, -1, 1), "unconfirmed when readBack unavailable");
+        assertFalse(ShimLogic.isImeRestoreConfirmed(false, 0, 0), "unconfirmed when setOk is false");
+        assertFalse(ShimLogic.isImeRestoreConfirmed(true, 2, 0), "unconfirmed when readBack mismatches");
+        assertFalse(ShimLogic.isImeRestoreConfirmed(true, 0, -1), "unconfirmed when origPolicy negative");
+
+        // B2/M2: Watchdog arming and deferred JAR unlink require cleanupEnabled.
+        assertTrue(ShimLogic.shouldArmImeWatchdog(true, false, 2, true, 0, "/tmp/h.jar"), "arm IME watchdog valid");
+        assertFalse(ShimLogic.shouldArmImeWatchdog(false, false, 2, true, 0, "/tmp/h.jar"), "no IME watchdog when cleanup=false");
+        assertFalse(ShimLogic.shouldArmImeWatchdog(true, true, 2, true, 0, "/tmp/h.jar"), "no IME watchdog for camera");
+        assertFalse(ShimLogic.shouldArmImeWatchdog(true, false, 0, true, 0, "/tmp/h.jar"), "no IME watchdog for display 0");
+        assertFalse(ShimLogic.shouldArmImeWatchdog(true, false, 2, false, 0, "/tmp/h.jar"), "no IME watchdog without planned change");
+        assertFalse(ShimLogic.shouldArmImeWatchdog(true, false, 2, true, -1, "/tmp/h.jar"), "no IME watchdog for negative policy");
+        assertFalse(ShimLogic.shouldArmImeWatchdog(true, false, 2, true, 3, "/tmp/h.jar"), "no IME watchdog for policy > 2");
+        assertFalse(ShimLogic.shouldArmImeWatchdog(true, false, 2, true, 0, ""), "no IME watchdog without server path");
+        assertFalse(ShimLogic.shouldArmImeWatchdog(true, false, 2, true, 0, null), "no IME watchdog with null server path");
+
+        assertTrue(ShimLogic.shouldDeferJarUnlink(true, true, false), "defer JAR unlink when cleanup+watchdog and !keepJar");
+        assertFalse(ShimLogic.shouldDeferJarUnlink(false, true, false), "never defer JAR unlink when cleanup=false");
+        assertFalse(ShimLogic.shouldDeferJarUnlink(true, false, false), "no defer JAR unlink without watchdog");
+        assertFalse(ShimLogic.shouldDeferJarUnlink(true, true, true), "no defer JAR unlink when keepJar=true");
+
+        // B2: Mutations require wdHandle != 0 whenever cleanupEnabled is true; IME mutation also requires needsImeWatchdog.
+        assertTrue(ShimLogic.shouldApplyDeviceMutations(true, 123L), "mutate allowed when watchdog running");
+        assertFalse(ShimLogic.shouldApplyDeviceMutations(true, 0L), "mutate blocked when cleanup=true and watchdog failed");
+        assertTrue(ShimLogic.shouldApplyDeviceMutations(false, 0L), "mutate allowed when cleanup=false");
+
+        assertTrue(ShimLogic.shouldApplyImeMutation(true, 123L, true), "IME mutate allowed when watchdog armed");
+        assertFalse(ShimLogic.shouldApplyImeMutation(true, 123L, false), "IME mutate blocked under generic watchdog without IME recovery");
+        assertFalse(ShimLogic.shouldApplyImeMutation(true, 0L, true), "IME mutate blocked when watchdog failed");
+        assertTrue(ShimLogic.shouldApplyImeMutation(false, 0L, false), "IME mutate allowed when cleanup=false");
+
+        // B1/B2: Watchdog stop code 2 (skipImeRestore) only when not applied or confirmed restored.
+        assertTrue(ShimLogic.shouldSkipWatchdogImeRestore(false, false), "skip IME restore when not applied");
+        assertTrue(ShimLogic.shouldSkipWatchdogImeRestore(false, true), "skip IME restore when not applied (true)");
+        assertTrue(ShimLogic.shouldSkipWatchdogImeRestore(true, true), "skip IME restore when confirmed restored");
+        assertFalse(ShimLogic.shouldSkipWatchdogImeRestore(true, false), "keep IME restore armed when unconfirmed");
+
+        // M1/M2: Immediate startup unlink on watchdog failure (never at shutdown) strictly gated.
+        assertTrue(ShimLogic.shouldImmediateUnlinkOnWatchdogFailure(true, false, true, 0L, "/tmp/h.jar"), "immediate startup unlink when watchdog failed");
+        assertFalse(ShimLogic.shouldImmediateUnlinkOnWatchdogFailure(false, false, true, 0L, "/tmp/h.jar"), "no unlink when cleanup=false");
+        assertFalse(ShimLogic.shouldImmediateUnlinkOnWatchdogFailure(true, true, true, 0L, "/tmp/h.jar"), "no unlink when keepJar=true");
+        assertFalse(ShimLogic.shouldImmediateUnlinkOnWatchdogFailure(true, false, false, 0L, "/tmp/h.jar"), "no unlink when not deferred");
+        assertFalse(ShimLogic.shouldImmediateUnlinkOnWatchdogFailure(true, false, true, 42L, "/tmp/h.jar"), "no unlink when watchdog active");
+        assertFalse(ShimLogic.shouldImmediateUnlinkOnWatchdogFailure(true, false, true, 0L, ""), "no unlink with empty path");
     }
 
     private static void testInverseAffineTouchTransform() {

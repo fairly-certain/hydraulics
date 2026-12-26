@@ -1155,24 +1155,137 @@ typedef struct HydWatchdog {
 
 #if defined(__ANDROID__)
 extern char **environ;
-static void hyd_watchdog_exec_wait(char *const argv[]) {
+static int hyd_watchdog_exec_wait(char *const argv[], char *const envp[]) {
+#else
+int hyd_watchdog_exec_wait(char *const argv[], char *const envp[]) {
+#endif
+    if (!argv || !argv[0]) {
+        return -EINVAL;
+    }
     pid_t p = fork();
+    if (p < 0) {
+        return -errno;
+    }
     if (p == 0) {
         int devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
         if (devnull >= 0) {
-            dup2(devnull, STDOUT_FILENO);
-            dup2(devnull, STDERR_FILENO);
-            close(devnull);
+            (void)dup2(devnull, STDOUT_FILENO);
+            (void)dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) {
+                close(devnull);
+            }
         }
-        execve(argv[0], argv, environ);
+        execve(argv[0], argv, envp);
         _exit(127);
     }
-    if (p > 0) {
-        int status = 0;
-        while (waitpid(p, &status, 0) < 0 && errno == EINTR) {}
+    int status = 0;
+    pid_t w;
+    do {
+        w = waitpid(p, &status, 0);
+    } while (w < 0 && errno == EINTR);
+    if (w < 0) {
+        return -errno;
     }
+    if (WIFEXITED(status)) {
+        return WEXITSTATUS(status) == 0 ? 0 : WEXITSTATUS(status);
+    }
+    if (WIFSIGNALED(status)) {
+        return 128 + WTERMSIG(status);
+    }
+    return -1;
 }
-#endif
+
+static atomic_uint g_watchdog_jar_seq = 0u;
+
+static int hyd_copy_file_excl(const char *src, const char *dst) {
+    int in_fd = open(src, O_RDONLY | O_CLOEXEC);
+    if (in_fd < 0) {
+        return -errno;
+    }
+    int out_fd = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (out_fd < 0) {
+        int e = errno;
+        close(in_fd);
+        return -e;
+    }
+    uint8_t buf[16384];
+    int rc = 0;
+    for (;;) {
+        ssize_t r;
+        do {
+            r = read(in_fd, buf, sizeof(buf));
+        } while (r < 0 && errno == EINTR);
+        if (r == 0) {
+            break;
+        }
+        if (r < 0) {
+            rc = -errno;
+            break;
+        }
+        size_t off = 0;
+        while (off < (size_t)r) {
+            ssize_t w;
+            do {
+                w = write(out_fd, buf + off, (size_t)r - off);
+            } while (w < 0 && errno == EINTR);
+            if (w <= 0) {
+                rc = w < 0 ? -errno : -EIO;
+                break;
+            }
+            off += (size_t)w;
+        }
+        if (rc != 0) {
+            break;
+        }
+    }
+    close(in_fd);
+    if (close(out_fd) != 0 && rc == 0) {
+        rc = -errno;
+    }
+    if (rc != 0) {
+        (void)unlink(dst);
+    }
+    return rc;
+}
+
+static int hyd_create_unique_recovery_jar(const char *src, char *out_path, size_t out_cap) {
+    long pid = (long)getpid();
+    for (int attempt = 0; attempt < 16; attempt++) {
+        int n;
+        if (attempt == 0) {
+            n = snprintf(out_path, out_cap, "%s.cleanup.%ld", src, pid);
+        } else {
+            unsigned int seq = atomic_fetch_add_explicit(&g_watchdog_jar_seq, 1u, memory_order_relaxed) + 1u;
+            n = snprintf(out_path, out_cap, "%s.cleanup.%ld.%u", src, pid, seq);
+        }
+        if (n < 0 || (size_t)n >= out_cap) {
+            out_path[0] = '\0';
+            return -ENAMETOOLONG;
+        }
+        if (link(src, out_path) == 0) {
+            return 0;
+        }
+        int e = errno;
+        if (e == EEXIST) {
+            continue;
+        }
+        if (e == EXDEV || e == EPERM) {
+            int crc = hyd_copy_file_excl(src, out_path);
+            if (crc == 0) {
+                return 0;
+            }
+            if (crc == -EEXIST) {
+                continue;
+            }
+            out_path[0] = '\0';
+            return crc;
+        }
+        out_path[0] = '\0';
+        return -e;
+    }
+    out_path[0] = '\0';
+    return -EEXIST;
+}
 
 static void hyd_fmt_i32_safe(int32_t v, char *buf, size_t cap) {
     if (cap < 16u) {
@@ -1207,33 +1320,71 @@ static void hyd_fmt_i32_safe(int32_t v, char *buf, size_t cap) {
     buf[pos] = '\0';
 }
 
-uint64_t hyd_srv_watchdog_start(
+uint64_t hyd_srv_watchdog_start_ex(
     const uint8_t *jar_path,
     size_t jar_len,
     bool stay_awake,
     int32_t restore_stay_on,
     bool disable_show_touches,
     int32_t restore_screen_off_timeout,
-    bool power_off_on_close) {
+    bool power_off_on_close,
+    int32_t restore_ime_display_id,
+    int32_t restore_ime_policy,
+    const uint8_t *ime_classpath,
+    size_t ime_classpath_len,
+    bool unlink_jar_on_exit) {
     if (jar_len >= PATH_MAX || (!jar_path && jar_len > 0)) {
         return 0;
     }
+    if (ime_classpath_len >= PATH_MAX || (!ime_classpath && ime_classpath_len > 0)) {
+        return 0;
+    }
+    bool needs_ime_restore = restore_ime_display_id > 0
+                          && restore_ime_policy >= 0
+                          && restore_ime_policy <= 2
+                          && ime_classpath_len > 0;
     char path_copy[PATH_MAX];
+    char recovery_path[PATH_MAX];
     memset(path_copy, 0, sizeof(path_copy));
+    memset(recovery_path, 0, sizeof(recovery_path));
+    bool defer_unlink = false;
+    bool unlink_original_after_fork = false;
     if (jar_len > 0) {
         memcpy(path_copy, jar_path, jar_len);
         path_copy[jar_len] = '\0';
-        /* Unlink the server JAR immediately on startup (matching CleanUp.unlinkSelf()
-         * once ART has opened it and libhydraulics_server.so is loaded) so back-to-back
-         * launches never race with an exiting previous session unlinking a freshly pushed JAR. */
-        (void)unlink(path_copy);
+        if (unlink_jar_on_exit) {
+            /* Create a session-unique hardlink (or copy on EXDEV/EPERM) BEFORE fork(),
+             * then unlink path_copy so back-to-back launches never collide on jar_path
+             * while crash-path app_process still loads com.hydraulics.server.ImeCleanup. */
+            int rrc = hyd_create_unique_recovery_jar(path_copy, recovery_path, sizeof(recovery_path));
+            if (rrc == 0) {
+                defer_unlink = true;
+                unlink_original_after_fork = true;
+            } else {
+                hyd_srv_log(
+                    HYD_LOG_ERROR,
+                    "failed to create unique IME recovery JAR for %s: %s",
+                    path_copy,
+                    strerror(-rrc));
+                if (needs_ime_restore) {
+                    return 0;
+                }
+                (void)unlink(path_copy);
+            }
+        } else {
+            /* Unlink the server JAR immediately on startup (matching CleanUp.unlinkSelf()
+             * once ART has opened it and libhydraulics_server.so is loaded) so back-to-back
+             * launches never race with an exiting previous session unlinking a freshly pushed JAR. */
+            (void)unlink(path_copy);
+        }
     }
 
     bool needs_restore = (stay_awake && restore_stay_on >= 0)
                       || disable_show_touches
                       || restore_screen_off_timeout >= 0
-                      || power_off_on_close;
-    if (!needs_restore) {
+                      || power_off_on_close
+                      || needs_ime_restore;
+    if (!needs_restore && !defer_unlink) {
         HydWatchdog *wd = calloc(1, sizeof(*wd));
         if (!wd) {
             return 0;
@@ -1245,11 +1396,75 @@ uint64_t hyd_srv_watchdog_start(
 
     char stay_buf[16];
     char timeout_buf[16];
+    char ime_display_buf[16];
+    char ime_policy_buf[16];
     hyd_fmt_i32_safe(restore_stay_on, stay_buf, sizeof(stay_buf));
     hyd_fmt_i32_safe(restore_screen_off_timeout, timeout_buf, sizeof(timeout_buf));
+    hyd_fmt_i32_safe(restore_ime_display_id, ime_display_buf, sizeof(ime_display_buf));
+    hyd_fmt_i32_safe(restore_ime_policy, ime_policy_buf, sizeof(ime_policy_buf));
+
+#if defined(__ANDROID__)
+    char ime_cp_env[10 + PATH_MAX];
+    char *ime_envp_stack[512];
+    char **ime_envp = ime_envp_stack;
+    char **ime_envp_heap = NULL;
+    if (needs_ime_restore) {
+        const char *eff_cp = (const char *)ime_classpath;
+        size_t eff_cp_len = ime_classpath_len;
+        if (defer_unlink && recovery_path[0] != '\0') {
+            eff_cp = recovery_path;
+            eff_cp_len = strlen(recovery_path);
+        }
+        if (eff_cp_len >= PATH_MAX) {
+            if (defer_unlink) {
+                (void)unlink(recovery_path);
+            }
+            return 0;
+        }
+        memcpy(ime_cp_env, "CLASSPATH=", 10u);
+        memcpy(ime_cp_env + 10u, eff_cp, eff_cp_len);
+        ime_cp_env[10u + eff_cp_len] = '\0';
+
+        size_t env_count = 0;
+        if (environ) {
+            for (size_t i = 0; environ[i] != NULL; i++) {
+                if (strncmp(environ[i], "CLASSPATH=", 10u) != 0) {
+                    env_count++;
+                }
+            }
+        }
+        size_t needed = env_count + 2u;
+        if (needed > sizeof(ime_envp_stack) / sizeof(ime_envp_stack[0])) {
+            ime_envp_heap = malloc(needed * sizeof(char *));
+            if (!ime_envp_heap) {
+                if (defer_unlink) {
+                    (void)unlink(recovery_path);
+                }
+                return 0;
+            }
+            ime_envp = ime_envp_heap;
+        }
+        size_t dst = 0;
+        if (environ) {
+            for (size_t i = 0; environ[i] != NULL; i++) {
+                if (strncmp(environ[i], "CLASSPATH=", 10u) != 0) {
+                    ime_envp[dst++] = environ[i];
+                }
+            }
+        }
+        ime_envp[dst++] = ime_cp_env;
+        ime_envp[dst] = NULL;
+    }
+#endif
 
     int fds[2] = {-1, -1};
     if (hyd_socketpair_cloexec(fds) != 0) {
+#if defined(__ANDROID__)
+        free(ime_envp_heap);
+#endif
+        if (defer_unlink) {
+            (void)unlink(recovery_path);
+        }
         return 0;
     }
 
@@ -1264,6 +1479,12 @@ uint64_t hyd_srv_watchdog_start(
     if (pid < 0) {
         close(fds[0]);
         close(fds[1]);
+#if defined(__ANDROID__)
+        free(ime_envp_heap);
+#endif
+        if (defer_unlink) {
+            (void)unlink(recovery_path);
+        }
         return 0;
     }
     if (pid == 0) {
@@ -1292,11 +1513,20 @@ uint64_t hyd_srv_watchdog_start(
         (void)signal(SIGPIPE, SIG_IGN);
 
         uint8_t cmd = 0;
-        int skip_restore = 0;
+        int skip_all = 0;
+        int skip_ime = 0;
         for (;;) {
             ssize_t r = read(fds[0], &cmd, 1);
             if (r > 0) {
-                skip_restore = (cmd != 0);
+                if (cmd == 1u) {
+                    skip_all = 1;
+                    skip_ime = 1;
+                } else if (cmd == 2u) {
+                    skip_ime = 1;
+                } else if (cmd != 0u) {
+                    skip_all = 1;
+                    skip_ime = 1;
+                }
                 break;
             }
             if (r == 0) {
@@ -1308,57 +1538,108 @@ uint64_t hyd_srv_watchdog_start(
         }
         close(fds[0]);
 
+        int failed = 0;
 #if defined(__ANDROID__)
-        if (!skip_restore) {
+        if (!skip_all) {
             if (disable_show_touches) {
                 char *argv[] = {"/system/bin/settings", "put", "system", "show_touches", "0", NULL};
-                hyd_watchdog_exec_wait(argv);
+                if (hyd_watchdog_exec_wait(argv, environ) != 0) failed = 1;
             }
             if (stay_awake && restore_stay_on >= 0) {
                 char *argv[] = {"/system/bin/settings", "put", "global", "stay_on_while_plugged_in", stay_buf, NULL};
-                hyd_watchdog_exec_wait(argv);
+                if (hyd_watchdog_exec_wait(argv, environ) != 0) failed = 1;
             }
             if (restore_screen_off_timeout >= 0) {
                 char *argv[] = {"/system/bin/settings", "put", "system", "screen_off_timeout", timeout_buf, NULL};
-                hyd_watchdog_exec_wait(argv);
+                if (hyd_watchdog_exec_wait(argv, environ) != 0) failed = 1;
+            }
+            if (!skip_ime && needs_ime_restore) {
+                char *argv[] = {
+                    "/system/bin/app_process",
+                    "/",
+                    "com.hydraulics.server.ImeCleanup",
+                    ime_display_buf,
+                    ime_policy_buf,
+                    NULL
+                };
+                if (hyd_watchdog_exec_wait(argv, ime_envp) != 0) failed = 1;
             }
             if (power_off_on_close) {
                 char *argv[] = {"/system/bin/input", "keyevent", "223", NULL};
-                hyd_watchdog_exec_wait(argv);
+                if (hyd_watchdog_exec_wait(argv, environ) != 0) failed = 1;
             }
         }
 #else
-        (void)skip_restore;
+        (void)skip_all;
+        (void)skip_ime;
         (void)stay_awake;
         (void)restore_stay_on;
         (void)disable_show_touches;
         (void)restore_screen_off_timeout;
         (void)power_off_on_close;
+        (void)needs_ime_restore;
         (void)stay_buf;
         (void)timeout_buf;
+        (void)ime_display_buf;
+        (void)ime_policy_buf;
 #endif
-        _exit(0);
+        if (defer_unlink) {
+            (void)unlink(recovery_path);
+        }
+        _exit(failed ? 1 : 0);
     }
 
     close(fds[0]);
+#if defined(__ANDROID__)
+    free(ime_envp_heap);
+#endif
     HydWatchdog *wd = calloc(1, sizeof(*wd));
     if (!wd) {
+        uint8_t skip = 1u;
+        ssize_t w;
+        do {
+            w = send(fds[1], &skip, 1, MSG_NOSIGNAL);
+        } while (w < 0 && errno == EINTR);
         close(fds[1]);
         int status = 0;
         while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
         return 0;
+    }
+    if (unlink_original_after_fork) {
+        (void)unlink(path_copy);
     }
     wd->pipe_wfd = fds[1];
     wd->pid = pid;
     return (uint64_t)(uintptr_t)wd;
 }
 
-int32_t hyd_srv_watchdog_stop(uint64_t handle, bool skip_restore) {
+uint64_t hyd_srv_watchdog_start(
+    const uint8_t *jar_path,
+    size_t jar_len,
+    bool stay_awake,
+    int32_t restore_stay_on,
+    bool disable_show_touches,
+    int32_t restore_screen_off_timeout,
+    bool power_off_on_close) {
+    return hyd_srv_watchdog_start_ex(
+        jar_path, jar_len,
+        stay_awake, restore_stay_on,
+        disable_show_touches, restore_screen_off_timeout,
+        power_off_on_close,
+        -1, -1, NULL, 0, false);
+}
+
+int32_t hyd_srv_watchdog_stop_mode(uint64_t handle, int32_t mode) {
     HydWatchdog *wd = (HydWatchdog *)(uintptr_t)handle;
     if (!wd) {
         return -EINVAL;
     }
-    uint8_t b = skip_restore ? 1u : 0u;
+    uint8_t b = 0u;
+    if (mode == 2) {
+        b = 2u;
+    } else if (mode != 0) {
+        b = 1u;
+    }
     if (wd->pipe_wfd >= 0) {
         ssize_t w;
         do {
@@ -1368,11 +1649,28 @@ int32_t hyd_srv_watchdog_stop(uint64_t handle, bool skip_restore) {
         wd->pipe_wfd = -1;
     }
     int status = 0;
+    int32_t rc = 0;
     if (wd->pid > 0) {
-        while (waitpid(wd->pid, &status, 0) < 0 && errno == EINTR) {}
+        pid_t w;
+        do {
+            w = waitpid(wd->pid, &status, 0);
+        } while (w < 0 && errno == EINTR);
+        if (w < 0) {
+            rc = -errno;
+        } else if (WIFEXITED(status)) {
+            rc = WEXITSTATUS(status) == 0 ? 0 : WEXITSTATUS(status);
+        } else if (WIFSIGNALED(status)) {
+            rc = 128 + WTERMSIG(status);
+        } else {
+            rc = -1;
+        }
     }
     free(wd);
-    return 0;
+    return rc;
+}
+
+int32_t hyd_srv_watchdog_stop(uint64_t handle, bool skip_restore) {
+    return hyd_srv_watchdog_stop_mode(handle, skip_restore ? 1 : 0);
 }
 
 /* ==========================================================================

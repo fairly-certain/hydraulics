@@ -1128,27 +1128,56 @@ static jlong jni_start_cleanup_watchdog(
     jint restore_stay_on,
     jboolean disable_show_touches,
     jint restore_screen_off_timeout,
-    jboolean power_off_on_close) {
+    jboolean power_off_on_close,
+    jint restore_ime_display_id,
+    jint restore_ime_policy,
+    jstring ime_classpath,
+    jboolean unlink_jar_on_exit) {
     (void)cls;
-    uint8_t *bytes = NULL;
-    size_t blen = 0;
-    if (hyd_jni_get_utf8_bytes(env, jar_path, &bytes, &blen) < 0) {
+    uint8_t *jar_bytes = NULL;
+    size_t jar_len = 0;
+    if (hyd_jni_get_utf8_bytes(env, jar_path, &jar_bytes, &jar_len) < 0) {
         return 0;
     }
-    uint64_t h = hyd_srv_watchdog_start(
-        bytes, blen,
+    uint8_t *cp_bytes = NULL;
+    size_t cp_len = 0;
+    if (hyd_jni_get_utf8_bytes(env, ime_classpath, &cp_bytes, &cp_len) < 0) {
+        free(jar_bytes);
+        return 0;
+    }
+    uint64_t h = hyd_srv_watchdog_start_ex(
+        jar_bytes, jar_len,
         stay_awake == JNI_TRUE,
         restore_stay_on,
         disable_show_touches == JNI_TRUE,
         restore_screen_off_timeout,
-        power_off_on_close == JNI_TRUE);
-    free(bytes);
+        power_off_on_close == JNI_TRUE,
+        restore_ime_display_id,
+        restore_ime_policy,
+        cp_bytes, cp_len,
+        unlink_jar_on_exit == JNI_TRUE);
+    free(cp_bytes);
+    free(jar_bytes);
     return (jlong)h;
 }
 
-static void jni_stop_cleanup_watchdog(JNIEnv *env, jclass cls, jlong handle, jboolean skip_restore) {
+static void jni_stop_cleanup_watchdog(
+    JNIEnv *env,
+    jclass cls,
+    jlong handle,
+    jboolean skip_restore,
+    jboolean skip_ime_restore) {
     (void)env; (void)cls;
-    (void)hyd_srv_watchdog_stop((uint64_t)handle, skip_restore == JNI_TRUE);
+    int32_t mode = 0;
+    if (skip_restore == JNI_TRUE) {
+        mode = 1;
+    } else if (skip_ime_restore == JNI_TRUE) {
+        mode = 2;
+    }
+    int32_t rc = hyd_srv_watchdog_stop_mode((uint64_t)handle, mode);
+    if (rc != 0) {
+        hyd_srv_log(HYD_LOG_WARN, "cleanup watchdog exited with status %d", rc);
+    }
 }
 
 static void jni_shutdown_transport(JNIEnv *env, jclass cls, jlong handle) {
@@ -1223,8 +1252,8 @@ static const JNINativeMethod k_native_methods[] = {
     { "nativeRunControlLoop",       "(JLjava/lang/Object;II)I",                                       (void *)jni_run_control_loop },
     { "nativeSendDeviceClipboard",  "(JLjava/lang/String;)I",                                         (void *)jni_send_device_clipboard },
     { "nativeSendAckClipboard",     "(JJ)I",                                                          (void *)jni_send_ack_clipboard },
-    { "nativeStartCleanupWatchdog", "(Ljava/lang/String;ZIZIZ)J",                                     (void *)jni_start_cleanup_watchdog },
-    { "nativeStopCleanupWatchdog",  "(JZ)V",                                                          (void *)jni_stop_cleanup_watchdog },
+    { "nativeStartCleanupWatchdog", "(Ljava/lang/String;ZIZIZIILjava/lang/String;Z)J",                   (void *)jni_start_cleanup_watchdog },
+    { "nativeStopCleanupWatchdog",  "(JZZ)V",                                                         (void *)jni_stop_cleanup_watchdog },
     { "nativeShutdownTransport",    "(J)V",                                                           (void *)jni_shutdown_transport },
     { "nativeCloseTransport",       "(J)V",                                                           (void *)jni_close_transport },
     { "nativeComputeAffineMatrix",  "(IIIZFIIII[F)I",                                                 (void *)jni_compute_affine_matrix },

@@ -154,6 +154,8 @@ test "libusb dynamic probe reports version >= 1.0.20 and enumerates ADB devices"
         let ver = probe_usb_version()
         dbg(ver)
         assert ver >= 10020
+        let probed = probe_usb_adb()?
+        assert probed >= 0
         let count = count_adb_devices()?
         dbg(count)
         assert count >= 0
@@ -216,6 +218,7 @@ test "wrappers reject bad arguments cleanly" {
             IoSinkError.InteriorNul => false
             IoSinkError.Timeout => false
             IoSinkError.Disconnected => false
+            IoSinkError.UsbOpen { code: _ } => false
             IoSinkError.Failed { code: _ } => false
         }
         assert bad_rec
@@ -231,6 +234,7 @@ test "wrappers reject bad arguments cleanly" {
             IoSinkError.InteriorNul => false
             IoSinkError.Timeout => false
             IoSinkError.Disconnected => false
+            IoSinkError.UsbOpen { code: _ } => false
             IoSinkError.Failed { code: _ } => false
         }
         assert bad_v4l2
@@ -246,6 +250,7 @@ test "wrappers reject bad arguments cleanly" {
             IoSinkError.InteriorNul => false
             IoSinkError.Timeout => false
             IoSinkError.Disconnected => false
+            IoSinkError.UsbOpen { code: _ } => false
             IoSinkError.Failed { code: _ } => false
         }
         assert non_v4l2
@@ -261,6 +266,7 @@ test "wrappers reject bad arguments cleanly" {
             IoSinkError.InvalidHandle => false
             IoSinkError.Timeout => false
             IoSinkError.Disconnected => false
+            IoSinkError.UsbOpen { code: _ } => false
             IoSinkError.Failed { code: _ } => false
         }
         assert nul_usb
@@ -276,6 +282,7 @@ test "wrappers reject bad arguments cleanly" {
             IoSinkError.InvalidHandle => false
             IoSinkError.Timeout => false
             IoSinkError.Disconnected => false
+            IoSinkError.UsbOpen { code: _ } => false
             IoSinkError.Failed { code: _ } => false
         }
         assert nul_aoa
@@ -311,6 +318,7 @@ test "ipc_harden_dir and ipc_chmod_0600 harden owned paths and reject bad paths"
                     IoSinkError.InteriorNul => false
                     IoSinkError.Timeout => false
                     IoSinkError.Disconnected => false
+                    IoSinkError.UsbOpen { code: _ } => false
                 }
                 assert missing_rejected
 
@@ -324,6 +332,7 @@ test "ipc_harden_dir and ipc_chmod_0600 harden owned paths and reject bad paths"
                     IoSinkError.InvalidHandle => false
                     IoSinkError.Timeout => false
                     IoSinkError.Disconnected => false
+                    IoSinkError.UsbOpen { code: _ } => false
                     IoSinkError.Failed { code: _ } => false
                 }
                 assert nul_dir_rejected
@@ -338,6 +347,7 @@ test "ipc_harden_dir and ipc_chmod_0600 harden owned paths and reject bad paths"
                     IoSinkError.InvalidHandle => false
                     IoSinkError.Timeout => false
                     IoSinkError.Disconnected => false
+                    IoSinkError.UsbOpen { code: _ } => false
                     IoSinkError.Failed { code: _ } => false
                 }
                 assert nul_file_rejected
@@ -383,4 +393,26 @@ test "recorder opens and closes MP4 with AAC frame_size cleanly" {
             run_res?
         }
     }
+}
+
+test "classify_usb_open_error maps all HYD_USB_ERR codes to actionable diagnostics" {
+    assert UsbOpenError.from_code(USB_ERR_OK) == .Ok
+    assert UsbOpenError.from_code(USB_ERR_NO_LIBUSB) == .NoLibusb
+    assert UsbOpenError.from_code(USB_ERR_NO_DEVICE) == .NoDevice
+    assert UsbOpenError.from_code(USB_ERR_AMBIGUOUS) == .Ambiguous
+    assert UsbOpenError.from_code(USB_ERR_ACCESS) == .Access
+    assert UsbOpenError.from_code(USB_ERR_BUSY) == .Busy
+    assert UsbOpenError.from_code(USB_ERR_IO) == .Io { code: USB_ERR_IO }
+    assert UsbOpenError.from_code(99) == .Io { code: 99 }
+
+    assert classify_usb_open_error(USB_ERR_BUSY) == "USB ADB interface busy (likely claimed by host ADB server); run 'adb kill-server' to use --direct-usb or let hydraulics fall back to ADB server"
+    assert classify_usb_open_error(USB_ERR_ACCESS) == "USB permission denied (check udev rules or USB access permissions)"
+    assert classify_usb_open_error(USB_ERR_AMBIGUOUS) == "multiple USB ADB devices detected; pass -s <serial> with --direct-usb"
+    assert classify_usb_open_error(USB_ERR_NO_DEVICE) == "no matching Android USB ADB device found"
+    assert classify_usb_open_error(USB_ERR_NO_LIBUSB) == "libusb-1.0 shared library not found"
+    assert classify_usb_open_error(USB_ERR_IO) == "USB ADB open failed (error code 6)"
+
+    assert IoSinkError.UsbOpen { code: USB_ERR_BUSY }.message() == classify_usb_open_error(USB_ERR_BUSY)
+    assert IoSinkError.UsbOpen { code: USB_ERR_ACCESS }.message() == classify_usb_open_error(USB_ERR_ACCESS)
+    assert IoSinkError.InteriorNul.message() == "interior NUL byte in path or serial"
 }

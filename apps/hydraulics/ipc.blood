@@ -5,6 +5,7 @@ pub const TOK_IPC_CLIENT: u64 = 7
 const IPC_BACKLOG: i32 = 8
 const IPC_MAX_CMD_BYTES: u64 = 512
 pub const IPC_CLIENT_IDLE_TIMEOUT_NS: u64 = 500_000_000
+pub const IPC_CLIENT_TOTAL_TIMEOUT_NS: u64 = 2_000_000_000
 const MAX_ACTIVATION_TOKEN_BYTES: u64 = 256
 const FOCUS_TIMEOUT_NS: u64 = 1_500_000_000
 const TOK_FOCUS: u64 = 1
@@ -132,6 +133,7 @@ pub linear struct SessionIpcServer {
     listener: Option<std.os.Fd>
     client: Option<std.os.Fd>
     client_deadline_ns: u64
+    client_total_deadline_ns: u64
     cmd_buf: std.bytes.Bytes
 }
 
@@ -141,6 +143,7 @@ pub fn SessionIpcServer.none() -> SessionIpcServer {
         listener: .None
         client: .None
         client_deadline_ns: 0
+        client_total_deadline_ns: 0
         cmd_buf: std.bytes.Bytes.new()
     }
 }
@@ -187,6 +190,7 @@ pub fn SessionIpcServer.bind(
         listener: .Some(move fd)
         client: .None
         client_deadline_ns: 0
+        client_total_deadline_ns: 0
         cmd_buf: std.bytes.Bytes.with_capacity(IPC_MAX_CMD_BYTES)
     })
 }
@@ -200,7 +204,12 @@ pub fn SessionIpcServer.close_client(
         std.sys.Net.close_quiet(move cfd)
     }
     s.client_deadline_ns = 0
+    s.client_total_deadline_ns = 0
     s.cmd_buf.clear()
+}
+
+priv fn effective_client_deadline_ns(s: SessionIpcServer) -> u64 {
+    std.num.min(s.client_deadline_ns, s.client_total_deadline_ns)
 }
 
 pub fn SessionIpcServer.client_timeout_remaining_ns(
@@ -210,10 +219,11 @@ pub fn SessionIpcServer.client_timeout_remaining_ns(
     if !(s.client is .Some(_)) {
         return .None
     }
-    if now_ns >= s.client_deadline_ns {
+    let deadline_ns = effective_client_deadline_ns(s)
+    if now_ns >= deadline_ns {
         .Some(0)
     } else {
-        .Some(s.client_deadline_ns - now_ns)
+        .Some(deadline_ns - now_ns)
     }
 }
 
@@ -222,7 +232,7 @@ pub fn SessionIpcServer.evict_stale_client(
     mut poller: std.sys.Poller,
     now_ns: u64,
 ) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
-    if !(s.client is .Some(_)) || now_ns < s.client_deadline_ns {
+    if !(s.client is .Some(_)) || now_ns < effective_client_deadline_ns(s) {
         return false
     }
     s.close_client(mut poller)
@@ -234,11 +244,12 @@ pub fn SessionIpcServer.accept_ready(
     mut s: SessionIpcServer,
     mut poller: std.sys.Poller,
 ) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
-    // M7: Preserve an active client within its idle deadline so overlapping focus/ping
-    // requests queue cleanly in the kernel listen backlog (IPC_BACKLOG = 8), while evicting
-    // a stalled/silent client once IPC_CLIENT_IDLE_TIMEOUT_NS elapses.
+    // M7: Preserve an active client within its effective deadline (min of the 500 ms idle
+    // deadline and 2 s total deadline from accept) so overlapping focus/ping requests queue
+    // cleanly in the kernel listen backlog (IPC_BACKLOG = 8), while evicting stalled or
+    // slowloris clients once either deadline elapses.
     if s.client is .Some(_) {
-        if std.sys.Clock.now() < s.client_deadline_ns {
+        if std.sys.Clock.now() < effective_client_deadline_ns(s) {
             return
         }
         s.close_client(mut poller)
@@ -267,7 +278,9 @@ pub fn SessionIpcServer.accept_ready(
                             continue
                         }
                         s.cmd_buf.clear()
-                        s.client_deadline_ns = std.sys.Clock.now().saturating_add(IPC_CLIENT_IDLE_TIMEOUT_NS)
+                        let now = std.sys.Clock.now()
+                        s.client_total_deadline_ns = now.saturating_add(IPC_CLIENT_TOTAL_TIMEOUT_NS)
+                        s.client_deadline_ns = now.saturating_add(IPC_CLIENT_IDLE_TIMEOUT_NS)
                         if move std.mem.replace(mut s.client, .Some(move cfd)) is .Some(old) {
                             deregister_quiet(mut poller, old)
                             std.sys.Net.close_quiet(move old)
@@ -307,7 +320,7 @@ priv fn trim_cmd_line(buf: [u8]) -> Result<str, std.Malformed> {
 pub fn SessionIpcServer.poll_client_command(
     mut s: SessionIpcServer,
     mut poller: std.sys.Poller,
-) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     let client_opt = std.mem.replace(mut s.client, .None)
     let .Some(cfd) = move client_opt else {
         return .None
@@ -320,6 +333,8 @@ pub fn SessionIpcServer.poll_client_command(
     if rem == 0 {
         deregister_quiet(mut poller, cfd)
         std.sys.Net.close_quiet(move cfd)
+        s.client_deadline_ns = 0
+        s.client_total_deadline_ns = 0
         s.cmd_buf.clear()
         return .None
     }
@@ -368,6 +383,10 @@ pub fn SessionIpcServer.poll_client_command(
                     }
                 }
             } else {
+                s.client_deadline_ns = std.num.min(
+                    std.sys.Clock.now().saturating_add(IPC_CLIENT_IDLE_TIMEOUT_NS),
+                    s.client_total_deadline_ns,
+                )
                 .None
             }
         }
@@ -389,6 +408,8 @@ pub fn SessionIpcServer.poll_client_command(
     } else {
         deregister_quiet(mut poller, cfd)
         std.sys.Net.close_quiet(move cfd)
+        s.client_deadline_ns = 0
+        s.client_total_deadline_ns = 0
         s.cmd_buf.clear()
     }
     out

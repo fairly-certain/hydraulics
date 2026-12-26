@@ -559,7 +559,7 @@ final class BinderShim {
             }
         }
 
-        void setDisplayImePolicy(int displayId, int policy) {
+        boolean setDisplayImePolicy(int displayId, int policy) {
             try {
                 if (setImeM == null) {
                     if (Build.VERSION.SDK_INT >= 31) {
@@ -570,13 +570,17 @@ final class BinderShim {
                 }
                 if (Build.VERSION.SDK_INT >= 31) {
                     setImeM.invoke(mgr, displayId, policy);
+                    return true;
                 } else if (policy != DISPLAY_IME_POLICY_HIDE) {
                     setImeM.invoke(mgr, displayId, policy == DISPLAY_IME_POLICY_LOCAL);
+                    return true;
                 } else {
                     Log.w("DISPLAY_IME_POLICY_HIDE is not supported before Android 12");
+                    return false;
                 }
-            } catch (ReflectiveOperationException e) {
+            } catch (Exception e) {
                 Log.w("setDisplayImePolicy unavailable for display " + displayId + ": " + e.getMessage());
+                return false;
             }
         }
     }

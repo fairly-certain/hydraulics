@@ -15,6 +15,51 @@ pub const IO_ERR_TIMEOUT: i32 = -4
 pub const IO_ERR_DISCONNECTED: i32 = -5
 pub const IO_ERR_FAILED: i32 = -6
 
+/// Direct USB open error codes mirroring `HYD_USB_ERR_*` in `c/hydraulics_io.h`.
+pub const USB_ERR_OK: i32 = 0
+pub const USB_ERR_NO_LIBUSB: i32 = 1
+pub const USB_ERR_NO_DEVICE: i32 = 2
+pub const USB_ERR_AMBIGUOUS: i32 = 3
+pub const USB_ERR_ACCESS: i32 = 4
+pub const USB_ERR_BUSY: i32 = 5
+pub const USB_ERR_IO: i32 = 6
+
+/// Classified failure mode from `hyd_usb_open_adb` / `hyd_usb_open_aoa`.
+@derive(Copy, Eq, Show)
+pub enum UsbOpenError {
+    Ok
+    NoLibusb
+    NoDevice
+    Ambiguous
+    Access
+    Busy
+    Io { code: i32 }
+}
+
+/// Converts a raw `HYD_USB_ERR_*` status code into a typed `UsbOpenError`.
+pub fn UsbOpenError.from_code(code: i32) -> UsbOpenError {
+    if code == USB_ERR_OK { return .Ok }
+    if code == USB_ERR_NO_LIBUSB { return .NoLibusb }
+    if code == USB_ERR_NO_DEVICE { return .NoDevice }
+    if code == USB_ERR_AMBIGUOUS { return .Ambiguous }
+    if code == USB_ERR_ACCESS { return .Access }
+    if code == USB_ERR_BUSY { return .Busy }
+    .Io { code }
+}
+
+/// Returns a structured, actionable reason string for a `HYD_USB_ERR_*` open error code.
+pub fn classify_usb_open_error(code: i32) -> str {
+    match UsbOpenError.from_code(code) {
+        .Ok => "USB open succeeded"
+        .NoLibusb => "libusb-1.0 shared library not found"
+        .NoDevice => "no matching Android USB ADB device found"
+        .Ambiguous => "multiple USB ADB devices detected; pass -s <serial> with --direct-usb"
+        .Access => "USB permission denied (check udev rules or USB access permissions)"
+        .Busy => "USB ADB interface busy (likely claimed by host ADB server); run 'adb kill-server' to use --direct-usb or let hydraulics fall back to ADB server"
+        .Io { code: c } => "USB ADB open failed (error code $c)"
+    }
+}
+
 /// Target stream and keyframe metadata for `Recorder.write_packet`.
 @derive(Copy, Eq, Show)
 pub enum PacketKind {
@@ -31,7 +76,22 @@ pub enum IoSinkError {
     InteriorNul
     Timeout
     Disconnected
+    UsbOpen { code: i32 }
     Failed { code: i32 }
+}
+
+/// Returns a structured, actionable diagnostic message for an `IoSinkError`.
+pub fn IoSinkError.message(e: IoSinkError) -> str {
+    match e {
+        .Unavailable => "I/O sink unavailable"
+        .InvalidArg => "invalid argument"
+        .InvalidHandle => "invalid handle"
+        .InteriorNul => "interior NUL byte in path or serial"
+        .Timeout => "I/O operation timed out"
+        .Disconnected => "device disconnected"
+        .UsbOpen { code } => classify_usb_open_error(code)
+        .Failed { code } => "I/O operation failed (code $code)"
+    }
 }
 
 /// Foreign C shim for FFmpeg muxing, Linux V4L2 output, and IPC socket hardening.
@@ -70,7 +130,9 @@ pub extern service IoSinkSys {
 
 /// Shareable foreign C shim for mutex-safe libusb ADB/AOA2 HID operations.
 pub shareable extern service UsbSys {
+    fn usb_last_open_error() -> i32 = "hyd_usb_last_open_error"
     fn usb_probe_version() -> i32 = "hyd_usb_probe_version"
+    fn usb_probe_adb(@ptr mut out_device_count: [i32]) -> i32 = "hyd_usb_probe_adb"
     fn usb_count_adb_devices() -> i32 = "hyd_usb_count_adb_devices"
     fn usb_open_adb(serial_or_null: std.ffi.CStr, @ptr mut out_max_packet_size: [u16]) -> u64 = "hyd_usb_open_adb"
     fn usb_open_aoa(serial_or_null: std.ffi.CStr) -> u64 = "hyd_usb_open_aoa"
@@ -304,9 +366,25 @@ pub fn V4l2Sink.close(move s: V4l2Sink) needs { IoSinkSys } {
     }
 }
 
+/// Returns the thread-local error from the most recent `UsbDevice.open_adb` or `open_aoa` call.
+pub fn usb_last_open_error() -> UsbOpenError needs { UsbSys } {
+    UsbOpenError.from_code(UsbSys.usb_last_open_error())
+}
+
 /// Probes dynamically loaded `libusb-1.0.so.0` returning `major*10000 + minor*100 + micro`, or `0`.
 pub fn probe_usb_version() -> i32 needs { UsbSys } {
     UsbSys.usb_probe_version()
+}
+
+/// Non-destructively loads libusb and counts attached USB devices exposing an ADB interface
+/// (`0xFF/0x42/0x01`) without opening, detaching, or claiming any device.
+pub fn probe_usb_adb() -> i32 needs { UsbSys } fails { IoSinkError } {
+    let count: Vec<i32> = [0]
+    let rc = UsbSys.usb_probe_adb(mut count)
+    if rc != 0 {
+        check_io_status(rc)?
+    }
+    count[0]
 }
 
 /// Counts attached USB devices exposing an ADB bulk interface (`0xFF/0x42/0x01`).
@@ -339,6 +417,10 @@ pub fn UsbDevice.open_adb(serial: Option<str>) -> UsbDevice needs { UsbSys } fai
         }
     }
     if handle == 0 {
+        let code = UsbSys.usb_last_open_error()
+        if code != USB_ERR_OK {
+            fail .UsbOpen { code }
+        }
         fail .Unavailable
     }
     UsbDevice { handle: handle, max_packet_size: max_pkt[0] }
@@ -358,6 +440,10 @@ pub fn UsbDevice.open_aoa(serial: Option<str>) -> UsbDevice needs { UsbSys } fai
         }
     }
     if handle == 0 {
+        let code = UsbSys.usb_last_open_error()
+        if code != USB_ERR_OK {
+            fail .UsbOpen { code }
+        }
         fail .Unavailable
     }
     UsbDevice { handle: handle, max_packet_size: 0 }

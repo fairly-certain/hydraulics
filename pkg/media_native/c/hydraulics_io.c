@@ -1563,7 +1563,10 @@ int32_t hyd_usb_probe_version(void) {
     return (int32_t)v->major * 10000 + (int32_t)v->minor * 100 + (int32_t)v->micro;
 }
 
-int32_t hyd_usb_count_adb_devices(void) {
+int32_t hyd_usb_probe_adb(int32_t *out_device_count) {
+    if (out_device_count) {
+        *out_device_count = 0;
+    }
     if (!hyd_usb_load()) {
         return HYD_IO_ERR_UNAVAILABLE;
     }
@@ -1588,7 +1591,16 @@ int32_t hyd_usb_count_adb_devices(void) {
     }
     g_usb.libusb_free_device_list(list, 1);
     g_usb.libusb_exit(ctx);
-    return count;
+    if (out_device_count) {
+        *out_device_count = count;
+    }
+    return 0;
+}
+
+int32_t hyd_usb_count_adb_devices(void) {
+    int32_t count = 0;
+    int32_t rc = hyd_usb_probe_adb(&count);
+    return (rc == 0) ? count : rc;
 }
 
 static uint64_t hyd_usb_register_slot(HydUsb *usb) {
@@ -1615,22 +1627,68 @@ static uint64_t hyd_usb_register_slot(HydUsb *usb) {
     return handle;
 }
 
+static _Thread_local int32_t g_usb_last_open_error = HYD_USB_ERR_OK;
+
+int32_t hyd_usb_last_open_error(void) {
+    return g_usb_last_open_error;
+}
+
+static int32_t hyd_usb_classify_libusb_open_err(int rc) {
+    if (rc == LIBUSB_ERROR_BUSY) {
+        return HYD_USB_ERR_BUSY;
+    }
+    if (rc == LIBUSB_ERROR_ACCESS) {
+        return HYD_USB_ERR_ACCESS;
+    }
+    if (rc == LIBUSB_ERROR_NO_DEVICE || rc == LIBUSB_ERROR_NOT_FOUND) {
+        return HYD_USB_ERR_NO_DEVICE;
+    }
+    return HYD_USB_ERR_IO;
+}
+
+static int hyd_usb_open_err_priority(int32_t err) {
+    switch (err) {
+        case HYD_USB_ERR_BUSY:
+            return 5;
+        case HYD_USB_ERR_ACCESS:
+            return 4;
+        case HYD_USB_ERR_AMBIGUOUS:
+            return 3;
+        case HYD_USB_ERR_IO:
+            return 2;
+        case HYD_USB_ERR_NO_DEVICE:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+static int32_t hyd_usb_prefer_open_err(int32_t cur, int32_t next) {
+    return (hyd_usb_open_err_priority(next) > hyd_usb_open_err_priority(cur))
+               ? next
+               : cur;
+}
+
 uint64_t hyd_usb_open_adb(const char *serial_or_null,
                           uint16_t *out_max_packet_size) {
+    g_usb_last_open_error = HYD_USB_ERR_OK;
     if (out_max_packet_size) {
         *out_max_packet_size = 0;
     }
     if (!hyd_usb_load()) {
+        g_usb_last_open_error = HYD_USB_ERR_NO_LIBUSB;
         return 0;
     }
 
     libusb_context *ctx = NULL;
     if (g_usb.libusb_init(&ctx) != LIBUSB_SUCCESS || !ctx) {
+        g_usb_last_open_error = HYD_USB_ERR_IO;
         return 0;
     }
     libusb_device **list = NULL;
     ssize_t n = g_usb.libusb_get_device_list(ctx, &list);
     if (n < 0) {
+        g_usb_last_open_error = HYD_USB_ERR_IO;
         g_usb.libusb_exit(ctx);
         return 0;
     }
@@ -1641,6 +1699,7 @@ uint64_t hyd_usb_open_adb(const char *serial_or_null,
     uint8_t matched_ep_in = 0;
     uint8_t matched_ep_out = 0;
     uint16_t matched_max_pkt = 0;
+    int32_t open_err = HYD_USB_ERR_NO_DEVICE;
 
     if (!filter_serial) {
         libusb_device *sole_dev = NULL;
@@ -1665,12 +1724,19 @@ uint64_t hyd_usb_open_adb(const char *serial_or_null,
                 break;
             }
         }
-        if (adb_count == 1u && sole_dev != NULL) {
+        if (adb_count > 1u) {
+            open_err = HYD_USB_ERR_AMBIGUOUS;
+        } else if (adb_count == 1u && sole_dev != NULL) {
             libusb_device_handle *dh = NULL;
-            if (g_usb.libusb_open(sole_dev, &dh) >= 0 && dh != NULL) {
-                if (g_usb.libusb_claim_interface(dh, (int)matched_iface) >= 0) {
+            int orc = g_usb.libusb_open(sole_dev, &dh);
+            if (orc < 0 || dh == NULL) {
+                open_err = (orc < 0) ? hyd_usb_classify_libusb_open_err(orc) : HYD_USB_ERR_IO;
+            } else {
+                int crc = g_usb.libusb_claim_interface(dh, (int)matched_iface);
+                if (crc >= 0) {
                     matched_handle = dh;
                 } else {
+                    open_err = hyd_usb_classify_libusb_open_err(crc);
                     g_usb.libusb_close(dh);
                 }
             }
@@ -1689,7 +1755,10 @@ uint64_t hyd_usb_open_adb(const char *serial_or_null,
                 continue;
             }
             libusb_device_handle *dh = NULL;
-            if (g_usb.libusb_open(list[i], &dh) < 0 || !dh) {
+            int orc = g_usb.libusb_open(list[i], &dh);
+            if (orc < 0 || !dh) {
+                int32_t mapped = (orc < 0) ? hyd_usb_classify_libusb_open_err(orc) : HYD_USB_ERR_IO;
+                open_err = hyd_usb_prefer_open_err(open_err, mapped);
                 continue;
             }
             if (desc.iSerialNumber == 0u) {
@@ -1700,6 +1769,7 @@ uint64_t hyd_usb_open_adb(const char *serial_or_null,
             int slen = g_usb.libusb_get_string_descriptor_ascii(
                 dh, desc.iSerialNumber, serial_buf, (int)(sizeof(serial_buf) - 1u));
             if (slen < 0) {
+                open_err = hyd_usb_prefer_open_err(open_err, hyd_usb_classify_libusb_open_err(slen));
                 g_usb.libusb_close(dh);
                 continue;
             }
@@ -1708,9 +1778,11 @@ uint64_t hyd_usb_open_adb(const char *serial_or_null,
                 g_usb.libusb_close(dh);
                 continue;
             }
-            if (g_usb.libusb_claim_interface(dh, (int)iface_num) < 0) {
+            int crc = g_usb.libusb_claim_interface(dh, (int)iface_num);
+            if (crc < 0) {
+                open_err = hyd_usb_classify_libusb_open_err(crc);
                 g_usb.libusb_close(dh);
-                continue;
+                break;
             }
             matched_handle = dh;
             matched_iface = iface_num;
@@ -1724,12 +1796,14 @@ uint64_t hyd_usb_open_adb(const char *serial_or_null,
     g_usb.libusb_free_device_list(list, 1);
 
     if (!matched_handle) {
+        g_usb_last_open_error = (open_err == HYD_USB_ERR_OK) ? HYD_USB_ERR_NO_DEVICE : open_err;
         g_usb.libusb_exit(ctx);
         return 0;
     }
 
     HydUsb *usb = calloc(1, sizeof(*usb));
     if (!usb) {
+        g_usb_last_open_error = HYD_USB_ERR_IO;
         g_usb.libusb_release_interface(matched_handle, (int)matched_iface);
         g_usb.libusb_close(matched_handle);
         g_usb.libusb_exit(ctx);
@@ -1745,6 +1819,7 @@ uint64_t hyd_usb_open_adb(const char *serial_or_null,
 
     uint64_t handle = hyd_usb_register_slot(usb);
     if (handle == 0u) {
+        g_usb_last_open_error = HYD_USB_ERR_IO;
         free(usb);
         g_usb.libusb_release_interface(matched_handle, (int)matched_iface);
         g_usb.libusb_close(matched_handle);
@@ -1755,21 +1830,26 @@ uint64_t hyd_usb_open_adb(const char *serial_or_null,
     if (out_max_packet_size) {
         *out_max_packet_size = matched_max_pkt;
     }
+    g_usb_last_open_error = HYD_USB_ERR_OK;
     return handle;
 }
 
 uint64_t hyd_usb_open_aoa(const char *serial_or_null) {
+    g_usb_last_open_error = HYD_USB_ERR_OK;
     if (!hyd_usb_load()) {
+        g_usb_last_open_error = HYD_USB_ERR_NO_LIBUSB;
         return 0;
     }
 
     libusb_context *ctx = NULL;
     if (g_usb.libusb_init(&ctx) != LIBUSB_SUCCESS || !ctx) {
+        g_usb_last_open_error = HYD_USB_ERR_IO;
         return 0;
     }
     libusb_device **list = NULL;
     ssize_t n = g_usb.libusb_get_device_list(ctx, &list);
     if (n < 0) {
+        g_usb_last_open_error = HYD_USB_ERR_IO;
         g_usb.libusb_exit(ctx);
         return 0;
     }
@@ -1777,6 +1857,7 @@ uint64_t hyd_usb_open_aoa(const char *serial_or_null) {
     int filter_serial = (serial_or_null != NULL && serial_or_null[0] != '\0');
     libusb_device_handle *matched_handle = NULL;
     size_t match_count = 0u;
+    int32_t open_err = HYD_USB_ERR_NO_DEVICE;
 
     for (ssize_t i = 0; i < n; i++) {
         struct libusb_device_descriptor desc;
@@ -1787,13 +1868,19 @@ uint64_t hyd_usb_open_aoa(const char *serial_or_null) {
             continue;
         }
         libusb_device_handle *dh = NULL;
-        if (g_usb.libusb_open(list[i], &dh) < 0 || !dh) {
+        int orc = g_usb.libusb_open(list[i], &dh);
+        if (orc < 0 || !dh) {
+            int32_t mapped = (orc < 0) ? hyd_usb_classify_libusb_open_err(orc) : HYD_USB_ERR_IO;
+            open_err = hyd_usb_prefer_open_err(open_err, mapped);
             continue;
         }
         unsigned char serial_buf[256];
         int slen = g_usb.libusb_get_string_descriptor_ascii(
             dh, desc.iSerialNumber, serial_buf, (int)(sizeof(serial_buf) - 1u));
         if (slen <= 0) {
+            if (slen < 0) {
+                open_err = hyd_usb_prefer_open_err(open_err, hyd_usb_classify_libusb_open_err(slen));
+            }
             g_usb.libusb_close(dh);
             continue;
         }
@@ -1806,6 +1893,7 @@ uint64_t hyd_usb_open_aoa(const char *serial_or_null) {
         if (match_count == 1u) {
             matched_handle = dh;
         } else {
+            open_err = HYD_USB_ERR_AMBIGUOUS;
             g_usb.libusb_close(dh);
             if (matched_handle) {
                 g_usb.libusb_close(matched_handle);
@@ -1818,12 +1906,14 @@ uint64_t hyd_usb_open_aoa(const char *serial_or_null) {
     g_usb.libusb_free_device_list(list, 1);
 
     if (match_count != 1u || !matched_handle) {
+        g_usb_last_open_error = (match_count > 1u) ? HYD_USB_ERR_AMBIGUOUS : open_err;
         g_usb.libusb_exit(ctx);
         return 0;
     }
 
     HydUsb *usb = calloc(1, sizeof(*usb));
     if (!usb) {
+        g_usb_last_open_error = HYD_USB_ERR_IO;
         g_usb.libusb_close(matched_handle);
         g_usb.libusb_exit(ctx);
         return 0;
@@ -1834,11 +1924,13 @@ uint64_t hyd_usb_open_aoa(const char *serial_or_null) {
 
     uint64_t handle = hyd_usb_register_slot(usb);
     if (handle == 0u) {
+        g_usb_last_open_error = HYD_USB_ERR_IO;
         free(usb);
         g_usb.libusb_close(matched_handle);
         g_usb.libusb_exit(ctx);
         return 0;
     }
+    g_usb_last_open_error = HYD_USB_ERR_OK;
     return handle;
 }
 

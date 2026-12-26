@@ -980,6 +980,10 @@ priv fn apply_long_option(
             if eq_val is .Some(_) { return .Err("--probe-stream does not take a value") }
             opts.headless_probe = true
         }
+        "probe-usb" => {
+            if eq_val is .Some(_) { return .Err("--probe-usb does not take a value") }
+            opts.probe_usb = true
+        }
         _ => return .Err("unknown option: --$name")
     }
     .Ok(())
@@ -1063,7 +1067,7 @@ priv fn apply_short_group(
 }
 
 priv fn validate_and_resolve(mut opts: Options) -> Result<(), str> {
-    if opts.list_sessions {
+    if opts.list_sessions || opts.probe_usb {
         return .Ok(())
     }
 

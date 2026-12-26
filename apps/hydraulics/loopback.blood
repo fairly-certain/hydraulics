@@ -53,7 +53,6 @@ pub fn options_supported_by_native_server(options: hydraulics.core.Options) -> b
         && !options.list_apps
         && !options.list_displays
         && !options.list_encoders
-        && options.display_ime_policy is .Undefined
 }
 
 /// Builds ordered asset lookup paths for `filename` under `$HYDRAULICS_SHARE_DIR`,

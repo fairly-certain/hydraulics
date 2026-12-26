@@ -1,0 +1,30 @@
+namespace hydraulics
+
+test "direct_usb_diag classifies UsbOpenError and IoSinkError fallback categories" {
+    assert classify_direct_usb_open_category(.Ok) == "ok"
+    assert classify_direct_usb_open_category(.NoLibusb) == "no_libusb"
+    assert classify_direct_usb_open_category(.NoDevice) == "no_device"
+    assert classify_direct_usb_open_category(.Ambiguous) == "ambiguous"
+    assert classify_direct_usb_open_category(.Access) == "access_denied"
+    assert classify_direct_usb_open_category(.Busy) == "interface_busy"
+    assert classify_direct_usb_open_category(.Io { code: 6 }) == "io_error"
+
+    assert classify_direct_usb_io_error_category(.UsbOpen { code: hydraulics.media.native.USB_ERR_BUSY }) == "interface_busy"
+    assert classify_direct_usb_io_error_category(.UsbOpen { code: hydraulics.media.native.USB_ERR_ACCESS }) == "access_denied"
+    assert classify_direct_usb_io_error_category(.UsbOpen { code: hydraulics.media.native.USB_ERR_AMBIGUOUS }) == "ambiguous"
+    assert classify_direct_usb_io_error_category(.UsbOpen { code: hydraulics.media.native.USB_ERR_NO_DEVICE }) == "no_device"
+    assert classify_direct_usb_io_error_category(.UsbOpen { code: hydraulics.media.native.USB_ERR_NO_LIBUSB }) == "no_libusb"
+    assert classify_direct_usb_io_error_category(.UsbOpen { code: hydraulics.media.native.USB_ERR_IO }) == "io_error"
+    assert classify_direct_usb_io_error_category(.InteriorNul) == "invalid_serial"
+    assert classify_direct_usb_io_error_category(.Disconnected) == "no_device"
+    assert classify_direct_usb_io_error_category(.Unavailable) == "unavailable"
+}
+
+test "direct_usb_diag formats structured stderr fallback telemetry lines" {
+    let busy_reason = hydraulics.media.native.classify_usb_open_error(hydraulics.media.native.USB_ERR_BUSY)
+    let line = format_direct_usb_fallback_line("interface_busy", busy_reason)
+    assert line == "[hydraulics] direct-usb fallback (interface_busy): USB ADB interface busy (likely claimed by host ADB server); run 'adb kill-server' to use --direct-usb or let hydraulics fall back to ADB server"
+
+    let hs_line = format_direct_usb_fallback_line("handshake_failed", "direct USB ADB handshake failed: timeout")
+    assert hs_line == "[hydraulics] direct-usb fallback (handshake_failed): direct USB ADB handshake failed: timeout"
+}

@@ -91,9 +91,30 @@ void hyd_v4l2_close(uint64_t handle);
 
 /* --- Direct USB / ADB Bulk Transport & AOA2 HID (dlopen libusb-1.0.so.0) --- */
 
+/* Stable error codes returned by hyd_usb_last_open_error() after a failed
+ * hyd_usb_open_adb() or hyd_usb_open_aoa() call on the calling thread. */
+#define HYD_USB_ERR_OK        0
+#define HYD_USB_ERR_NO_LIBUSB 1
+#define HYD_USB_ERR_NO_DEVICE 2
+#define HYD_USB_ERR_AMBIGUOUS 3
+#define HYD_USB_ERR_ACCESS    4
+#define HYD_USB_ERR_BUSY      5
+#define HYD_USB_ERR_IO        6
+
+/* Returns the thread-local HYD_USB_ERR_* status from the most recent
+ * hyd_usb_open_adb() or hyd_usb_open_aoa() call on the current thread. */
+int32_t hyd_usb_last_open_error(void);
+
 /* Dynamically loads libusb-1.0.so.0 and returns `major*10000 + minor*100 +
  * micro`, or 0 if libusb is unavailable. */
 int32_t hyd_usb_probe_version(void);
+
+/* Non-destructively loads libusb and counts attached USB devices exposing an
+ * ADB interface (class 0xFF, subclass 0x42, protocol 0x01) without opening,
+ * detaching, or claiming any device. Writes the count (>= 0) to
+ * `out_device_count` when non-NULL. Returns 0 on success,
+ * HYD_IO_ERR_UNAVAILABLE if libusb cannot be loaded, or HYD_IO_ERR_FAILED. */
+int32_t hyd_usb_probe_adb(int32_t *out_device_count);
 
 /* Enumerates USB devices exposing an ADB interface (class 0xFF, subclass 0x42,
  * protocol 0x01) and returns the count (>= 0), or HYD_IO_ERR_* on failure. */
