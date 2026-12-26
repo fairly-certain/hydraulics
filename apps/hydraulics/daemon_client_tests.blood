@@ -171,10 +171,16 @@ test "build_daemon_start_cmd cleans stale state and guards readiness poll" {
         }
     }
     assert rm_idx < spawn_idx
+    assert cmd.contains("while IFS== read -r k v || [ -n \"$$k\" ]; do")
     assert cmd.contains("[ -z \"$$old_pid\" ] || [ ! -d \"/proc/$$old_pid\" ] || [ \"$$old_ver\" != \"1\" ]")
-    assert cmd.contains("grep -Fxq 'jar_sha256=$sha'")
+    assert cmd.contains("[ \"$$new_sha\" = \"$sha\" ]")
     assert cmd.contains("[ \"$$new_pid\" != \"$$old_pid\" ]")
     assert cmd.contains("[ -d \"/proc/$$new_pid\" ]")
+    assert cmd.contains("i -lt 330")
+    assert cmd.contains("sleep 0.015 2>/dev/null || sleep 0.1 2>/dev/null || sleep 1")
+    assert !cmd.contains("grep")
+    assert !cmd.contains("sed")
+    assert !cmd.contains("head")
     assert cmd.contains("idle_timeout_ms=120000")
     assert cmd.contains("</dev/null >/dev/null 2>&1 &")
     assert build_daemon_start_cmd("/tmp/evil';id", sha, 120_000) is .Err(_)
@@ -1903,4 +1909,353 @@ test "Speedup 2 parse_snapshot_response validates fmt_code=3 RGBA8 exact length 
     ovf_rgba.push_u16_be(0)
     ovf_rgba.push_bytes(b"\x01\x02\x03\x04")
     assert parse_snapshot_response(ovf_rgba.view_of()).is_err()
+}
+
+priv fn mock_adb_recv_exact(fd: std.os.Fd, n: u64, mut out: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+    loop (rem: u64 = n) {
+        if rem == 0 {
+            return
+        }
+        let got = std.sys.Net.recv_upto(fd, mut out, rem)?
+        assert got > 0
+        continue(rem - got)
+    }
+}
+
+priv fn mock_adb_read_cmd(fd: std.os.Fd) -> Result<str, str> needs { std.sys.Net } {
+    let hdr = std.bytes.Bytes.with_capacity(4)
+    mock_adb_recv_exact(fd, 4, mut hdr) catch {
+        e => return .Err("read len: ${e}"),
+    }
+    let len_str = std.text.from_utf8_slice(hdr.view_of()) catch {
+        std.Malformed { .. } => return .Err("len utf8"),
+    }
+    let cmd_len = std.num.parse_u64_radix(len_str, 16) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .Err("bad len hex: $len_str"),
+    }
+    let body = std.bytes.Bytes.with_capacity(cmd_len)
+    mock_adb_recv_exact(fd, cmd_len, mut body) catch {
+        e => return .Err("read body: ${e}"),
+    }
+    let cmd = std.text.from_utf8_slice(body.view_of()) catch {
+        std.Malformed { .. } => return .Err("body utf8"),
+    }
+    .Ok(cmd)
+}
+
+priv fn mock_adb_serve_hyd1_hello(
+    fd: std.os.Fd,
+    expected_tok_hex: str,
+    sha: str,
+    reject_auth: bool,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let dl = test_deadline_ns()
+    let rx = std.bytes.Bytes.with_capacity(256)
+    let hdr = hydraulics.proto.Hyd1FrameHeader { frame_type: 0, flags: 0, stream_id: 0, payload_len: 0 }
+    let pay = std.bytes.Bytes.with_capacity(256)
+    hyd1_recv_frame(fd, mut rx, mut hdr, mut pay, dl)?
+    if hdr.frame_type != hydraulics.proto.HYD1_FRAME_CLIENT_HELLO {
+        return .Err("expected CLIENT_HELLO")
+    }
+    let ch = hydraulics.proto.decode_hyd1_client_hello(pay.view_of()) catch {
+        e => return .Err("decode CLIENT_HELLO: ${e}"),
+    }
+    let expected_tok = hydraulics.proto.decode_hex_token_16(expected_tok_hex) catch {
+        e => return .Err("decode token: ${e}"),
+    }
+    if reject_auth || !std.bytes.eq(ch.token, expected_tok) {
+        let err_buf = std.bytes.Bytes.with_capacity(64)
+        hydraulics.proto.encode_hyd1_error(
+            hydraulics.proto.Hyd1ErrorFrame {
+                code: hydraulics.proto.HYD1_ERR_AUTH_FAILED
+                message: "authentication failed"
+            },
+            mut err_buf,
+        ) catch {
+            e => return .Err("encode err: ${e}"),
+        }
+        return hyd1_send_frame(
+            fd,
+            hydraulics.proto.HYD1_FRAME_ERROR,
+            0,
+            hydraulics.proto.HYD1_STREAM_CTRL_ID,
+            err_buf.view_of(),
+            dl,
+        )
+    }
+    let sh_buf = std.bytes.Bytes.with_capacity(128)
+    hydraulics.proto.encode_hyd1_server_hello(
+        hydraulics.proto.Hyd1ServerHello {
+            proto_ver: hydraulics.proto.HYD1_PROTO_VERSION
+            status: 0
+            server_caps: hydraulics.proto.HYD1_CAP_VIDEO | hydraulics.proto.HYD1_CAP_CONTROL
+            device_sdk: 35
+            display_w: 1080
+            display_h: 2400
+            video_codec: hydraulics.proto.VIDEO_CODEC_H264
+            audio_codec: hydraulics.proto.CODEC_ID_DISABLED
+            model: "Pixel-Cache-Test"
+            abi: "x86_64"
+            jar_hash: sha.clone()
+        },
+        mut sh_buf,
+    ) catch {
+        e => return .Err("encode SERVER_HELLO: ${e}"),
+    }
+    hyd1_send_frame(
+        fd,
+        hydraulics.proto.HYD1_FRAME_SERVER_HELLO,
+        0,
+        hydraulics.proto.HYD1_STREAM_CTRL_ID,
+        sh_buf.view_of(),
+        dl,
+    )
+}
+
+priv fn fake_adb_daemon_cache_hit(
+    listener: std.os.Fd,
+    tok_hex: str,
+    sha: str,
+    shell_count: std.sync.Atomic<u64>,
+    localabstract_count: std.sync.Atomic<u64>,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let fd = std.sys.Net.accept(listener) catch {
+        e => return .Err("accept: ${e}"),
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let tr = match mock_adb_read_cmd(fd) {
+        .Ok(s) => s
+        .Err(e) => return .Err("read transport: $e"),
+    }
+    if tr != "host:transport:emu-5554" {
+        return .Err("unexpected transport: $tr")
+    }
+    send_raw_bytes(fd, b"OKAY") catch {
+        e => return .Err("send OKAY1: ${e}"),
+    }
+    let svc = match mock_adb_read_cmd(fd) {
+        .Ok(s) => s
+        .Err(e) => return .Err("read svc: $e"),
+    }
+    if svc.starts_with("shell:") {
+        let _ = shell_count.fetch_add(1, .AcqRel)
+        return .Err("unexpected shell request on warm cache hit: $svc")
+    }
+    if svc != "localabstract:hydraulicsd" {
+        return .Err("unexpected service: $svc")
+    }
+    let _ = localabstract_count.fetch_add(1, .AcqRel)
+    send_raw_bytes(fd, b"OKAY") catch {
+        e => return .Err("send OKAY2: ${e}"),
+    }
+    mock_adb_serve_hyd1_hello(fd, tok_hex, sha, false)
+}
+
+test "R2 warm mirror with matching cached DaemonState connects with zero shell ADB requests" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sha = make_test_hash64('a')
+        let tok_hex = make_test_tok32('b')
+        let cached = DaemonState {
+            version: hydraulics.proto.HYD1_PROTO_VERSION.to_u32()
+            pid: 5150
+            jar_sha256: sha.clone()
+            token_hex: tok_hex.clone()
+            socket: "hydraulicsd"
+        }
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { reuse_addr: true, backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let ep = hydraulics.adb.Endpoint { host: "127.0.0.1", port }
+        let shell_count = std.sync.Atomic.new<u64>(0)
+        let localabstract_count = std.sync.Atomic.new<u64>(0)
+        let opts = hydraulics.core.Options.default()
+        let empty_jar: Vec<u8> = []
+
+        let (outcome, sres): (Hyd1ConnectOutcome, Result<(), str>) = scope {
+            let srv = fork {
+                fake_adb_daemon_cache_hit(listener, tok_hex, sha, shell_count, localabstract_count)
+            }
+            let out = hyd1_connect_mirror_with_jar(
+                ep,
+                "emu-5554",
+                opts,
+                empty_jar,
+                sha,
+                .Some(cached.clone()),
+            )
+            let sr = std.tasks.Task.join_ok(move srv)
+            (move out, sr)
+        }
+        assert sres is .Ok(())
+        assert shell_count.load(.Acquire) == 0
+        assert localabstract_count.load(.Acquire) == 1
+        match move outcome {
+            .Connected(sess) => {
+                assert sess.warm_hit
+                assert sess.cache_hit
+                assert sess.state == cached
+                assert sess.hello.model == "Pixel-Cache-Test"
+                sess.close()
+            }
+            .Fallback(_) | .Error(_) => assert false,
+        }
+    }
+}
+
+priv fn fake_adb_daemon_stale_cache_fallback(
+    listener: std.os.Fd,
+    stale_tok: str,
+    fresh_tok: str,
+    sha: str,
+    shell_count: std.sync.Atomic<u64>,
+    localabstract_count: std.sync.Atomic<u64>,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for step in 0..3 {
+        let fd = std.sys.Net.accept(listener) catch {
+            e => return .Err("accept $step: ${e}"),
+        }
+        let tr = match mock_adb_read_cmd(fd) {
+            .Ok(s) => s
+            .Err(e) => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err("read transport $step: $e")
+            }
+        }
+        if tr != "host:transport:emu-5554" {
+            std.sys.Net.close_quiet(move fd)
+            return .Err("unexpected transport $step: $tr")
+        }
+        send_raw_bytes(fd, b"OKAY") catch {
+            e => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err("send OKAY1 $step: ${e}")
+            }
+        }
+        let svc = match mock_adb_read_cmd(fd) {
+            .Ok(s) => s
+            .Err(e) => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err("read svc $step: $e")
+            }
+        }
+        if step == 0 {
+            if svc != "localabstract:hydraulicsd" {
+                std.sys.Net.close_quiet(move fd)
+                return .Err("expected localabstract on step 0, got $svc")
+            }
+            let _ = localabstract_count.fetch_add(1, .AcqRel)
+            send_raw_bytes(fd, b"OKAY") catch {
+                e => {
+                    std.sys.Net.close_quiet(move fd)
+                    return .Err("send OKAY2 step 0: ${e}")
+                }
+            }
+            if mock_adb_serve_hyd1_hello(fd, stale_tok, sha, true) is .Err(e) {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(e)
+            }
+        } else if step == 1 {
+            if !svc.starts_with("shell:") {
+                std.sys.Net.close_quiet(move fd)
+                return .Err("expected shell probe on step 1, got $svc")
+            }
+            let _ = shell_count.fetch_add(1, .AcqRel)
+            send_raw_bytes(fd, b"OKAY") catch {
+                e => {
+                    std.sys.Net.close_quiet(move fd)
+                    return .Err("send OKAY2 step 1: ${e}")
+                }
+            }
+            let body = "version=1\npid=777\njar_sha256=$sha\ntoken=$fresh_tok\nsocket=hydraulicsd\n__ALIVE__\n1\n"
+            send_raw_bytes(fd, std.bytes.of_str(body).view_of()) catch {
+                e => {
+                    std.sys.Net.close_quiet(move fd)
+                    return .Err("send probe body: ${e}")
+                }
+            }
+        } else {
+            if svc != "localabstract:hydraulicsd" {
+                std.sys.Net.close_quiet(move fd)
+                return .Err("expected localabstract on step 2, got $svc")
+            }
+            let _ = localabstract_count.fetch_add(1, .AcqRel)
+            send_raw_bytes(fd, b"OKAY") catch {
+                e => {
+                    std.sys.Net.close_quiet(move fd)
+                    return .Err("send OKAY2 step 2: ${e}")
+                }
+            }
+            if mock_adb_serve_hyd1_hello(fd, fresh_tok, sha, false) is .Err(e) {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(e)
+            }
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+    .Ok(())
+}
+
+test "R2 warm mirror with stale rejected cached token falls back cleanly to ensure_daemon_running" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sha = make_test_hash64('c')
+        let stale_tok = make_test_tok32('0')
+        let fresh_tok = make_test_tok32('f')
+        let stale_state = DaemonState {
+            version: hydraulics.proto.HYD1_PROTO_VERSION.to_u32()
+            pid: 111
+            jar_sha256: sha.clone()
+            token_hex: stale_tok.clone()
+            socket: "hydraulicsd"
+        }
+        let fresh_state = DaemonState {
+            version: hydraulics.proto.HYD1_PROTO_VERSION.to_u32()
+            pid: 777
+            jar_sha256: sha.clone()
+            token_hex: fresh_tok.clone()
+            socket: "hydraulicsd"
+        }
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { reuse_addr: true, backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let ep = hydraulics.adb.Endpoint { host: "127.0.0.1", port }
+        let shell_count = std.sync.Atomic.new<u64>(0)
+        let localabstract_count = std.sync.Atomic.new<u64>(0)
+        let opts = hydraulics.core.Options.default()
+        let empty_jar: Vec<u8> = []
+
+        let (outcome, sres): (Hyd1ConnectOutcome, Result<(), str>) = scope {
+            let srv = fork {
+                fake_adb_daemon_stale_cache_fallback(listener, stale_tok, fresh_tok, sha, shell_count, localabstract_count)
+            }
+            let out = hyd1_connect_mirror_with_jar(
+                ep,
+                "emu-5554",
+                opts,
+                empty_jar,
+                sha,
+                .Some(stale_state),
+            )
+            let sr = std.tasks.Task.join_ok(move srv)
+            (move out, sr)
+        }
+        assert sres is .Ok(())
+        assert shell_count.load(.Acquire) == 1
+        assert localabstract_count.load(.Acquire) == 2
+        match move outcome {
+            .Connected(sess) => {
+                assert sess.warm_hit
+                assert !sess.cache_hit
+                assert sess.state == fresh_state
+                assert sess.hello.model == "Pixel-Cache-Test"
+                sess.close()
+            }
+            .Fallback(_) | .Error(_) => assert false,
+        }
+    }
 }

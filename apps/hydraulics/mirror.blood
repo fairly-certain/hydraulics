@@ -3096,24 +3096,26 @@ priv fn run_mirror_on(
     let prepared_sdl3: PreparedSdl3 = .None
     defer prepared_sdl3.close()
 
+    let prewarmed_dec: ActiveDecoder = .None
+    defer prewarmed_dec.close()
+    let prewarmed_vcodec: u32 = 0
+    let requested_vcodec = video_codec_id(options.video_codec)
+    let req_hwdec = hwdec_to_native(options.hwdec)
+
     if should_use_daemon(options)
         && std.sys.Env.var_non_empty("HYDRAULICS_SKIP_PUSH") != .Some("1")
     {
-        let hyd_jar_opt: Option<(Vec<u8>, str)> = match check_native_server_candidate(options.peer, endpoint, serial, options.server_jar) {
-            .Ok(lookup) => match resolve_daemon_jar_from_lookup(options.peer, endpoint, serial, lookup) {
-                .Ok(opt) => opt
-                .Err(msg) => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, msg, 1),
-            }
+        let (candidates, explicit_jar) = match collect_server_jar_candidates(options.server_jar) {
+            .Ok(pair) => pair
             .Err(msg) => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, msg, 1),
         }
-        if hyd_jar_opt is .Some((hyd_jar_bytes, hyd_jar_sha)) {
-        let hyd_out_ch: std.sync.Channel<Hyd1ConnectOutcome> = std.sync.Channel.new(1)
-        defer std.sync.Channel.close_drain(move hyd_out_ch, { move outcome =>
-            match move outcome {
-                .Connected(s) => s.close()
-                .Fallback(_) | .Error(_) => ()
-            }
-        })
+        let cached_abi_sdk = lookup_cached_abi_sdk(options.peer, endpoint, serial)
+        let cache_dir = resolve_daemon_cache_dir_from(resolve_sessions_dir())
+        let cache_path = daemon_cache_file_path(cache_dir, serial, options.peer)
+        let cached_state_opt = read_daemon_cache_file(cache_path)
+
+        let hyd_out_ch: std.sync.Channel<Hyd1MirrorConnectResult> = std.sync.Channel.new(1)
+        defer std.sync.Channel.close_drain(move hyd_out_ch, { move r => r.close() })
         let hyd_done = std.sync.Atomic.new<bool>(false)
         let hyd_waker_ch: std.sync.Channel<std.sys.Waker> = std.sync.Channel.new(1)
         defer std.sync.Channel.close_drain(move hyd_waker_ch, { move w => std.sys.Waker.release(move w) })
@@ -3125,7 +3127,7 @@ priv fn run_mirror_on(
             }
         }
         let hyd_sig: Option<std.sys.Signal> = .None
-        let hyd_outcome_opt: Option<Hyd1ConnectOutcome> = scope {
+        let hyd_res_opt: Option<Hyd1MirrorConnectResult> = scope {
             let hyd_task = fork {
                 defer {
                     hyd_done.store(true, .Release)
@@ -3134,24 +3136,23 @@ priv fn run_mirror_on(
                         std.sys.Waker.release(move w)
                     }
                 }
-                let res = hyd1_connect_mirror_with_jar(
+                let res = hyd1_connect_mirror_from_candidates(
                     endpoint,
                     serial,
                     options,
-                    hyd_jar_bytes,
-                    hyd_jar_sha,
+                    candidates,
+                    explicit_jar,
+                    cached_abi_sdk,
+                    cached_state_opt,
                 )
                 if hyd_out_ch.try_send(move res) is .Err(err) {
                     match move err {
-                        .Full { item: o } | .Closed { item: o } => match move o {
-                            .Connected(s) => s.close()
-                            .Fallback(_) | .Error(_) => ()
-                        }
+                        .Full { item: r } | .Closed { item: r } => r.close(),
                     }
                 }
             }
-            // Pre-warm Wayland/libdecor/Vulkan or SDL3 on the main thread in parallel
-            // with daemon probe/launch and HYD1 handshake.
+            // Pre-warm Wayland/libdecor/Vulkan (or SDL3) AND VideoDecoder on the main thread
+            // in parallel with JAR read/SHA-256, daemon attach/launch, and HYD1 handshake.
             if std.os.target() is .Linux && !(options.video_backend is .Sdl3) {
                 if (try hydraulics.media.native.WaylandWindow.prepare(options.window_borderless)) is .Ok(wl_win) {
                     PreparedWayland.close(std.mem.replace(mut prepared_wl, .Ready(move wl_win)))
@@ -3159,6 +3160,12 @@ priv fn run_mirror_on(
             } else if !options.no_window && !options.no_playback && !options.no_video_playback {
                 if (try hydraulics.media.native.Sdl3Window.prepare(options.window_borderless)) is .Ok(sdl_win) {
                     PreparedSdl3.close(std.mem.replace(mut prepared_sdl3, .Ready(move sdl_win)))
+                }
+            }
+            if !options.no_video && !options.no_playback && !options.no_video_playback {
+                if (try hydraulics.media.native.VideoDecoder.open(requested_vcodec, req_hwdec)) is .Ok(pre_dec) {
+                    prewarmed_vcodec = requested_vcodec
+                    ActiveDecoder.close(std.mem.replace(mut prewarmed_dec, .Open(move pre_dec)))
                 }
             }
             if conn_waker_opt is .Some(_) {
@@ -3170,26 +3177,31 @@ priv fn run_mirror_on(
             } else {
                 std.tasks.Task.join_ok(move hyd_task)
                 match try hyd_out_ch.recv() {
-                    .Ok(o) => .Some(move o)
+                    .Ok(r) => .Some(move r)
                     .Err(_) => .None
                 }
             }
         }
         if hyd_sig is .Some(sig) {
-            if move hyd_outcome_opt is .Some(outcome) {
-                match move outcome {
-                    .Connected(s) => s.close()
-                    .Fallback(_) | .Error(_) => ()
-                }
+            if move hyd_res_opt is .Some(res) {
+                res.close()
             }
             return signal_exit_code(sig)
         }
-        if move hyd_outcome_opt is .Some(outcome) {
+        if move hyd_res_opt is .Some(res) {
+            let Hyd1MirrorConnectResult { outcome, probed_abi_sdk, cache_tried, error_code } = res
+            if probed_abi_sdk is .Some((abi, sdk)) {
+                store_cached_abi_sdk(options.peer, endpoint, serial, abi, sdk)
+            }
             match move outcome {
                 .Connected(hconn) => {
+                    if !hconn.cache_hit {
+                        refresh_daemon_cache_quiet(cache_dir, cache_path, hconn.state)
+                    }
                     let moved_rec = std.mem.replace(mut recorder, LiveRecorder.disabled())
                     let moved_wl = std.mem.replace(mut prepared_wl, .None)
                     let moved_sdl3 = std.mem.replace(mut prepared_sdl3, .None)
+                    let moved_dec = std.mem.replace(mut prewarmed_dec, .None)
                     if move std.mem.replace(mut conn_waker_opt, .None) is .Some(w) {
                         std.sys.Waker.release(move w)
                     }
@@ -3208,12 +3220,18 @@ priv fn run_mirror_on(
                         sig_watcher_opt,
                         move moved_wl,
                         move moved_sdl3,
+                        move moved_dec,
+                        prewarmed_vcodec,
                     )
                 }
                 .Fallback(_) => ()
-                .Error(msg) => return emit_rpc_error_exit(options.json_output, "daemon_unavailable", .PreDispatch, msg, 1),
+                .Error(msg) => {
+                    if cache_tried {
+                        remove_daemon_cache_file(cache_path)
+                    }
+                    return emit_rpc_error_exit(options.json_output, error_code, .PreDispatch, msg, 1)
+                }
             }
-        }
         }
     }
 
@@ -3307,12 +3325,19 @@ priv fn run_mirror_on(
     // so the device starts encoding immediately while the main thread pre-opens VideoDecoder +
     // Wayland/libdecor/Vulkan in parallel AND watches SIGINT/SIGTERM for immediate teardown.
     // If a cached JAR launch fails before `device_ready`, perform one bounded atomic repair.
-    let decoder: ActiveDecoder = .None
+    let decoder: ActiveDecoder = std.mem.replace(mut prewarmed_dec, .None)
     defer decoder.close()
     let preopened_codec_id: u32 = 0
     let active_dec_tag: u32 = hydraulics.media.native.DEC_NONE
-    let req_hwdec = hwdec_to_native(options.hwdec)
-    let expected_cid = video_codec_id(options.video_codec)
+    match move std.mem.replace(mut decoder, .None) {
+        .Open(pre_dec) => {
+            active_dec_tag = pre_dec.active_backend()
+            preopened_codec_id = prewarmed_vcodec
+            ActiveDecoder.close(std.mem.replace(mut decoder, .Open(move pre_dec)))
+        }
+        .None => ()
+    }
+    let expected_cid = requested_vcodec
 
     let want_audio = !options.no_audio
     let want_control = !options.no_control
@@ -3406,10 +3431,12 @@ priv fn run_mirror_on(
             if !repaired {
                 // Pre-open VideoDecoder and Wayland/libdecor/Vulkan on main thread in parallel
                 // with reverse setup, shell launch, Android ART boot, and ADB socket connection.
-                if (try hydraulics.media.native.VideoDecoder.open(expected_cid, req_hwdec)) is .Ok(pre_dec) {
-                    active_dec_tag = pre_dec.active_backend()
-                    preopened_codec_id = expected_cid
-                    ActiveDecoder.close(std.mem.replace(mut decoder, .Open(move pre_dec)))
+                if decoder is .None {
+                    if (try hydraulics.media.native.VideoDecoder.open(expected_cid, req_hwdec)) is .Ok(pre_dec) {
+                        active_dec_tag = pre_dec.active_backend()
+                        preopened_codec_id = expected_cid
+                        ActiveDecoder.close(std.mem.replace(mut decoder, .Open(move pre_dec)))
+                    }
                 }
                 if prepared_wl is .None && prepared_sdl3 is .None {
                     if std.os.target() is .Linux && !(options.video_backend is .Sdl3) {
@@ -4561,6 +4588,8 @@ priv fn run_mirror_hyd1(
     sig_watcher_opt: Option<std.sys.SignalWatcher>,
     move prepared_wl: PreparedWayland,
     move prepared_sdl3: PreparedSdl3,
+    move prewarmed_dec: ActiveDecoder,
+    requested_vcodec: u32,
 ) -> u8 needs {
     std.tasks.Tasks,
     std.sys.Net,
@@ -4580,7 +4609,8 @@ priv fn run_mirror_hyd1(
     defer recorder.close_quiet()
     defer prepared_wl.close()
     defer prepared_sdl3.close()
-    let Hyd1ConnectedSession { fd: hyd_fd, hello, warm_hit, jar_sha256: _ } = conn
+    defer prewarmed_dec.close()
+    let Hyd1ConnectedSession { fd: hyd_fd, hello, warm_hit, jar_sha256: _, state: _, cache_hit: _ } = conn
     let control_fd_opt: Option<std.os.Fd> = .Some(move hyd_fd)
     defer if move control_fd_opt is .Some(f) {
         std.sys.Net.close_quiet(move f)
@@ -4625,14 +4655,27 @@ priv fn run_mirror_hyd1(
     let decoder: ActiveDecoder = .None
     defer decoder.close()
     let active_dec_tag: u32 = hydraulics.media.native.DEC_NONE
-    let dec = hydraulics.media.native.VideoDecoder.open(vcodec, req_hwdec) catch {
-        e => {
-            std.sys.Stdio.eprintln("[hydraulics] error: failed opening video decoder for ${codec_label(vcodec)}: ${e}")
-            return 1
+    match move std.mem.replace(mut prewarmed_dec, .None) {
+        .Open(pre_dec) => {
+            if vcodec == requested_vcodec {
+                active_dec_tag = pre_dec.active_backend()
+                ActiveDecoder.close(std.mem.replace(mut decoder, .Open(move pre_dec)))
+            } else {
+                pre_dec.close()
+            }
         }
+        .None => ()
     }
-    active_dec_tag = dec.active_backend()
-    ActiveDecoder.close(std.mem.replace(mut decoder, .Open(move dec)))
+    if decoder is .None {
+        let dec = hydraulics.media.native.VideoDecoder.open(vcodec, req_hwdec) catch {
+            e => {
+                std.sys.Stdio.eprintln("[hydraulics] error: failed opening video decoder for ${codec_label(vcodec)}: ${e}")
+                return 1
+            }
+        }
+        active_dec_tag = dec.active_backend()
+        ActiveDecoder.close(std.mem.replace(mut decoder, .Open(move dec)))
+    }
 
     if recorder.on_video_codec(vcodec) is .Err(msg) {
         std.sys.Stdio.eprintln("[hydraulics] error: $msg")

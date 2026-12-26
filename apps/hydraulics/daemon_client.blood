@@ -305,18 +305,24 @@ pub fn build_daemon_start_cmd(
         return .Err("invalid daemon jar_sha256: $jar_sha256")
     }
     let eff_idle = if idle_timeout_ms < 1_000 { 1_000 } else { idle_timeout_ms }
-    let out = std.bytes.Bytes.with_capacity(896)
-    out.push_str("old_pid=\"\"; if [ -r ")
+    let out = std.bytes.Bytes.with_capacity(1_024)
+    out.push_str("old_pid=\"\"; old_ver=\"\"; if [ -r ")
     out.push_str(DAEMON_STATE_PATH)
-    out.push_str(" ]; then old_pid=")
+    out.push_str(" ]; then while IFS== read -r k v || [ -n \"")
     out.push_byte('$')
-    out.push_str("(sed -n 's/^pid=//p' ")
-    out.push_str(DAEMON_STATE_PATH)
-    out.push_str(" | head -n 1); old_ver=")
+    out.push_str("k\" ]; do case \"")
     out.push_byte('$')
-    out.push_str("(sed -n 's/^version=//p' ")
+    out.push_str("k\" in pid) [ -z \"")
+    out.push_byte('$')
+    out.push_str("old_pid\" ] && old_pid=\"")
+    out.push_byte('$')
+    out.push_str("v\";; version) [ -z \"")
+    out.push_byte('$')
+    out.push_str("old_ver\" ] && old_ver=\"")
+    out.push_byte('$')
+    out.push_str("v\";; esac; done < ")
     out.push_str(DAEMON_STATE_PATH)
-    out.push_str(" | head -n 1); if [ -z \"")
+    out.push_str("; if [ -z \"")
     out.push_byte('$')
     out.push_str("old_pid\" ] || [ ! -d \"/proc/")
     out.push_byte('$')
@@ -338,17 +344,27 @@ pub fn build_daemon_start_cmd(
     out.push_str(DAEMON_STATE_PATH)
     out.push_str("' </dev/null >/dev/null 2>&1 & i=0; while [ ")
     out.push_byte('$')
-    out.push_str("i -lt 50 ]; do if [ -r ")
+    out.push_str("i -lt 330 ]; do if [ -r ")
     out.push_str(DAEMON_STATE_PATH)
-    out.push_str(" ] && grep -Fxq 'jar_sha256=")
-    out.push_str(jar_sha256)
-    out.push_str("' ")
-    out.push_str(DAEMON_STATE_PATH)
-    out.push_str(" 2>/dev/null; then new_pid=")
+    out.push_str(" ]; then new_pid=\"\"; new_sha=\"\"; while IFS== read -r k v || [ -n \"")
     out.push_byte('$')
-    out.push_str("(sed -n 's/^pid=//p' ")
+    out.push_str("k\" ]; do case \"")
+    out.push_byte('$')
+    out.push_str("k\" in pid) [ -z \"")
+    out.push_byte('$')
+    out.push_str("new_pid\" ] && new_pid=\"")
+    out.push_byte('$')
+    out.push_str("v\";; jar_sha256) [ -z \"")
+    out.push_byte('$')
+    out.push_str("new_sha\" ] && new_sha=\"")
+    out.push_byte('$')
+    out.push_str("v\";; esac; done < ")
     out.push_str(DAEMON_STATE_PATH)
-    out.push_str(" | head -n 1); if [ -n \"")
+    out.push_str("; if [ \"")
+    out.push_byte('$')
+    out.push_str("new_sha\" = \"")
+    out.push_str(jar_sha256)
+    out.push_str("\" ] && [ -n \"")
     out.push_byte('$')
     out.push_str("new_pid\" ] && [ \"")
     out.push_byte('$')
@@ -358,7 +374,7 @@ pub fn build_daemon_start_cmd(
     out.push_byte('$')
     out.push_str("new_pid\" ]; then cat ")
     out.push_str(DAEMON_STATE_PATH)
-    out.push_str("; exit 0; fi; fi; sleep 0.1 2>/dev/null || sleep 1; i=")
+    out.push_str("; exit 0; fi; fi; sleep 0.015 2>/dev/null || sleep 0.1 2>/dev/null || sleep 1; i=")
     out.push_byte('$')
     out.push_str("((i+1)); done; echo '__TIMEOUT__'")
     .Ok(out.into_str_lossy())
@@ -1805,11 +1821,13 @@ pub linear struct Hyd1ConnectedSession {
     pub hello: hydraulics.proto.Hyd1ServerHello
     pub warm_hit: bool
     pub jar_sha256: str
+    pub state: DaemonState
+    pub cache_hit: bool
 }
 
 /// Closes the underlying socket of `Hyd1ConnectedSession`.
 pub fn Hyd1ConnectedSession.close(move s: Hyd1ConnectedSession) needs { std.sys.Net } {
-    let Hyd1ConnectedSession { fd, hello: _, warm_hit: _, jar_sha256: _ } = s
+    let Hyd1ConnectedSession { fd, hello: _, warm_hit: _, jar_sha256: _, state: _, cache_hit: _ } = s
     std.sys.Net.close_quiet(move fd)
 }
 
@@ -1818,6 +1836,133 @@ pub linear enum Hyd1ConnectOutcome {
     Connected(Hyd1ConnectedSession)
     Fallback(str)
     Error(str)
+}
+
+/// Worker-safe result from `hyd1_connect_mirror_from_candidates` carrying any
+/// newly probed `(abi, sdk)` tuple for main-thread cache persistence.
+pub linear struct Hyd1MirrorConnectResult {
+    pub outcome: Hyd1ConnectOutcome
+    pub probed_abi_sdk: Option<(str, u32)>
+    pub cache_tried: bool
+    pub error_code: str
+}
+
+/// Closes any live session held inside `Hyd1MirrorConnectResult`.
+pub fn Hyd1MirrorConnectResult.close(move r: Hyd1MirrorConnectResult) needs { std.sys.Net } {
+    let Hyd1MirrorConnectResult { outcome, probed_abi_sdk: _, cache_tried: _, error_code: _ } = r
+    match move outcome {
+        .Connected(s) => s.close()
+        .Fallback(_) | .Error(_) => ()
+    }
+}
+
+priv fn daemon_cache_matches(cached: DaemonState, jar_sha256: str) -> bool {
+    cached.jar_sha256 == jar_sha256
+        && cached.version == hydraulics.proto.HYD1_PROTO_VERSION.to_u32()
+}
+
+/// Loads, validates (`META-INF/hydraulics-server-v2.marker` + ABI), and SHA-256 hashes
+/// `hydraulics-server.jar` in a single disk read without requiring `IoSinkSys` or `Env`.
+pub fn load_daemon_jar_from_candidates(
+    endpoint: hydraulics.adb.Endpoint,
+    serial: str,
+    candidates: [str],
+    explicit_jar: bool,
+    cached_abi_sdk: Option<(str, u32)>,
+) -> Result<(Vec<u8>, str, Option<(str, u32)>), str> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let selected_path = ""
+    let selected_bytes: Vec<u8> = []
+    let found = false
+    let first_invalid: Option<str> = .None
+    if explicit_jar {
+        if candidates.is_empty() {
+            return .Err("empty --server-jar path")
+        }
+        let path = candidates[0]
+        let exists = probe_server_candidate(path)?
+        if !exists {
+            return .Err("hydraulics-server.jar not found at '$path'")
+        }
+        let raw = std.sys.Fs.read(path) catch {
+            e => return .Err("failed reading hydraulics-server.jar at '$path': ${e}"),
+        }
+        validate_server_jar_bytes(path, raw, .None)?
+        selected_path = path.clone()
+        selected_bytes = raw
+        found = true
+    } else {
+        for cand in candidates {
+            if !probe_server_candidate(cand)? {
+                continue
+            }
+            let raw = std.sys.Fs.read(cand) catch {
+                e => {
+                    if first_invalid is .None {
+                        first_invalid = .Some("failed reading hydraulics-server.jar at '$cand': ${e}")
+                    }
+                    continue
+                }
+            }
+            match validate_server_jar_bytes(cand, raw, .None) {
+                .Ok(()) => {
+                    selected_path = cand.clone()
+                    selected_bytes = raw
+                    found = true
+                    break
+                }
+                .Err(msg) => {
+                    if first_invalid is .None {
+                        first_invalid = .Some(msg)
+                    }
+                }
+            }
+        }
+        if !found {
+            if move first_invalid is .Some(msg) {
+                return .Err(msg)
+            }
+            return .Err("hydraulics-server.jar not found (checked $$HYDRAULICS_SERVER_JAR, $$HYDRAULICS_SHARE_DIR, executable-relative share/hydraulics/hydraulics-server.jar, executable-relative android/hydraulics-server.jar, ~/.local/share/hydraulics/hydraulics-server.jar, /opt/homebrew/share/hydraulics/hydraulics-server.jar, /home/linuxbrew/.linuxbrew/share/hydraulics/hydraulics-server.jar, /usr/local/share/hydraulics/hydraulics-server.jar, /usr/share/hydraulics/hydraulics-server.jar, build/android/hydraulics-server.jar); pass --server-jar=<path>")
+        }
+    }
+
+    let abi_ok_from_cache = match cached_abi_sdk {
+        .Some((cached_abi, cached_sdk)) => {
+            native_server_abi_sdk_supported(cached_abi, cached_sdk)
+                && validate_server_jar_bytes(selected_path, selected_bytes, .Some(cached_abi.clone())) is .Ok(())
+        }
+        .None => false
+    }
+    let probed_abi_sdk: Option<(str, u32)> = .None
+    if !abi_ok_from_cache {
+        let raw_opt: Option<str> = match try hydraulics.adb.smart_shell_output_bounded(
+            endpoint,
+            serial,
+            "getprop ro.product.cpu.abi; getprop ro.build.version.sdk",
+            256,
+            2_000_000_000,
+        ) {
+            .Ok(raw_info) => .Some(raw_info)
+            .Err(_) => .None
+        }
+        let .Some(raw_info) = raw_opt else {
+            return .Err("failed probing device ABI/SDK for hydraulics-server.jar validation")
+        }
+        let .Some((abi, sdk)) = parse_abi_sdk_output(raw_info) else {
+            return .Err("unexpected device ABI/SDK probe output for hydraulics-server.jar validation")
+        }
+        if !native_server_abi_sdk_supported(abi, sdk) {
+            return .Err("device ABI '$abi' (SDK $sdk) is not supported by hydraulics-server.jar (requires arm64-v8a or x86_64, SDK >= 28)")
+        }
+        validate_server_jar_bytes(selected_path, selected_bytes, .Some(abi.clone()))?
+        probed_abi_sdk = .Some((abi, sdk))
+    }
+    let sha = full_sha256_hex(selected_bytes)
+    .Ok((selected_bytes, sha, probed_abi_sdk))
 }
 
 /// Resolves and hashes the native `hydraulics-server.jar` from a pre-resolved lookup.
@@ -1888,8 +2033,19 @@ priv fn resolve_daemon_jar(
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
 } {
-    let lookup = check_native_server_candidate(options.peer, endpoint, serial, options.server_jar)?
-    resolve_daemon_jar_from_lookup(options.peer, endpoint, serial, lookup)
+    let (candidates, explicit_jar) = collect_server_jar_candidates(options.server_jar)?
+    let cached_abi_sdk = lookup_cached_abi_sdk(options.peer, endpoint, serial)
+    let (jar_bytes, sha, probed_opt) = load_daemon_jar_from_candidates(
+        endpoint,
+        serial,
+        candidates,
+        explicit_jar,
+        cached_abi_sdk,
+    )?
+    if probed_opt is .Some((abi, sdk)) {
+        store_cached_abi_sdk(options.peer, endpoint, serial, abi, sdk)
+    }
+    .Ok(.Some((jar_bytes, sha)))
 }
 
 priv fn connect_to_daemon_state(
@@ -1899,6 +2055,7 @@ priv fn connect_to_daemon_state(
     options: hydraulics.core.Options,
     warm_hit: bool,
     jar_sha256: str,
+    cache_hit: bool,
 ) -> Result<Hyd1ConnectedSession, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let tlvs = build_hyd1_session_tlvs(options)?
     let caps = build_hyd1_client_caps(options)
@@ -1918,24 +2075,36 @@ priv fn connect_to_daemon_state(
         hello
         warm_hit: is_warm
         jar_sha256: jar_sha256.clone()
+        state: state.clone()
+        cache_hit
     })
 }
 
-/// Worker-safe variant of `hyd1_connect_mirror` taking already-loaded server JAR bytes
-/// and SHA-256 hex digest so callers can run it inside a `fork` without capturing
-/// non-shareable `IoSinkSys`.
+/// Worker-safe variant of `hyd1_connect_mirror` taking already-loaded server JAR bytes,
+/// SHA-256 hex digest, and optional cached `0600` `DaemonState` so callers can run it
+/// inside a `fork` without capturing non-shareable `IoSinkSys`.
 pub fn hyd1_connect_mirror_with_jar(
     endpoint: hydraulics.adb.Endpoint,
     serial: str,
     options: hydraulics.core.Options,
     jar_bytes: Vec<u8>,
     jar_sha256: str,
+    cached_state_opt: Option<DaemonState>,
 ) -> Hyd1ConnectOutcome needs {
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
     std.sys.Stdio,
 } {
+    // Fast path: connect straight to localabstract:<socket> using verified 0600 cached token
+    // (zero ADB shell roundtrips on warm mirror launches).
+    if cached_state_opt is .Some(cached) {
+        if daemon_cache_matches(cached, jar_sha256) {
+            if connect_to_daemon_state(endpoint, serial, cached, options, true, jar_sha256, true) is .Ok(sess) {
+                return .Connected(move sess)
+            }
+        }
+    }
     let (state, warm_hit) = match ensure_daemon_running(
         endpoint,
         serial,
@@ -1946,7 +2115,7 @@ pub fn hyd1_connect_mirror_with_jar(
         .Ok(pair) => pair
         .Err(msg) => return .Error(msg),
     }
-    match connect_to_daemon_state(endpoint, serial, state, options, warm_hit, jar_sha256) {
+    match connect_to_daemon_state(endpoint, serial, state, options, warm_hit, jar_sha256, false) {
         .Ok(sess) => .Connected(move sess)
         .Err(first_err) => {
             if !should_retry_daemon_connect(warm_hit, first_err) {
@@ -1987,7 +2156,7 @@ pub fn hyd1_connect_mirror_with_jar(
             if new_state.jar_sha256 != jar_sha256 {
                 return .Error("daemon jar_sha256 mismatch after retry start")
             }
-            match connect_to_daemon_state(endpoint, serial, new_state, options, false, jar_sha256) {
+            match connect_to_daemon_state(endpoint, serial, new_state, options, false, jar_sha256, false) {
                 .Ok(sess) => .Connected(move sess)
                 .Err(msg) => .Error(msg),
             }
@@ -1995,8 +2164,60 @@ pub fn hyd1_connect_mirror_with_jar(
     }
 }
 
-/// Attempts warm-first `HYD1` resident daemon session setup with one cold-boot retry
-/// if a daemon exited between probe and connect.
+/// Worker-safe variant loading, validating, and hashing `hydraulics-server.jar` once
+/// inside `fork` so window and decoder pre-warm run completely in parallel.
+pub fn hyd1_connect_mirror_from_candidates(
+    endpoint: hydraulics.adb.Endpoint,
+    serial: str,
+    options: hydraulics.core.Options,
+    candidates: Vec<str>,
+    explicit_jar: bool,
+    cached_abi_sdk: Option<(str, u32)>,
+    cached_state_opt: Option<DaemonState>,
+) -> Hyd1MirrorConnectResult needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    let (jar_bytes, jar_sha256, probed_abi_sdk) = match load_daemon_jar_from_candidates(
+        endpoint,
+        serial,
+        candidates,
+        explicit_jar,
+        cached_abi_sdk,
+    ) {
+        .Ok(triple) => triple
+        .Err(msg) => return Hyd1MirrorConnectResult {
+            outcome: .Error(msg)
+            probed_abi_sdk: .None
+            cache_tried: false
+            error_code: "invalid_config"
+        },
+    }
+    let cache_tried = match cached_state_opt {
+        .Some(cached) => daemon_cache_matches(cached, jar_sha256)
+        .None => false
+    }
+    let outcome = hyd1_connect_mirror_with_jar(
+        endpoint,
+        serial,
+        options,
+        jar_bytes,
+        jar_sha256,
+        cached_state_opt,
+    )
+    Hyd1MirrorConnectResult {
+        outcome: move outcome
+        probed_abi_sdk
+        cache_tried
+        error_code: "daemon_unavailable"
+    }
+}
+
+/// Attempts warm-first `HYD1` resident daemon session setup using the local `0600`
+/// token cache before falling back to device state probe and cold-boot retry.
 pub fn hyd1_connect_mirror(
     endpoint: hydraulics.adb.Endpoint,
     serial: str,
@@ -2015,7 +2236,36 @@ pub fn hyd1_connect_mirror(
         .Ok(.None) => return .Fallback("no compatible native hydraulics-server.jar found"),
         .Err(msg) => return .Error(msg),
     }
-    hyd1_connect_mirror_with_jar(endpoint, serial, options, jar_bytes, jar_sha256)
+    let cache_dir = resolve_daemon_cache_dir_from(resolve_sessions_dir())
+    let cache_path = daemon_cache_file_path(cache_dir, serial, options.peer)
+    let cached_state_opt = read_daemon_cache_file(cache_path)
+    let cache_tried = match cached_state_opt {
+        .Some(cached) => daemon_cache_matches(cached, jar_sha256)
+        .None => false
+    }
+    let outcome = hyd1_connect_mirror_with_jar(
+        endpoint,
+        serial,
+        options,
+        jar_bytes,
+        jar_sha256,
+        cached_state_opt,
+    )
+    match move outcome {
+        .Connected(sess) => {
+            if !sess.cache_hit {
+                refresh_daemon_cache_quiet(cache_dir, cache_path, sess.state)
+            }
+            .Connected(move sess)
+        }
+        .Fallback(reason) => .Fallback(reason)
+        .Error(msg) => {
+            if cache_tried {
+                remove_daemon_cache_file(cache_path)
+            }
+            .Error(msg)
+        }
+    }
 }
 
 priv fn inject_daemon_status_fields(raw_json: str, warm: bool) -> str {

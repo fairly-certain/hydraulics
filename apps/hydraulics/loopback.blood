@@ -599,6 +599,42 @@ pub fn resolve_hydraulics_server_path(explicit: Option<str>) -> Result<str, str>
     .Err("hydraulics-server.jar not found (checked $$HYDRAULICS_SERVER_JAR, $$HYDRAULICS_SHARE_DIR, executable-relative share/hydraulics/hydraulics-server.jar, executable-relative android/hydraulics-server.jar, ~/.local/share/hydraulics/hydraulics-server.jar, /opt/homebrew/share/hydraulics/hydraulics-server.jar, /home/linuxbrew/.linuxbrew/share/hydraulics/hydraulics-server.jar, /usr/local/share/hydraulics/hydraulics-server.jar, /usr/share/hydraulics/hydraulics-server.jar, build/android/hydraulics-server.jar); pass --server-jar=<path>")
 }
 
+pub fn lookup_cached_abi_sdk(
+    peer: str,
+    endpoint: hydraulics.adb.Endpoint,
+    serial: str,
+) -> Option<(str, u32)> needs { std.sys.Env, std.sys.Fs } {
+    let key = abi_cache_key(peer, endpoint, serial)?
+    let cache_text = read_abi_cache_text()?
+    lookup_cached_abi_sdk_in_text(cache_text, key)
+}
+
+pub fn collect_server_jar_candidates(explicit: Option<str>) -> Result<(Vec<str>, bool), str> needs {
+    std.sys.Env,
+    hydraulics.media.native.IoSinkSys,
+} {
+    if explicit is .Some(path) {
+        if path.is_empty() {
+            return .Err("empty --server-jar path")
+        }
+        return .Ok(([path.clone()], true))
+    }
+    if std.sys.Env.var_non_empty("HYDRAULICS_SERVER_JAR") is .Some(path) {
+        if path.is_empty() {
+            return .Err("empty --server-jar path")
+        }
+        return .Ok(([path], true))
+    }
+    let candidates = share_asset_candidates(
+        hydraulics.media.native.current_exe_dir(),
+        std.sys.Env.var_non_empty("HYDRAULICS_SHARE_DIR"),
+        std.sys.Env.var_non_empty("HOME"),
+        "hydraulics-server.jar",
+    )
+    candidates.push("build/android/hydraulics-server.jar")
+    .Ok((candidates, false))
+}
+
 pub fn check_native_server_candidate(
     peer: str,
     endpoint: hydraulics.adb.Endpoint,
