@@ -65,6 +65,10 @@ int32_t hyd_sdl3_set_icon_rgba(uint64_t handle, const uint8_t *rgba,
 int32_t hyd_sdl3_poll_events(uint64_t handle, HydInputEvent *out_events,
                              uint32_t max_events);
 
+/* Returns 1 when the window is currently minimized, hidden, or occluded,
+ * or 0 otherwise (including invalid or zero handles). */
+int32_t hyd_sdl3_is_suspended(uint64_t handle);
+
 /* Updates the UTF-8 window title. Returns 0 on success or negative on error. */
 int32_t hyd_sdl3_set_title(uint64_t handle, const char *title);
 

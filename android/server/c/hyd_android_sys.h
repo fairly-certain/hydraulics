@@ -56,6 +56,7 @@ uint64_t hyd_srv_transport_open(
     bool audio,
     bool control,
     bool send_dummy_byte);
+uint64_t hyd_srv_transport_wrap_hyd1(uint64_t hyd1_conn_handle);
 int32_t hyd_srv_transport_get_video_fd(uint64_t handle);
 int32_t hyd_srv_transport_get_audio_fd(uint64_t handle);
 int32_t hyd_srv_transport_get_control_fd(uint64_t handle);
@@ -206,6 +207,17 @@ int32_t hyd_srv_venc_run_loop(
     int32_t height,
     bool is_client_resize,
     int32_t *out_status_flags);
+int32_t hyd_srv_venc_run_loop_hyd1(
+    uint64_t handle,
+    uint64_t hyd1_conn,
+    uint32_t codec_id,
+    int32_t width,
+    int32_t height,
+    bool is_client_resize,
+    int32_t *out_status_flags);
+int32_t hyd_srv_venc_set_bitrate(uint64_t handle, int32_t bps);
+int32_t hyd_srv_venc_request_keyframe(uint64_t handle);
+int32_t hyd_srv_venc_set_paused(uint64_t handle, bool paused);
 void hyd_srv_venc_stop(uint64_t handle);
 void hyd_srv_venc_close(uint64_t handle);
 

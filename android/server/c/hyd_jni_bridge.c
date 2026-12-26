@@ -6,6 +6,7 @@
 
 #include "hyd_android_gl.h"
 #include "hyd_android_sys.h"
+#include "hyd_hyd1.h"
 
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
@@ -571,6 +572,49 @@ static void jni_venc_stop(JNIEnv *env, jclass cls, jlong handle) {
 static void jni_venc_close(JNIEnv *env, jclass cls, jlong handle) {
     (void)env; (void)cls;
     hyd_srv_venc_close((uint64_t)handle);
+}
+
+static jint jni_venc_run_loop_hyd1(
+    JNIEnv *env,
+    jclass cls,
+    jlong handle,
+    jlong hyd1_conn,
+    jint codec_id,
+    jint width,
+    jint height,
+    jboolean is_client_resize,
+    jintArray out_status) {
+    (void)cls;
+    int32_t status_flags = 0;
+    int32_t rc = hyd_srv_venc_run_loop_hyd1(
+        (uint64_t)handle,
+        (uint64_t)hyd1_conn,
+        (uint32_t)codec_id,
+        width,
+        height,
+        is_client_resize == JNI_TRUE,
+        &status_flags);
+    if (out_status != NULL && (*env)->GetArrayLength(env, out_status) >= 1) {
+        jint jstatus = (jint)status_flags;
+        (*env)->SetIntArrayRegion(env, out_status, 0, 1, &jstatus);
+        hyd_jni_clear_exc(env, "nativeVencRunLoopHyd1 out_status write");
+    }
+    return rc;
+}
+
+static jint jni_venc_set_bitrate(JNIEnv *env, jclass cls, jlong handle, jint bps) {
+    (void)env; (void)cls;
+    return hyd_srv_venc_set_bitrate((uint64_t)handle, bps);
+}
+
+static jint jni_venc_request_keyframe(JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    return hyd_srv_venc_request_keyframe((uint64_t)handle);
+}
+
+static jint jni_venc_set_paused(JNIEnv *env, jclass cls, jlong handle, jboolean paused) {
+    (void)env; (void)cls;
+    return hyd_srv_venc_set_paused((uint64_t)handle, paused == JNI_TRUE);
 }
 
 /* ==========================================================================
@@ -1227,7 +1271,462 @@ static jint jni_compute_affine_matrix(
 }
 
 /* ==========================================================================
- * JNI_OnLoad — Register all 26 com/hydraulics/server/NativeBridge methods
+ * 27+. HYD1 Resident Daemon & Multiplexed Transport
+ * ========================================================================== */
+
+static jlong jni_daemon_open(
+    JNIEnv *env,
+    jclass cls,
+    jstring socket_name,
+    jstring state_path,
+    jstring jar_sha256,
+    jbyteArray out_token16) {
+    (void)cls;
+    if (!socket_name || !state_path || !jar_sha256 || !out_token16 ||
+        (*env)->GetArrayLength(env, out_token16) < (jsize)HYD1_AUTH_TOKEN_LEN) {
+        return 0;
+    }
+    uint8_t *sock_b = NULL, *state_b = NULL, *hash_b = NULL;
+    size_t sock_l = 0, state_l = 0, hash_l = 0;
+    if (hyd_jni_get_utf8_bytes(env, socket_name, &sock_b, &sock_l) < 0) return 0;
+    if (hyd_jni_get_utf8_bytes(env, state_path, &state_b, &state_l) < 0) {
+        free(sock_b);
+        return 0;
+    }
+    if (hyd_jni_get_utf8_bytes(env, jar_sha256, &hash_b, &hash_l) < 0) {
+        free(sock_b);
+        free(state_b);
+        return 0;
+    }
+    uint8_t token[HYD1_AUTH_TOKEN_LEN];
+    memset(token, 0, sizeof(token));
+    uint64_t h = hyd_hyd1_daemon_open(
+        sock_b ? (const char *)sock_b : "",
+        state_b ? (const char *)state_b : "",
+        hash_b ? (const char *)hash_b : "",
+        token);
+    free(sock_b);
+    free(state_b);
+    free(hash_b);
+    if (h != 0u) {
+        (*env)->SetByteArrayRegion(env, out_token16, 0, (jsize)HYD1_AUTH_TOKEN_LEN, (const jbyte *)token);
+    }
+    volatile uint8_t *vp = (volatile uint8_t *)token;
+    for (size_t i = 0; i < sizeof(token); i++) vp[i] = 0u;
+    return (jlong)h;
+}
+
+static jint jni_daemon_accept(JNIEnv *env, jclass cls, jlong daemon_handle, jint timeout_ms) {
+    (void)env; (void)cls;
+    return hyd_hyd1_daemon_accept((uint64_t)daemon_handle, timeout_ms);
+}
+
+static jboolean jni_daemon_verify_token(
+    JNIEnv *env,
+    jclass cls,
+    jlong daemon_handle,
+    jbyteArray token,
+    jint offset,
+    jint len) {
+    (void)cls;
+    if (!token || offset < 0 || len < 0) {
+        return JNI_FALSE;
+    }
+    jsize alen = (*env)->GetArrayLength(env, token);
+    if ((int64_t)offset > (int64_t)alen || (int64_t)len > (int64_t)alen - (int64_t)offset) {
+        return JNI_FALSE;
+    }
+    if (len != (jint)HYD1_AUTH_TOKEN_LEN) {
+        return JNI_FALSE;
+    }
+    uint8_t buf[HYD1_AUTH_TOKEN_LEN];
+    (*env)->GetByteArrayRegion(env, token, offset, len, (jbyte *)buf);
+    bool ok = hyd_hyd1_daemon_verify_token((uint64_t)daemon_handle, buf, (size_t)len);
+    volatile uint8_t *vp = (volatile uint8_t *)buf;
+    for (size_t i = 0; i < sizeof(buf); i++) vp[i] = 0u;
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+static void jni_daemon_shutdown(JNIEnv *env, jclass cls, jlong daemon_handle) {
+    (void)env; (void)cls;
+    hyd_hyd1_daemon_shutdown((uint64_t)daemon_handle);
+}
+
+static void jni_daemon_close(JNIEnv *env, jclass cls, jlong daemon_handle) {
+    (void)env; (void)cls;
+    hyd_hyd1_daemon_close((uint64_t)daemon_handle);
+}
+
+static jlong jni_hyd1_conn_wrap(JNIEnv *env, jclass cls, jint fd) {
+    (void)env; (void)cls;
+    return (jlong)hyd_hyd1_conn_wrap(fd);
+}
+
+static void jni_hyd1_conn_shutdown(JNIEnv *env, jclass cls, jlong conn_handle) {
+    (void)env; (void)cls;
+    hyd_hyd1_conn_shutdown((uint64_t)conn_handle);
+}
+
+static void jni_hyd1_conn_close(JNIEnv *env, jclass cls, jlong conn_handle) {
+    (void)env; (void)cls;
+    hyd_hyd1_conn_close((uint64_t)conn_handle);
+}
+
+static jint jni_hyd1_write_frame(
+    JNIEnv *env,
+    jclass cls,
+    jlong conn_handle,
+    jint type,
+    jint flags,
+    jint stream_id,
+    jbyteArray payload,
+    jint offset,
+    jint len) {
+    (void)cls;
+    if (type < 0 || type > 255 || flags < 0 || flags > 255 || stream_id < 0 || stream_id > 65535 ||
+        offset < 0 || len < 0) {
+        return -EINVAL;
+    }
+    if (len == 0) {
+        return hyd_hyd1_write_frame(
+            (uint64_t)conn_handle, (uint8_t)type, (uint8_t)flags, (uint16_t)stream_id, NULL, 0u);
+    }
+    if (!payload) {
+        return -EINVAL;
+    }
+    jsize alen = (*env)->GetArrayLength(env, payload);
+    if ((int64_t)offset > (int64_t)alen || (int64_t)len > (int64_t)alen - (int64_t)offset) {
+        return -EINVAL;
+    }
+    jbyte *elems = (*env)->GetByteArrayElements(env, payload, NULL);
+    if (!elems) {
+        return -ENOMEM;
+    }
+    int32_t rc = hyd_hyd1_write_frame(
+        (uint64_t)conn_handle,
+        (uint8_t)type,
+        (uint8_t)flags,
+        (uint16_t)stream_id,
+        (const uint8_t *)(elems + offset),
+        (size_t)len);
+    (*env)->ReleaseByteArrayElements(env, payload, elems, JNI_ABORT);
+    return rc;
+}
+
+static jint hyd_jni_write_hyd1_media_direct(
+    JNIEnv *env,
+    jlong conn_handle,
+    bool is_video,
+    jint flags,
+    jlong pts_us,
+    jlong capture_us,
+    jlong encode_done_us,
+    jobject buf,
+    jint offset,
+    jint len) {
+    if (!buf || flags < 0 || flags > 255 || offset < 0 || len <= 0) {
+        return -EINVAL;
+    }
+    uint8_t *direct = (uint8_t *)(*env)->GetDirectBufferAddress(env, buf);
+    if (direct) {
+        jlong cap = (*env)->GetDirectBufferCapacity(env, buf);
+        if (cap < 0 || (int64_t)offset > cap || (int64_t)len > cap - (int64_t)offset) {
+            return -EINVAL;
+        }
+        return is_video
+            ? hyd_hyd1_write_video_packet(
+                (uint64_t)conn_handle, (uint8_t)flags,
+                (uint64_t)pts_us, (uint64_t)capture_us, (uint64_t)encode_done_us,
+                direct + offset, (size_t)len)
+            : hyd_hyd1_write_audio_packet(
+                (uint64_t)conn_handle, (uint8_t)flags,
+                (uint64_t)pts_us, (uint64_t)capture_us,
+                direct + offset, (size_t)len);
+    }
+    jclass bb_cls = (*env)->GetObjectClass(env, buf);
+    if (!bb_cls) return -EINVAL;
+    jmethodID has_arr = (*env)->GetMethodID(env, bb_cls, "hasArray", "()Z");
+    if (!has_arr || (*env)->CallBooleanMethod(env, buf, has_arr) != JNI_TRUE) {
+        (*env)->DeleteLocalRef(env, bb_cls);
+        return -EINVAL;
+    }
+    jmethodID arr_mid = (*env)->GetMethodID(env, bb_cls, "array", "()[B");
+    jmethodID off_mid = (*env)->GetMethodID(env, bb_cls, "arrayOffset", "()I");
+    if (!arr_mid || !off_mid) {
+        hyd_jni_clear_exc(env, "ByteBuffer.array/arrayOffset lookup");
+        (*env)->DeleteLocalRef(env, bb_cls);
+        return -EINVAL;
+    }
+    jbyteArray jarr = (jbyteArray)(*env)->CallObjectMethod(env, buf, arr_mid);
+    if (hyd_jni_clear_exc(env, "ByteBuffer.array") || !jarr) {
+        if (jarr) (*env)->DeleteLocalRef(env, jarr);
+        (*env)->DeleteLocalRef(env, bb_cls);
+        return -EINVAL;
+    }
+    jint arr_off = (*env)->CallIntMethod(env, buf, off_mid);
+    (*env)->DeleteLocalRef(env, bb_cls);
+    if (hyd_jni_clear_exc(env, "ByteBuffer.arrayOffset")) {
+        (*env)->DeleteLocalRef(env, jarr);
+        return -EINVAL;
+    }
+    jsize alen = (*env)->GetArrayLength(env, jarr);
+    int64_t start = (int64_t)arr_off + (int64_t)offset;
+    if (start < 0 || start > (int64_t)alen || (int64_t)len > (int64_t)alen - start) {
+        (*env)->DeleteLocalRef(env, jarr);
+        return -EINVAL;
+    }
+    jbyte *elems = (*env)->GetByteArrayElements(env, jarr, NULL);
+    if (!elems) {
+        (*env)->DeleteLocalRef(env, jarr);
+        return -ENOMEM;
+    }
+    int32_t rc = is_video
+        ? hyd_hyd1_write_video_packet(
+            (uint64_t)conn_handle, (uint8_t)flags,
+            (uint64_t)pts_us, (uint64_t)capture_us, (uint64_t)encode_done_us,
+            (const uint8_t *)(elems + start), (size_t)len)
+        : hyd_hyd1_write_audio_packet(
+            (uint64_t)conn_handle, (uint8_t)flags,
+            (uint64_t)pts_us, (uint64_t)capture_us,
+            (const uint8_t *)(elems + start), (size_t)len);
+    (*env)->ReleaseByteArrayElements(env, jarr, elems, JNI_ABORT);
+    (*env)->DeleteLocalRef(env, jarr);
+    return rc;
+}
+
+static jint jni_hyd1_write_video_packet_direct(
+    JNIEnv *env,
+    jclass cls,
+    jlong conn_handle,
+    jint flags,
+    jlong pts_us,
+    jlong capture_us,
+    jlong encode_done_us,
+    jobject buf,
+    jint offset,
+    jint len) {
+    (void)cls;
+    return hyd_jni_write_hyd1_media_direct(
+        env, conn_handle, true, flags, pts_us, capture_us, encode_done_us, buf, offset, len);
+}
+
+static jint jni_hyd1_write_audio_packet_direct(
+    JNIEnv *env,
+    jclass cls,
+    jlong conn_handle,
+    jint flags,
+    jlong pts_us,
+    jlong capture_us,
+    jobject buf,
+    jint offset,
+    jint len) {
+    (void)cls;
+    return hyd_jni_write_hyd1_media_direct(
+        env, conn_handle, false, flags, pts_us, capture_us, 0, buf, offset, len);
+}
+
+static jint jni_hyd1_write_video_reset(
+    JNIEnv *env,
+    jclass cls,
+    jlong conn_handle,
+    jint width,
+    jint height,
+    jint flags) {
+    (void)env;
+    (void)cls;
+    if (width < 0 || height < 0) {
+        return -EINVAL;
+    }
+    return hyd_hyd1_write_video_reset(
+        (uint64_t)conn_handle,
+        (uint32_t)width,
+        (uint32_t)height,
+        (uint32_t)flags);
+}
+
+static jint jni_hyd1_write_error(
+    JNIEnv *env,
+    jclass cls,
+    jlong conn_handle,
+    jint stream_id,
+    jint code,
+    jstring msg) {
+    (void)cls;
+    if (stream_id < 0 || stream_id > 65535 || code < 0) {
+        return -EINVAL;
+    }
+    uint8_t *bytes = NULL;
+    size_t blen = 0;
+    if (msg && hyd_jni_get_utf8_bytes(env, msg, &bytes, &blen) < 0) {
+        return -ENOMEM;
+    }
+    int32_t rc = hyd_hyd1_write_error(
+        (uint64_t)conn_handle,
+        (uint16_t)stream_id,
+        (uint32_t)code,
+        bytes ? (const char *)bytes : "",
+        blen);
+    free(bytes);
+    return rc;
+}
+
+static jint jni_hyd1_read_frame(
+    JNIEnv *env,
+    jclass cls,
+    jlong conn_handle,
+    jintArray out_meta4,
+    jbyteArray out_buf,
+    jint timeout_ms) {
+    (void)cls;
+    if (!out_meta4 || (*env)->GetArrayLength(env, out_meta4) < 4 || !out_buf) {
+        return -EINVAL;
+    }
+    jsize cap = (*env)->GetArrayLength(env, out_buf);
+    if (cap < 0) {
+        return -EINVAL;
+    }
+    const uint8_t *payload = NULL;
+    uint8_t type = 0u, flags = 0u;
+    uint16_t stream_id = 0u;
+    size_t payload_len = 0u;
+    int32_t rc = hyd_hyd1_read_frame_cached(
+        (uint64_t)conn_handle,
+        &type,
+        &flags,
+        &stream_id,
+        &payload,
+        (size_t)cap,
+        &payload_len,
+        timeout_ms);
+    if (rc == 0) {
+        if (payload_len > 0u) {
+            (*env)->SetByteArrayRegion(env, out_buf, 0, (jsize)payload_len, (const jbyte *)payload);
+        }
+        jint meta[4];
+        meta[0] = (jint)type;
+        meta[1] = (jint)flags;
+        meta[2] = (jint)stream_id;
+        meta[3] = (jint)payload_len;
+        (*env)->SetIntArrayRegion(env, out_meta4, 0, 4, meta);
+    }
+    return rc;
+}
+
+static jlong jni_hyd1_mono_us(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    return (jlong)hyd_hyd1_mono_us();
+}
+
+static jlong jni_wrap_hyd1_transport(JNIEnv *env, jclass cls, jlong conn_handle) {
+    (void)env; (void)cls;
+    return (jlong)hyd_srv_transport_wrap_hyd1((uint64_t)conn_handle);
+}
+
+typedef struct HydControlCtx {
+    uint64_t transport_handle;
+    jobject callbacks;
+    HydBinderIds ids;
+    HydUhidSlot slots[HYD_SRV_MAX_UHID_DEVICES];
+} HydControlCtx;
+
+static jlong jni_hyd1_create_control_ctx(JNIEnv *env, jclass cls, jlong transport_handle, jobject callbacks) {
+    (void)cls;
+    if (!callbacks) {
+        return 0;
+    }
+    HydControlCtx *ctx = calloc(1, sizeof(*ctx));
+    if (!ctx) {
+        return 0;
+    }
+    if (hyd_load_binder_ids(env, callbacks, &ctx->ids) < 0) {
+        free(ctx);
+        return 0;
+    }
+    ctx->callbacks = (*env)->NewGlobalRef(env, callbacks);
+    if (!ctx->callbacks) {
+        free(ctx);
+        return 0;
+    }
+    ctx->transport_handle = (uint64_t)transport_handle;
+    return (jlong)(uintptr_t)ctx;
+}
+
+static jint jni_hyd1_dispatch_control(
+    JNIEnv *env,
+    jclass cls,
+    jlong ctx_handle,
+    jbyteArray data,
+    jint offset,
+    jint len) {
+    (void)cls;
+    HydControlCtx *ctx = (HydControlCtx *)(uintptr_t)ctx_handle;
+    if (!ctx || !data || offset < 0 || len < 0) {
+        return -EINVAL;
+    }
+    jsize alen = (*env)->GetArrayLength(env, data);
+    if ((int64_t)offset > (int64_t)alen || (int64_t)len > (int64_t)alen - (int64_t)offset) {
+        return -EINVAL;
+    }
+    if (len == 0) {
+        return 0;
+    }
+    uint8_t *buf = malloc((size_t)len);
+    if (!buf) {
+        return -ENOMEM;
+    }
+    (*env)->GetByteArrayRegion(env, data, offset, len, (jbyte *)buf);
+    size_t off = 0u;
+    int32_t rc = 0;
+    while (off < (size_t)len) {
+        int64_t consumed = hyd_dispatch_one_control_msg(
+            env, ctx->callbacks, &ctx->ids, ctx->slots, buf + off, (size_t)len - off);
+        if (consumed <= 0) {
+            rc = consumed == 0 ? -EPROTO : (int32_t)consumed;
+            break;
+        }
+        off += (size_t)consumed;
+    }
+    free(buf);
+    /* Non-blockingly forward any pending UHID output reports over HYD1_FRAME_DEVICE_MSG. */
+    if (rc == 0 && ctx->transport_handle != 0u) {
+        uint8_t uhid_out[4096];
+        for (int i = 0; i < HYD_SRV_MAX_UHID_DEVICES; i++) {
+            if (!ctx->slots[i].active) {
+                continue;
+            }
+            struct pollfd pfd;
+            pfd.fd = ctx->slots[i].fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            if (poll(&pfd, 1u, 0) > 0 && (pfd.revents & POLLIN) != 0) {
+                size_t out_len = 0u;
+                int32_t ur = hyd_srv_uhid_read_output(ctx->slots[i].fd, uhid_out, sizeof(uhid_out), &out_len);
+                if (ur > 0) {
+                    (void)hyd_srv_transport_send_uhid_output(
+                        ctx->transport_handle, ctx->slots[i].id, uhid_out, out_len);
+                }
+            }
+        }
+    }
+    return rc;
+}
+
+static void jni_hyd1_close_control_ctx(JNIEnv *env, jclass cls, jlong ctx_handle) {
+    (void)cls;
+    HydControlCtx *ctx = (HydControlCtx *)(uintptr_t)ctx_handle;
+    if (!ctx) {
+        return;
+    }
+    hyd_uhid_slots_close_all(ctx->slots);
+    if (ctx->callbacks) {
+        (*env)->DeleteGlobalRef(env, ctx->callbacks);
+        ctx->callbacks = NULL;
+    }
+    free(ctx);
+}
+
+/* ==========================================================================
+ * JNI_OnLoad — Register all com/hydraulics/server/NativeBridge methods
  * ========================================================================== */
 
 static const JNINativeMethod k_native_methods[] = {
@@ -1244,6 +1743,10 @@ static const JNINativeMethod k_native_methods[] = {
     { "nativeVencRunLoop",          "(JIIZZIIZ[I)I",                                                  (void *)jni_venc_run_loop },
     { "nativeVencStop",             "(J)V",                                                           (void *)jni_venc_stop },
     { "nativeVencClose",            "(J)V",                                                           (void *)jni_venc_close },
+    { "nativeVencRunLoopHyd1",      "(JJIIIZ[I)I",                                                    (void *)jni_venc_run_loop_hyd1 },
+    { "nativeVencSetBitrate",       "(JI)I",                                                          (void *)jni_venc_set_bitrate },
+    { "nativeVencRequestKeyframe",  "(J)I",                                                           (void *)jni_venc_request_keyframe },
+    { "nativeVencSetPaused",        "(JZ)I",                                                          (void *)jni_venc_set_paused },
     { "nativeGlFilterOpen",         "(Ljava/lang/Object;IIII[F)J",                                    (void *)jni_gl_filter_open },
     { "nativeGlFilterGetTextureId", "(J)I",                                                           (void *)jni_gl_filter_get_texture_id },
     { "nativeGlFilterSetTexMatrix", "(J[F)I",                                                         (void *)jni_gl_filter_set_tex_matrix },
@@ -1256,7 +1759,26 @@ static const JNINativeMethod k_native_methods[] = {
     { "nativeStopCleanupWatchdog",  "(JZZ)V",                                                         (void *)jni_stop_cleanup_watchdog },
     { "nativeShutdownTransport",    "(J)V",                                                           (void *)jni_shutdown_transport },
     { "nativeCloseTransport",       "(J)V",                                                           (void *)jni_close_transport },
-    { "nativeComputeAffineMatrix",  "(IIIZFIIII[F)I",                                                 (void *)jni_compute_affine_matrix },
+    { "nativeComputeAffineMatrix",       "(IIIZFIIII[F)I",                                            (void *)jni_compute_affine_matrix },
+    { "nativeDaemonOpen",                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[B)J", (void *)jni_daemon_open },
+    { "nativeDaemonAccept",              "(JI)I",                                                     (void *)jni_daemon_accept },
+    { "nativeDaemonVerifyToken",         "(J[BII)Z",                                                  (void *)jni_daemon_verify_token },
+    { "nativeDaemonShutdown",            "(J)V",                                                      (void *)jni_daemon_shutdown },
+    { "nativeDaemonClose",               "(J)V",                                                      (void *)jni_daemon_close },
+    { "nativeHyd1ConnWrap",              "(I)J",                                                      (void *)jni_hyd1_conn_wrap },
+    { "nativeHyd1ConnShutdown",          "(J)V",                                                      (void *)jni_hyd1_conn_shutdown },
+    { "nativeHyd1ConnClose",             "(J)V",                                                      (void *)jni_hyd1_conn_close },
+    { "nativeHyd1WriteFrame",            "(JIII[BII)I",                                               (void *)jni_hyd1_write_frame },
+    { "nativeHyd1WriteVideoPacketDirect","(JIJJJLjava/nio/ByteBuffer;II)I",                           (void *)jni_hyd1_write_video_packet_direct },
+    { "nativeHyd1WriteAudioPacketDirect","(JIJJLjava/nio/ByteBuffer;II)I",                            (void *)jni_hyd1_write_audio_packet_direct },
+    { "nativeHyd1WriteVideoReset",       "(JIII)I",                                                   (void *)jni_hyd1_write_video_reset },
+    { "nativeHyd1WriteError",            "(JIILjava/lang/String;)I",                                  (void *)jni_hyd1_write_error },
+    { "nativeHyd1ReadFrame",             "(J[I[BI)I",                                                 (void *)jni_hyd1_read_frame },
+    { "nativeHyd1MonoUs",                "()J",                                                       (void *)jni_hyd1_mono_us },
+    { "nativeWrapHyd1Transport",         "(J)J",                                                      (void *)jni_wrap_hyd1_transport },
+    { "nativeHyd1CreateControlCtx",      "(JLjava/lang/Object;)J",                                    (void *)jni_hyd1_create_control_ctx },
+    { "nativeHyd1DispatchControl",       "(J[BII)I",                                                  (void *)jni_hyd1_dispatch_control },
+    { "nativeHyd1CloseControlCtx",       "(J)V",                                                      (void *)jni_hyd1_close_control_ctx },
 };
 
 __attribute__((visibility("default")))

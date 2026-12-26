@@ -1,0 +1,659 @@
+namespace hydraulics.proto
+
+priv fn clone_bytes(src: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    out.push_bytes(src)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation budget wrappers
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn budget_hyd1_encode_header(hdr: Hyd1FrameHeader, mut out: std.bytes.Bytes) {
+    encode_hyd1_frame_header(hdr, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_hyd1_decode_header(raw: [u8]) -> Hyd1FrameHeader fails { WireError } {
+    decode_hyd1_frame_header(raw)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_hyd1_encode_video_meta(meta: Hyd1VideoMeta, mut out: std.bytes.Bytes) {
+    encode_hyd1_video_meta(meta, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_hyd1_decode_video_meta(raw: [u8]) -> Hyd1VideoMeta fails { WireError } {
+    decode_hyd1_video_meta(raw)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_hyd1_encode_video_reset(reset: Hyd1VideoReset, mut out: std.bytes.Bytes) {
+    encode_hyd1_video_reset(reset, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_hyd1_decode_video_reset(raw: [u8]) -> Hyd1VideoReset fails { WireError } {
+    decode_hyd1_video_reset(raw)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_hyd1_encode_audio_meta(meta: Hyd1AudioMeta, mut out: std.bytes.Bytes) {
+    encode_hyd1_audio_meta(meta, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_hyd1_decode_audio_meta(raw: [u8]) -> Hyd1AudioMeta fails { WireError } {
+    decode_hyd1_audio_meta(raw)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_hyd1_encode_stream_ctrl(ctrl: Hyd1StreamCtrl, mut out: std.bytes.Bytes) {
+    encode_hyd1_stream_ctrl(ctrl, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_hyd1_decode_stream_ctrl(raw: [u8]) -> Hyd1StreamCtrl fails { WireError } {
+    decode_hyd1_stream_ctrl(raw)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_hyd1_encode_ping(ping: Hyd1Ping, mut out: std.bytes.Bytes) {
+    encode_hyd1_ping(ping, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_hyd1_decode_ping(raw: [u8]) -> Hyd1Ping fails { WireError } {
+    decode_hyd1_ping(raw)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_hyd1_encode_pong(pong: Hyd1Pong, mut out: std.bytes.Bytes) {
+    encode_hyd1_pong(pong, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_hyd1_decode_pong(raw: [u8]) -> Hyd1Pong fails { WireError } {
+    decode_hyd1_pong(raw)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_hyd1_encode_rpc_header(hdr: Hyd1RpcHeader, mut out: std.bytes.Bytes) {
+    encode_hyd1_rpc_header(hdr, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_hyd1_decode_rpc_header(raw: [u8]) -> Hyd1RpcHeader fails { WireError } {
+    decode_hyd1_rpc_header(raw)?
+}
+
+// ---------------------------------------------------------------------------
+// Locked constant assertions
+// ---------------------------------------------------------------------------
+
+test "hyd1 locked constants and TLV tag numbering match spec" {
+    assert HYD1_MAGIC == 0x4859_4431
+    assert HYD1_PROTO_VERSION == 1
+    assert HYD1_FRAME_HEADER_LEN == 8
+    assert HYD1_AUTH_TOKEN_LEN == 16
+    assert HYD1_MAX_PAYLOAD_LEN == 67_108_864
+    assert HYD1_MAX_CTRL_LEN == 262_144
+
+    assert HYD1_FRAME_CLIENT_HELLO == 0x01
+    assert HYD1_FRAME_SERVER_HELLO == 0x02
+    assert HYD1_FRAME_ERROR == 0x03
+    assert HYD1_FRAME_VIDEO == 0x10
+    assert HYD1_FRAME_AUDIO == 0x11
+    assert HYD1_FRAME_CONTROL == 0x20
+    assert HYD1_FRAME_DEVICE_MSG == 0x21
+    assert HYD1_FRAME_STREAM_CTRL == 0x30
+    assert HYD1_FRAME_PING == 0x40
+    assert HYD1_FRAME_PONG == 0x41
+    assert HYD1_FRAME_RPC_REQ == 0x50
+    assert HYD1_FRAME_RPC_RESP == 0x51
+
+    assert HYD1_STREAM_CTRL_ID == 0
+    assert HYD1_STREAM_VIDEO_ID == 1
+    assert HYD1_STREAM_AUDIO_ID == 2
+    assert HYD1_STREAM_RPC_MIN_ID == 3
+
+    assert HYD1_FLAG_CONFIG == 0x01
+    assert HYD1_FLAG_KEY_FRAME == 0x02
+    assert HYD1_FLAG_SESSION_RESET == 0x04
+
+    assert HYD1_ERR_AUTH_FAILED == 1
+    assert HYD1_ERR_UNSUP_VERSION == 2
+    assert HYD1_ERR_INVALID_CONFIG == 3
+    assert HYD1_ERR_ENCODER_FAILED == 4
+    assert HYD1_ERR_DISPLAY_GONE == 5
+    assert HYD1_ERR_BUSY == 6
+    assert HYD1_ERR_RPC_FAILED == 7
+    assert HYD1_ERR_INTERNAL == 8
+
+    assert HYD1_SCTRL_SET_BITRATE == 1
+    assert HYD1_SCTRL_SET_MAX_FPS == 2
+    assert HYD1_SCTRL_REQUEST_KEYFRAME == 3
+    assert HYD1_SCTRL_PAUSE_STREAM == 4
+    assert HYD1_SCTRL_RESUME_STREAM == 5
+    assert HYD1_SCTRL_SWITCH_DISPLAY == 6
+
+    assert HYD1_CAP_VIDEO == 0x0001
+    assert HYD1_CAP_AUDIO == 0x0002
+    assert HYD1_CAP_CONTROL == 0x0004
+    assert HYD1_CAP_RPC_ONLY == 0x0008
+    assert HYD1_CAP_ABR == 0x0010
+    assert HYD1_CAP_PAUSE_RESUME == 0x0020
+
+    assert HYD1_RPC_PING == 1
+    assert HYD1_RPC_STATUS == 2
+    assert HYD1_RPC_SHUTDOWN == 3
+    assert HYD1_RPC_SNAPSHOT == 10
+    assert HYD1_RPC_UI_TREE == 11
+    assert HYD1_RPC_INPUT == 12
+    assert HYD1_RPC_OPEN_URL == 13
+    assert HYD1_RPC_LAUNCH_APP == 14
+    assert HYD1_RPC_DEVICE_INFO == 15
+
+    assert HYD1_TLV_VIDEO == 0x0001
+    assert HYD1_TLV_AUDIO == 0x0002
+    assert HYD1_TLV_CONTROL == 0x0003
+    assert HYD1_TLV_VIDEO_CODEC == 0x0004
+    assert HYD1_TLV_AUDIO_CODEC == 0x0005
+    assert HYD1_TLV_MAX_SIZE == 0x0006
+    assert HYD1_TLV_VIDEO_BIT_RATE == 0x0007
+    assert HYD1_TLV_AUDIO_BIT_RATE == 0x0008
+    assert HYD1_TLV_MAX_FPS_MILLI == 0x0009
+    assert HYD1_TLV_DISPLAY_ID == 0x000A
+    assert HYD1_TLV_VIDEO_SOURCE == 0x000B
+    assert HYD1_TLV_AUDIO_SOURCE == 0x000C
+    assert HYD1_TLV_AUDIO_DUP == 0x000D
+    assert HYD1_TLV_CROP == 0x000E
+    assert HYD1_TLV_NEW_DISPLAY == 0x000F
+    assert HYD1_TLV_VIDEO_ENCODER == 0x0010
+    assert HYD1_TLV_AUDIO_ENCODER == 0x0011
+    assert HYD1_TLV_VIDEO_CODEC_OPTS == 0x0012
+    assert HYD1_TLV_AUDIO_CODEC_OPTS == 0x0013
+    assert HYD1_TLV_CAPTURE_ORIENT == 0x0014
+    assert HYD1_TLV_CAPTURE_ANGLE_MDEG == 0x0015
+    assert HYD1_TLV_STAY_AWAKE == 0x0016
+    assert HYD1_TLV_SHOW_TOUCHES == 0x0017
+    assert HYD1_TLV_POWER_OFF_CLOSE == 0x0018
+    assert HYD1_TLV_POWER_ON == 0x0019
+    assert HYD1_TLV_CLIPBOARD_AUTO == 0x001A
+    assert HYD1_TLV_DOWNSIZE_ERR == 0x001B
+    assert HYD1_TLV_CLEANUP == 0x001C
+    assert HYD1_TLV_DISPLAY_IME == 0x001D
+    assert HYD1_TLV_SCREEN_OFF_MS == 0x001E
+    assert HYD1_TLV_CAMERA_ID == 0x001F
+    assert HYD1_TLV_CAMERA_FACING == 0x0020
+    assert HYD1_TLV_CAMERA_SIZE == 0x0021
+    assert HYD1_TLV_CAMERA_FPS == 0x0022
+    assert HYD1_TLV_CAMERA_HIGH_SPD == 0x0023
+    assert HYD1_TLV_MIN_ALIGN == 0x0024
+    assert HYD1_TLV_IGNORE_ENC_CON == 0x0025
+    assert HYD1_TLV_FLEX_DISPLAY == 0x0026
+    assert HYD1_TLV_VD_DESTROY == 0x0027
+    assert HYD1_TLV_VD_SYSTEM_DEC == 0x0028
+    assert HYD1_TLV_LOG_LEVEL == 0x0029
+}
+
+// ---------------------------------------------------------------------------
+// Frame header round-trip, validation, and zero-alloc tests
+// ---------------------------------------------------------------------------
+
+test "hyd1 frame header round-trips big-endian and runs zero-alloc" {
+    let hdr = Hyd1FrameHeader {
+        frame_type: HYD1_FRAME_VIDEO
+        flags: HYD1_FLAG_KEY_FRAME
+        stream_id: HYD1_STREAM_VIDEO_ID
+        payload_len: 0x0012_3456
+    }
+    let want: [u8; 8] = [0x10, 0x02, 0x00, 0x01, 0x00, 0x12, 0x34, 0x56]
+    let buf = std.bytes.Bytes.with_capacity(HYD1_FRAME_HEADER_LEN)
+    budget_hyd1_encode_header(hdr, mut buf)
+    assert buf.view_of().eq(want)
+    assert budget_hyd1_decode_header(want)? == hdr
+
+    // RPC response allows payloads above HYD1_MAX_CTRL_LEN up to HYD1_MAX_PAYLOAD_LEN
+    let rpc_hdr = Hyd1FrameHeader {
+        frame_type: HYD1_FRAME_RPC_RESP
+        flags: 0
+        stream_id: HYD1_STREAM_RPC_MIN_ID
+        payload_len: HYD1_MAX_PAYLOAD_LEN
+    }
+    buf.clear()
+    budget_hyd1_encode_header(rpc_hdr, mut buf)
+    assert budget_hyd1_decode_header(buf.view_of())? == rpc_hdr
+}
+
+test "hyd1 frame header rejects truncation, unknown type, and oversized payloads" {
+    assert (try decode_hyd1_frame_header([0x10, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00])) is .Err(.Truncated)
+    assert (try decode_hyd1_frame_header([0x99, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04])) is .Err(.UnknownMessageType)
+    assert (try decode_hyd1_frame_header([0x10, 0x00, 0x00, 0x01, 0x04, 0x00, 0x00, 0x01])) is .Err(.PacketTooLarge)
+    assert (try decode_hyd1_frame_header([0x20, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x01])) is .Err(.MessageTooLarge)
+    assert (try decode_hyd1_frame_header([0x01, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x01])) is .Err(.MessageTooLarge)
+}
+
+// ---------------------------------------------------------------------------
+// TLV codec and hex token tests
+// ---------------------------------------------------------------------------
+
+test "hyd1 tlv typed encoders and decoders round-trip including negative ints" {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    encode_hyd1_tlv_bool(HYD1_TLV_VIDEO, true, mut buf)
+    encode_hyd1_tlv_u8(HYD1_TLV_LOG_LEVEL, 3, mut buf)
+    encode_hyd1_tlv_u32(HYD1_TLV_VIDEO_BIT_RATE, 8_000_000, mut buf)
+    encode_hyd1_tlv_i32(HYD1_TLV_CAPTURE_ANGLE_MDEG, -90_500, mut buf)
+    encode_hyd1_tlv_i64(HYD1_TLV_SCREEN_OFF_MS, -1, mut buf)
+    encode_hyd1_tlv_str(HYD1_TLV_NEW_DISPLAY, "1920x1080/240", mut buf)?
+    encode_hyd1_tlv_str(HYD1_TLV_CROP, "", mut buf)?
+
+    let entries = decode_hyd1_tlvs(buf.view_of(), 7)?
+    assert entries.len() == 7
+    assert entries[0].tag == HYD1_TLV_VIDEO && decode_hyd1_tlv_bool(entries[0])?
+    assert entries[1].tag == HYD1_TLV_LOG_LEVEL && decode_hyd1_tlv_u8(entries[1])? == 3
+    assert entries[2].tag == HYD1_TLV_VIDEO_BIT_RATE && decode_hyd1_tlv_u32(entries[2])? == 8_000_000
+    assert entries[3].tag == HYD1_TLV_CAPTURE_ANGLE_MDEG && decode_hyd1_tlv_i32(entries[3])? == -90_500
+    assert entries[4].tag == HYD1_TLV_SCREEN_OFF_MS && decode_hyd1_tlv_i64(entries[4])? == -1
+    assert entries[5].tag == HYD1_TLV_NEW_DISPLAY && decode_hyd1_tlv_str(entries[5])? == "1920x1080/240"
+    assert entries[6].tag == HYD1_TLV_CROP && decode_hyd1_tlv_str(entries[6])? == ""
+
+    // Boundary rejections
+    assert (try decode_hyd1_tlvs(buf.view_of(), HYD1_MAX_TLV_COUNT + 1)) is .Err(.MessageTooLarge)
+    assert (try decode_hyd1_tlvs(buf.view_of(), 8)) is .Err(.Truncated)
+    assert (try decode_hyd1_tlvs(buf.view_of(), 6)) is .Err(.InvalidHeader)
+    assert (try decode_hyd1_tlvs([0x00, 0x01, 0x00], 1)) is .Err(.Truncated)
+    assert (try decode_hyd1_tlvs([0x00, 0x01, 0x00, 0x04, 0xaa, 0xbb], 1)) is .Err(.Truncated)
+
+    // Wire-level malformed frames matching ShimLogic: 129 TLVs and boolean byte 2
+    let too_many_tlvs = std.bytes.Bytes.with_capacity(129 * 5)
+    for _ in 0..129 {
+        encode_hyd1_tlv_bool(HYD1_TLV_VIDEO, true, mut too_many_tlvs)
+    }
+    assert (try decode_hyd1_tlvs(too_many_tlvs.view_of(), 129)) is .Err(.MessageTooLarge)
+
+    let ch_129 = std.bytes.Bytes.with_capacity(30 + too_many_tlvs.len())
+    ch_129.push_u32_be(HYD1_MAGIC)
+    ch_129.push_u16_be(HYD1_PROTO_VERSION)
+    ch_129.push_byte(HYD1_AUTH_TOKEN_LEN.to_u8())
+    ch_129.push_byte(0)
+    for _ in 0..HYD1_AUTH_TOKEN_LEN {
+        ch_129.push_byte(0x11)
+    }
+    ch_129.push_u32_be(HYD1_CAP_VIDEO)
+    ch_129.push_u16_be(129)
+    ch_129.push_bytes(too_many_tlvs.view_of())
+    assert (try decode_hyd1_client_hello(ch_129.view_of())) is .Err(.MessageTooLarge)
+
+    let bad_bool_tlvs = decode_hyd1_tlvs([0x00, 0x01, 0x00, 0x01, 0x02], 1)?
+    assert (try decode_hyd1_tlv_bool(bad_bool_tlvs[0])) is .Err(.InvalidHeader)
+
+    // Invalid typed payloads
+    assert (try decode_hyd1_tlv_bool(Hyd1TlvEntry { tag: 1, value: [2] })) is .Err(.InvalidHeader)
+    assert (try decode_hyd1_tlv_u32(Hyd1TlvEntry { tag: 1, value: [0, 1] })) is .Err(.InvalidHeader)
+    assert (try decode_hyd1_tlv_str(Hyd1TlvEntry { tag: 1, value: [0xc3, 0x28] })) is .Err(.InvalidUtf8)
+}
+
+test "hyd1 encode_options_tlv_bytes encodes full session config and round-trips" {
+    let cfg = Hyd1SessionConfig {
+        video_codec: VIDEO_CODEC_H265
+        audio_codec: AUDIO_CODEC_FLAC
+        max_size: 1280
+        video_bit_rate: 6_000_000
+        audio_bit_rate: 128_000
+        max_fps_milli: 60_000
+        display_id: 2
+        video_source: 1
+        audio_source: 3
+        audio_dup: true
+        crop: "100:200:0:0"
+        new_display: "1080x1920/420"
+        has_new_display: true
+        video_encoder: "c2.qti.hevc.encoder"
+        audio_encoder: "c2.android.flac.encoder"
+        video_codec_opts: "i-frame-interval=1"
+        audio_codec_opts: "compression-level=5"
+        capture_orient: 2
+        capture_angle_mdeg: -45_000
+        stay_awake: true
+        show_touches: true
+        power_off_close: true
+        power_on: false
+        clipboard_auto: false
+        downsize_err: false
+        cleanup: false
+        display_ime: 1
+        screen_off_ms: 30_000
+        camera_id: "0"
+        camera_facing: 2
+        camera_size: "1920x1080"
+        camera_fps: 30
+        camera_high_spd: true
+        min_align: 16
+        ignore_enc_con: true
+        flex_display: true
+        vd_destroy: false
+        vd_system_dec: false
+        log_level: 1
+    }
+    let out = std.bytes.Bytes.with_capacity(512)
+    let count = encode_options_tlv_bytes(cfg, mut out)?
+    assert count == 41
+    let decoded = decode_hyd1_tlvs(out.view_of(), count)?
+    assert decoded.len() == 41
+    assert decoded[0].tag == HYD1_TLV_VIDEO
+    assert decoded[40].tag == HYD1_TLV_LOG_LEVEL
+    assert decode_hyd1_tlv_u8(decoded[40])? == 1
+    assert decode_hyd1_tlv_i32(decoded[20])? == -45_000
+    assert decode_hyd1_tlv_i64(decoded[29])? == 30_000
+}
+
+test "hyd1 decode_hex_token_16 validates length and hex digits" {
+    let tok = decode_hex_token_16("00112233445566778899aabbccddeeff")?
+    assert tok.len() == 16
+    assert tok[0] == 0x00 && tok[1] == 0x11 && tok[15] == 0xff
+
+    let upper = decode_hex_token_16("AABBCCDDEEFF00112233445566778899")?
+    assert upper[0] == 0xaa && upper[15] == 0x99
+
+    assert (try decode_hex_token_16("0011")) is .Err(.InvalidHeader)
+    assert (try decode_hex_token_16("00112233445566778899aabbccddee")) is .Err(.InvalidHeader)
+    assert (try decode_hex_token_16("00112233445566778899aabbccddeeff00")) is .Err(.InvalidHeader)
+    assert (try decode_hex_token_16("00112233445566778899aabbccddeezz")) is .Err(.InvalidHeader)
+}
+
+// ---------------------------------------------------------------------------
+// ClientHello / ServerHello / Error tests
+// ---------------------------------------------------------------------------
+
+test "hyd1 client hello round-trips and rejects bad magic, version, token_len, reserved" {
+    let tok = decode_hex_token_16("0102030405060708090a0b0c0d0e0f10")?
+    let tlv_buf = std.bytes.Bytes.with_capacity(64)
+    let tlv_count = encode_options_tlv_bytes(Hyd1SessionConfig {}, mut tlv_buf)?
+    let tlvs = decode_hyd1_tlvs(tlv_buf.view_of(), tlv_count)?
+    let msg = Hyd1ClientHello {
+        proto_ver: HYD1_PROTO_VERSION
+        token: tok
+        client_caps: HYD1_CAP_VIDEO | HYD1_CAP_AUDIO | HYD1_CAP_CONTROL | HYD1_CAP_ABR
+        tlvs
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    encode_hyd1_client_hello(msg, mut out)?
+    // Verify magic "HYD1" at bytes 0..4
+    assert out.byte(0) == 'H' && out.byte(1) == 'Y' && out.byte(2) == 'D' && out.byte(3) == '1'
+    let decoded = decode_hyd1_client_hello(out.view_of())?
+    assert decoded == msg
+
+    // Bad magic
+    let bad_magic = clone_bytes(out.view_of())
+    bad_magic.set(0, 'X')
+    assert (try decode_hyd1_client_hello(bad_magic.view_of())) is .Err(.InvalidHeader)
+
+    // Bad version
+    let bad_ver = clone_bytes(out.view_of())
+    bad_ver.set(5, 2)
+    assert (try decode_hyd1_client_hello(bad_ver.view_of())) is .Err(.InvalidHeader)
+
+    // Bad token_len
+    let bad_tok_len = clone_bytes(out.view_of())
+    bad_tok_len.set(6, 15)
+    assert (try decode_hyd1_client_hello(bad_tok_len.view_of())) is .Err(.InvalidHeader)
+
+    // Non-zero reserved byte
+    let bad_res = clone_bytes(out.view_of())
+    bad_res.set(7, 1)
+    assert (try decode_hyd1_client_hello(bad_res.view_of())) is .Err(.InvalidHeader)
+
+    // Truncated
+    assert (try decode_hyd1_client_hello(out.view_of()[0..29])) is .Err(.Truncated)
+    // Trailing garbage
+    out.push_byte(0x00)
+    assert (try decode_hyd1_client_hello(out.view_of())) is .Err(.InvalidHeader)
+
+    // Encoder rejects wrong token length
+    let bad_msg = Hyd1ClientHello {
+        proto_ver: HYD1_PROTO_VERSION
+        token: [1, 2, 3]
+        client_caps: HYD1_CAP_RPC_ONLY
+        tlvs: []
+    }
+    let tmp = std.bytes.Bytes.with_capacity(64)
+    assert (try encode_hyd1_client_hello(bad_msg, mut tmp)) is .Err(.InvalidHeader)
+}
+
+test "hyd1 server hello and error frame round-trip and reject malformed bytes" {
+    let sh = Hyd1ServerHello {
+        proto_ver: HYD1_PROTO_VERSION
+        status: 0
+        server_caps: HYD1_CAP_VIDEO | HYD1_CAP_AUDIO | HYD1_CAP_CONTROL | HYD1_CAP_PAUSE_RESUME
+        device_sdk: 35
+        display_w: 1080
+        display_h: 2400
+        video_codec: VIDEO_CODEC_H264
+        audio_codec: AUDIO_CODEC_OPUS
+        model: "Pixel 9 Pro"
+        abi: "arm64-v8a"
+        jar_hash: "deadbeef01234567"
+    }
+    let buf = std.bytes.Bytes.with_capacity(128)
+    encode_hyd1_server_hello(sh, mut buf)?
+    assert buf.byte(0) == 'H' && buf.byte(1) == 'Y' && buf.byte(2) == 'D' && buf.byte(3) == '1'
+    assert decode_hyd1_server_hello(buf.view_of())? == sh
+
+    // Truncate each variable region
+    assert (try decode_hyd1_server_hello(buf.view_of()[0..31])) is .Err(.Truncated)
+    assert (try decode_hyd1_server_hello(buf.view_of()[0..(buf.len() - 1)])) is .Err(.Truncated)
+
+    // Bad magic / version
+    let bad = clone_bytes(buf.view_of())
+    bad.set(3, '2')
+    assert (try decode_hyd1_server_hello(bad.view_of())) is .Err(.InvalidHeader)
+    bad.set(3, '1')
+    bad.set(5, 9)
+    assert (try decode_hyd1_server_hello(bad.view_of())) is .Err(.InvalidHeader)
+
+    // Error frame round-trip and rejections
+    let err_msg = Hyd1ErrorFrame { code: HYD1_ERR_AUTH_FAILED, message: "bad token" }
+    buf.clear()
+    encode_hyd1_error(err_msg, mut buf)?
+    assert decode_hyd1_error(buf.view_of())? == err_msg
+    assert (try decode_hyd1_error([0, 0, 0, 1, 0, 0, 0])) is .Err(.Truncated)
+    assert (try decode_hyd1_error([0, 0, 0, 1, 0x00, 0x04, 0x00, 0x00])) is .Err(.MessageTooLarge)
+    assert (try decode_hyd1_error([0, 0, 0, 1, 0, 0, 0, 2, 0xc3, 0x28])) is .Err(.InvalidUtf8)
+    buf.push_byte(0xff)
+    assert (try decode_hyd1_error(buf.view_of())) is .Err(.InvalidHeader)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-alloc media metadata and control record tests
+// ---------------------------------------------------------------------------
+
+test "hyd1 media meta, reset, stream ctrl, ping, pong, rpc header round-trip zero-alloc" {
+    let buf = std.bytes.Bytes.with_capacity(64)
+
+    let vm = Hyd1VideoMeta {
+        pts_us: 1_234_567
+        capture_mono_us: 2_345_678
+        encode_done_mono_us: 2_350_000
+    }
+    budget_hyd1_encode_video_meta(vm, mut buf)
+    assert buf.len() == HYD1_VIDEO_META_LEN
+    assert budget_hyd1_decode_video_meta(buf.view_of())? == vm
+    assert (try decode_hyd1_video_meta(buf.view_of()[0..23])) is .Err(.Truncated)
+
+    buf.clear()
+    let vr = Hyd1VideoReset { width: 1080, height: 2400, flags: 1 }
+    budget_hyd1_encode_video_reset(vr, mut buf)
+    assert buf.len() == HYD1_VIDEO_RESET_LEN
+    assert budget_hyd1_decode_video_reset(buf.view_of())? == vr
+    assert (try decode_hyd1_video_reset(buf.view_of()[0..11])) is .Err(.Truncated)
+    buf.push_byte(0)
+    assert (try decode_hyd1_video_reset(buf.view_of())) is .Err(.InvalidHeader)
+
+    buf.clear()
+    let am = Hyd1AudioMeta { pts_us: 99_000, capture_mono_us: 100_500 }
+    budget_hyd1_encode_audio_meta(am, mut buf)
+    assert buf.len() == HYD1_AUDIO_META_LEN
+    assert budget_hyd1_decode_audio_meta(buf.view_of())? == am
+    assert (try decode_hyd1_audio_meta(buf.view_of()[0..15])) is .Err(.Truncated)
+
+    buf.clear()
+    let sc = Hyd1StreamCtrl { action: HYD1_SCTRL_SET_BITRATE, arg0: 4_000_000, arg1: 0 }
+    budget_hyd1_encode_stream_ctrl(sc, mut buf)
+    assert buf.len() == HYD1_STREAM_CTRL_LEN
+    assert budget_hyd1_decode_stream_ctrl(buf.view_of())? == sc
+    assert (try decode_hyd1_stream_ctrl(buf.view_of()[0..8])) is .Err(.Truncated)
+    assert (try decode_hyd1_stream_ctrl([0x7f, 0, 0, 0, 0, 0, 0, 0, 0])) is .Err(.UnknownMessageType)
+    buf.push_byte(0)
+    assert (try decode_hyd1_stream_ctrl(buf.view_of())) is .Err(.InvalidHeader)
+
+    buf.clear()
+    let ping = Hyd1Ping { client_mono_us: 0x0102_0304_0506_0708 }
+    budget_hyd1_encode_ping(ping, mut buf)
+    assert buf.len() == HYD1_PING_LEN
+    assert budget_hyd1_decode_ping(buf.view_of())? == ping
+    assert (try decode_hyd1_ping(buf.view_of()[0..7])) is .Err(.Truncated)
+    buf.push_byte(0)
+    assert (try decode_hyd1_ping(buf.view_of())) is .Err(.InvalidHeader)
+
+    buf.clear()
+    let pong = Hyd1Pong { client_mono_us: 111, server_mono_us: 222 }
+    budget_hyd1_encode_pong(pong, mut buf)
+    assert buf.len() == HYD1_PONG_LEN
+    assert budget_hyd1_decode_pong(buf.view_of())? == pong
+    assert (try decode_hyd1_pong(buf.view_of()[0..15])) is .Err(.Truncated)
+    buf.push_byte(0)
+    assert (try decode_hyd1_pong(buf.view_of())) is .Err(.InvalidHeader)
+
+    buf.clear()
+    let rpc = Hyd1RpcHeader { opcode: HYD1_RPC_SNAPSHOT, status: 0 }
+    budget_hyd1_encode_rpc_header(rpc, mut buf)
+    assert buf.len() == HYD1_RPC_HEADER_LEN
+    buf.push_bytes(b"pngdata")
+    assert budget_hyd1_decode_rpc_header(buf.view_of())? == rpc
+    assert (try decode_hyd1_rpc_header(buf.view_of()[0..3])) is .Err(.Truncated)
+}
+
+// ---------------------------------------------------------------------------
+// verify.breaks mutation checks
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum Hyd1Mutant {
+    Clean
+    SwappedStreamIdEndian
+    SwappedPayloadLenEndian
+    DroppedUnknownTypeCheck
+    DroppedMaxPayloadCheck
+    DroppedCtrlLenCap
+    SwappedVideoMetaFields
+}
+
+priv fn decode_hyd1_hdr_mutant(raw: [u8], mutant: Hyd1Mutant) -> Hyd1FrameHeader fails { WireError } {
+    if mutant is .Clean {
+        return decode_hyd1_frame_header(raw)?
+    }
+    if raw.len() < HYD1_FRAME_HEADER_LEN {
+        fail .Truncated
+    }
+    let frame_type = raw[0]
+    if !(mutant is .DroppedUnknownTypeCheck) && !is_valid_hyd1_frame_type(frame_type) {
+        fail .UnknownMessageType
+    }
+    let flags = raw[1]
+    let stream_id = if mutant is .SwappedStreamIdEndian {
+        std.bytes.load_u16_le(raw, 2)
+    } else {
+        std.bytes.load_u16_be(raw, 2)
+    }
+    let payload_len = if mutant is .SwappedPayloadLenEndian {
+        std.bytes.load_u32_le(raw, 4)
+    } else {
+        std.bytes.load_u32_be(raw, 4)
+    }
+    if !(mutant is .DroppedMaxPayloadCheck) && payload_len > HYD1_MAX_PAYLOAD_LEN {
+        fail .PacketTooLarge
+    }
+    if !(mutant is .DroppedCtrlLenCap) && is_ctrl_plane_frame(frame_type) && payload_len > HYD1_MAX_CTRL_LEN {
+        fail .MessageTooLarge
+    }
+    Hyd1FrameHeader { frame_type, flags, stream_id, payload_len }
+}
+
+priv fn hdr_res_eq(got: Result<Hyd1FrameHeader, WireError>, want: Result<Hyd1FrameHeader, WireError>) -> bool {
+    match got {
+        .Ok(a) => match want { .Ok(b) => a == b, .Err(_) => false },
+        .Err(a) => match want { .Ok(_) => false, .Err(b) => a == b },
+    }
+}
+
+priv fn check_hyd1_hdr_suite(mutant: Hyd1Mutant) -> bool {
+    if !hdr_res_eq(
+        try decode_hyd1_hdr_mutant([0x10, 0x02, 0x00, 0x01, 0x00, 0x00, 0x10, 0x00], mutant),
+        .Ok(Hyd1FrameHeader { frame_type: HYD1_FRAME_VIDEO, flags: HYD1_FLAG_KEY_FRAME, stream_id: 1, payload_len: 4096 }),
+    ) { return false }
+    if !hdr_res_eq(
+        try decode_hyd1_hdr_mutant([0xfe, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01], mutant),
+        .Err(.UnknownMessageType),
+    ) { return false }
+    if !hdr_res_eq(
+        try decode_hyd1_hdr_mutant([0x10, 0x00, 0x00, 0x01, 0x04, 0x00, 0x00, 0x01], mutant),
+        .Err(.PacketTooLarge),
+    ) { return false }
+    if !hdr_res_eq(
+        try decode_hyd1_hdr_mutant([0x20, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x01], mutant),
+        .Err(.MessageTooLarge),
+    ) { return false }
+    true
+}
+
+priv fn run_hyd1_hdr_oracle(move name: str, mutant: Hyd1Mutant) -> verify.Proof<()> {
+    verify.check(verify.TrialOptions { name: move name, seed: 1, trials: 1 }) { mut _t =>
+        check_hyd1_hdr_suite(mutant)
+    }
+}
+
+priv fn run_hyd1_vmeta_oracle(move name: str, mutant: Hyd1Mutant) -> verify.Proof<()> {
+    verify.check(verify.TrialOptions { name: move name, seed: 7, trials: 32 }) { mut t =>
+        let buf = std.bytes.Bytes.with_capacity(HYD1_VIDEO_META_LEN)
+        let want = Hyd1VideoMeta {
+            pts_us: t.uint_span(1, 100_000)
+            capture_mono_us: t.uint_span(200_000, 300_000)
+            encode_done_mono_us: t.uint_span(400_000, 500_000)
+        }
+        encode_hyd1_video_meta(want, mut buf)
+        match try decode_hyd1_video_meta(buf.view_of()) {
+            .Ok(got) => {
+                let checked = if mutant is .SwappedVideoMetaFields {
+                    Hyd1VideoMeta {
+                        pts_us: got.capture_mono_us
+                        capture_mono_us: got.pts_us
+                        encode_done_mono_us: got.encode_done_mono_us
+                    }
+                } else {
+                    got
+                }
+                checked == want
+            }
+            .Err(_) => false
+        }
+    }
+}
+
+test "hyd1 verify.breaks catches frame header and video meta codec mutants" {
+    run_hyd1_hdr_oracle("hyd1_hdr_clean", .Clean).assert_ok()
+    run_hyd1_vmeta_oracle("hyd1_vmeta_clean", .Clean).assert_ok()
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("swapped_stream_id_endian", run_hyd1_hdr_oracle("m_sid", .SwappedStreamIdEndian), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("swapped_payload_len_endian", run_hyd1_hdr_oracle("m_plen", .SwappedPayloadLenEndian), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("dropped_unknown_type", run_hyd1_hdr_oracle("m_type", .DroppedUnknownTypeCheck), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("dropped_max_payload", run_hyd1_hdr_oracle("m_maxp", .DroppedMaxPayloadCheck), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("dropped_ctrl_cap", run_hyd1_hdr_oracle("m_ctrl", .DroppedCtrlLenCap), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("swapped_video_meta", run_hyd1_vmeta_oracle("m_vmeta", .SwappedVideoMetaFields), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+    ]
+    verify.assert_all_break(checks)
+}

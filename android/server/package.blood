@@ -11,10 +11,11 @@ Package {
         Dep { name: "hydraulics.core" },
     ]
     ffi: .Some { value: Ffi {
-        symbols: ["hyd_srv_*", "JNI_OnLoad", "JNI_OnUnload"]
+        symbols: ["hyd_srv_*", "hyd_hyd1_*", "JNI_OnLoad", "JNI_OnUnload"]
         common: Link {
             c_sources: [
                 "c/hyd_android_sys.c",
+                "c/hyd_hyd1.c",
                 "c/hyd_android_gl.c",
                 "c/hyd_jni_bridge.c",
             ]

@@ -139,6 +139,10 @@ final class NativeBridge {
     static native int nativeVencRunLoop(long vencHandle, int videoFd, int codecId, boolean sendStreamMeta, boolean sendFrameMeta, int width, int height, boolean clientResized, int[] outStatus);
     static native void nativeVencStop(long vencHandle);
     static native void nativeVencClose(long vencHandle);
+    static native int nativeVencRunLoopHyd1(long vencHandle, long hyd1Conn, int codecId, int width, int height, boolean clientResized, int[] outStatus);
+    static native int nativeVencSetBitrate(long vencHandle, int bps);
+    static native int nativeVencRequestKeyframe(long vencHandle);
+    static native int nativeVencSetPaused(long vencHandle, boolean paused);
     static native long nativeGlFilterOpen(Object outputSurface, int inW, int inH, int outW, int outH, float[] mat4);
     static native int nativeGlFilterGetTextureId(long glHandle);
     static native int nativeGlFilterSetTexMatrix(long glHandle, float[] texMat16);
@@ -152,4 +156,23 @@ final class NativeBridge {
     static native void nativeShutdownTransport(long transportHandle);
     static native void nativeCloseTransport(long transportHandle);
     static native int nativeComputeAffineMatrix(int inW, int inH, int rotation, boolean flip, float angleDeg, int cropX, int cropY, int cropW, int cropH, float[] outMat4);
+    static native long nativeDaemonOpen(String socketName, String statePath, String jarSha256, byte[] outToken16);
+    static native int nativeDaemonAccept(long daemonHandle, int timeoutMs);
+    static native boolean nativeDaemonVerifyToken(long daemonHandle, byte[] token, int offset, int len);
+    static native void nativeDaemonShutdown(long daemonHandle);
+    static native void nativeDaemonClose(long daemonHandle);
+    static native long nativeHyd1ConnWrap(int fd);
+    static native void nativeHyd1ConnShutdown(long connHandle);
+    static native void nativeHyd1ConnClose(long connHandle);
+    static native int nativeHyd1WriteFrame(long connHandle, int type, int flags, int streamId, byte[] payload, int offset, int len);
+    static native int nativeHyd1WriteVideoPacketDirect(long connHandle, int flags, long ptsUs, long captureUs, long encodeDoneUs, ByteBuffer buf, int offset, int len);
+    static native int nativeHyd1WriteAudioPacketDirect(long connHandle, int flags, long ptsUs, long captureUs, ByteBuffer buf, int offset, int len);
+    static native int nativeHyd1WriteVideoReset(long connHandle, int width, int height, int flags);
+    static native int nativeHyd1WriteError(long connHandle, int streamId, int code, String msg);
+    static native int nativeHyd1ReadFrame(long connHandle, int[] outMeta4, byte[] outBuf, int timeoutMs);
+    static native long nativeHyd1MonoUs();
+    static native long nativeWrapHyd1Transport(long connHandle);
+    static native long nativeHyd1CreateControlCtx(long transportHandle, Object callbacks);
+    static native int nativeHyd1DispatchControl(long ctxHandle, byte[] data, int offset, int len);
+    static native void nativeHyd1CloseControlCtx(long ctxHandle);
 }

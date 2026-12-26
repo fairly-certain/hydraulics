@@ -23,6 +23,9 @@ public final class ShimUnitTests {
         testImeAndWatchdogPolicyHelpers();
         testInverseAffineTouchTransform();
         testAlignmentCachingStateMachine();
+        testHyd1TlvConfigParsing();
+        testHyd1HandshakeAndControlCodecs();
+        testDaemonStateAndArgs();
         System.out.println("ShimUnitTests: " + passed + " checks passed");
     }
 
@@ -327,6 +330,277 @@ public final class ShimUnitTests {
         });
         assertEquals(4, val, "ignored constraints use minSizeAlignment");
         assertEquals(4, ignored.cachedAlignment(), "ignored constraints cached");
+    }
+
+    private static void putTlvBool(java.io.ByteArrayOutputStream out, int tag, boolean v) {
+        byte[] hdr = new byte[5];
+        ShimLogic.putU16Be(hdr, 0, tag);
+        ShimLogic.putU16Be(hdr, 2, 1);
+        hdr[4] = (byte) (v ? 1 : 0);
+        out.write(hdr, 0, hdr.length);
+    }
+
+    private static void putTlvI32(java.io.ByteArrayOutputStream out, int tag, int v) {
+        byte[] hdr = new byte[8];
+        ShimLogic.putU16Be(hdr, 0, tag);
+        ShimLogic.putU16Be(hdr, 2, 4);
+        ShimLogic.putU32Be(hdr, 4, v);
+        out.write(hdr, 0, hdr.length);
+    }
+
+    private static void putTlvI64(java.io.ByteArrayOutputStream out, int tag, long v) {
+        byte[] hdr = new byte[12];
+        ShimLogic.putU16Be(hdr, 0, tag);
+        ShimLogic.putU16Be(hdr, 2, 8);
+        ShimLogic.putU64Be(hdr, 4, v);
+        out.write(hdr, 0, hdr.length);
+    }
+
+    private static void putTlvStr(java.io.ByteArrayOutputStream out, int tag, String s) {
+        byte[] b = s.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] hdr = new byte[4];
+        ShimLogic.putU16Be(hdr, 0, tag);
+        ShimLogic.putU16Be(hdr, 2, b.length);
+        out.write(hdr, 0, hdr.length);
+        out.write(b, 0, b.length);
+    }
+
+    private static void testHyd1TlvConfigParsing() {
+        java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
+        putTlvBool(buf, ShimLogic.HYD1_TLV_VIDEO, true);
+        putTlvBool(buf, ShimLogic.HYD1_TLV_AUDIO, true);
+        putTlvBool(buf, ShimLogic.HYD1_TLV_CONTROL, false);
+        putTlvI32(buf, ShimLogic.HYD1_TLV_VIDEO_CODEC, 0x68323635);
+        putTlvI32(buf, ShimLogic.HYD1_TLV_MAX_SIZE, 1920);
+        putTlvI32(buf, ShimLogic.HYD1_TLV_VIDEO_BIT_RATE, 4_000_000);
+        putTlvI32(buf, ShimLogic.HYD1_TLV_MAX_FPS_MILLI, 60_000);
+        putTlvStr(buf, ShimLogic.HYD1_TLV_CROP, "1080:1920:0:0");
+        putTlvStr(buf, ShimLogic.HYD1_TLV_VIDEO_ENCODER, "c2.qti.hevc.encoder");
+        putTlvI64(buf, ShimLogic.HYD1_TLV_SCREEN_OFF_MS, 60_000L);
+        // Capture orientation packed byte: ord=2, locked=true (0x08), initial=true (0x10)
+        byte[] orient = new byte[5];
+        ShimLogic.putU16Be(orient, 0, ShimLogic.HYD1_TLV_CAPTURE_ORIENT);
+        ShimLogic.putU16Be(orient, 2, 1);
+        orient[4] = (byte) (2 | 0x08 | 0x10);
+        buf.write(orient, 0, orient.length);
+        // Unknown future tag safely skipped
+        putTlvStr(buf, 0x7FFF, "future-value");
+
+        byte[] raw = buf.toByteArray();
+        ShimLogic.TlvConfig cfg = ShimLogic.parseTlvConfig(raw, 0, raw.length, 12);
+        assertTrue(cfg.video, "tlv video=true");
+        assertTrue(cfg.audio, "tlv audio=true");
+        assertFalse(cfg.control, "tlv control=false");
+        assertEquals(0x68323635, cfg.videoCodec, "tlv videoCodec H265");
+        assertEquals(1920, cfg.maxSize, "tlv maxSize");
+        assertEquals(4_000_000, cfg.videoBitRate, "tlv videoBitRate");
+        assertEquals(60_000, cfg.maxFpsMilli, "tlv maxFpsMilli");
+        assertEquals("1080:1920:0:0", cfg.crop, "tlv crop");
+        assertEquals("c2.qti.hevc.encoder", cfg.videoEncoder, "tlv videoEncoder");
+        assertEquals(Long.valueOf(60_000L), Long.valueOf(cfg.screenOffMs), "tlv screenOffMs i64");
+        assertEquals(2, cfg.captureOrientOrd, "tlv orient ord");
+        assertTrue(cfg.captureOrientLocked, "tlv orient locked");
+        assertTrue(cfg.captureOrientInitial, "tlv orient initial");
+        assertEquals(1, cfg.unknownTagCount, "tlv unknown tag skipped");
+
+        long[] intParams = cfg.toIntParams();
+        String[] strParams = cfg.toStrParams();
+        assertEquals(47, intParams.length, "toIntParams length");
+        assertEquals(11, strParams.length, "toStrParams length");
+        assertEquals(1920, (int) intParams[7], "toIntParams P_MAX_SIZE");
+        assertEquals("1080:1920:0:0", strParams[4], "toStrParams S_CROP");
+
+        // Error cases: truncated header, truncated value, wrong count, wrong bool len, out-of-bounds offset.
+        expectThrows(() -> ShimLogic.parseTlvConfig(new byte[]{0, 1, 0}, 0, 3, 1), "truncated TLV header");
+        expectThrows(() -> ShimLogic.parseTlvConfig(new byte[]{0, 1, 0, 4, 1, 2}, 0, 6, 1), "truncated TLV value");
+        expectThrows(() -> ShimLogic.parseTlvConfig(raw, 0, raw.length, 11), "TLV count mismatch (too low)");
+        expectThrows(() -> ShimLogic.parseTlvConfig(raw, 0, raw.length, 13), "TLV count mismatch (too high)");
+        expectThrows(() -> ShimLogic.parseTlvConfig(new byte[]{0, 1, 0, 2, 0, 1}, 0, 6, 1), "bool TLV wrong length");
+        expectThrows(() -> ShimLogic.parseTlvConfig(new byte[]{0, 4, 0, 2, 0, 1}, 0, 6, 1), "i32 TLV wrong length");
+        expectThrows(() -> ShimLogic.parseTlvConfig(raw, raw.length, 4, 0), "TLV offset out of range");
+        expectThrows(() -> ShimLogic.parseTlvConfig(null, 0, 0, 0), "TLV null buffer");
+
+        // Empty TLV list is valid.
+        ShimLogic.TlvConfig empty = ShimLogic.parseTlvConfig(new byte[0], 0, 0, 0);
+        assertTrue(empty.video && empty.control && !empty.audio, "empty TLV defaults");
+        assertFalse(empty.hasNewDisplay, "empty TLV hasNewDisplay=false");
+        assertEquals(0, empty.displayId, "empty TLV displayId=0");
+
+        // B4: --new-display="" (empty string) and --new-display="720x1280" set displayId == -1.
+        java.io.ByteArrayOutputStream ndEmptyBuf = new java.io.ByteArrayOutputStream();
+        putTlvStr(ndEmptyBuf, ShimLogic.HYD1_TLV_NEW_DISPLAY, "");
+        byte[] ndEmptyRaw = ndEmptyBuf.toByteArray();
+        ShimLogic.TlvConfig ndEmpty = ShimLogic.parseTlvConfig(ndEmptyRaw, 0, ndEmptyRaw.length, 1);
+        assertTrue(ndEmpty.hasNewDisplay, "new-display empty sets hasNewDisplay");
+        assertEquals("", ndEmpty.newDisplay, "new-display empty value");
+        assertEquals(-1, ndEmpty.displayId, "new-display empty sets displayId=-1");
+        assertEquals(-1, (int) ndEmpty.toIntParams()[11], "new-display empty toIntParams()[P_DISPLAY_ID]==-1");
+
+        java.io.ByteArrayOutputStream ndSizedBuf = new java.io.ByteArrayOutputStream();
+        putTlvStr(ndSizedBuf, ShimLogic.HYD1_TLV_NEW_DISPLAY, "720x1280");
+        byte[] ndSizedRaw = ndSizedBuf.toByteArray();
+        ShimLogic.TlvConfig ndSized = ShimLogic.parseTlvConfig(ndSizedRaw, 0, ndSizedRaw.length, 1);
+        assertTrue(ndSized.hasNewDisplay, "new-display sized sets hasNewDisplay");
+        assertEquals("720x1280", ndSized.newDisplay, "new-display sized value");
+        assertEquals(-1, ndSized.displayId, "new-display sized sets displayId=-1");
+        assertEquals(-1, (int) ndSized.toIntParams()[11], "new-display sized toIntParams()[P_DISPLAY_ID]==-1");
+
+        java.io.ByteArrayOutputStream flexBuf = new java.io.ByteArrayOutputStream();
+        putTlvBool(flexBuf, ShimLogic.HYD1_TLV_FLEX_DISPLAY, true);
+        byte[] flexRaw = flexBuf.toByteArray();
+        ShimLogic.TlvConfig flexCfg = ShimLogic.parseTlvConfig(flexRaw, 0, flexRaw.length, 1);
+        assertEquals(-1, flexCfg.displayId, "flex-display sets displayId=-1");
+        assertEquals(-1, (int) flexCfg.toIntParams()[11], "flex-display toIntParams()[P_DISPLAY_ID]==-1");
+
+        java.io.ByteArrayOutputStream conflictBuf = new java.io.ByteArrayOutputStream();
+        putTlvI32(conflictBuf, ShimLogic.HYD1_TLV_DISPLAY_ID, 2);
+        putTlvStr(conflictBuf, ShimLogic.HYD1_TLV_NEW_DISPLAY, "720x1280");
+        byte[] conflictRaw = conflictBuf.toByteArray();
+        expectThrows(() -> ShimLogic.parseTlvConfig(conflictRaw, 0, conflictRaw.length, 2),
+                "display_id=2 + new_display rejected");
+
+        // M6: reject count=129, boolean byte=2 (and 255), truncated TLV, trailing garbage.
+        java.io.ByteArrayOutputStream overCapBuf = new java.io.ByteArrayOutputStream();
+        for (int i = 0; i < 129; i++) {
+            putTlvBool(overCapBuf, ShimLogic.HYD1_TLV_VIDEO, true);
+        }
+        byte[] overCapRaw = overCapBuf.toByteArray();
+        expectThrows(() -> ShimLogic.parseTlvConfig(overCapRaw, 0, overCapRaw.length, 129),
+                "TLV count=129 rejected");
+        // M6: parseClientHello must reject tlvCount > 128 even for RPC-only clients.
+        byte[] rpcOverHello = new byte[ShimLogic.HYD1_CLIENT_HELLO_FIXED_LEN];
+        rpcOverHello[0] = 'H'; rpcOverHello[1] = 'Y'; rpcOverHello[2] = 'D'; rpcOverHello[3] = '1';
+        rpcOverHello[4] = 0; rpcOverHello[5] = 1;
+        rpcOverHello[6] = (byte) ShimLogic.HYD1_AUTH_TOKEN_LEN;
+        rpcOverHello[7] = 0;
+        rpcOverHello[27] = (byte) ShimLogic.HYD1_CAP_RPC_ONLY;
+        rpcOverHello[28] = 0; rpcOverHello[29] = (byte) 129;
+        expectThrows(() -> ShimLogic.parseClientHello(rpcOverHello, 0, rpcOverHello.length),
+                "RPC-only ClientHello tlvCount=129 rejected");
+        expectThrows(() -> ShimLogic.parseTlvConfig(overCapRaw, 0, overCapRaw.length, 1),
+                "TLV stream with 129 entries rejected even if expectedCount=1");
+        expectThrows(() -> ShimLogic.parseTlvConfig(new byte[]{0, 1, 0, 1, 2}, 0, 5, 1),
+                "TLV bool byte=2 rejected");
+        expectThrows(() -> ShimLogic.parseTlvConfig(new byte[]{0, 1, 0, 1, (byte) 255}, 0, 5, 1),
+                "TLV bool byte=255 rejected");
+        expectThrows(() -> ShimLogic.parseTlvConfig(new byte[]{0, 1, 0, 1, 1, 0x7F}, 0, 6, 1),
+                "TLV trailing garbage byte rejected");
+        expectThrows(() -> ShimLogic.parseTlvConfig(new byte[]{0, 1, 0, 1, 1, 0, 1, 0, 1}, 0, 9, 1),
+                "TLV trailing extra entry rejected");
+    }
+
+    private static void testHyd1HandshakeAndControlCodecs() {
+        byte[] hello = new byte[ShimLogic.HYD1_CLIENT_HELLO_FIXED_LEN + 5];
+        ShimLogic.putU32Be(hello, 0, ShimLogic.HYD1_MAGIC);
+        ShimLogic.putU16Be(hello, 4, ShimLogic.HYD1_PROTO_VERSION);
+        hello[6] = (byte) ShimLogic.HYD1_AUTH_TOKEN_LEN;
+        hello[7] = 0;
+        for (int i = 0; i < ShimLogic.HYD1_AUTH_TOKEN_LEN; i++) {
+            hello[8 + i] = (byte) (i + 1);
+        }
+        ShimLogic.putU32Be(hello, 24, ShimLogic.HYD1_CAP_VIDEO | ShimLogic.HYD1_CAP_CONTROL);
+        ShimLogic.putU16Be(hello, 28, 1);
+        ShimLogic.putU16Be(hello, 30, ShimLogic.HYD1_TLV_AUDIO);
+        ShimLogic.putU16Be(hello, 32, 1);
+        hello[34] = 1;
+
+        ShimLogic.ClientHello parsed = ShimLogic.parseClientHello(hello, 0, hello.length);
+        assertEquals(ShimLogic.HYD1_MAGIC, parsed.magic, "hello magic");
+        assertEquals(1, parsed.protoVersion, "hello version");
+        assertEquals(16, parsed.tokenLen, "hello tokenLen");
+        assertEquals(5, parsed.clientCaps, "hello caps");
+        assertEquals(1, parsed.tlvCount, "hello tlvCount");
+        assertEquals((byte) 16, parsed.token[15], "hello token tail");
+        ShimLogic.TlvConfig hcfg = ShimLogic.parseTlvConfig(hello, parsed.tlvOffset, parsed.tlvLen, parsed.tlvCount);
+        assertTrue(hcfg.audio, "hello embedded tlv audio=true");
+
+        expectThrows(() -> ShimLogic.parseClientHello(new byte[10], 0, 10), "truncated CLIENT_HELLO");
+
+        byte[] badTokLen = hello.clone();
+        badTokLen[6] = 15;
+        expectThrows(() -> ShimLogic.parseClientHello(badTokLen, 0, badTokLen.length), "bad CLIENT_HELLO tokenLen");
+
+        byte[] sHello = ShimLogic.encodeServerHello(0, 7, 0x68323634, 0, 1080, 2400, 35, "Pixel 9", "arm64-v8a", "deadbeef");
+        assertEquals(ShimLogic.HYD1_MAGIC, ShimLogic.getI32Be(sHello, 0), "server hello magic");
+        assertEquals(1, ShimLogic.getU16Be(sHello, 4), "server hello version");
+        assertEquals(0, ShimLogic.getU16Be(sHello, 6), "server hello status");
+        assertEquals(7, ShimLogic.getI32Be(sHello, 8), "server hello caps");
+        assertEquals(35, ShimLogic.getU16Be(sHello, 12), "server hello sdk");
+        assertEquals(1080, ShimLogic.getI32Be(sHello, 14), "server hello width");
+        assertEquals(2400, ShimLogic.getI32Be(sHello, 18), "server hello height");
+        assertEquals(0x68323634, ShimLogic.getI32Be(sHello, 22), "server hello videoCodec");
+        assertEquals(0, ShimLogic.getI32Be(sHello, 26), "server hello audioCodec");
+        assertEquals(7, ShimLogic.getU16Be(sHello, 30), "server hello model len");
+        assertEquals(9, sHello[39] & 0xFF, "server hello abi len");
+        assertEquals(8, sHello[49] & 0xFF, "server hello jar_hash len");
+
+        byte[] scBytes = new byte[9];
+        scBytes[0] = (byte) ShimLogic.HYD1_SCTRL_SET_BITRATE;
+        ShimLogic.putU32Be(scBytes, 1, 2_500_000);
+        ShimLogic.putU32Be(scBytes, 5, 0);
+        ShimLogic.StreamCtrl sc = ShimLogic.parseStreamCtrl(scBytes, 0, scBytes.length);
+        assertEquals(ShimLogic.HYD1_SCTRL_SET_BITRATE, sc.action, "stream ctrl action");
+        assertEquals(2_500_000, sc.arg0, "stream ctrl arg0");
+        assertEquals(0, sc.arg1, "stream ctrl arg1");
+        expectThrows(() -> ShimLogic.parseStreamCtrl(new byte[]{1, 0, 2}, 0, 3), "truncated STREAM_CTRL");
+
+        byte[] pong = ShimLogic.encodePong(123456L, 789012L);
+        assertEquals(16, pong.length, "pong length");
+        assertEquals(Long.valueOf(123456L), Long.valueOf(ShimLogic.getI64Be(pong, 0)), "pong clientUs");
+        assertEquals(Long.valueOf(789012L), Long.valueOf(ShimLogic.getI64Be(pong, 8)), "pong serverUs");
+
+        byte[] reqBytes = new byte[]{0, ShimLogic.HYD1_RPC_STATUS, 0, 0, 0x42};
+        ShimLogic.RpcReq req = ShimLogic.parseRpcReq(reqBytes, 0, reqBytes.length);
+        assertEquals(ShimLogic.HYD1_RPC_STATUS, req.opcode, "rpc req opcode");
+        assertEquals(0, req.status, "rpc req status");
+        assertEquals(1, req.body.length, "rpc req body len");
+        byte[] resp = ShimLogic.encodeRpcResp(ShimLogic.HYD1_RPC_STATUS, 0, new byte[]{1, 2});
+        assertEquals(6, resp.length, "rpc resp len");
+        assertEquals(ShimLogic.HYD1_RPC_STATUS, ShimLogic.getU16Be(resp, 0), "rpc resp opcode");
+        assertEquals(0, ShimLogic.getU16Be(resp, 2), "rpc resp status");
+        expectThrows(() -> ShimLogic.parseRpcReq(new byte[]{0, 1}, 0, 2), "truncated rpc req");
+    }
+
+    private static void testDaemonStateAndArgs() {
+        String hash64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        String tok32 = "fedcba9876543210fedcba9876543210";
+        String formatted = ShimLogic.formatDaemonState(1, 12345L, hash64, tok32, "hydraulicsd");
+        ShimLogic.DaemonState st = ShimLogic.parseDaemonState(formatted);
+        assertEquals(1, st.version, "state version");
+        assertEquals(Long.valueOf(12345L), Long.valueOf(st.pid), "state pid");
+        assertEquals(hash64, st.jarSha256, "state sha256");
+        assertEquals(tok32, st.tokenHex, "state token");
+        assertEquals("hydraulicsd", st.socketName, "state socket");
+
+        expectThrows(() -> ShimLogic.parseDaemonState("version=2\npid=1\njar_sha256=\ntoken=" + tok32 + "\nsocket=s\n"),
+                "reject unsupported state version");
+        expectThrows(() -> ShimLogic.parseDaemonState("version=1\npid=1\njar_sha256=\ntoken=BAD\nsocket=s\n"),
+                "reject bad token hex");
+        expectThrows(() -> ShimLogic.formatDaemonState(1, 1L, "abc\ndef", tok32, "s"),
+                "reject newline injection in state");
+
+        ShimLogic.DaemonArgs dargs = ShimLogic.parseDaemonArgs(new String[]{
+            "jar_sha256=" + hash64,
+            "socket=hyd_test",
+            "state_path=/data/local/tmp/t.state",
+            "idle_timeout_ms=60000",
+        });
+        assertEquals(hash64, dargs.jarSha256, "dargs hash");
+        assertEquals("hyd_test", dargs.socketName, "dargs socket");
+        assertEquals("/data/local/tmp/t.state", dargs.statePath, "dargs state");
+        assertEquals(60000, dargs.idleTimeoutMs, "dargs timeout");
+        expectThrows(() -> ShimLogic.parseDaemonArgs(new String[]{"jar_sha256=nothex"}), "reject bad jar_sha256");
+        expectThrows(() -> ShimLogic.parseDaemonArgs(new String[]{"idle_timeout_ms=50"}), "reject too-small timeout");
+    }
+
+    private static void expectThrows(Runnable r, String msg) {
+        try {
+            r.run();
+        } catch (IllegalArgumentException expected) {
+            passed++;
+            return;
+        }
+        throw new AssertionError("FAILED (expected IllegalArgumentException): " + msg);
     }
 
     // ---------- Minimal assertion helpers ----------

@@ -2934,6 +2934,9 @@ typedef struct HydLibdecorLoader {
         struct libdecor_frame *,
         int *,
         int *);
+    bool (*configuration_get_window_state)(
+        struct libdecor_configuration *,
+        enum libdecor_window_state *);
     struct libdecor_state *(*state_new)(int, int);
     void (*state_free)(struct libdecor_state *);
 } HydLibdecorLoader;
@@ -2991,6 +2994,13 @@ static int hyd_libdecor_load(void) {
     HYD_LOAD_LD(state_new, "libdecor_state_new");
     HYD_LOAD_LD(state_free, "libdecor_state_free");
 #undef HYD_LOAD_LD
+
+    /* Optional (libdecor >= 0.1.2 / 0.2.0); absent symbol leaves pointer NULL. */
+    void *_opt_get_state = dlsym(g_ld.lib, "libdecor_configuration_get_window_state");
+    if (_opt_get_state != NULL) {
+        g_ld.configuration_get_window_state =
+            (__typeof__(g_ld.configuration_get_window_state))(uintptr_t)_opt_get_state;
+    }
 
     g_ld.ok = 1;
     pthread_mutex_unlock(&g_ld.mu);
@@ -3287,9 +3297,11 @@ typedef struct HydWaylandWin {
     int pending_maximized;
     int pending_fullscreen;
     int pending_activated;
+    int pending_suspended;
     uint32_t scale_120;
     uint32_t orientation;
     int configured;
+    bool suspended;
     int should_close;
     int relative_enabled;
     int32_t ptr_x;
@@ -3605,6 +3617,45 @@ static void hyd_csd_handle_ptr_button(
     uint32_t button,
     uint32_t state);
 
+static int hyd_wl_states_has_suspended(const uint32_t *states, size_t count) {
+    if (states == NULL) {
+        return 0;
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (states[i] == XDG_TOPLEVEL_STATE_SUSPENDED) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void hyd_wl_commit_pending_states(
+    HydWaylandWin *w,
+    int *out_state_changed,
+    int *out_fs_changed) {
+    if (!w->pending_has_states) {
+        return;
+    }
+    if (w->csd.maximized != w->pending_maximized) {
+        w->csd.maximized = w->pending_maximized;
+        if (out_state_changed != NULL) *out_state_changed = 1;
+    }
+    if (w->csd.fullscreen != w->pending_fullscreen) {
+        w->csd.fullscreen = w->pending_fullscreen;
+        if (out_state_changed != NULL) *out_state_changed = 1;
+        if (out_fs_changed != NULL) *out_fs_changed = 1;
+    }
+    if (w->csd.activated != w->pending_activated) {
+        w->csd.activated = w->pending_activated;
+        if (out_state_changed != NULL) *out_state_changed = 1;
+    }
+    bool next_suspended = (w->pending_suspended != 0);
+    if (w->suspended != next_suspended) {
+        w->suspended = next_suspended;
+    }
+    w->pending_has_states = 0;
+}
+
 static void on_xdg_surface_configure(void *data, struct xdg_surface *xs, uint32_t serial) {
     HydWaylandWin *w = (HydWaylandWin *)data;
     xdg_surface_ack_configure(xs, serial);
@@ -3615,22 +3666,7 @@ static void on_xdg_surface_configure(void *data, struct xdg_surface *xs, uint32_
 
     int state_changed = 0;
     int fs_changed = 0;
-    if (w->pending_has_states) {
-        if (w->csd.maximized != w->pending_maximized) {
-            w->csd.maximized = w->pending_maximized;
-            state_changed = 1;
-        }
-        if (w->csd.fullscreen != w->pending_fullscreen) {
-            w->csd.fullscreen = w->pending_fullscreen;
-            state_changed = 1;
-            fs_changed = 1;
-        }
-        if (w->csd.activated != w->pending_activated) {
-            w->csd.activated = w->pending_activated;
-            state_changed = 1;
-        }
-        w->pending_has_states = 0;
-    }
+    hyd_wl_commit_pending_states(w, &state_changed, &fs_changed);
 
     int resized = 0;
     if (w->pending_has_size) {
@@ -3705,9 +3741,13 @@ static void on_toplevel_configure(
             else if (*st == XDG_TOPLEVEL_STATE_FULLSCREEN) fullscreen = 1;
             else if (*st == XDG_TOPLEVEL_STATE_ACTIVATED) activated = 1;
         }
+        int suspended = hyd_wl_states_has_suspended(
+            (const uint32_t *)states->data,
+            states->size / sizeof(uint32_t));
         w->pending_maximized = maximized;
         w->pending_fullscreen = fullscreen;
         w->pending_activated = activated;
+        w->pending_suspended = suspended;
         w->pending_has_states = 1;
     }
 }
@@ -3789,6 +3829,12 @@ static void on_decor_frame_configure(
     HydWaylandWin *w = (HydWaylandWin *)user_data;
     if (w == NULL) {
         return;
+    }
+    if (g_ld.configuration_get_window_state != NULL && config != NULL) {
+        enum libdecor_window_state win_state = LIBDECOR_WINDOW_STATE_NONE;
+        if (g_ld.configuration_get_window_state(config, &win_state)) {
+            w->suspended = (win_state & LIBDECOR_WINDOW_STATE_SUSPENDED) != 0;
+        }
     }
     int cw = 0;
     int ch = 0;
@@ -5017,7 +5063,7 @@ static void on_registry_global(
             reg, name, &wl_subcompositor_interface, 1u);
     } else if (strcmp(iface, xdg_wm_base_interface.name) == 0) {
         w->wm_base = (struct xdg_wm_base *)wl_registry_bind(
-            reg, name, &xdg_wm_base_interface, hyd_min_u32(version, 5u));
+            reg, name, &xdg_wm_base_interface, hyd_wl_select_xdg_wm_base_version(version));
         if (w->wm_base != NULL) {
             xdg_wm_base_add_listener(w->wm_base, &g_wm_base_listener, w);
         }
@@ -8646,6 +8692,124 @@ int32_t hyd_wl_get_fd(uint64_t handle) {
     return wl_display_get_fd(w->display);
 }
 
+int32_t hyd_wl_is_suspended(uint64_t handle) {
+    HydWaylandWin *w = (HydWaylandWin *)(uintptr_t)handle;
+    if (w == NULL) {
+        return 0;
+    }
+    return w->suspended ? 1 : 0;
+}
+
+int32_t hyd_wl_self_test_suspended(void) {
+    if (hyd_wl_is_suspended(0) != 0) {
+        return -1;
+    }
+    HydWaylandWin w;
+    memset(&w, 0, sizeof(w));
+    uint64_t wh = (uint64_t)(uintptr_t)&w;
+    if (hyd_wl_is_suspended(wh) != 0) {
+        return -2;
+    }
+
+    /* NULL states leaves pending_has_states clear and suspended false. */
+    on_toplevel_configure(&w, NULL, 0, 0, NULL);
+    if (w.pending_has_states != 0 || hyd_wl_is_suspended(wh) != 0) {
+        return -3;
+    }
+
+    /* Empty states array clears suspended. */
+    struct wl_array arr = { .size = 0u, .alloc = 0u, .data = NULL };
+    on_toplevel_configure(&w, NULL, 0, 0, &arr);
+    int state_changed = 0;
+    int fs_changed = 0;
+    hyd_wl_commit_pending_states(&w, &state_changed, &fs_changed);
+    if (hyd_wl_is_suspended(wh) != 0 || state_changed != 0 || fs_changed != 0) {
+        return -4;
+    }
+
+    /* Active + maximized does not set suspended. */
+    uint32_t st_active[] = { XDG_TOPLEVEL_STATE_ACTIVATED, XDG_TOPLEVEL_STATE_MAXIMIZED };
+    arr.data = st_active;
+    arr.size = sizeof(st_active);
+    arr.alloc = sizeof(st_active);
+    on_toplevel_configure(&w, NULL, 0, 0, &arr);
+    state_changed = 0;
+    fs_changed = 0;
+    hyd_wl_commit_pending_states(&w, &state_changed, &fs_changed);
+    if (hyd_wl_is_suspended(wh) != 0 || w.csd.activated != 1 || w.csd.maximized != 1 || state_changed != 1) {
+        return -5;
+    }
+
+    /* SUSPENDED must not apply until configure commit, and must not flag CSD redraw. */
+    uint32_t st_susp[] = {
+        XDG_TOPLEVEL_STATE_ACTIVATED,
+        XDG_TOPLEVEL_STATE_MAXIMIZED,
+        XDG_TOPLEVEL_STATE_SUSPENDED,
+    };
+    arr.data = st_susp;
+    arr.size = sizeof(st_susp);
+    arr.alloc = sizeof(st_susp);
+    on_toplevel_configure(&w, NULL, 0, 0, &arr);
+    if (hyd_wl_is_suspended(wh) != 0) {
+        return -6;
+    }
+    state_changed = 0;
+    fs_changed = 0;
+    hyd_wl_commit_pending_states(&w, &state_changed, &fs_changed);
+    if (hyd_wl_is_suspended(wh) != 1 || state_changed != 0 || fs_changed != 0) {
+        return -7;
+    }
+
+    /* Remaining suspended while entering fullscreen updates fullscreen flag. */
+    uint32_t st_susp_fs[] = {
+        XDG_TOPLEVEL_STATE_FULLSCREEN,
+        XDG_TOPLEVEL_STATE_SUSPENDED,
+    };
+    arr.data = st_susp_fs;
+    arr.size = sizeof(st_susp_fs);
+    arr.alloc = sizeof(st_susp_fs);
+    on_toplevel_configure(&w, NULL, 0, 0, &arr);
+    state_changed = 0;
+    fs_changed = 0;
+    hyd_wl_commit_pending_states(&w, &state_changed, &fs_changed);
+    if (hyd_wl_is_suspended(wh) != 1 || w.csd.fullscreen != 1 || fs_changed != 1) {
+        return -8;
+    }
+
+    /* Dropping SUSPENDED resumes without flipping suspended before commit. */
+    uint32_t st_resume[] = { XDG_TOPLEVEL_STATE_ACTIVATED };
+    arr.data = st_resume;
+    arr.size = sizeof(st_resume);
+    arr.alloc = sizeof(st_resume);
+    on_toplevel_configure(&w, NULL, 0, 0, &arr);
+    if (hyd_wl_is_suspended(wh) != 1) {
+        return -9;
+    }
+    hyd_wl_commit_pending_states(&w, &state_changed, &fs_changed);
+    if (hyd_wl_is_suspended(wh) != 0 || w.csd.fullscreen != 0) {
+        return -10;
+    }
+
+    /* Unaligned trailing bytes in helper scan are ignored safely. */
+    uint8_t raw[sizeof(uint32_t) + 2u];
+    memset(raw, 0xFF, sizeof(raw));
+    uint32_t tag = XDG_TOPLEVEL_STATE_SUSPENDED;
+    memcpy(raw, &tag, sizeof(tag));
+    if (hyd_wl_states_has_suspended((const uint32_t *)(const void *)raw, sizeof(raw) / sizeof(uint32_t)) != 1) {
+        return -11;
+    }
+    if (hyd_wl_states_has_suspended(NULL, 4u) != 0) {
+        return -12;
+    }
+    if (hyd_wl_select_xdg_wm_base_version(1u) != 1u ||
+        hyd_wl_select_xdg_wm_base_version(5u) != 5u ||
+        hyd_wl_select_xdg_wm_base_version(6u) != 6u ||
+        hyd_wl_select_xdg_wm_base_version(7u) != 6u) {
+        return -13;
+    }
+    return 0;
+}
+
 int32_t hyd_wl_poll_events(
     uint64_t handle,
     HydInputEvent *out_events,
@@ -9234,6 +9398,16 @@ int32_t hyd_vk_self_test_pipeline_cache(const char *tmp_dir) {
     return 0;
 }
 
+int32_t hyd_wl_self_test_suspended(void) {
+    if (hyd_wl_select_xdg_wm_base_version(1u) != 1u ||
+        hyd_wl_select_xdg_wm_base_version(5u) != 5u ||
+        hyd_wl_select_xdg_wm_base_version(6u) != 6u ||
+        hyd_wl_select_xdg_wm_base_version(7u) != 6u) {
+        return -1;
+    }
+    return 0;
+}
+
 int32_t hyd_vk_probe_caps(HydVkCaps *out_caps) {
     if (out_caps == NULL) {
         return -1;
@@ -9295,6 +9469,11 @@ uint64_t hyd_wl_open(
 int32_t hyd_wl_get_fd(uint64_t handle) {
     (void)handle;
     return -1;
+}
+
+int32_t hyd_wl_is_suspended(uint64_t handle) {
+    (void)handle;
+    return 0;
 }
 
 int32_t hyd_wl_poll_events(
@@ -9377,3 +9556,7 @@ void hyd_wl_close(uint64_t handle) {
 }
 
 #endif /* __linux__ */
+
+uint32_t hyd_wl_select_xdg_wm_base_version(uint32_t advertised) {
+    return advertised < 6u ? advertised : 6u;
+}

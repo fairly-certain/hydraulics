@@ -3,7 +3,7 @@ PREFIX ?= $(HOME)/.local/bin
 SHARE_DIR ?= $(HOME)/.local/share/hydraulics
 
 .DEFAULT_GOAL := typecheck
-.PHONY: check check-contracts test-c test-java typecheck lint test build install clean
+.PHONY: check check-contracts test-c test-hyd1 test-java test-bench typecheck lint test build install clean
 
 check-contracts:
 	python3 scripts/check-contracts.py
@@ -16,6 +16,28 @@ test-c:
 		cc -std=c11 -Wall -Wextra -Werror -Ipkg/media_native/c pkg/media_native/c/tests/test_wl_csd.c pkg/media_native/c/hydraulics_wl_csd.c -o build/test_wl_csd; \
 	fi
 	./build/test_wl_csd
+
+test-hyd1:
+	mkdir -p build
+	@if [ "$$(uname -s)" = "Linux" ]; then \
+		gcc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -fsanitize=address,undefined -pthread \
+			-Iandroid/server/c \
+			android/server/c/tests/test_hyd_hyd1.c \
+			android/server/c/hyd_hyd1.c \
+			android/server/c/hyd_android_sys.c \
+			-o build/test_hyd_hyd1; \
+	else \
+		cc -std=c11 -Wall -Wextra -Werror -pthread \
+			-Iandroid/server/c \
+			android/server/c/tests/test_hyd_hyd1.c \
+			android/server/c/hyd_hyd1.c \
+			android/server/c/hyd_android_sys.c \
+			-o build/test_hyd_hyd1; \
+	fi
+	./build/test_hyd_hyd1
+
+test-bench:
+	python3 harness/benchmarks/test_bench_v2_rpc.py
 
 test-java:
 	@if javac -version >/dev/null 2>&1 && java -version >/dev/null 2>&1; then \
@@ -38,7 +60,7 @@ lint:
 test:
 	"$(BLOOD)" test
 
-check: check-contracts test-c test-java typecheck lint test
+check: check-contracts test-c test-hyd1 test-java test-bench typecheck lint test
 
 build:
 	mkdir -p build
@@ -68,4 +90,4 @@ install: build
 	fi
 
 clean:
-	rm -f build/hydraulics build/test_wl_csd
+	rm -f build/hydraulics build/test_wl_csd build/test_hyd_hyd1

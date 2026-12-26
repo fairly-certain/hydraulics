@@ -1,0 +1,285 @@
+namespace hydraulics.core
+
+/// Minimum enforced cooldown after a multiplicative congestion backoff (1.5 seconds).
+pub const ABR_MIN_DOWN_COOLDOWN_NS: u64 = 1_500_000_000
+
+/// Minimum enforced cooldown between additive bitrate recovery steps (3.0 seconds).
+pub const ABR_MIN_UP_COOLDOWN_NS: u64 = 3_000_000_000
+
+/// Additive RTT inflation margin in microseconds above the EWMA baseline (25 ms).
+pub const ABR_RTT_MARGIN_US: u64 = 25_000
+
+/// Queue depth threshold triggering congestion backoff.
+pub const ABR_QUEUE_CONGESTION_DEPTH: u32 = 4
+
+/// Fixed minimum additive recovery step in bits per second (250 kbps).
+pub const ABR_ADDITIVE_STEP_BPS: u32 = 250_000
+
+/// Consecutive healthy low-RTT samples required before stepping bitrate back up.
+pub const ABR_HEALTHY_STREAK_MIN: u32 = 3
+
+/// Static bounds and hysteresis cooldowns for `AbrController`.
+@derive(Copy, Eq, Show)
+pub struct AbrConfig {
+    pub min_bitrate_bps: u32 = 500_000
+    pub max_bitrate_bps: u32 = 16_000_000
+    pub initial_bitrate_bps: u32 = 4_000_000
+    pub min_fps: u32 = 15
+    pub max_fps: u32 = 60
+    pub down_cooldown_ns: u64 = ABR_MIN_DOWN_COOLDOWN_NS
+    pub up_cooldown_ns: u64 = ABR_MIN_UP_COOLDOWN_NS
+}
+
+/// Returns the default ABR configuration tuned for interactive screen mirroring.
+pub fn AbrConfig.default() -> AbrConfig {
+    AbrConfig {}
+}
+
+/// One telemetry observation fed into `AbrController.on_sample`.
+@derive(Copy, Eq, Show)
+pub struct AbrSample {
+    pub now_ns: u64
+    pub rtt_us: u64
+    pub queue_depth: u32
+    pub dropped_frames: u32
+    pub encode_us: u64
+}
+
+/// Control decision returned by `AbrController.on_sample`.
+@derive(Copy, Eq, Show)
+pub struct AbrAction {
+    pub changed: bool
+    pub bitrate_bps: u32
+    pub max_fps: u32
+    pub request_keyframe: bool
+}
+
+/// Pure closed-loop adaptive bitrate controller with EWMA baseline RTT floor tracking,
+/// AIMD congestion control, hysteresis cooldowns, and pause/resume immunity.
+@derive(Eq, Show)
+pub struct AbrController {
+    priv min_bitrate_bps: u32
+    priv max_bitrate_bps: u32
+    priv min_fps: u32
+    priv max_fps: u32
+    priv down_cooldown_ns: u64
+    priv up_cooldown_ns: u64
+    priv current_bitrate_bps: u32
+    priv current_fps: u32
+    priv baseline_rtt_us: u64
+    priv has_baseline: bool
+    priv last_down_ns: u64
+    priv has_down: bool
+    priv last_up_ns: u64
+    priv has_up: bool
+    priv healthy_streak: u32
+    priv paused: bool
+    priv skip_next_after_resume: bool
+}
+
+/// Creates a new `AbrController` from `config`, clamping initial targets and enforcing
+/// minimum hysteresis cooldowns (`>= 1.5s` down, `>= 3.0s` up).
+pub fn AbrController.new(config: AbrConfig) -> AbrController {
+    let min_bps = if config.min_bitrate_bps <= config.max_bitrate_bps {
+        config.min_bitrate_bps
+    } else {
+        config.max_bitrate_bps
+    }
+    let max_bps = if config.min_bitrate_bps <= config.max_bitrate_bps {
+        config.max_bitrate_bps
+    } else {
+        config.min_bitrate_bps
+    }
+    let init_bps = if config.initial_bitrate_bps < min_bps {
+        min_bps
+    } else if config.initial_bitrate_bps > max_bps {
+        max_bps
+    } else {
+        config.initial_bitrate_bps
+    }
+    let min_fps = if config.min_fps <= config.max_fps { config.min_fps } else { config.max_fps }
+    let max_fps = if config.min_fps <= config.max_fps { config.max_fps } else { config.min_fps }
+    let down_cd = if config.down_cooldown_ns < ABR_MIN_DOWN_COOLDOWN_NS {
+        ABR_MIN_DOWN_COOLDOWN_NS
+    } else {
+        config.down_cooldown_ns
+    }
+    let up_cd = if config.up_cooldown_ns < ABR_MIN_UP_COOLDOWN_NS {
+        ABR_MIN_UP_COOLDOWN_NS
+    } else {
+        config.up_cooldown_ns
+    }
+    AbrController {
+        min_bitrate_bps: min_bps
+        max_bitrate_bps: max_bps
+        min_fps
+        max_fps
+        down_cooldown_ns: down_cd
+        up_cooldown_ns: up_cd
+        current_bitrate_bps: init_bps
+        current_fps: max_fps
+        baseline_rtt_us: 0
+        has_baseline: false
+        last_down_ns: 0
+        has_down: false
+        last_up_ns: 0
+        has_up: false
+        healthy_streak: 0
+        paused: false
+        skip_next_after_resume: false
+    }
+}
+
+/// Returns the current target bitrate in bits per second.
+pub fn AbrController.bitrate_bps(c: AbrController) -> u32 {
+    c.current_bitrate_bps
+}
+
+/// Returns the current target max frame rate.
+pub fn AbrController.max_fps(c: AbrController) -> u32 {
+    c.current_fps
+}
+
+/// Returns the current tracked baseline RTT in microseconds (`0` before first RTT sample).
+pub fn AbrController.baseline_rtt_us(c: AbrController) -> u64 {
+    c.baseline_rtt_us
+}
+
+/// Reports whether the controller is currently paused.
+pub fn AbrController.is_paused(c: AbrController) -> bool {
+    c.paused
+}
+
+/// Pauses ABR adaptation while the stream is paused.
+pub fn AbrController.pause(mut c: AbrController) {
+    c.paused = true
+    c.healthy_streak = 0
+}
+
+/// Resumes ABR adaptation, ignoring the first post-resume sample and resetting cooldowns
+/// so transient wakeup bursts do not trigger false congestion backoffs.
+pub fn AbrController.resume(mut c: AbrController) {
+    c.paused = false
+    c.skip_next_after_resume = true
+    c.healthy_streak = 0
+}
+
+priv fn abr_unchanged(c: AbrController) -> AbrAction {
+    AbrAction {
+        changed: false
+        bitrate_bps: c.current_bitrate_bps
+        max_fps: c.current_fps
+        request_keyframe: false
+    }
+}
+
+/// Evaluates one telemetry sample with zero heap allocations and returns the target action.
+@budget(max_heap_allocs: 0)
+pub fn AbrController.on_sample(mut c: AbrController, sample: AbrSample) -> AbrAction {
+    if c.paused {
+        return abr_unchanged(c)
+    }
+    if c.skip_next_after_resume {
+        c.skip_next_after_resume = false
+        c.last_down_ns = sample.now_ns
+        c.has_down = true
+        c.last_up_ns = sample.now_ns
+        c.has_up = true
+        c.healthy_streak = 0
+        return abr_unchanged(c)
+    }
+
+    // Track EWMA baseline RTT: initialize on first positive sample, slowly adapt downward,
+    // and hold the floor against upward congestion spikes.
+    if sample.rtt_us > 0 {
+        if !c.has_baseline {
+            c.baseline_rtt_us = sample.rtt_us
+            c.has_baseline = true
+        } else if sample.rtt_us < c.baseline_rtt_us {
+            let next = (c.baseline_rtt_us.saturating_mul(7).saturating_add(sample.rtt_us)) / 8
+            c.baseline_rtt_us = if next < sample.rtt_us { sample.rtt_us } else { next }
+        }
+    }
+
+    let mult_thresh = (c.baseline_rtt_us.saturating_mul(5)) / 2
+    let add_thresh = c.baseline_rtt_us.saturating_add(ABR_RTT_MARGIN_US)
+    let rtt_thresh = if mult_thresh > add_thresh { mult_thresh } else { add_thresh }
+    let rtt_inflated = c.has_baseline && sample.rtt_us > rtt_thresh
+    let congested = rtt_inflated
+        || sample.queue_depth >= ABR_QUEUE_CONGESTION_DEPTH
+        || sample.dropped_frames > 0
+
+    if congested {
+        c.healthy_streak = 0
+        let down_ready = !c.has_down || sample.now_ns.saturating_sub(c.last_down_ns) >= c.down_cooldown_ns
+        if !down_ready {
+            return abr_unchanged(c)
+        }
+        let prev_bps = c.current_bitrate_bps
+        let prev_fps = c.current_fps
+        let scaled_bps = ((prev_bps.to_u64() * 3) / 4).to_u32()
+        let next_bps = if scaled_bps < c.min_bitrate_bps {
+            c.min_bitrate_bps
+        } else {
+            scaled_bps
+        }
+        let next_fps = if prev_bps <= c.min_bitrate_bps && prev_fps > c.min_fps {
+            let reduced = ((prev_fps.to_u64() * 3) / 4).to_u32()
+            if reduced < c.min_fps { c.min_fps } else { reduced }
+        } else {
+            prev_fps
+        }
+        c.current_bitrate_bps = next_bps
+        c.current_fps = next_fps
+        c.last_down_ns = sample.now_ns
+        c.has_down = true
+        c.last_up_ns = sample.now_ns
+        c.has_up = true
+        let changed = next_bps != prev_bps || next_fps != prev_fps
+        return AbrAction {
+            changed
+            bitrate_bps: next_bps
+            max_fps: next_fps
+            request_keyframe: changed
+        }
+    }
+
+    let low_rtt = !c.has_baseline
+        || sample.rtt_us <= c.baseline_rtt_us.saturating_add(ABR_RTT_MARGIN_US / 2)
+    let healthy = low_rtt && sample.queue_depth <= 1 && sample.dropped_frames == 0
+    if !healthy {
+        c.healthy_streak = 0
+        return abr_unchanged(c)
+    }
+
+    c.healthy_streak = c.healthy_streak.saturating_add(1)
+    let up_ready = !c.has_up || sample.now_ns.saturating_sub(c.last_up_ns) >= c.up_cooldown_ns
+    if c.healthy_streak < ABR_HEALTHY_STREAK_MIN || !up_ready {
+        return abr_unchanged(c)
+    }
+
+    let prev_bps = c.current_bitrate_bps
+    let prev_fps = c.current_fps
+    let pct_step = prev_bps / 10
+    let step = if pct_step > ABR_ADDITIVE_STEP_BPS { pct_step } else { ABR_ADDITIVE_STEP_BPS }
+    let raised_bps = prev_bps.saturating_add(step)
+    let next_bps = if raised_bps > c.max_bitrate_bps { c.max_bitrate_bps } else { raised_bps }
+    let next_fps = if prev_fps < c.max_fps {
+        let boosted = prev_fps.saturating_add(if prev_fps / 4 > 5 { prev_fps / 4 } else { 5 })
+        if boosted > c.max_fps { c.max_fps } else { boosted }
+    } else {
+        prev_fps
+    }
+    c.current_bitrate_bps = next_bps
+    c.current_fps = next_fps
+    c.healthy_streak = 0
+    c.last_up_ns = sample.now_ns
+    c.has_up = true
+    let changed = next_bps != prev_bps || next_fps != prev_fps
+    AbrAction {
+        changed
+        bitrate_bps: next_bps
+        max_fps: next_fps
+        request_keyframe: false
+    }
+}

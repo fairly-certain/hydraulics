@@ -134,11 +134,17 @@ typedef struct SDL_FRect {
 #define SDL_BUTTON_X2MASK  SDL_BUTTON_MASK(SDL_BUTTON_X2)
 
 #define SDL_EVENT_QUIT                      0x100u
+#define SDL_EVENT_WINDOW_SHOWN              0x202u
+#define SDL_EVENT_WINDOW_HIDDEN             0x203u
+#define SDL_EVENT_WINDOW_EXPOSED            0x204u
 #define SDL_EVENT_WINDOW_RESIZED            0x206u
 #define SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED 0x207u
+#define SDL_EVENT_WINDOW_MINIMIZED          0x209u
+#define SDL_EVENT_WINDOW_RESTORED           0x20Bu
 #define SDL_EVENT_WINDOW_FOCUS_GAINED       0x20Eu
 #define SDL_EVENT_WINDOW_FOCUS_LOST         0x20Fu
 #define SDL_EVENT_WINDOW_CLOSE_REQUESTED    0x210u
+#define SDL_EVENT_WINDOW_OCCLUDED           0x216u
 #define SDL_EVENT_KEY_DOWN                  0x300u
 #define SDL_EVENT_KEY_UP                    0x301u
 #define SDL_EVENT_TEXT_INPUT                0x303u
@@ -466,6 +472,8 @@ typedef struct HydSdl3Ctx {
     bool mapped;
     bool text_input_started;
     bool relative_mouse;
+    bool minimized;
+    bool occluded;
     uint32_t mouse_buttons;
     uint64_t frame_index;
     HydGamepadSlot gamepads[HYD_SDL3_MAX_GAMEPADS];
@@ -1526,6 +1534,33 @@ int32_t hyd_sdl3_poll_events(uint64_t handle, HydInputEvent *out_events,
                 }
                 break;
 
+            case SDL_EVENT_WINDOW_MINIMIZED:
+            case SDL_EVENT_WINDOW_HIDDEN:
+                if (matches_window(ctx, ev.window.windowID)) {
+                    ctx->minimized = true;
+                }
+                break;
+
+            case SDL_EVENT_WINDOW_RESTORED:
+            case SDL_EVENT_WINDOW_SHOWN:
+                if (matches_window(ctx, ev.window.windowID)) {
+                    ctx->minimized = false;
+                    ctx->occluded = false;
+                }
+                break;
+
+            case SDL_EVENT_WINDOW_OCCLUDED:
+                if (matches_window(ctx, ev.window.windowID)) {
+                    ctx->occluded = true;
+                }
+                break;
+
+            case SDL_EVENT_WINDOW_EXPOSED:
+                if (matches_window(ctx, ev.window.windowID)) {
+                    ctx->occluded = false;
+                }
+                break;
+
             case SDL_EVENT_KEY_DOWN:
             case SDL_EVENT_KEY_UP:
                 if (matches_window(ctx, ev.key.windowID)) {
@@ -1689,6 +1724,14 @@ int32_t hyd_sdl3_poll_events(uint64_t handle, HydInputEvent *out_events,
 
     pthread_mutex_unlock(&g_sdl_mu);
     return (int32_t)count;
+}
+
+int32_t hyd_sdl3_is_suspended(uint64_t handle) {
+    pthread_mutex_lock(&g_sdl_mu);
+    HydSdl3Ctx *ctx = lookup_ctx_locked(handle);
+    int32_t suspended = (ctx != NULL && (ctx->minimized || ctx->occluded)) ? 1 : 0;
+    pthread_mutex_unlock(&g_sdl_mu);
+    return suspended;
 }
 
 int32_t hyd_sdl3_set_title(uint64_t handle, const char *title) {

@@ -24,6 +24,7 @@ pub extern service Sdl3Sys {
     fn present_decoder_frame(handle: u64, vdec_handle: u64, mut out_metrics: FrameMetrics) -> i32 = "hyd_sdl3_present_decoder_frame"
     fn set_icon_rgba(handle: u64, @ptr rgba: [u8], width: u32, height: u32) -> i32 = "hyd_sdl3_set_icon_rgba"
     fn poll_events(handle: u64, @ptr mut out_events: [InputEvent], max_events: u32) -> i32 = "hyd_sdl3_poll_events"
+    fn is_suspended(handle: u64) -> i32 = "hyd_sdl3_is_suspended"
     fn set_title(handle: u64, title: std.ffi.CStr) -> i32 = "hyd_sdl3_set_title"
     fn raise_window(handle: u64) -> i32 = "hyd_sdl3_raise_window"
     fn set_fullscreen(handle: u64, fullscreen: i32) -> i32 = "hyd_sdl3_set_fullscreen"
@@ -170,6 +171,15 @@ pub fn Sdl3Window.handle(w: Sdl3Window) -> u64 {
 /// Returns the `PRESENT_*` backend tag reported by the native shim.
 pub fn Sdl3Window.present_backend(w: Sdl3Window) -> u32 {
     w.present_backend
+}
+
+/// Returns whether this window is currently minimized, hidden, or occluded.
+/// Updated during `poll_events`.
+pub fn Sdl3Window.is_suspended(w: Sdl3Window) -> bool needs { Sdl3Sys } {
+    if w.handle == 0 {
+        return false
+    }
+    Sdl3Sys.is_suspended(w.handle) > 0
 }
 
 /// Presents a BGRA8 frame via the window's persistent streaming texture.

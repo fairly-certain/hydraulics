@@ -1,0 +1,1025 @@
+namespace hydraulics.proto
+
+/// HYD1 multiplexed wire protocol magic ("HYD1").
+pub const HYD1_MAGIC: u32 = 0x4859_4431
+
+/// HYD1 wire protocol version.
+pub const HYD1_PROTO_VERSION: u16 = 1
+
+/// Fixed byte length of a HYD1 frame header (big-endian).
+pub const HYD1_FRAME_HEADER_LEN: u64 = 8
+
+/// Fixed byte length of the HYD1 authentication token.
+pub const HYD1_AUTH_TOKEN_LEN: u64 = 16
+
+/// Maximum payload length for HYD1 media and RPC frames (64 MiB).
+pub const HYD1_MAX_PAYLOAD_LEN: u32 = 67_108_864
+
+/// Maximum payload length for HYD1 control-plane frames (256 KiB).
+pub const HYD1_MAX_CTRL_LEN: u32 = 262_144
+
+/// Maximum number of TLV entries allowed in a HYD1 ClientHello message.
+pub const HYD1_MAX_TLV_COUNT: u16 = 128
+
+/// Fixed payload lengths for zero-alloc HYD1 metadata and control records.
+pub const HYD1_VIDEO_META_LEN: u64 = 24
+pub const HYD1_VIDEO_RESET_LEN: u64 = 12
+pub const HYD1_AUDIO_META_LEN: u64 = 16
+pub const HYD1_STREAM_CTRL_LEN: u64 = 9
+pub const HYD1_PING_LEN: u64 = 8
+pub const HYD1_PONG_LEN: u64 = 16
+pub const HYD1_RPC_HEADER_LEN: u64 = 4
+
+priv const HYD1_CLIENT_HELLO_FIXED_LEN: u64 = 30
+priv const HYD1_SERVER_HELLO_FIXED_LEN: u64 = 32
+priv const HYD1_ERROR_FIXED_LEN: u64 = 8
+priv const HYD1_MAX_TLV_VALUE_LEN: u64 = 65_535
+priv const HYD1_MAX_MODEL_LEN: u64 = 65_535
+priv const HYD1_MAX_SHORT_STR_LEN: u64 = 255
+
+// ---------------------------------------------------------------------------
+// Frame types
+// ---------------------------------------------------------------------------
+
+pub const HYD1_FRAME_CLIENT_HELLO: u8 = 0x01
+pub const HYD1_FRAME_SERVER_HELLO: u8 = 0x02
+pub const HYD1_FRAME_ERROR: u8 = 0x03
+pub const HYD1_FRAME_VIDEO: u8 = 0x10
+pub const HYD1_FRAME_AUDIO: u8 = 0x11
+pub const HYD1_FRAME_CONTROL: u8 = 0x20
+pub const HYD1_FRAME_DEVICE_MSG: u8 = 0x21
+pub const HYD1_FRAME_STREAM_CTRL: u8 = 0x30
+pub const HYD1_FRAME_PING: u8 = 0x40
+pub const HYD1_FRAME_PONG: u8 = 0x41
+pub const HYD1_FRAME_RPC_REQ: u8 = 0x50
+pub const HYD1_FRAME_RPC_RESP: u8 = 0x51
+
+// ---------------------------------------------------------------------------
+// Stream IDs
+// ---------------------------------------------------------------------------
+
+pub const HYD1_STREAM_CTRL_ID: u16 = 0
+pub const HYD1_STREAM_VIDEO_ID: u16 = 1
+pub const HYD1_STREAM_AUDIO_ID: u16 = 2
+pub const HYD1_STREAM_RPC_MIN_ID: u16 = 3
+
+// ---------------------------------------------------------------------------
+// Frame flags
+// ---------------------------------------------------------------------------
+
+pub const HYD1_FLAG_CONFIG: u8 = 0x01
+pub const HYD1_FLAG_KEY_FRAME: u8 = 0x02
+pub const HYD1_FLAG_SESSION_RESET: u8 = 0x04
+
+// ---------------------------------------------------------------------------
+// Error codes
+// ---------------------------------------------------------------------------
+
+pub const HYD1_ERR_AUTH_FAILED: u32 = 1
+pub const HYD1_ERR_UNSUP_VERSION: u32 = 2
+pub const HYD1_ERR_INVALID_CONFIG: u32 = 3
+pub const HYD1_ERR_ENCODER_FAILED: u32 = 4
+pub const HYD1_ERR_DISPLAY_GONE: u32 = 5
+pub const HYD1_ERR_BUSY: u32 = 6
+pub const HYD1_ERR_RPC_FAILED: u32 = 7
+pub const HYD1_ERR_INTERNAL: u32 = 8
+
+// ---------------------------------------------------------------------------
+// Stream control actions
+// ---------------------------------------------------------------------------
+
+pub const HYD1_SCTRL_SET_BITRATE: u8 = 1
+pub const HYD1_SCTRL_SET_MAX_FPS: u8 = 2
+pub const HYD1_SCTRL_REQUEST_KEYFRAME: u8 = 3
+pub const HYD1_SCTRL_PAUSE_STREAM: u8 = 4
+pub const HYD1_SCTRL_RESUME_STREAM: u8 = 5
+pub const HYD1_SCTRL_SWITCH_DISPLAY: u8 = 6
+
+// ---------------------------------------------------------------------------
+// Client capability bits
+// ---------------------------------------------------------------------------
+
+pub const HYD1_CAP_VIDEO: u32 = 0x0001
+pub const HYD1_CAP_AUDIO: u32 = 0x0002
+pub const HYD1_CAP_CONTROL: u32 = 0x0004
+pub const HYD1_CAP_RPC_ONLY: u32 = 0x0008
+pub const HYD1_CAP_ABR: u32 = 0x0010
+pub const HYD1_CAP_PAUSE_RESUME: u32 = 0x0020
+
+// ---------------------------------------------------------------------------
+// RPC opcodes
+// ---------------------------------------------------------------------------
+
+pub const HYD1_RPC_PING: u16 = 1
+pub const HYD1_RPC_STATUS: u16 = 2
+pub const HYD1_RPC_SHUTDOWN: u16 = 3
+pub const HYD1_RPC_SNAPSHOT: u16 = 10
+pub const HYD1_RPC_UI_TREE: u16 = 11
+pub const HYD1_RPC_INPUT: u16 = 12
+pub const HYD1_RPC_OPEN_URL: u16 = 13
+pub const HYD1_RPC_LAUNCH_APP: u16 = 14
+pub const HYD1_RPC_DEVICE_INFO: u16 = 15
+
+// ---------------------------------------------------------------------------
+// TLV tags (u16 tag BE + u16 len BE + value)
+// ---------------------------------------------------------------------------
+
+pub const HYD1_TLV_VIDEO: u16 = 0x0001
+pub const HYD1_TLV_AUDIO: u16 = 0x0002
+pub const HYD1_TLV_CONTROL: u16 = 0x0003
+pub const HYD1_TLV_VIDEO_CODEC: u16 = 0x0004
+pub const HYD1_TLV_AUDIO_CODEC: u16 = 0x0005
+pub const HYD1_TLV_MAX_SIZE: u16 = 0x0006
+pub const HYD1_TLV_VIDEO_BIT_RATE: u16 = 0x0007
+pub const HYD1_TLV_AUDIO_BIT_RATE: u16 = 0x0008
+pub const HYD1_TLV_MAX_FPS_MILLI: u16 = 0x0009
+pub const HYD1_TLV_DISPLAY_ID: u16 = 0x000A
+pub const HYD1_TLV_VIDEO_SOURCE: u16 = 0x000B
+pub const HYD1_TLV_AUDIO_SOURCE: u16 = 0x000C
+pub const HYD1_TLV_AUDIO_DUP: u16 = 0x000D
+pub const HYD1_TLV_CROP: u16 = 0x000E
+pub const HYD1_TLV_NEW_DISPLAY: u16 = 0x000F
+pub const HYD1_TLV_VIDEO_ENCODER: u16 = 0x0010
+pub const HYD1_TLV_AUDIO_ENCODER: u16 = 0x0011
+pub const HYD1_TLV_VIDEO_CODEC_OPTS: u16 = 0x0012
+pub const HYD1_TLV_AUDIO_CODEC_OPTS: u16 = 0x0013
+pub const HYD1_TLV_CAPTURE_ORIENT: u16 = 0x0014
+pub const HYD1_TLV_CAPTURE_ANGLE_MDEG: u16 = 0x0015
+pub const HYD1_TLV_STAY_AWAKE: u16 = 0x0016
+pub const HYD1_TLV_SHOW_TOUCHES: u16 = 0x0017
+pub const HYD1_TLV_POWER_OFF_CLOSE: u16 = 0x0018
+pub const HYD1_TLV_POWER_ON: u16 = 0x0019
+pub const HYD1_TLV_CLIPBOARD_AUTO: u16 = 0x001A
+pub const HYD1_TLV_DOWNSIZE_ERR: u16 = 0x001B
+pub const HYD1_TLV_CLEANUP: u16 = 0x001C
+pub const HYD1_TLV_DISPLAY_IME: u16 = 0x001D
+pub const HYD1_TLV_SCREEN_OFF_MS: u16 = 0x001E
+pub const HYD1_TLV_CAMERA_ID: u16 = 0x001F
+pub const HYD1_TLV_CAMERA_FACING: u16 = 0x0020
+pub const HYD1_TLV_CAMERA_SIZE: u16 = 0x0021
+pub const HYD1_TLV_CAMERA_FPS: u16 = 0x0022
+pub const HYD1_TLV_CAMERA_HIGH_SPD: u16 = 0x0023
+pub const HYD1_TLV_MIN_ALIGN: u16 = 0x0024
+pub const HYD1_TLV_IGNORE_ENC_CON: u16 = 0x0025
+pub const HYD1_TLV_FLEX_DISPLAY: u16 = 0x0026
+pub const HYD1_TLV_VD_DESTROY: u16 = 0x0027
+pub const HYD1_TLV_VD_SYSTEM_DEC: u16 = 0x0028
+pub const HYD1_TLV_LOG_LEVEL: u16 = 0x0029
+
+// ---------------------------------------------------------------------------
+// Frame header
+// ---------------------------------------------------------------------------
+
+/// 8-byte big-endian HYD1 multiplexed frame header:
+/// `[frame_type: u8, flags: u8, stream_id: u16, payload_len: u32]`.
+@derive(Copy, Eq, Show)
+pub struct Hyd1FrameHeader {
+    pub frame_type: u8
+    pub flags: u8
+    pub stream_id: u16
+    pub payload_len: u32
+}
+
+/// Reports whether `frame_type` is a defined HYD1 frame type.
+@inline(always)
+pub fn is_valid_hyd1_frame_type(frame_type: u8) -> bool {
+    match frame_type {
+        HYD1_FRAME_CLIENT_HELLO
+        | HYD1_FRAME_SERVER_HELLO
+        | HYD1_FRAME_ERROR
+        | HYD1_FRAME_VIDEO
+        | HYD1_FRAME_AUDIO
+        | HYD1_FRAME_CONTROL
+        | HYD1_FRAME_DEVICE_MSG
+        | HYD1_FRAME_STREAM_CTRL
+        | HYD1_FRAME_PING
+        | HYD1_FRAME_PONG
+        | HYD1_FRAME_RPC_REQ
+        | HYD1_FRAME_RPC_RESP => true
+        _ => false
+    }
+}
+
+priv fn is_ctrl_plane_frame(frame_type: u8) -> bool {
+    match frame_type {
+        HYD1_FRAME_CLIENT_HELLO
+        | HYD1_FRAME_SERVER_HELLO
+        | HYD1_FRAME_ERROR
+        | HYD1_FRAME_CONTROL
+        | HYD1_FRAME_DEVICE_MSG
+        | HYD1_FRAME_STREAM_CTRL
+        | HYD1_FRAME_PING
+        | HYD1_FRAME_PONG => true
+        _ => false
+    }
+}
+
+/// Encodes an 8-byte big-endian HYD1 frame header into `out`.
+/// Callers invoking under the zero-alloc budget must reserve at least `HYD1_FRAME_HEADER_LEN` bytes.
+@budget(max_heap_allocs: 0)
+pub fn encode_hyd1_frame_header(hdr: Hyd1FrameHeader, mut out: std.bytes.Bytes) {
+    out.push_byte(hdr.frame_type)
+    out.push_byte(hdr.flags)
+    out.push_u16_be(hdr.stream_id)
+    out.push_u32_be(hdr.payload_len)
+}
+
+/// Decodes an 8-byte big-endian HYD1 frame header from `raw` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn decode_hyd1_frame_header(raw: [u8]) -> Hyd1FrameHeader fails { WireError } {
+    if raw.len() < HYD1_FRAME_HEADER_LEN {
+        fail .Truncated
+    }
+    let frame_type = raw[0]
+    if !is_valid_hyd1_frame_type(frame_type) {
+        fail .UnknownMessageType
+    }
+    let flags = raw[1]
+    let stream_id = std.bytes.load_u16_be(raw, 2)
+    let payload_len = std.bytes.load_u32_be(raw, 4)
+    if payload_len > HYD1_MAX_PAYLOAD_LEN {
+        fail .PacketTooLarge
+    }
+    if is_ctrl_plane_frame(frame_type) && payload_len > HYD1_MAX_CTRL_LEN {
+        fail .MessageTooLarge
+    }
+    Hyd1FrameHeader { frame_type, flags, stream_id, payload_len }
+}
+
+// ---------------------------------------------------------------------------
+// TLV entries and codecs
+// ---------------------------------------------------------------------------
+
+/// Owned HYD1 TLV entry (`u16` tag BE + `u16` len BE + value bytes).
+@derive(Eq, Show)
+pub struct Hyd1TlvEntry {
+    pub tag: u16
+    pub value: Vec<u8>
+}
+
+/// Encodes a raw TLV entry into `out`, failing if `value` exceeds `65535` bytes.
+pub fn encode_hyd1_tlv_raw(tag: u16, value: [u8], mut out: std.bytes.Bytes) fails { WireError } {
+    if value.len() > HYD1_MAX_TLV_VALUE_LEN {
+        fail .MessageTooLarge
+    }
+    out.push_u16_be(tag)
+    out.push_u16_be(value.len().to_u16())
+    out.push_bytes(value)
+}
+
+/// Encodes a boolean TLV entry (1 byte: `1` for true, `0` for false).
+pub fn encode_hyd1_tlv_bool(tag: u16, value: bool, mut out: std.bytes.Bytes) {
+    out.push_u16_be(tag)
+    out.push_u16_be(1)
+    out.push_byte(if value { 1 } else { 0 })
+}
+
+/// Encodes an unsigned 8-bit TLV entry (1 byte).
+pub fn encode_hyd1_tlv_u8(tag: u16, value: u8, mut out: std.bytes.Bytes) {
+    out.push_u16_be(tag)
+    out.push_u16_be(1)
+    out.push_byte(value)
+}
+
+/// Encodes an unsigned 32-bit big-endian TLV entry (4 bytes).
+pub fn encode_hyd1_tlv_u32(tag: u16, value: u32, mut out: std.bytes.Bytes) {
+    out.push_u16_be(tag)
+    out.push_u16_be(4)
+    out.push_u32_be(value)
+}
+
+/// Encodes a signed 32-bit big-endian TLV entry (4 bytes, two's complement).
+pub fn encode_hyd1_tlv_i32(tag: u16, value: i32, mut out: std.bytes.Bytes) {
+    out.push_u16_be(tag)
+    out.push_u16_be(4)
+    out.push_u32_be(value.cast_unsigned())
+}
+
+/// Encodes a signed 64-bit big-endian TLV entry (8 bytes, two's complement).
+pub fn encode_hyd1_tlv_i64(tag: u16, value: i64, mut out: std.bytes.Bytes) {
+    out.push_u16_be(tag)
+    out.push_u16_be(8)
+    out.push_u64_be(value.cast_unsigned())
+}
+
+/// Encodes a UTF-8 string TLV entry, failing if `value` exceeds `65535` bytes.
+pub fn encode_hyd1_tlv_str(tag: u16, value: str, mut out: std.bytes.Bytes) fails { WireError } {
+    if value.len() > HYD1_MAX_TLV_VALUE_LEN {
+        fail .MessageTooLarge
+    }
+    out.push_u16_be(tag)
+    out.push_u16_be(value.len().to_u16())
+    out.push_str(value)
+}
+
+/// Decodes exactly `expected_count` TLVs from `raw`, enforcing `HYD1_MAX_TLV_COUNT`
+/// and rejecting truncated entries or trailing bytes.
+pub fn decode_hyd1_tlvs(raw: [u8], expected_count: u16) -> Vec<Hyd1TlvEntry> fails { WireError } {
+    if expected_count > HYD1_MAX_TLV_COUNT {
+        fail .MessageTooLarge
+    }
+    let count = expected_count.to_u64()
+    let entries: Vec<Hyd1TlvEntry> = Vec.with_capacity(count)
+    let pos: u64 = 0
+    for _ in 0..count {
+        if raw.len() - pos < 4 {
+            fail .Truncated
+        }
+        let tag = std.bytes.load_u16_be(raw, pos)
+        let vlen = std.bytes.load_u16_be(raw, pos + 2).to_u64()
+        pos += 4
+        if raw.len() - pos < vlen {
+            fail .Truncated
+        }
+        let val_buf = std.bytes.Bytes.with_capacity(vlen)
+        if vlen > 0 {
+            val_buf.push_bytes(raw[pos..(pos + vlen)])
+        }
+        pos += vlen
+        entries.push(Hyd1TlvEntry { tag, value: std.bytes.Bytes.into_vec(move val_buf) })
+    }
+    if pos != raw.len() {
+        fail .InvalidHeader
+    }
+    entries
+}
+
+/// Decodes a boolean value from a 1-byte TLV entry (`0` or `1`).
+pub fn decode_hyd1_tlv_bool(entry: Hyd1TlvEntry) -> bool fails { WireError } {
+    if entry.value.len() != 1 {
+        fail .InvalidHeader
+    }
+    match entry.value[0] {
+        0 => false
+        1 => true
+        _ => fail .InvalidHeader
+    }
+}
+
+/// Decodes a `u8` value from a 1-byte TLV entry.
+pub fn decode_hyd1_tlv_u8(entry: Hyd1TlvEntry) -> u8 fails { WireError } {
+    if entry.value.len() != 1 {
+        fail .InvalidHeader
+    }
+    entry.value[0]
+}
+
+/// Decodes a big-endian `u32` value from a 4-byte TLV entry.
+pub fn decode_hyd1_tlv_u32(entry: Hyd1TlvEntry) -> u32 fails { WireError } {
+    if entry.value.len() != 4 {
+        fail .InvalidHeader
+    }
+    std.bytes.load_u32_be(entry.value, 0)
+}
+
+/// Decodes a big-endian `i32` value from a 4-byte TLV entry.
+pub fn decode_hyd1_tlv_i32(entry: Hyd1TlvEntry) -> i32 fails { WireError } {
+    if entry.value.len() != 4 {
+        fail .InvalidHeader
+    }
+    std.bytes.load_i32_be(entry.value, 0)
+}
+
+/// Decodes a big-endian `i64` value from an 8-byte TLV entry.
+pub fn decode_hyd1_tlv_i64(entry: Hyd1TlvEntry) -> i64 fails { WireError } {
+    if entry.value.len() != 8 {
+        fail .InvalidHeader
+    }
+    std.bytes.load_i64_be(entry.value, 0)
+}
+
+/// Decodes a UTF-8 string value from a TLV entry.
+pub fn decode_hyd1_tlv_str(entry: Hyd1TlvEntry) -> str fails { WireError } {
+    std.text.from_utf8_slice(entry.value) catch { std.Malformed { .. } => fail .InvalidUtf8 }
+}
+
+// ---------------------------------------------------------------------------
+// Hex auth token helper
+// ---------------------------------------------------------------------------
+
+/// Decodes a 32-character hexadecimal string into a 16-byte HYD1 auth token.
+pub fn decode_hex_token_16(hex: str) -> Vec<u8> fails { WireError } {
+    if hex.len() != HYD1_AUTH_TOKEN_LEN * 2 {
+        fail .InvalidHeader
+    }
+    let out = std.bytes.Bytes.with_capacity(HYD1_AUTH_TOKEN_LEN)
+    let decoded = out.push_hex_decoded(hex) catch { std.Malformed { .. } => fail .InvalidHeader }
+    if decoded != HYD1_AUTH_TOKEN_LEN || out.len() != HYD1_AUTH_TOKEN_LEN {
+        fail .InvalidHeader
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// ClientHello / ServerHello / Error
+// ---------------------------------------------------------------------------
+
+/// HYD1 ClientHello handshake payload:
+/// `[magic:4B, proto_ver:u16, token_len:u8, reserved:u8, token:16B, client_caps:u32, tlv_count:u16, tlvs...]`.
+@derive(Eq, Show)
+pub struct Hyd1ClientHello {
+    pub proto_ver: u16 = HYD1_PROTO_VERSION
+    pub token: Vec<u8>
+    pub client_caps: u32
+    pub tlvs: Vec<Hyd1TlvEntry>
+}
+
+/// Encodes a HYD1 ClientHello payload into `out`.
+pub fn encode_hyd1_client_hello(msg: Hyd1ClientHello, mut out: std.bytes.Bytes) fails { WireError } {
+    if msg.token.len() != HYD1_AUTH_TOKEN_LEN {
+        fail .InvalidHeader
+    }
+    if msg.tlvs.len() > HYD1_MAX_TLV_COUNT.to_u64() {
+        fail .MessageTooLarge
+    }
+    let start = out.len()
+    out.push_u32_be(HYD1_MAGIC)
+    out.push_u16_be(msg.proto_ver)
+    out.push_byte(HYD1_AUTH_TOKEN_LEN.to_u8())
+    out.push_byte(0)
+    out.push_bytes(msg.token)
+    out.push_u32_be(msg.client_caps)
+    out.push_u16_be(msg.tlvs.len().to_u16())
+    for entry in msg.tlvs {
+        encode_hyd1_tlv_raw(entry.tag, entry.value, mut out)?
+    }
+    if out.len() - start > HYD1_MAX_CTRL_LEN.to_u64() {
+        out.truncate(start)
+        fail .MessageTooLarge
+    }
+}
+
+/// Decodes a HYD1 ClientHello payload from `raw`.
+pub fn decode_hyd1_client_hello(raw: [u8]) -> Hyd1ClientHello fails { WireError } {
+    if raw.len() > HYD1_MAX_CTRL_LEN.to_u64() {
+        fail .MessageTooLarge
+    }
+    if raw.len() < HYD1_CLIENT_HELLO_FIXED_LEN {
+        fail .Truncated
+    }
+    let magic = std.bytes.load_u32_be(raw, 0)
+    if magic != HYD1_MAGIC {
+        fail .InvalidHeader
+    }
+    let proto_ver = std.bytes.load_u16_be(raw, 4)
+    if proto_ver != HYD1_PROTO_VERSION {
+        fail .InvalidHeader
+    }
+    let token_len = raw[6].to_u64()
+    let reserved = raw[7]
+    if token_len != HYD1_AUTH_TOKEN_LEN || reserved != 0 {
+        fail .InvalidHeader
+    }
+    let tok_buf = std.bytes.Bytes.with_capacity(HYD1_AUTH_TOKEN_LEN)
+    tok_buf.push_bytes(raw[8..24])
+    let client_caps = std.bytes.load_u32_be(raw, 24)
+    let tlv_count = std.bytes.load_u16_be(raw, 28)
+    let tlvs = decode_hyd1_tlvs(raw[HYD1_CLIENT_HELLO_FIXED_LEN..], tlv_count)?
+    Hyd1ClientHello {
+        proto_ver
+        token: std.bytes.Bytes.into_vec(move tok_buf)
+        client_caps
+        tlvs
+    }
+}
+
+/// HYD1 ServerHello handshake payload:
+/// `[magic:4B, proto_ver:u16, status:u16, server_caps:u32, device_sdk:u16, display_w:u32,
+///   display_h:u32, video_codec:u32, audio_codec:u32, model_len:u16, model_utf8,
+///   abi_len:u8, abi_utf8, jar_hash_len:u8, jar_hash_utf8]`.
+@derive(Eq, Show)
+pub struct Hyd1ServerHello {
+    pub proto_ver: u16 = HYD1_PROTO_VERSION
+    pub status: u16 = 0
+    pub server_caps: u32
+    pub device_sdk: u16
+    pub display_w: u32
+    pub display_h: u32
+    pub video_codec: u32
+    pub audio_codec: u32
+    pub model: str
+    pub abi: str
+    pub jar_hash: str
+}
+
+/// Encodes a HYD1 ServerHello payload into `out`.
+pub fn encode_hyd1_server_hello(msg: Hyd1ServerHello, mut out: std.bytes.Bytes) fails { WireError } {
+    if msg.model.len() > HYD1_MAX_MODEL_LEN
+        || msg.abi.len() > HYD1_MAX_SHORT_STR_LEN
+        || msg.jar_hash.len() > HYD1_MAX_SHORT_STR_LEN
+    {
+        fail .MessageTooLarge
+    }
+    let start = out.len()
+    out.push_u32_be(HYD1_MAGIC)
+    out.push_u16_be(msg.proto_ver)
+    out.push_u16_be(msg.status)
+    out.push_u32_be(msg.server_caps)
+    out.push_u16_be(msg.device_sdk)
+    out.push_u32_be(msg.display_w)
+    out.push_u32_be(msg.display_h)
+    out.push_u32_be(msg.video_codec)
+    out.push_u32_be(msg.audio_codec)
+    out.push_u16_be(msg.model.len().to_u16())
+    out.push_str(msg.model)
+    out.push_byte(msg.abi.len().to_u8())
+    out.push_str(msg.abi)
+    out.push_byte(msg.jar_hash.len().to_u8())
+    out.push_str(msg.jar_hash)
+    if out.len() - start > HYD1_MAX_CTRL_LEN.to_u64() {
+        out.truncate(start)
+        fail .MessageTooLarge
+    }
+}
+
+priv fn decode_hyd1_utf8_field(raw: [u8], pos: u64, len: u64) -> str fails { WireError } {
+    if raw.len() - pos < len {
+        fail .Truncated
+    }
+    std.text.from_utf8_slice(raw[pos..(pos + len)]) catch { std.Malformed { .. } => fail .InvalidUtf8 }
+}
+
+/// Decodes a HYD1 ServerHello payload from `raw`.
+pub fn decode_hyd1_server_hello(raw: [u8]) -> Hyd1ServerHello fails { WireError } {
+    if raw.len() > HYD1_MAX_CTRL_LEN.to_u64() {
+        fail .MessageTooLarge
+    }
+    if raw.len() < HYD1_SERVER_HELLO_FIXED_LEN {
+        fail .Truncated
+    }
+    let magic = std.bytes.load_u32_be(raw, 0)
+    if magic != HYD1_MAGIC {
+        fail .InvalidHeader
+    }
+    let proto_ver = std.bytes.load_u16_be(raw, 4)
+    if proto_ver != HYD1_PROTO_VERSION {
+        fail .InvalidHeader
+    }
+    let status = std.bytes.load_u16_be(raw, 6)
+    let server_caps = std.bytes.load_u32_be(raw, 8)
+    let device_sdk = std.bytes.load_u16_be(raw, 12)
+    let display_w = std.bytes.load_u32_be(raw, 14)
+    let display_h = std.bytes.load_u32_be(raw, 18)
+    let video_codec = std.bytes.load_u32_be(raw, 22)
+    let audio_codec = std.bytes.load_u32_be(raw, 26)
+    let model_len = std.bytes.load_u16_be(raw, 30).to_u64()
+    let pos: u64 = HYD1_SERVER_HELLO_FIXED_LEN
+    let model = decode_hyd1_utf8_field(raw, pos, model_len)?
+    pos += model_len
+    if raw.len() - pos < 1 {
+        fail .Truncated
+    }
+    let abi_len = raw[pos].to_u64()
+    pos += 1
+    let abi = decode_hyd1_utf8_field(raw, pos, abi_len)?
+    pos += abi_len
+    if raw.len() - pos < 1 {
+        fail .Truncated
+    }
+    let jar_hash_len = raw[pos].to_u64()
+    pos += 1
+    let jar_hash = decode_hyd1_utf8_field(raw, pos, jar_hash_len)?
+    pos += jar_hash_len
+    if pos != raw.len() {
+        fail .InvalidHeader
+    }
+    Hyd1ServerHello {
+        proto_ver
+        status
+        server_caps
+        device_sdk
+        display_w
+        display_h
+        video_codec
+        audio_codec
+        model
+        abi
+        jar_hash
+    }
+}
+
+/// HYD1 ERROR frame payload: `[code: u32 BE, msg_len: u32 BE, message_utf8]`.
+@derive(Eq, Show)
+pub struct Hyd1ErrorFrame {
+    pub code: u32
+    pub message: str
+}
+
+/// Encodes a HYD1 Error frame payload into `out`.
+pub fn encode_hyd1_error(msg: Hyd1ErrorFrame, mut out: std.bytes.Bytes) fails { WireError } {
+    let max_msg = HYD1_MAX_CTRL_LEN.to_u64() - HYD1_ERROR_FIXED_LEN
+    if msg.message.len() > max_msg {
+        fail .MessageTooLarge
+    }
+    out.push_u32_be(msg.code)
+    out.push_u32_be(msg.message.len().to_u32())
+    out.push_str(msg.message)
+}
+
+/// Decodes a HYD1 Error frame payload from `raw`.
+pub fn decode_hyd1_error(raw: [u8]) -> Hyd1ErrorFrame fails { WireError } {
+    if raw.len() > HYD1_MAX_CTRL_LEN.to_u64() {
+        fail .MessageTooLarge
+    }
+    if raw.len() < HYD1_ERROR_FIXED_LEN {
+        fail .Truncated
+    }
+    let code = std.bytes.load_u32_be(raw, 0)
+    let msg_len = std.bytes.load_u32_be(raw, 4).to_u64()
+    let max_msg = HYD1_MAX_CTRL_LEN.to_u64() - HYD1_ERROR_FIXED_LEN
+    if msg_len > max_msg {
+        fail .MessageTooLarge
+    }
+    let message = decode_hyd1_utf8_field(raw, HYD1_ERROR_FIXED_LEN, msg_len)?
+    if HYD1_ERROR_FIXED_LEN + msg_len != raw.len() {
+        fail .InvalidHeader
+    }
+    Hyd1ErrorFrame { code, message }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-alloc media metadata and control records
+// ---------------------------------------------------------------------------
+
+/// 24-byte big-endian video frame metadata prefix.
+@derive(Copy, Eq, Show)
+pub struct Hyd1VideoMeta {
+    pub pts_us: u64
+    pub capture_mono_us: u64
+    pub encode_done_mono_us: u64
+}
+
+/// Encodes `Hyd1VideoMeta` (24B BE) into `out` without allocating when reserved.
+@budget(max_heap_allocs: 0)
+pub fn encode_hyd1_video_meta(meta: Hyd1VideoMeta, mut out: std.bytes.Bytes) {
+    out.push_u64_be(meta.pts_us)
+    out.push_u64_be(meta.capture_mono_us)
+    out.push_u64_be(meta.encode_done_mono_us)
+}
+
+/// Decodes `Hyd1VideoMeta` (24B BE) from the start of `raw` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn decode_hyd1_video_meta(raw: [u8]) -> Hyd1VideoMeta fails { WireError } {
+    if raw.len() < HYD1_VIDEO_META_LEN {
+        fail .Truncated
+    }
+    Hyd1VideoMeta {
+        pts_us: std.bytes.load_u64_be(raw, 0)
+        capture_mono_us: std.bytes.load_u64_be(raw, 8)
+        encode_done_mono_us: std.bytes.load_u64_be(raw, 16)
+    }
+}
+
+/// 12-byte big-endian video session reset payload.
+@derive(Copy, Eq, Show)
+pub struct Hyd1VideoReset {
+    pub width: u32
+    pub height: u32
+    pub flags: u32
+}
+
+/// Encodes `Hyd1VideoReset` (12B BE) into `out` without allocating when reserved.
+@budget(max_heap_allocs: 0)
+pub fn encode_hyd1_video_reset(reset: Hyd1VideoReset, mut out: std.bytes.Bytes) {
+    out.push_u32_be(reset.width)
+    out.push_u32_be(reset.height)
+    out.push_u32_be(reset.flags)
+}
+
+/// Decodes `Hyd1VideoReset` (exact 12B BE) from `raw` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn decode_hyd1_video_reset(raw: [u8]) -> Hyd1VideoReset fails { WireError } {
+    if raw.len() < HYD1_VIDEO_RESET_LEN {
+        fail .Truncated
+    }
+    if raw.len() > HYD1_VIDEO_RESET_LEN {
+        fail .InvalidHeader
+    }
+    Hyd1VideoReset {
+        width: std.bytes.load_u32_be(raw, 0)
+        height: std.bytes.load_u32_be(raw, 4)
+        flags: std.bytes.load_u32_be(raw, 8)
+    }
+}
+
+/// 16-byte big-endian audio frame metadata prefix.
+@derive(Copy, Eq, Show)
+pub struct Hyd1AudioMeta {
+    pub pts_us: u64
+    pub capture_mono_us: u64
+}
+
+/// Encodes `Hyd1AudioMeta` (16B BE) into `out` without allocating when reserved.
+@budget(max_heap_allocs: 0)
+pub fn encode_hyd1_audio_meta(meta: Hyd1AudioMeta, mut out: std.bytes.Bytes) {
+    out.push_u64_be(meta.pts_us)
+    out.push_u64_be(meta.capture_mono_us)
+}
+
+/// Decodes `Hyd1AudioMeta` (16B BE) from the start of `raw` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn decode_hyd1_audio_meta(raw: [u8]) -> Hyd1AudioMeta fails { WireError } {
+    if raw.len() < HYD1_AUDIO_META_LEN {
+        fail .Truncated
+    }
+    Hyd1AudioMeta {
+        pts_us: std.bytes.load_u64_be(raw, 0)
+        capture_mono_us: std.bytes.load_u64_be(raw, 8)
+    }
+}
+
+/// 9-byte big-endian stream control payload: `[action: u8, arg0: u32, arg1: u32]`.
+@derive(Copy, Eq, Show)
+pub struct Hyd1StreamCtrl {
+    pub action: u8
+    pub arg0: u32
+    pub arg1: u32
+}
+
+priv fn is_valid_sctrl_action(action: u8) -> bool {
+    match action {
+        HYD1_SCTRL_SET_BITRATE
+        | HYD1_SCTRL_SET_MAX_FPS
+        | HYD1_SCTRL_REQUEST_KEYFRAME
+        | HYD1_SCTRL_PAUSE_STREAM
+        | HYD1_SCTRL_RESUME_STREAM
+        | HYD1_SCTRL_SWITCH_DISPLAY => true
+        _ => false
+    }
+}
+
+/// Encodes `Hyd1StreamCtrl` (9B BE) into `out` without allocating when reserved.
+@budget(max_heap_allocs: 0)
+pub fn encode_hyd1_stream_ctrl(ctrl: Hyd1StreamCtrl, mut out: std.bytes.Bytes) {
+    out.push_byte(ctrl.action)
+    out.push_u32_be(ctrl.arg0)
+    out.push_u32_be(ctrl.arg1)
+}
+
+/// Decodes `Hyd1StreamCtrl` (exact 9B BE) from `raw` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn decode_hyd1_stream_ctrl(raw: [u8]) -> Hyd1StreamCtrl fails { WireError } {
+    if raw.len() < HYD1_STREAM_CTRL_LEN {
+        fail .Truncated
+    }
+    if raw.len() > HYD1_STREAM_CTRL_LEN {
+        fail .InvalidHeader
+    }
+    let action = raw[0]
+    if !is_valid_sctrl_action(action) {
+        fail .UnknownMessageType
+    }
+    Hyd1StreamCtrl {
+        action
+        arg0: std.bytes.load_u32_be(raw, 1)
+        arg1: std.bytes.load_u32_be(raw, 5)
+    }
+}
+
+/// 8-byte big-endian PING payload.
+@derive(Copy, Eq, Show)
+pub struct Hyd1Ping {
+    pub client_mono_us: u64
+}
+
+/// Encodes `Hyd1Ping` (8B BE) into `out` without allocating when reserved.
+@budget(max_heap_allocs: 0)
+pub fn encode_hyd1_ping(ping: Hyd1Ping, mut out: std.bytes.Bytes) {
+    out.push_u64_be(ping.client_mono_us)
+}
+
+/// Decodes `Hyd1Ping` (exact 8B BE) from `raw` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn decode_hyd1_ping(raw: [u8]) -> Hyd1Ping fails { WireError } {
+    if raw.len() < HYD1_PING_LEN {
+        fail .Truncated
+    }
+    if raw.len() > HYD1_PING_LEN {
+        fail .InvalidHeader
+    }
+    Hyd1Ping { client_mono_us: std.bytes.load_u64_be(raw, 0) }
+}
+
+/// 16-byte big-endian PONG payload.
+@derive(Copy, Eq, Show)
+pub struct Hyd1Pong {
+    pub client_mono_us: u64
+    pub server_mono_us: u64
+}
+
+/// Encodes `Hyd1Pong` (16B BE) into `out` without allocating when reserved.
+@budget(max_heap_allocs: 0)
+pub fn encode_hyd1_pong(pong: Hyd1Pong, mut out: std.bytes.Bytes) {
+    out.push_u64_be(pong.client_mono_us)
+    out.push_u64_be(pong.server_mono_us)
+}
+
+/// Decodes `Hyd1Pong` (exact 16B BE) from `raw` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn decode_hyd1_pong(raw: [u8]) -> Hyd1Pong fails { WireError } {
+    if raw.len() < HYD1_PONG_LEN {
+        fail .Truncated
+    }
+    if raw.len() > HYD1_PONG_LEN {
+        fail .InvalidHeader
+    }
+    Hyd1Pong {
+        client_mono_us: std.bytes.load_u64_be(raw, 0)
+        server_mono_us: std.bytes.load_u64_be(raw, 8)
+    }
+}
+
+/// 4-byte big-endian RPC header prefix: `[opcode: u16, status: u16]`.
+@derive(Copy, Eq, Show)
+pub struct Hyd1RpcHeader {
+    pub opcode: u16
+    pub status: u16
+}
+
+/// Encodes `Hyd1RpcHeader` (4B BE) into `out` without allocating when reserved.
+@budget(max_heap_allocs: 0)
+pub fn encode_hyd1_rpc_header(hdr: Hyd1RpcHeader, mut out: std.bytes.Bytes) {
+    out.push_u16_be(hdr.opcode)
+    out.push_u16_be(hdr.status)
+}
+
+/// Decodes `Hyd1RpcHeader` (4B BE) from the start of `raw` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn decode_hyd1_rpc_header(raw: [u8]) -> Hyd1RpcHeader fails { WireError } {
+    if raw.len() < HYD1_RPC_HEADER_LEN {
+        fail .Truncated
+    }
+    Hyd1RpcHeader {
+        opcode: std.bytes.load_u16_be(raw, 0)
+        status: std.bytes.load_u16_be(raw, 2)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Primitive session configuration TLV encoder helper
+// ---------------------------------------------------------------------------
+
+/// Primitive HYD1 session configuration fields matching TLV tags `0x0001..=0x0029`.
+@derive(Eq, Show)
+pub struct Hyd1SessionConfig {
+    pub video: bool = true
+    pub audio: bool = true
+    pub control: bool = true
+    pub video_codec: u32 = VIDEO_CODEC_H264
+    pub audio_codec: u32 = AUDIO_CODEC_OPUS
+    pub max_size: u32 = 0
+    pub video_bit_rate: u32 = 0
+    pub audio_bit_rate: u32 = 0
+    pub max_fps_milli: u32 = 0
+    pub display_id: u32 = 0
+    pub video_source: u8 = 0
+    pub audio_source: u8 = 0
+    pub audio_dup: bool = false
+    pub crop: str = ""
+    pub new_display: str = ""
+    pub has_new_display: bool = false
+    pub video_encoder: str = ""
+    pub audio_encoder: str = ""
+    pub video_codec_opts: str = ""
+    pub audio_codec_opts: str = ""
+    pub capture_orient: u8 = 0
+    pub capture_angle_mdeg: i32 = 0
+    pub stay_awake: bool = false
+    pub show_touches: bool = false
+    pub power_off_close: bool = false
+    pub power_on: bool = true
+    pub clipboard_auto: bool = true
+    pub downsize_err: bool = true
+    pub cleanup: bool = true
+    pub display_ime: u8 = 0
+    pub screen_off_ms: i64 = -1
+    pub camera_id: str = ""
+    pub camera_facing: u8 = 0
+    pub camera_size: str = ""
+    pub camera_fps: u32 = 0
+    pub camera_high_spd: bool = false
+    pub min_align: u8 = 1
+    pub ignore_enc_con: bool = false
+    pub flex_display: bool = false
+    pub vd_destroy: bool = true
+    pub vd_system_dec: bool = true
+    pub log_level: u8 = 2
+}
+
+/// Encodes all configured HYD1 session options as TLV entries into `out` and returns
+/// the number of TLV entries written.
+pub fn encode_options_tlv_bytes(config: Hyd1SessionConfig, mut out: std.bytes.Bytes) -> u16 fails { WireError } {
+    let count: u16 = 0
+    encode_hyd1_tlv_bool(HYD1_TLV_VIDEO, config.video, mut out); count += 1
+    encode_hyd1_tlv_bool(HYD1_TLV_AUDIO, config.audio, mut out); count += 1
+    encode_hyd1_tlv_bool(HYD1_TLV_CONTROL, config.control, mut out); count += 1
+    encode_hyd1_tlv_u32(HYD1_TLV_VIDEO_CODEC, config.video_codec, mut out); count += 1
+    encode_hyd1_tlv_u32(HYD1_TLV_AUDIO_CODEC, config.audio_codec, mut out); count += 1
+    if config.max_size != 0 {
+        encode_hyd1_tlv_u32(HYD1_TLV_MAX_SIZE, config.max_size, mut out); count += 1
+    }
+    if config.video_bit_rate != 0 {
+        encode_hyd1_tlv_u32(HYD1_TLV_VIDEO_BIT_RATE, config.video_bit_rate, mut out); count += 1
+    }
+    if config.audio_bit_rate != 0 {
+        encode_hyd1_tlv_u32(HYD1_TLV_AUDIO_BIT_RATE, config.audio_bit_rate, mut out); count += 1
+    }
+    if config.max_fps_milli != 0 {
+        encode_hyd1_tlv_u32(HYD1_TLV_MAX_FPS_MILLI, config.max_fps_milli, mut out); count += 1
+    }
+    if config.display_id != 0 {
+        encode_hyd1_tlv_u32(HYD1_TLV_DISPLAY_ID, config.display_id, mut out); count += 1
+    }
+    if config.video_source != 0 {
+        encode_hyd1_tlv_u8(HYD1_TLV_VIDEO_SOURCE, config.video_source, mut out); count += 1
+    }
+    if config.audio_source != 0 {
+        encode_hyd1_tlv_u8(HYD1_TLV_AUDIO_SOURCE, config.audio_source, mut out); count += 1
+    }
+    if config.audio_dup {
+        encode_hyd1_tlv_bool(HYD1_TLV_AUDIO_DUP, true, mut out); count += 1
+    }
+    if !config.crop.is_empty() {
+        encode_hyd1_tlv_str(HYD1_TLV_CROP, config.crop, mut out)?; count += 1
+    }
+    if config.has_new_display {
+        encode_hyd1_tlv_str(HYD1_TLV_NEW_DISPLAY, config.new_display, mut out)?; count += 1
+    }
+    if !config.video_encoder.is_empty() {
+        encode_hyd1_tlv_str(HYD1_TLV_VIDEO_ENCODER, config.video_encoder, mut out)?; count += 1
+    }
+    if !config.audio_encoder.is_empty() {
+        encode_hyd1_tlv_str(HYD1_TLV_AUDIO_ENCODER, config.audio_encoder, mut out)?; count += 1
+    }
+    if !config.video_codec_opts.is_empty() {
+        encode_hyd1_tlv_str(HYD1_TLV_VIDEO_CODEC_OPTS, config.video_codec_opts, mut out)?; count += 1
+    }
+    if !config.audio_codec_opts.is_empty() {
+        encode_hyd1_tlv_str(HYD1_TLV_AUDIO_CODEC_OPTS, config.audio_codec_opts, mut out)?; count += 1
+    }
+    if config.capture_orient != 0 {
+        encode_hyd1_tlv_u8(HYD1_TLV_CAPTURE_ORIENT, config.capture_orient, mut out); count += 1
+    }
+    if config.capture_angle_mdeg != 0 {
+        encode_hyd1_tlv_i32(HYD1_TLV_CAPTURE_ANGLE_MDEG, config.capture_angle_mdeg, mut out); count += 1
+    }
+    if config.stay_awake {
+        encode_hyd1_tlv_bool(HYD1_TLV_STAY_AWAKE, true, mut out); count += 1
+    }
+    if config.show_touches {
+        encode_hyd1_tlv_bool(HYD1_TLV_SHOW_TOUCHES, true, mut out); count += 1
+    }
+    if config.power_off_close {
+        encode_hyd1_tlv_bool(HYD1_TLV_POWER_OFF_CLOSE, true, mut out); count += 1
+    }
+    if !config.power_on {
+        encode_hyd1_tlv_bool(HYD1_TLV_POWER_ON, false, mut out); count += 1
+    }
+    if !config.clipboard_auto {
+        encode_hyd1_tlv_bool(HYD1_TLV_CLIPBOARD_AUTO, false, mut out); count += 1
+    }
+    if !config.downsize_err {
+        encode_hyd1_tlv_bool(HYD1_TLV_DOWNSIZE_ERR, false, mut out); count += 1
+    }
+    if !config.cleanup {
+        encode_hyd1_tlv_bool(HYD1_TLV_CLEANUP, false, mut out); count += 1
+    }
+    if config.display_ime != 0 {
+        encode_hyd1_tlv_u8(HYD1_TLV_DISPLAY_IME, config.display_ime, mut out); count += 1
+    }
+    if config.screen_off_ms != -1 {
+        encode_hyd1_tlv_i64(HYD1_TLV_SCREEN_OFF_MS, config.screen_off_ms, mut out); count += 1
+    }
+    if !config.camera_id.is_empty() {
+        encode_hyd1_tlv_str(HYD1_TLV_CAMERA_ID, config.camera_id, mut out)?; count += 1
+    }
+    if config.camera_facing != 0 {
+        encode_hyd1_tlv_u8(HYD1_TLV_CAMERA_FACING, config.camera_facing, mut out); count += 1
+    }
+    if !config.camera_size.is_empty() {
+        encode_hyd1_tlv_str(HYD1_TLV_CAMERA_SIZE, config.camera_size, mut out)?; count += 1
+    }
+    if config.camera_fps != 0 {
+        encode_hyd1_tlv_u32(HYD1_TLV_CAMERA_FPS, config.camera_fps, mut out); count += 1
+    }
+    if config.camera_high_spd {
+        encode_hyd1_tlv_bool(HYD1_TLV_CAMERA_HIGH_SPD, true, mut out); count += 1
+    }
+    if config.min_align != 1 {
+        encode_hyd1_tlv_u8(HYD1_TLV_MIN_ALIGN, config.min_align, mut out); count += 1
+    }
+    if config.ignore_enc_con {
+        encode_hyd1_tlv_bool(HYD1_TLV_IGNORE_ENC_CON, true, mut out); count += 1
+    }
+    if config.flex_display {
+        encode_hyd1_tlv_bool(HYD1_TLV_FLEX_DISPLAY, true, mut out); count += 1
+    }
+    if !config.vd_destroy {
+        encode_hyd1_tlv_bool(HYD1_TLV_VD_DESTROY, false, mut out); count += 1
+    }
+    if !config.vd_system_dec {
+        encode_hyd1_tlv_bool(HYD1_TLV_VD_SYSTEM_DEC, false, mut out); count += 1
+    }
+    encode_hyd1_tlv_u8(HYD1_TLV_LOG_LEVEL, config.log_level, mut out); count += 1
+    count
+}

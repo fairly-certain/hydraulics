@@ -1,0 +1,261 @@
+namespace hydraulics.core
+
+@budget(max_heap_allocs: 0)
+priv fn budget_abr_on_sample(mut ctrl: AbrController, sample: AbrSample) -> AbrAction {
+    ctrl.on_sample(sample)
+}
+
+test "abr congestion backoff on rtt inflation, queue depth, and dropped frames" {
+    let cfg = AbrConfig {
+        min_bitrate_bps: 1_000_000
+        max_bitrate_bps: 12_000_000
+        initial_bitrate_bps: 8_000_000
+        min_fps: 15
+        max_fps: 60
+        down_cooldown_ns: ABR_MIN_DOWN_COOLDOWN_NS
+        up_cooldown_ns: ABR_MIN_UP_COOLDOWN_NS
+    }
+    let ctrl = AbrController.new(cfg)
+
+    // Initialize baseline RTT at 20 ms (threshold = max(50 ms, 45 ms) = 50 ms)
+    let init = budget_abr_on_sample(mut ctrl, AbrSample {
+        now_ns: 1_000_000_000
+        rtt_us: 20_000
+        queue_depth: 0
+        dropped_frames: 0
+        encode_us: 4_000
+    })
+    assert !init.changed
+    assert ctrl.baseline_rtt_us() == 20_000
+
+    // Mild RTT increase below threshold (45 ms <= 50 ms) does not trigger backoff
+    let mild = budget_abr_on_sample(mut ctrl, AbrSample {
+        now_ns: 2_000_000_000
+        rtt_us: 45_000
+        queue_depth: 2
+        dropped_frames: 0
+        encode_us: 4_000
+    })
+    assert !mild.changed
+
+    // RTT inflation above threshold (51 ms > 50 ms) triggers 0.75x backoff + keyframe
+    let rtt_drop = budget_abr_on_sample(mut ctrl, AbrSample {
+        now_ns: 3_000_000_000
+        rtt_us: 51_000
+        queue_depth: 0
+        dropped_frames: 0
+        encode_us: 4_000
+    })
+    assert rtt_drop.changed
+    assert rtt_drop.bitrate_bps == 6_000_000
+    assert rtt_drop.max_fps == 60
+    assert rtt_drop.request_keyframe
+    // Baseline holds its floor against congestion spikes
+    assert ctrl.baseline_rtt_us() == 20_000
+
+    // Within 1.5s cooldown, queue depth congestion is suppressed
+    let suppressed = budget_abr_on_sample(mut ctrl, AbrSample {
+        now_ns: 4_000_000_000
+        rtt_us: 20_000
+        queue_depth: 4
+        dropped_frames: 1
+        encode_us: 4_000
+    })
+    assert !suppressed.changed
+    assert ctrl.bitrate_bps() == 6_000_000
+
+    // After 1.5s cooldown, queue_depth >= 4 triggers 0.75x backoff
+    let q_drop = budget_abr_on_sample(mut ctrl, AbrSample {
+        now_ns: 4_500_000_000
+        rtt_us: 20_000
+        queue_depth: 4
+        dropped_frames: 0
+        encode_us: 4_000
+    })
+    assert q_drop.changed
+    assert q_drop.bitrate_bps == 4_500_000
+    assert q_drop.request_keyframe
+
+    // After another 1.5s cooldown, dropped_frames > 0 triggers 0.75x backoff
+    let df_drop = budget_abr_on_sample(mut ctrl, AbrSample {
+        now_ns: 6_000_000_000
+        rtt_us: 20_000
+        queue_depth: 0
+        dropped_frames: 2
+        encode_us: 4_000
+    })
+    assert df_drop.changed
+    assert df_drop.bitrate_bps == 3_375_000
+    assert df_drop.request_keyframe
+}
+
+test "abr enforces min cooldown floors, bitrate floor, and fps step-down" {
+    // Pass overly short cooldowns; controller must enforce >= 1.5s down and >= 3.0s up
+    let cfg = AbrConfig {
+        min_bitrate_bps: 1_000_000
+        max_bitrate_bps: 4_000_000
+        initial_bitrate_bps: 1_200_000
+        min_fps: 15
+        max_fps: 60
+        down_cooldown_ns: 100_000_000
+        up_cooldown_ns: 100_000_000
+    }
+    let ctrl = AbrController.new(cfg)
+
+    let a1 = budget_abr_on_sample(mut ctrl, AbrSample {
+        now_ns: 1_000_000_000
+        rtt_us: 10_000
+        queue_depth: 5
+        dropped_frames: 0
+        encode_us: 3_000
+    })
+    assert a1.changed && a1.bitrate_bps == 1_000_000 && a1.max_fps == 60
+
+    // Still inside enforced 1.5s floor
+    let blocked = budget_abr_on_sample(mut ctrl, AbrSample {
+        now_ns: 2_000_000_000
+        rtt_us: 10_000
+        queue_depth: 5
+        dropped_frames: 0
+        encode_us: 3_000
+    })
+    assert !blocked.changed
+
+    // Once bitrate is floored at min_bitrate_bps, further congestion reduces fps
+    let fps_drop = budget_abr_on_sample(mut ctrl, AbrSample {
+        now_ns: 2_500_000_000
+        rtt_us: 10_000
+        queue_depth: 5
+        dropped_frames: 0
+        encode_us: 3_000
+    })
+    assert fps_drop.changed
+    assert fps_drop.bitrate_bps == 1_000_000
+    assert fps_drop.max_fps == 45
+    assert fps_drop.request_keyframe
+
+    // Step down until min_fps floor holds (60 -> 45 -> 33 -> 24 -> 18 -> 15)
+    let _ = budget_abr_on_sample(mut ctrl, AbrSample { now_ns: 4_000_000_000, rtt_us: 10_000, queue_depth: 5, dropped_frames: 0, encode_us: 3_000 })
+    let _ = budget_abr_on_sample(mut ctrl, AbrSample { now_ns: 5_500_000_000, rtt_us: 10_000, queue_depth: 5, dropped_frames: 0, encode_us: 3_000 })
+    let _ = budget_abr_on_sample(mut ctrl, AbrSample { now_ns: 7_000_000_000, rtt_us: 10_000, queue_depth: 5, dropped_frames: 0, encode_us: 3_000 })
+    let to_min = budget_abr_on_sample(mut ctrl, AbrSample { now_ns: 8_500_000_000, rtt_us: 10_000, queue_depth: 5, dropped_frames: 0, encode_us: 3_000 })
+    assert to_min.changed && to_min.max_fps == 15
+    let at_floor = budget_abr_on_sample(mut ctrl, AbrSample { now_ns: 10_000_000_000, rtt_us: 10_000, queue_depth: 5, dropped_frames: 0, encode_us: 3_000 })
+    assert !at_floor.changed
+    assert ctrl.bitrate_bps() == 1_000_000
+    assert ctrl.max_fps() == 15
+}
+
+test "abr additive recovery respects streak and 3s cooldown and caps at max" {
+    let cfg = AbrConfig {
+        min_bitrate_bps: 500_000
+        max_bitrate_bps: 4_500_000
+        initial_bitrate_bps: 1_000_000
+        min_fps: 15
+        max_fps: 60
+        down_cooldown_ns: ABR_MIN_DOWN_COOLDOWN_NS
+        up_cooldown_ns: ABR_MIN_UP_COOLDOWN_NS
+    }
+    let ctrl = AbrController.new(cfg)
+
+    // First two healthy samples build streak without changing
+    assert !budget_abr_on_sample(mut ctrl, AbrSample { now_ns: 1_000_000_000, rtt_us: 20_000, queue_depth: 0, dropped_frames: 0, encode_us: 2_000 }).changed
+    assert !budget_abr_on_sample(mut ctrl, AbrSample { now_ns: 2_000_000_000, rtt_us: 12_000, queue_depth: 1, dropped_frames: 0, encode_us: 2_000 }).changed
+    // Baseline adapts downward toward 12 ms
+    assert ctrl.baseline_rtt_us() == 19_000
+
+    // Third healthy sample uses +250 kbps floor (since 10% of 1M = 100k < 250k)
+    let up1 = budget_abr_on_sample(mut ctrl, AbrSample { now_ns: 3_000_000_000, rtt_us: 12_000, queue_depth: 0, dropped_frames: 0, encode_us: 2_000 })
+    assert up1.changed
+    assert up1.bitrate_bps == 1_250_000
+    assert !up1.request_keyframe
+
+    // Within 3.0s up cooldown, even 3 healthy samples do not raise bitrate
+    assert !budget_abr_on_sample(mut ctrl, AbrSample { now_ns: 4_000_000_000, rtt_us: 12_000, queue_depth: 0, dropped_frames: 0, encode_us: 2_000 }).changed
+    assert !budget_abr_on_sample(mut ctrl, AbrSample { now_ns: 4_500_000_000, rtt_us: 12_000, queue_depth: 0, dropped_frames: 0, encode_us: 2_000 }).changed
+    assert !budget_abr_on_sample(mut ctrl, AbrSample { now_ns: 5_000_000_000, rtt_us: 12_000, queue_depth: 0, dropped_frames: 0, encode_us: 2_000 }).changed
+
+    // At t=6.0s (3.0s elapsed), raises by +250 kbps to 1.5 Mbps
+    let up2 = budget_abr_on_sample(mut ctrl, AbrSample { now_ns: 6_000_000_000, rtt_us: 12_000, queue_depth: 0, dropped_frames: 0, encode_us: 2_000 })
+    assert up2.changed && up2.bitrate_bps == 1_500_000
+
+    // Test +10% step when 10% > 250 kbps (start at 4_000_000 -> +400_000 -> 4_400_000 -> cap at 4_500_000)
+    let high = AbrController.new(AbrConfig {
+        min_bitrate_bps: 500_000
+        max_bitrate_bps: 4_500_000
+        initial_bitrate_bps: 4_000_000
+        min_fps: 15
+        max_fps: 60
+        down_cooldown_ns: ABR_MIN_DOWN_COOLDOWN_NS
+        up_cooldown_ns: ABR_MIN_UP_COOLDOWN_NS
+    })
+    let _ = budget_abr_on_sample(mut high, AbrSample { now_ns: 0, rtt_us: 10_000, queue_depth: 0, dropped_frames: 0, encode_us: 2_000 })
+    let _ = budget_abr_on_sample(mut high, AbrSample { now_ns: 1_000_000_000, rtt_us: 10_000, queue_depth: 0, dropped_frames: 0, encode_us: 2_000 })
+    let pct_up = budget_abr_on_sample(mut high, AbrSample { now_ns: 2_000_000_000, rtt_us: 10_000, queue_depth: 0, dropped_frames: 0, encode_us: 2_000 })
+    assert pct_up.changed && pct_up.bitrate_bps == 4_400_000
+
+    let _ = budget_abr_on_sample(mut high, AbrSample { now_ns: 3_000_000_000, rtt_us: 10_000, queue_depth: 0, dropped_frames: 0, encode_us: 2_000 })
+    let _ = budget_abr_on_sample(mut high, AbrSample { now_ns: 4_000_000_000, rtt_us: 10_000, queue_depth: 0, dropped_frames: 0, encode_us: 2_000 })
+    let capped = budget_abr_on_sample(mut high, AbrSample { now_ns: 5_000_000_000, rtt_us: 10_000, queue_depth: 0, dropped_frames: 0, encode_us: 2_000 })
+    assert capped.changed && capped.bitrate_bps == 4_500_000
+}
+
+test "abr pause and resume ignore stale congestion spikes" {
+    let ctrl = AbrController.new(AbrConfig.default())
+    let _ = budget_abr_on_sample(mut ctrl, AbrSample {
+        now_ns: 1_000_000_000
+        rtt_us: 15_000
+        queue_depth: 0
+        dropped_frames: 0
+        encode_us: 3_000
+    })
+
+    ctrl.pause()
+    assert ctrl.is_paused()
+    let while_paused = budget_abr_on_sample(mut ctrl, AbrSample {
+        now_ns: 10_000_000_000
+        rtt_us: 500_000
+        queue_depth: 20
+        dropped_frames: 10
+        encode_us: 50_000
+    })
+    assert !while_paused.changed
+    assert ctrl.bitrate_bps() == 4_000_000
+
+    ctrl.resume()
+    assert !ctrl.is_paused()
+    // First post-resume sample carries a huge wakeup spike and must be ignored
+    let resume_spike = budget_abr_on_sample(mut ctrl, AbrSample {
+        now_ns: 20_000_000_000
+        rtt_us: 400_000
+        queue_depth: 12
+        dropped_frames: 5
+        encode_us: 40_000
+    })
+    assert !resume_spike.changed
+    assert ctrl.bitrate_bps() == 4_000_000
+    assert ctrl.baseline_rtt_us() == 15_000
+
+    // Immediate post-resume burst inside cooldown stays suppressed
+    let grace = budget_abr_on_sample(mut ctrl, AbrSample {
+        now_ns: 20_500_000_000
+        rtt_us: 200_000
+        queue_depth: 8
+        dropped_frames: 1
+        encode_us: 20_000
+    })
+    assert !grace.changed
+    assert ctrl.bitrate_bps() == 4_000_000
+
+    // Genuine sustained congestion after cooldown does adapt downward
+    let real_drop = budget_abr_on_sample(mut ctrl, AbrSample {
+        now_ns: 22_000_000_000
+        rtt_us: 120_000
+        queue_depth: 6
+        dropped_frames: 0
+        encode_us: 10_000
+    })
+    assert real_drop.changed
+    assert real_drop.bitrate_bps == 3_000_000
+    assert real_drop.request_keyframe
+}

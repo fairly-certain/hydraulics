@@ -67,6 +67,12 @@ int32_t hyd_vdec_self_test_simd(void);
 /* Self-test exercising Vulkan pipeline cache loading/validation/atomic saving in tmp_dir. */
 int32_t hyd_vk_self_test_pipeline_cache(const char *tmp_dir);
 
+/* Selects the xdg_wm_base version to bind (capped at v6 for SUSPENDED support). */
+uint32_t hyd_wl_select_xdg_wm_base_version(uint32_t advertised);
+
+/* Self-test exercising xdg_toplevel suspended state parsing and configure commit transitions. */
+int32_t hyd_wl_self_test_suspended(void);
+
 /* Native Wayland window & input host with Vulkan swapchain (wl_shm fallback). */
 uint64_t hyd_wl_open(
     const char *title,
@@ -97,6 +103,11 @@ int32_t hyd_wl_map(
     uint32_t *out_present_backend);
 
 int32_t hyd_wl_get_fd(uint64_t handle);
+
+/* Returns 1 when the compositor reports the window suspended
+ * (XDG_TOPLEVEL_STATE_SUSPENDED / LIBDECOR_WINDOW_STATE_SUSPENDED),
+ * or 0 otherwise (including invalid or zero handles). */
+int32_t hyd_wl_is_suspended(uint64_t handle);
 
 int32_t hyd_wl_poll_events(
     uint64_t handle,

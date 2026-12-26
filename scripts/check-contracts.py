@@ -3,8 +3,9 @@
 
 Checks:
   1. JNI parameter contract sync across exports.blood, hyd_jni_bridge.c, and NativeBridge.java.
-  2. Clean Linux/macOS C11 header hygiene without vendored sysroot_inc/.
-  3. Tracked file privacy hygiene (no personal home paths or RFC 6598 CGNAT/Tailscale IPs).
+  2. HYD1 wire protocol constant sync across hyd1.blood, hyd_hyd1.h, and ShimLogic.java.
+  3. Clean Linux/macOS C11 header hygiene without vendored sysroot_inc/.
+  4. Tracked file privacy hygiene (no personal home paths or RFC 6598 CGNAT/Tailscale IPs).
 """
 
 from __future__ import annotations
@@ -214,6 +215,278 @@ def check_jni_contract() -> list[str]:
     return errors
 
 
+# Canonical HYD1 constants locked across pkg/proto/hyd1.blood, android/server/c/hyd_hyd1.h,
+# and android/java-shim/src/com/hydraulics/server/ShimLogic.java.
+# Maps canonical_name -> (blood_name, c_name, java_name).
+HYD1_SHARED_CONST_NAMES: dict[str, tuple[str, str, str]] = {
+    # Core framing & limits
+    "HYD1_MAGIC": ("HYD1_MAGIC", "HYD1_MAGIC", "HYD1_MAGIC"),
+    "HYD1_PROTO_VERSION": ("HYD1_PROTO_VERSION", "HYD1_PROTO_VERSION", "HYD1_PROTO_VERSION"),
+    "HYD1_FRAME_HEADER_LEN": ("HYD1_FRAME_HEADER_LEN", "HYD1_FRAME_HEADER_LEN", "HYD1_FRAME_HEADER_LEN"),
+    "HYD1_AUTH_TOKEN_LEN": ("HYD1_AUTH_TOKEN_LEN", "HYD1_AUTH_TOKEN_LEN", "HYD1_AUTH_TOKEN_LEN"),
+    "HYD1_MAX_PAYLOAD_LEN": ("HYD1_MAX_PAYLOAD_LEN", "HYD1_MAX_PAYLOAD_LEN", "HYD1_MAX_PAYLOAD_LEN"),
+    "HYD1_MAX_CTRL_LEN": ("HYD1_MAX_CTRL_LEN", "HYD1_MAX_CTRL_LEN", "HYD1_MAX_CTRL_LEN"),
+    # 12 Frame types
+    "HYD1_FRAME_CLIENT_HELLO": ("HYD1_FRAME_CLIENT_HELLO", "HYD1_FRAME_CLIENT_HELLO", "HYD1_FRAME_CLIENT_HELLO"),
+    "HYD1_FRAME_SERVER_HELLO": ("HYD1_FRAME_SERVER_HELLO", "HYD1_FRAME_SERVER_HELLO", "HYD1_FRAME_SERVER_HELLO"),
+    "HYD1_FRAME_ERROR": ("HYD1_FRAME_ERROR", "HYD1_FRAME_ERROR", "HYD1_FRAME_ERROR"),
+    "HYD1_FRAME_VIDEO": ("HYD1_FRAME_VIDEO", "HYD1_FRAME_VIDEO", "HYD1_FRAME_VIDEO"),
+    "HYD1_FRAME_AUDIO": ("HYD1_FRAME_AUDIO", "HYD1_FRAME_AUDIO", "HYD1_FRAME_AUDIO"),
+    "HYD1_FRAME_CONTROL": ("HYD1_FRAME_CONTROL", "HYD1_FRAME_CONTROL", "HYD1_FRAME_CONTROL"),
+    "HYD1_FRAME_DEVICE_MSG": ("HYD1_FRAME_DEVICE_MSG", "HYD1_FRAME_DEVICE_MSG", "HYD1_FRAME_DEVICE_MSG"),
+    "HYD1_FRAME_STREAM_CTRL": ("HYD1_FRAME_STREAM_CTRL", "HYD1_FRAME_STREAM_CTRL", "HYD1_FRAME_STREAM_CTRL"),
+    "HYD1_FRAME_PING": ("HYD1_FRAME_PING", "HYD1_FRAME_PING", "HYD1_FRAME_PING"),
+    "HYD1_FRAME_PONG": ("HYD1_FRAME_PONG", "HYD1_FRAME_PONG", "HYD1_FRAME_PONG"),
+    "HYD1_FRAME_RPC_REQ": ("HYD1_FRAME_RPC_REQ", "HYD1_FRAME_RPC_REQ", "HYD1_FRAME_RPC_REQ"),
+    "HYD1_FRAME_RPC_RESP": ("HYD1_FRAME_RPC_RESP", "HYD1_FRAME_RPC_RESP", "HYD1_FRAME_RPC_RESP"),
+    # 4 Stream IDs (Blood appends _ID)
+    "HYD1_STREAM_CTRL": ("HYD1_STREAM_CTRL_ID", "HYD1_STREAM_CTRL", "HYD1_STREAM_CTRL"),
+    "HYD1_STREAM_VIDEO": ("HYD1_STREAM_VIDEO_ID", "HYD1_STREAM_VIDEO", "HYD1_STREAM_VIDEO"),
+    "HYD1_STREAM_AUDIO": ("HYD1_STREAM_AUDIO_ID", "HYD1_STREAM_AUDIO", "HYD1_STREAM_AUDIO"),
+    "HYD1_STREAM_RPC_MIN": ("HYD1_STREAM_RPC_MIN_ID", "HYD1_STREAM_RPC_MIN", "HYD1_STREAM_RPC_MIN"),
+    # 3 Flags
+    "HYD1_FLAG_CONFIG": ("HYD1_FLAG_CONFIG", "HYD1_FLAG_CONFIG", "HYD1_FLAG_CONFIG"),
+    "HYD1_FLAG_KEY_FRAME": ("HYD1_FLAG_KEY_FRAME", "HYD1_FLAG_KEY_FRAME", "HYD1_FLAG_KEY_FRAME"),
+    "HYD1_FLAG_SESSION_RESET": ("HYD1_FLAG_SESSION_RESET", "HYD1_FLAG_SESSION_RESET", "HYD1_FLAG_SESSION_RESET"),
+    # 8 Error codes
+    "HYD1_ERR_AUTH_FAILED": ("HYD1_ERR_AUTH_FAILED", "HYD1_ERR_AUTH_FAILED", "HYD1_ERR_AUTH_FAILED"),
+    "HYD1_ERR_UNSUP_VERSION": ("HYD1_ERR_UNSUP_VERSION", "HYD1_ERR_UNSUP_VERSION", "HYD1_ERR_UNSUP_VERSION"),
+    "HYD1_ERR_INVALID_CONFIG": ("HYD1_ERR_INVALID_CONFIG", "HYD1_ERR_INVALID_CONFIG", "HYD1_ERR_INVALID_CONFIG"),
+    "HYD1_ERR_ENCODER_FAILED": ("HYD1_ERR_ENCODER_FAILED", "HYD1_ERR_ENCODER_FAILED", "HYD1_ERR_ENCODER_FAILED"),
+    "HYD1_ERR_DISPLAY_GONE": ("HYD1_ERR_DISPLAY_GONE", "HYD1_ERR_DISPLAY_GONE", "HYD1_ERR_DISPLAY_GONE"),
+    "HYD1_ERR_BUSY": ("HYD1_ERR_BUSY", "HYD1_ERR_BUSY", "HYD1_ERR_BUSY"),
+    "HYD1_ERR_RPC_FAILED": ("HYD1_ERR_RPC_FAILED", "HYD1_ERR_RPC_FAILED", "HYD1_ERR_RPC_FAILED"),
+    "HYD1_ERR_INTERNAL": ("HYD1_ERR_INTERNAL", "HYD1_ERR_INTERNAL", "HYD1_ERR_INTERNAL"),
+    # 6 Stream control actions
+    "HYD1_SCTRL_SET_BITRATE": ("HYD1_SCTRL_SET_BITRATE", "HYD1_SCTRL_SET_BITRATE", "HYD1_SCTRL_SET_BITRATE"),
+    "HYD1_SCTRL_SET_MAX_FPS": ("HYD1_SCTRL_SET_MAX_FPS", "HYD1_SCTRL_SET_MAX_FPS", "HYD1_SCTRL_SET_MAX_FPS"),
+    "HYD1_SCTRL_REQUEST_KEYFRAME": ("HYD1_SCTRL_REQUEST_KEYFRAME", "HYD1_SCTRL_REQUEST_KEYFRAME", "HYD1_SCTRL_REQUEST_KEYFRAME"),
+    "HYD1_SCTRL_PAUSE_STREAM": ("HYD1_SCTRL_PAUSE_STREAM", "HYD1_SCTRL_PAUSE_STREAM", "HYD1_SCTRL_PAUSE_STREAM"),
+    "HYD1_SCTRL_RESUME_STREAM": ("HYD1_SCTRL_RESUME_STREAM", "HYD1_SCTRL_RESUME_STREAM", "HYD1_SCTRL_RESUME_STREAM"),
+    "HYD1_SCTRL_SWITCH_DISPLAY": ("HYD1_SCTRL_SWITCH_DISPLAY", "HYD1_SCTRL_SWITCH_DISPLAY", "HYD1_SCTRL_SWITCH_DISPLAY"),
+    # 6 Client capability bits
+    "HYD1_CAP_VIDEO": ("HYD1_CAP_VIDEO", "HYD1_CAP_VIDEO", "HYD1_CAP_VIDEO"),
+    "HYD1_CAP_AUDIO": ("HYD1_CAP_AUDIO", "HYD1_CAP_AUDIO", "HYD1_CAP_AUDIO"),
+    "HYD1_CAP_CONTROL": ("HYD1_CAP_CONTROL", "HYD1_CAP_CONTROL", "HYD1_CAP_CONTROL"),
+    "HYD1_CAP_RPC_ONLY": ("HYD1_CAP_RPC_ONLY", "HYD1_CAP_RPC_ONLY", "HYD1_CAP_RPC_ONLY"),
+    "HYD1_CAP_ABR": ("HYD1_CAP_ABR", "HYD1_CAP_ABR", "HYD1_CAP_ABR"),
+    "HYD1_CAP_PAUSE_RESUME": ("HYD1_CAP_PAUSE_RESUME", "HYD1_CAP_PAUSE_RESUME", "HYD1_CAP_PAUSE_RESUME"),
+    # Shared RPC opcodes
+    "HYD1_RPC_PING": ("HYD1_RPC_PING", "HYD1_RPC_PING", "HYD1_RPC_PING"),
+    "HYD1_RPC_STATUS": ("HYD1_RPC_STATUS", "HYD1_RPC_STATUS", "HYD1_RPC_STATUS"),
+    "HYD1_RPC_SHUTDOWN": ("HYD1_RPC_SHUTDOWN", "HYD1_RPC_SHUTDOWN", "HYD1_RPC_SHUTDOWN"),
+    # 41 TLV config tags (0x0001..0x0029)
+    **{
+        name: (name, name, name)
+        for name in (
+            "HYD1_TLV_VIDEO",
+            "HYD1_TLV_AUDIO",
+            "HYD1_TLV_CONTROL",
+            "HYD1_TLV_VIDEO_CODEC",
+            "HYD1_TLV_AUDIO_CODEC",
+            "HYD1_TLV_MAX_SIZE",
+            "HYD1_TLV_VIDEO_BIT_RATE",
+            "HYD1_TLV_AUDIO_BIT_RATE",
+            "HYD1_TLV_MAX_FPS_MILLI",
+            "HYD1_TLV_DISPLAY_ID",
+            "HYD1_TLV_VIDEO_SOURCE",
+            "HYD1_TLV_AUDIO_SOURCE",
+            "HYD1_TLV_AUDIO_DUP",
+            "HYD1_TLV_CROP",
+            "HYD1_TLV_NEW_DISPLAY",
+            "HYD1_TLV_VIDEO_ENCODER",
+            "HYD1_TLV_AUDIO_ENCODER",
+            "HYD1_TLV_VIDEO_CODEC_OPTS",
+            "HYD1_TLV_AUDIO_CODEC_OPTS",
+            "HYD1_TLV_CAPTURE_ORIENT",
+            "HYD1_TLV_CAPTURE_ANGLE_MDEG",
+            "HYD1_TLV_STAY_AWAKE",
+            "HYD1_TLV_SHOW_TOUCHES",
+            "HYD1_TLV_POWER_OFF_CLOSE",
+            "HYD1_TLV_POWER_ON",
+            "HYD1_TLV_CLIPBOARD_AUTO",
+            "HYD1_TLV_DOWNSIZE_ERR",
+            "HYD1_TLV_CLEANUP",
+            "HYD1_TLV_DISPLAY_IME",
+            "HYD1_TLV_SCREEN_OFF_MS",
+            "HYD1_TLV_CAMERA_ID",
+            "HYD1_TLV_CAMERA_FACING",
+            "HYD1_TLV_CAMERA_SIZE",
+            "HYD1_TLV_CAMERA_FPS",
+            "HYD1_TLV_CAMERA_HIGH_SPD",
+            "HYD1_TLV_MIN_ALIGN",
+            "HYD1_TLV_IGNORE_ENC_CON",
+            "HYD1_TLV_FLEX_DISPLAY",
+            "HYD1_TLV_VD_DESTROY",
+            "HYD1_TLV_VD_SYSTEM_DEC",
+            "HYD1_TLV_LOG_LEVEL",
+        )
+    },
+}
+
+# RPC opcodes currently locked in pkg/proto/hyd1.blood; checked for cross-file parity if defined in C/Java.
+HYD1_EXTENDED_RPC_OPCODES: dict[str, int] = {
+    "HYD1_RPC_SNAPSHOT": 10,
+    "HYD1_RPC_UI_TREE": 11,
+    "HYD1_RPC_INPUT": 12,
+    "HYD1_RPC_OPEN_URL": 13,
+    "HYD1_RPC_LAUNCH_APP": 14,
+    "HYD1_RPC_DEVICE_INFO": 15,
+}
+
+# Pairwise fixed-length constants that exist in two of the three files.
+HYD1_PAIRWISE_CONSTS: tuple[tuple[str, str, str, str, str], ...] = (
+    ("blood", "HYD1_VIDEO_META_LEN", "c", "HYD1_VIDEO_TS_HEADER_LEN", "video meta header len"),
+    ("blood", "HYD1_AUDIO_META_LEN", "c", "HYD1_AUDIO_TS_HEADER_LEN", "audio meta header len"),
+    ("blood", "HYD1_CLIENT_HELLO_FIXED_LEN", "java", "HYD1_CLIENT_HELLO_FIXED_LEN", "client hello fixed len"),
+)
+
+_HYD1_STRICT_PREFIXES = ("HYD1_FRAME_", "HYD1_ERR_", "HYD1_SCTRL_", "HYD1_CAP_", "HYD1_FLAG_", "HYD1_TLV_")
+
+
+def _parse_hyd1_int(raw: str, allow_u_suffix: bool = False) -> int:
+    s = raw.strip()
+    if allow_u_suffix and s.endswith(("u", "U")):
+        s = s[:-1]
+    s = s.replace("_", "")
+    if re.fullmatch(r"0[xX][0-9a-fA-F]+", s):
+        return int(s, 16)
+    if re.fullmatch(r"[0-9]+", s):
+        return int(s, 10)
+    raise ValueError(f"invalid integer literal: {raw!r}")
+
+
+def _extract_hyd1_consts(
+    text: str,
+    pattern: re.Pattern[str],
+    label: str,
+    errors: list[str],
+    allow_u_suffix: bool = False,
+) -> dict[str, int]:
+    found: dict[str, int] = {}
+    for lineno, line in enumerate(text.splitlines(), 1):
+        m = pattern.match(line)
+        if not m:
+            continue
+        name, raw_val = m.group(1), m.group(2)
+        try:
+            val = _parse_hyd1_int(raw_val, allow_u_suffix=allow_u_suffix)
+        except ValueError as exc:
+            errors.append(f"{label}:{lineno}: {name}: {exc}")
+            continue
+        if name in found:
+            errors.append(f"{label}:{lineno}: duplicate HYD1 constant {name} ({found[name]} vs {val})")
+            continue
+        found[name] = val
+    return found
+
+
+def check_hyd1_contract(
+    blood_txt: str | None = None,
+    c_txt: str | None = None,
+    java_txt: str | None = None,
+) -> list[str]:
+    errors: list[str] = []
+    if blood_txt is None:
+        blood_txt = (ROOT / "pkg/proto/hyd1.blood").read_text(encoding="utf-8")
+    if c_txt is None:
+        c_txt = (ROOT / "android/server/c/hyd_hyd1.h").read_text(encoding="utf-8")
+    if java_txt is None:
+        java_txt = (ROOT / "android/java-shim/src/com/hydraulics/server/ShimLogic.java").read_text(encoding="utf-8")
+
+    blood_re = re.compile(
+        r"^\s*(?:pub|priv)\s+const\s+(HYD1_[A-Z0-9_]+)\s*:\s*[A-Za-z0-9_]+\s*=\s*(0[xX][0-9A-Fa-f_]+|[0-9_]+)\s*(?://.*)?$"
+    )
+    c_re = re.compile(
+        r"^\s*#define\s+(HYD1_[A-Z0-9_]+)\s+(0[xX][0-9A-Fa-f]+|[0-9]+)[uU]?\s*(?:/\*.*?\*/|//.*)?$"
+    )
+    java_re = re.compile(
+        r"^\s*public\s+static\s+final\s+int\s+(HYD1_[A-Z0-9_]+)\s*=\s*(0[xX][0-9A-Fa-f_]+|[0-9_]+)\s*;\s*(?://.*)?$"
+    )
+
+    blood = _extract_hyd1_consts(blood_txt, blood_re, "hyd1.blood", errors)
+    c_hdr = _extract_hyd1_consts(c_txt, c_re, "hyd_hyd1.h", errors, allow_u_suffix=True)
+    java = _extract_hyd1_consts(java_txt, java_re, "ShimLogic.java", errors)
+
+    # 1. Verify every locked 3-way constant matches identically across Blood, C, and Java.
+    for canon, (b_name, c_name, j_name) in HYD1_SHARED_CONST_NAMES.items():
+        b_val = blood.get(b_name)
+        c_val = c_hdr.get(c_name)
+        j_val = java.get(j_name)
+        if b_val is None or c_val is None or j_val is None:
+            errors.append(
+                f"HYD1 missing constant {canon}: "
+                f"blood({b_name})={b_val!r} c({c_name})={c_val!r} java({j_name})={j_val!r}"
+            )
+            continue
+        if not (b_val == c_val == j_val):
+            errors.append(
+                f"HYD1 mismatch for {canon}: "
+                f"blood({b_name})={b_val} (0x{b_val:x}) "
+                f"c({c_name})={c_val} (0x{c_val:x}) "
+                f"java({j_name})={j_val} (0x{j_val:x})"
+            )
+
+    # 2. Verify extended RPC opcodes in Blood (and catch drift if added to C or Java).
+    for name, expected_val in HYD1_EXTENDED_RPC_OPCODES.items():
+        b_val = blood.get(name)
+        if b_val != expected_val:
+            errors.append(f"HYD1 RPC opcode mismatch in hyd1.blood for {name}: expected {expected_val}, got {b_val!r}")
+        for label, table in (("hyd_hyd1.h", c_hdr), ("ShimLogic.java", java)):
+            if name in table and table[name] != b_val:
+                errors.append(
+                    f"HYD1 RPC opcode drift for {name}: hyd1.blood={b_val!r} vs {label}={table[name]!r}"
+                )
+
+    # 3. Verify pairwise fixed-length constants.
+    tables = {"blood": blood, "c": c_hdr, "java": java}
+    for lhs_key, lhs_name, rhs_key, rhs_name, desc in HYD1_PAIRWISE_CONSTS:
+        lv = tables[lhs_key].get(lhs_name)
+        rv = tables[rhs_key].get(rhs_name)
+        if lv is None or rv is None or lv != rv:
+            errors.append(
+                f"HYD1 pairwise mismatch ({desc}): {lhs_key}({lhs_name})={lv!r} vs {rhs_key}({rhs_name})={rv!r}"
+            )
+
+    # 4. Reject untracked extra constants in strict families (frames/errors/sctrl/caps/flags/TLVs).
+    expected_blood = {names[0] for names in HYD1_SHARED_CONST_NAMES.values()}
+    expected_c = {names[1] for names in HYD1_SHARED_CONST_NAMES.values()}
+    expected_java = {names[2] for names in HYD1_SHARED_CONST_NAMES.values()}
+    for label, table, expected in (
+        ("hyd1.blood", blood, expected_blood),
+        ("hyd_hyd1.h", c_hdr, expected_c),
+        ("ShimLogic.java", java, expected_java),
+    ):
+        for name in sorted(table):
+            if name.startswith(_HYD1_STRICT_PREFIXES) and name not in expected:
+                errors.append(f"{label}: unexpected untracked HYD1 constant {name}={table[name]} (0x{table[name]:x})")
+
+    # 5. Verify TLV tags cover 0x0001..0x0029 with zero duplicates or gaps.
+    tlv_names = [n for n in HYD1_SHARED_CONST_NAMES if n.startswith("HYD1_TLV_")]
+    tlv_by_val: dict[int, str] = {}
+    for n in tlv_names:
+        v = blood.get(n)
+        if v is None:
+            continue
+        if v in tlv_by_val:
+            errors.append(f"HYD1 duplicate TLV tag 0x{v:04x}: {tlv_by_val[v]} and {n}")
+        else:
+            tlv_by_val[v] = n
+    expected_tlv_vals = set(range(0x0001, 0x002A))
+    if set(tlv_by_val.keys()) != expected_tlv_vals:
+        missing = [f"0x{x:04x}" for x in sorted(expected_tlv_vals - set(tlv_by_val.keys()))]
+        extra = [f"0x{x:04x}" for x in sorted(set(tlv_by_val.keys()) - expected_tlv_vals)]
+        errors.append(f"HYD1 TLV tag range mismatch: missing={missing} extra={extra}")
+
+    if not errors:
+        print(
+            f"[check-contracts] HYD1 sync OK "
+            f"({len(HYD1_SHARED_CONST_NAMES)} 3-way constants, {len(tlv_names)} TLV tags, "
+            f"{len(HYD1_EXTENDED_RPC_OPCODES)} extended Blood RPC opcodes)"
+        )
+    return errors
+
+
 def check_header_hygiene() -> list[str]:
     errors: list[str] = []
     sources = ["pkg/media_native/c/hydraulics_vk_wl.c", "pkg/media_native/c/hydraulics_wl_csd.c"]
@@ -306,6 +579,28 @@ def check_header_hygiene() -> list[str]:
             errors.append(f"header hygiene failed ({label}):\n{detail}")
         else:
             print(f"[check-contracts] C header hygiene OK ({label})")
+
+        hyd1_c = "android/server/c/hyd_hyd1.c"
+        if (ROOT / hyd1_c).is_file():
+            hyd1_cmd = [
+                compiler,
+                "-std=c11",
+                *(["-D_GNU_SOURCE"] if sys.platform.startswith("linux") else []),
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Iandroid/server/c",
+                "-fsyntax-only",
+                hyd1_c,
+            ]
+            hyd1_proc = subprocess.run(hyd1_cmd, cwd=ROOT, capture_output=True, text=True)
+            if hyd1_proc.returncode != 0:
+                detail = (hyd1_proc.stderr or hyd1_proc.stdout).strip()
+                errors.append(f"HYD1 C hygiene failed ({hyd1_c}):\n{detail}")
+            else:
+                print(f"[check-contracts] HYD1 C hygiene OK ({hyd1_c})")
+        else:
+            errors.append(f"HYD1 C hygiene: missing {hyd1_c}")
         return errors
     finally:
         if tmp_inc is not None:
@@ -358,6 +653,7 @@ def check_privacy_hygiene() -> list[str]:
 def main() -> int:
     all_errors: list[str] = []
     all_errors.extend(check_jni_contract())
+    all_errors.extend(check_hyd1_contract())
     all_errors.extend(check_header_hygiene())
     all_errors.extend(check_privacy_hygiene())
     if all_errors:

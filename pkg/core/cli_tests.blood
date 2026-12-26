@@ -390,3 +390,40 @@ test "cli headless loopback allows --no-window and --probe-stream while keeping 
     assert expect_err(parse_argv(["--no-window", "--no-video", "--no-audio", "--no-control"]))
     assert expect_err(parse_argv(["--no-window", "--no-playback", "--no-control"]))
 }
+
+test "cli wave 1 daemon and abr flags" {
+    let defaults = expect_ok(parse_argv([]))?
+    assert defaults.use_daemon
+    assert defaults.abr_enabled
+    assert defaults.daemon_idle_ms == 300_000
+    assert defaults.daemon_cmd == ""
+
+    let opts = expect_ok(parse_argv([
+        "--no-daemon",
+        "--no-abr",
+        "--daemon-idle-ms=60000",
+    ]))?
+    assert !opts.use_daemon
+    assert !opts.abr_enabled
+    assert opts.daemon_idle_ms == 60_000
+
+    assert expect_ok(parse_argv(["--daemon-idle-ms=5000"]))?.daemon_idle_ms == 5_000
+    assert expect_ok(parse_argv(["--daemon-idle-ms=3600000"]))?.daemon_idle_ms == 3_600_000
+    assert expect_ok(parse_argv(["--daemon-idle-ms", "15000"]))?.daemon_idle_ms == 15_000
+
+    assert expect_err(parse_argv(["--daemon-idle-ms=4999"]))
+    assert expect_err(parse_argv(["--daemon-idle-ms=3600001"]))
+    assert expect_err(parse_argv(["--daemon-idle-ms=abc"]))
+    assert expect_err(parse_argv(["--no-daemon=true"]))
+    assert expect_err(parse_argv(["--no-abr=false"]))
+
+    let status_cmd = expect_ok(parse_argv(["--daemon-status", "--no-video", "--no-audio", "--no-control"]))?
+    assert status_cmd.daemon_cmd == "status"
+    let stop_cmd = expect_ok(parse_argv(["--daemon-stop"]))?
+    assert stop_cmd.daemon_cmd == "stop"
+    let start_cmd = expect_ok(parse_argv(["--daemon-start"]))?
+    assert start_cmd.daemon_cmd == "start"
+
+    assert expect_err(parse_argv(["--daemon-status", "--daemon-stop"]))
+    assert expect_err(parse_argv(["--daemon-start=now"]))
+}

@@ -1,0 +1,516 @@
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#  define _DARWIN_C_SOURCE
+#elif !defined(_GNU_SOURCE)
+#  define _GNU_SOURCE
+#endif
+
+#include "../hyd_android_sys.h"
+#include "../hyd_hyd1.h"
+
+#include <assert.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#if defined(__linux__)
+#  include <stddef.h>
+#  include <sys/un.h>
+#endif
+
+static uint32_t get_u32_be(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24)
+         | ((uint32_t)p[1] << 16)
+         | ((uint32_t)p[2] << 8)
+         | (uint32_t)p[3];
+}
+
+static uint64_t get_u64_be(const uint8_t *p) {
+    return ((uint64_t)get_u32_be(p) << 32) | (uint64_t)get_u32_be(p + 4);
+}
+
+static void put_u16_be(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)((v >> 8) & 0xFFu);
+    p[1] = (uint8_t)(v & 0xFFu);
+}
+
+static void put_u32_be(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)((v >> 24) & 0xFFu);
+    p[1] = (uint8_t)((v >> 16) & 0xFFu);
+    p[2] = (uint8_t)((v >> 8) & 0xFFu);
+    p[3] = (uint8_t)(v & 0xFFu);
+}
+
+static void put_u64_be(uint8_t *p, uint64_t v) {
+    put_u32_be(p, (uint32_t)(v >> 32));
+    put_u32_be(p + 4, (uint32_t)(v & 0xFFFFFFFFu));
+}
+
+static void make_conn_pair(uint64_t *out_a, uint64_t *out_b) {
+    int fds[2] = { -1, -1 };
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    *out_a = hyd_hyd1_conn_wrap(fds[0]);
+    *out_b = hyd_hyd1_conn_wrap(fds[1]);
+    assert(*out_a != 0u);
+    assert(*out_b != 0u);
+}
+
+static void test_consttime_eq(void) {
+    const uint8_t base[16] = {
+        0x00u, 0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u,
+        0x88u, 0x99u, 0xAAu, 0xBBu, 0xCCu, 0xDDu, 0xEEu, 0xFFu
+    };
+    uint8_t copy[16];
+    memcpy(copy, base, sizeof(base));
+
+    /* Equal buffer. */
+    assert(hyd_hyd1_consttime_eq(base, copy, sizeof(base)));
+
+    /* Zero-length compares equal even with NULL pointers. */
+    assert(hyd_hyd1_consttime_eq(base, copy, 0u));
+    assert(hyd_hyd1_consttime_eq(NULL, NULL, 0u));
+    assert(!hyd_hyd1_consttime_eq(NULL, copy, 1u));
+    assert(!hyd_hyd1_consttime_eq(base, NULL, 1u));
+
+    /* Differing first byte. */
+    copy[0] ^= 0x01u;
+    assert(!hyd_hyd1_consttime_eq(base, copy, sizeof(base)));
+    copy[0] = base[0];
+
+    /* Differing middle byte. */
+    copy[sizeof(base) / 2u] ^= 0x80u;
+    assert(!hyd_hyd1_consttime_eq(base, copy, sizeof(base)));
+    copy[sizeof(base) / 2u] = base[sizeof(base) / 2u];
+
+    /* Differing last byte. */
+    copy[sizeof(base) - 1u] ^= 0x01u;
+    assert(!hyd_hyd1_consttime_eq(base, copy, sizeof(base)));
+}
+
+static void test_random_bytes_and_helpers(void) {
+    uint8_t a[16];
+    uint8_t b[16];
+    memset(a, 0, sizeof(a));
+    memset(b, 0, sizeof(b));
+
+    assert(hyd_hyd1_random_bytes(NULL, 0u) == 0);
+    assert(hyd_hyd1_random_bytes(NULL, 4u) == -EINVAL);
+    assert(hyd_hyd1_random_bytes(a, sizeof(a)) == 0);
+    assert(hyd_hyd1_random_bytes(b, sizeof(b)) == 0);
+
+    uint8_t zeros[16];
+    memset(zeros, 0, sizeof(zeros));
+    assert(!hyd_hyd1_consttime_eq(a, zeros, sizeof(a)));
+    assert(!hyd_hyd1_consttime_eq(b, zeros, sizeof(b)));
+    assert(!hyd_hyd1_consttime_eq(a, b, sizeof(a)));
+
+    /* UID policy helper. */
+    assert(hyd_hyd1_check_peer_uid(2000u, 0u, false));
+    assert(hyd_hyd1_check_peer_uid(0u, 0u, false));
+    assert(!hyd_hyd1_check_peer_uid(1000u, 0u, false));
+    assert(!hyd_hyd1_check_peer_uid(1000u, 1000u, false));
+    assert(hyd_hyd1_check_peer_uid(1000u, 1000u, true));
+    assert(!hyd_hyd1_check_peer_uid(1001u, 1000u, true));
+
+    /* Monotonic clock is non-zero and non-decreasing. */
+    uint64_t t0 = hyd_hyd1_mono_us();
+    uint64_t t1 = hyd_hyd1_mono_us();
+    assert(t0 > 0u);
+    assert(t1 >= t0);
+}
+
+static void test_conn_roundtrip_and_bounds(void) {
+    uint64_t tx = 0u;
+    uint64_t rx = 0u;
+    make_conn_pair(&tx, &rx);
+
+    uint8_t buf[512];
+    uint8_t type = 0u;
+    uint8_t flags = 0u;
+    uint16_t stream_id = 0u;
+    size_t len = 0u;
+
+    /* Timeout when no data available. */
+    assert(hyd_hyd1_read_frame(rx, &type, &flags, &stream_id, buf, sizeof(buf), &len, 20) == -EAGAIN);
+
+    /* CLIENT_HELLO round-trip. */
+    uint8_t ch[30];
+    put_u32_be(ch, HYD1_MAGIC);
+    put_u16_be(ch + 4, HYD1_PROTO_VERSION);
+    ch[6] = HYD1_AUTH_TOKEN_LEN;
+    ch[7] = 0u;
+    for (size_t i = 0; i < HYD1_AUTH_TOKEN_LEN; i++) {
+        ch[8 + i] = (uint8_t)(0xA0u + i);
+    }
+    put_u32_be(ch + 24, HYD1_CAP_VIDEO | HYD1_CAP_AUDIO | HYD1_CAP_CONTROL);
+    put_u16_be(ch + 28, 0u);
+
+    assert(hyd_hyd1_write_frame(tx, HYD1_FRAME_CLIENT_HELLO, 0u, HYD1_STREAM_CTRL, ch, sizeof(ch)) == 0);
+    assert(hyd_hyd1_read_frame(rx, &type, &flags, &stream_id, buf, sizeof(buf), &len, 1000) == 0);
+    assert(type == HYD1_FRAME_CLIENT_HELLO);
+    assert(flags == 0u);
+    assert(stream_id == HYD1_STREAM_CTRL);
+    assert(len == sizeof(ch));
+    assert(memcmp(buf, ch, sizeof(ch)) == 0);
+
+    /* SERVER_HELLO round-trip. */
+    uint8_t sh[34];
+    memset(sh, 0, sizeof(sh));
+    put_u32_be(sh, HYD1_MAGIC);
+    put_u16_be(sh + 4, HYD1_PROTO_VERSION);
+    put_u16_be(sh + 6, 0u);
+    put_u32_be(sh + 8, HYD1_CAP_VIDEO | HYD1_CAP_CONTROL);
+    put_u16_be(sh + 12, 35u);
+    put_u32_be(sh + 14, 1080u);
+    put_u32_be(sh + 18, 2400u);
+    put_u32_be(sh + 22, 0x68323634u);
+    put_u32_be(sh + 26, 0x6f707573u);
+    assert(hyd_hyd1_write_frame(tx, HYD1_FRAME_SERVER_HELLO, 0u, HYD1_STREAM_CTRL, sh, sizeof(sh)) == 0);
+    assert(hyd_hyd1_read_frame(rx, &type, &flags, &stream_id, buf, sizeof(buf), &len, 1000) == 0);
+    assert(type == HYD1_FRAME_SERVER_HELLO);
+    assert(stream_id == HYD1_STREAM_CTRL);
+    assert(len == sizeof(sh));
+    assert(memcmp(buf, sh, sizeof(sh)) == 0);
+
+    /* VIDEO scatter-gather (hdr8 + ts24 + payload). */
+    const uint8_t vpayload[] = { 0x00u, 0x00u, 0x00u, 0x01u, 0x65u, 0x88u, 0x84u, 0x21u };
+    const uint64_t v_pts = 0x0102030405060708ULL;
+    const uint64_t v_cap = 0x1112131415161718ULL;
+    const uint64_t v_enc = 0x2122232425262728ULL;
+    assert(hyd_hyd1_write_video_packet(
+               tx, HYD1_FLAG_KEY_FRAME, v_pts, v_cap, v_enc, vpayload, sizeof(vpayload)) == 0);
+    assert(hyd_hyd1_read_frame(rx, &type, &flags, &stream_id, buf, sizeof(buf), &len, 1000) == 0);
+    assert(type == HYD1_FRAME_VIDEO);
+    assert(flags == HYD1_FLAG_KEY_FRAME);
+    assert(stream_id == HYD1_STREAM_VIDEO);
+    assert(len == HYD1_VIDEO_TS_HEADER_LEN + sizeof(vpayload));
+    assert(get_u64_be(buf) == v_pts);
+    assert(get_u64_be(buf + 8) == v_cap);
+    assert(get_u64_be(buf + 16) == v_enc);
+    assert(memcmp(buf + HYD1_VIDEO_TS_HEADER_LEN, vpayload, sizeof(vpayload)) == 0);
+
+    /* AUDIO scatter-gather (hdr8 + ts16 + payload). */
+    const uint8_t apayload[] = { 0xFCu, 0x01u, 0x02u, 0x03u, 0x04u };
+    const uint64_t a_pts = 0x3132333435363738ULL;
+    const uint64_t a_cap = 0x4142434445464748ULL;
+    assert(hyd_hyd1_write_audio_packet(
+               tx, HYD1_FLAG_CONFIG, a_pts, a_cap, apayload, sizeof(apayload)) == 0);
+    assert(hyd_hyd1_read_frame(rx, &type, &flags, &stream_id, buf, sizeof(buf), &len, 1000) == 0);
+    assert(type == HYD1_FRAME_AUDIO);
+    assert(flags == HYD1_FLAG_CONFIG);
+    assert(stream_id == HYD1_STREAM_AUDIO);
+    assert(len == HYD1_AUDIO_TS_HEADER_LEN + sizeof(apayload));
+    assert(get_u64_be(buf) == a_pts);
+    assert(get_u64_be(buf + 8) == a_cap);
+    assert(memcmp(buf + HYD1_AUDIO_TS_HEADER_LEN, apayload, sizeof(apayload)) == 0);
+
+    /* ERROR frame ([code:u32 BE, msg_len:u32 BE, utf8]). */
+    const char *err_msg = "bad auth token";
+    const size_t err_msg_len = strlen(err_msg);
+    assert(hyd_hyd1_write_error(tx, HYD1_STREAM_CTRL, HYD1_ERR_AUTH_FAILED, err_msg, err_msg_len) == 0);
+    assert(hyd_hyd1_read_frame(rx, &type, &flags, &stream_id, buf, sizeof(buf), &len, 1000) == 0);
+    assert(type == HYD1_FRAME_ERROR);
+    assert(flags == 0u);
+    assert(stream_id == HYD1_STREAM_CTRL);
+    assert(len == 8u + err_msg_len);
+    assert(get_u32_be(buf) == HYD1_ERR_AUTH_FAILED);
+    assert(get_u32_be(buf + 4) == (uint32_t)err_msg_len);
+    assert(memcmp(buf + 8, err_msg, err_msg_len) == 0);
+
+    /* ERROR frame on HYD1_STREAM_AUDIO + NULL message bounds. */
+    const char *aud_msg = "audio unavailable";
+    const size_t aud_msg_len = strlen(aud_msg);
+    assert(hyd_hyd1_write_error(tx, HYD1_STREAM_AUDIO, HYD1_ERR_ENCODER_FAILED, aud_msg, aud_msg_len) == 0);
+    assert(hyd_hyd1_read_frame(rx, &type, &flags, &stream_id, buf, sizeof(buf), &len, 1000) == 0);
+    assert(type == HYD1_FRAME_ERROR);
+    assert(stream_id == HYD1_STREAM_AUDIO);
+    assert(len == 8u + aud_msg_len);
+    assert(get_u32_be(buf) == HYD1_ERR_ENCODER_FAILED);
+    assert(get_u32_be(buf + 4) == (uint32_t)aud_msg_len);
+    assert(memcmp(buf + 8, aud_msg, aud_msg_len) == 0);
+    assert(hyd_hyd1_write_error(tx, HYD1_STREAM_CTRL, HYD1_ERR_INTERNAL, NULL, 1u) == -EINVAL);
+    assert(hyd_hyd1_write_error(tx, HYD1_STREAM_CTRL, HYD1_ERR_INTERNAL, NULL, 0u) == 0);
+    assert(hyd_hyd1_read_frame(rx, &type, &flags, &stream_id, buf, sizeof(buf), &len, 1000) == 0);
+    assert(type == HYD1_FRAME_ERROR && len == 8u && get_u32_be(buf + 4) == 0u);
+
+    /* VIDEO reset frame ([width:u32 BE, height:u32 BE, flags:u32 BE]). */
+    assert(hyd_hyd1_write_video_reset(tx, 1080u, 2400u, HYD_SRV_SESSION_CLIENT_RESIZED) == 0);
+    assert(hyd_hyd1_read_frame(rx, &type, &flags, &stream_id, buf, sizeof(buf), &len, 1000) == 0);
+    assert(type == HYD1_FRAME_VIDEO);
+    assert(flags == HYD1_FLAG_SESSION_RESET);
+    assert(stream_id == HYD1_STREAM_VIDEO);
+    assert(len == HYD1_VIDEO_RESET_LEN);
+    assert(get_u32_be(buf) == 1080u);
+    assert(get_u32_be(buf + 4) == 2400u);
+    assert(get_u32_be(buf + 8) == HYD_SRV_SESSION_CLIENT_RESIZED);
+
+    /* PING / PONG round-trip. */
+    uint8_t ping[8];
+    put_u64_be(ping, 123456789ULL);
+    assert(hyd_hyd1_write_frame(tx, HYD1_FRAME_PING, 0u, HYD1_STREAM_CTRL, ping, sizeof(ping)) == 0);
+    assert(hyd_hyd1_read_frame(rx, &type, &flags, &stream_id, buf, sizeof(buf), &len, 1000) == 0);
+    assert(type == HYD1_FRAME_PING);
+    assert(len == 8u);
+    assert(get_u64_be(buf) == 123456789ULL);
+
+    uint8_t pong[16];
+    put_u64_be(pong, 123456789ULL);
+    put_u64_be(pong + 8, 987654321ULL);
+    assert(hyd_hyd1_write_frame(rx, HYD1_FRAME_PONG, 0u, HYD1_STREAM_CTRL, pong, sizeof(pong)) == 0);
+    assert(hyd_hyd1_read_frame(tx, &type, &flags, &stream_id, buf, sizeof(buf), &len, 1000) == 0);
+    assert(type == HYD1_FRAME_PONG);
+    assert(len == 16u);
+    assert(get_u64_be(buf) == 123456789ULL);
+    assert(get_u64_be(buf + 8) == 987654321ULL);
+
+    /* Write-side oversize rejection (-EMSGSIZE). */
+    uint8_t dummy = 0u;
+    assert(hyd_hyd1_write_frame(
+               tx, HYD1_FRAME_CONTROL, 0u, HYD1_STREAM_CTRL, &dummy, (size_t)HYD1_MAX_CTRL_LEN + 1u)
+           == -EMSGSIZE);
+    assert(hyd_hyd1_write_frame(
+               tx, HYD1_FRAME_VIDEO, 0u, HYD1_STREAM_VIDEO, &dummy, (size_t)HYD1_MAX_PAYLOAD_LEN + 1u)
+           == -EMSGSIZE);
+    assert(hyd_hyd1_write_video_packet(
+               tx, 0u, 1u, 2u, 3u, &dummy, (size_t)HYD1_MAX_PAYLOAD_LEN - HYD1_VIDEO_TS_HEADER_LEN + 1u)
+           == -EMSGSIZE);
+    assert(hyd_hyd1_write_audio_packet(
+               tx, 0u, 1u, 2u, &dummy, (size_t)HYD1_MAX_PAYLOAD_LEN - HYD1_AUDIO_TS_HEADER_LEN + 1u)
+           == -EMSGSIZE);
+
+    /* Read-side max_cap rejection (-EMSGSIZE) on a dedicated pair. */
+    uint8_t payload32[32];
+    memset(payload32, 0x5Au, sizeof(payload32));
+    assert(hyd_hyd1_write_frame(tx, HYD1_FRAME_CONTROL, 0u, HYD1_STREAM_CTRL, payload32, sizeof(payload32)) == 0);
+    uint8_t tiny[16];
+    assert(hyd_hyd1_read_frame(rx, &type, &flags, &stream_id, tiny, sizeof(tiny), &len, 1000) == -EMSGSIZE);
+
+    hyd_hyd1_conn_close(tx);
+    hyd_hyd1_conn_close(rx);
+
+    /* Clean EOF reports -EPIPE. */
+    make_conn_pair(&tx, &rx);
+    hyd_hyd1_conn_close(tx);
+    assert(hyd_hyd1_read_frame(rx, &type, &flags, &stream_id, buf, sizeof(buf), &len, 1000) == -EPIPE);
+    hyd_hyd1_conn_close(rx);
+}
+
+static void test_conn_refcount_and_cached_read(void) {
+    uint64_t tx = 0u;
+    uint64_t rx = 0u;
+    make_conn_pair(&tx, &rx);
+
+    /* Wrapping retains a ref so closing tx does not free/close under transport. */
+    uint64_t transport = hyd_srv_transport_wrap_hyd1(tx);
+    assert(transport != 0u);
+    hyd_hyd1_conn_close(tx);
+
+    uint8_t type = 0u;
+    uint8_t flags = 0u;
+    uint16_t stream_id = 0u;
+    const uint8_t *cached = NULL;
+    size_t len = 0u;
+
+    /* Transport can still send while holding retained ref. */
+    assert(hyd_srv_send_ack_clipboard(transport, 42ULL) == 0);
+    assert(hyd_hyd1_read_frame_cached(rx, &type, &flags, &stream_id, &cached, HYD1_MAX_CTRL_LEN, &len, 1000) == 0);
+    assert(type == HYD1_FRAME_DEVICE_MSG);
+    assert(stream_id == HYD1_STREAM_CTRL);
+    assert(len == 9u && cached != NULL && cached[0] == 1u);
+
+    /* Grow cached scratch buffer with a larger control frame. */
+    uint8_t big[1024];
+    for (size_t i = 0; i < sizeof(big); i++) {
+        big[i] = (uint8_t)(i & 0xFFu);
+    }
+    assert(hyd_hyd1_write_frame(tx, HYD1_FRAME_CONTROL, 0u, HYD1_STREAM_CTRL, big, sizeof(big)) == 0);
+    assert(hyd_hyd1_read_frame_cached(rx, &type, &flags, &stream_id, &cached, HYD1_MAX_CTRL_LEN, &len, 1000) == 0);
+    assert(type == HYD1_FRAME_CONTROL && len == sizeof(big) && memcmp(cached, big, sizeof(big)) == 0);
+
+    /* Releasing transport drops final ref on tx, closing fd so peer sees -EPIPE. */
+    hyd_srv_transport_close(transport);
+    assert(hyd_hyd1_read_frame_cached(rx, &type, &flags, &stream_id, &cached, HYD1_MAX_CTRL_LEN, &len, 1000) == -EPIPE);
+
+    /* Explicit retain/release keeps rx alive across close. */
+    hyd_hyd1_conn_retain(rx);
+    hyd_hyd1_conn_close(rx);
+    assert(hyd_hyd1_conn_get_fd(rx) >= 0);
+    hyd_hyd1_conn_release(rx);
+
+    /* Cached read rejects payloads above max_cap on a dedicated pair. */
+    make_conn_pair(&tx, &rx);
+    assert(hyd_hyd1_write_frame(tx, HYD1_FRAME_CONTROL, 0u, HYD1_STREAM_CTRL, big, sizeof(big)) == 0);
+    assert(hyd_hyd1_read_frame_cached(rx, &type, &flags, &stream_id, &cached, 64u, &len, 1000) == -EMSGSIZE);
+    hyd_hyd1_conn_close(tx);
+    hyd_hyd1_conn_close(rx);
+}
+
+#if defined(__linux__)
+static int connect_abstract_socket(const char *socket_name) {
+    struct sockaddr_un addr;
+    size_t slen = strlen(socket_name);
+    assert(slen + 1u <= sizeof(addr.sun_path));
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(fd >= 0);
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    addr.sun_path[0] = '\0';
+    memcpy(addr.sun_path + 1, socket_name, slen);
+    socklen_t alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1u + slen);
+    assert(connect(fd, (const struct sockaddr *)&addr, alen) == 0);
+    return fd;
+}
+
+static void encode_hex_lower(const uint8_t *src, size_t len, char *out) {
+    static const char k_hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < len; i++) {
+        out[i * 2u] = k_hex[(src[i] >> 4) & 0x0Fu];
+        out[i * 2u + 1u] = k_hex[src[i] & 0x0Fu];
+    }
+    out[len * 2u] = '\0';
+}
+
+static void read_file_all(const char *path, char *out, size_t cap) {
+    FILE *fp = fopen(path, "rb");
+    assert(fp != NULL);
+    size_t n = fread(out, 1u, cap - 1u, fp);
+    assert(!ferror(fp));
+    fclose(fp);
+    out[n] = '\0';
+}
+
+static void test_linux_daemon_lifecycle(void) {
+    char dir_tmpl[] = "/tmp/hyd_hyd1_test_XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    assert(dir != NULL);
+
+    char state_path[512];
+    int sn = snprintf(state_path, sizeof(state_path), "%s/daemon.state", dir);
+    assert(sn > 0 && (size_t)sn < sizeof(state_path));
+
+    uint8_t sock_rnd[4];
+    assert(hyd_hyd1_random_bytes(sock_rnd, sizeof(sock_rnd)) == 0);
+    char sock_hex[9];
+    encode_hex_lower(sock_rnd, sizeof(sock_rnd), sock_hex);
+    char socket_name[64];
+    int sk = snprintf(socket_name, sizeof(socket_name), "hyd1_test_%ld_%s", (long)getpid(), sock_hex);
+    assert(sk > 0 && (size_t)sk < sizeof(socket_name));
+
+    const char *jar_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    uint8_t token[HYD1_AUTH_TOKEN_LEN];
+    memset(token, 0, sizeof(token));
+
+    uint64_t daemon = hyd_hyd1_daemon_open(socket_name, state_path, jar_hash, token);
+    assert(daemon != 0u);
+
+    /* Verify 0600 permissions on state file. */
+    struct stat st;
+    assert(stat(state_path, &st) == 0);
+    assert((st.st_mode & 0777) == 0600);
+
+    /* Parse and verify exact state file fields. */
+    char token_hex[HYD1_AUTH_TOKEN_LEN * 2u + 1u];
+    encode_hex_lower(token, HYD1_AUTH_TOKEN_LEN, token_hex);
+
+    char expected_state[1024];
+    int elen = snprintf(
+        expected_state,
+        sizeof(expected_state),
+        "version=%u\npid=%ld\njar_sha256=%s\ntoken=%s\nsocket=%s\n",
+        (unsigned)HYD1_PROTO_VERSION,
+        (long)getpid(),
+        jar_hash,
+        token_hex,
+        socket_name);
+    assert(elen > 0 && (size_t)elen < sizeof(expected_state));
+
+    char actual_state[1024];
+    read_file_all(state_path, actual_state, sizeof(actual_state));
+    assert(strcmp(actual_state, expected_state) == 0);
+
+    /* Verify token check accepts exact token and rejects 1-bit flips / wrong lengths. */
+    assert(hyd_hyd1_daemon_verify_token(daemon, token, HYD1_AUTH_TOKEN_LEN));
+    assert(!hyd_hyd1_daemon_verify_token(daemon, token, HYD1_AUTH_TOKEN_LEN - 1u));
+    assert(!hyd_hyd1_daemon_verify_token(daemon, token, HYD1_AUTH_TOKEN_LEN + 1u));
+    assert(!hyd_hyd1_daemon_verify_token(daemon, NULL, HYD1_AUTH_TOKEN_LEN));
+    uint8_t flipped[HYD1_AUTH_TOKEN_LEN];
+    memcpy(flipped, token, sizeof(flipped));
+    flipped[0] ^= 0x01u;
+    assert(!hyd_hyd1_daemon_verify_token(daemon, flipped, HYD1_AUTH_TOKEN_LEN));
+    flipped[0] = token[0];
+    flipped[7] ^= 0x10u;
+    assert(!hyd_hyd1_daemon_verify_token(daemon, flipped, HYD1_AUTH_TOKEN_LEN));
+    flipped[7] = token[7];
+    flipped[HYD1_AUTH_TOKEN_LEN - 1u] ^= 0x80u;
+    assert(!hyd_hyd1_daemon_verify_token(daemon, flipped, HYD1_AUTH_TOKEN_LEN));
+
+    /* Live SO_PEERCRED test: default accept rejects non-2000/non-0 host UID. */
+    uid_t my_uid = geteuid();
+    if (my_uid != 2000u && my_uid != 0u) {
+        int cfd_rej = connect_abstract_socket(socket_name);
+        int32_t acc = hyd_hyd1_daemon_accept(daemon, 150);
+        assert(acc == -EAGAIN);
+        uint8_t b = 0u;
+        ssize_t rn = recv(cfd_rej, &b, 1u, 0);
+        assert(rn == 0);
+        close(cfd_rej);
+    }
+
+    /* Live SO_PEERCRED test: accept_uid permits explicit host UID. */
+    int cfd_ok = connect_abstract_socket(socket_name);
+    int32_t accepted = hyd_hyd1_daemon_accept_uid(daemon, 1000, (uint32_t)my_uid, true);
+    assert(accepted >= 0);
+    close(accepted);
+    close(cfd_ok);
+
+    /* Close removes state file when self-owned. */
+    hyd_hyd1_daemon_close(daemon);
+    assert(access(state_path, F_OK) != 0 && errno == ENOENT);
+
+    /* Re-open, overwrite state file with a newer PID/token, and confirm close preserves it. */
+    uint8_t sock_rnd2[4];
+    assert(hyd_hyd1_random_bytes(sock_rnd2, sizeof(sock_rnd2)) == 0);
+    char sock_hex2[9];
+    encode_hex_lower(sock_rnd2, sizeof(sock_rnd2), sock_hex2);
+    char socket_name2[64];
+    int sk2 = snprintf(socket_name2, sizeof(socket_name2), "hyd1_test2_%ld_%s", (long)getpid(), sock_hex2);
+    assert(sk2 > 0 && (size_t)sk2 < sizeof(socket_name2));
+
+    uint8_t token2[HYD1_AUTH_TOKEN_LEN];
+    uint64_t daemon2 = hyd_hyd1_daemon_open(socket_name2, state_path, jar_hash, token2);
+    assert(daemon2 != 0u);
+
+    const char *replacement =
+        "version=1\npid=999999\njar_sha256=deadbeef\n"
+        "token=00112233445566778899aabbccddeeff\nsocket=newer_daemon\n";
+    FILE *fp = fopen(state_path, "wb");
+    assert(fp != NULL);
+    assert(fwrite(replacement, 1u, strlen(replacement), fp) == strlen(replacement));
+    assert(fclose(fp) == 0);
+
+    hyd_hyd1_daemon_close(daemon2);
+    assert(access(state_path, F_OK) == 0);
+    read_file_all(state_path, actual_state, sizeof(actual_state));
+    assert(strcmp(actual_state, replacement) == 0);
+
+    assert(unlink(state_path) == 0);
+    assert(rmdir(dir) == 0);
+}
+#endif /* __linux__ */
+
+int main(void) {
+    test_consttime_eq();
+    test_random_bytes_and_helpers();
+    test_conn_roundtrip_and_bounds();
+    test_conn_refcount_and_cached_read();
+#if defined(__linux__)
+    test_linux_daemon_lifecycle();
+#endif
+    printf("PASS: test_hyd_hyd1\n");
+    return 0;
+}

@@ -1,0 +1,2717 @@
+namespace hydraulics
+
+pub const DAEMON_SOCKET_NAME: str = "hydraulicsd"
+pub const DAEMON_STATE_PATH: str = "/data/local/tmp/hydraulicsd.state"
+pub const DAEMON_START_TIMEOUT_NS: u64 = 8_000_000_000
+pub const DAEMON_RPC_TIMEOUT_NS: u64 = 3_000_000_000
+pub const DAEMON_SHUTDOWN_TIMEOUT_NS: u64 = 500_000_000
+pub const HYD1_PING_INTERVAL_NS: u64 = 500_000_000
+
+const DAEMON_PROBE_MAX_BYTES: u64 = 4_096
+const DAEMON_START_MAX_BYTES: u64 = 4_096
+const DAEMON_SOCK_MAX_LEN: u64 = 107
+const TOK_HYD1_WAIT: u64 = 1
+const HYD1_RX_CHUNK: u64 = 65_536
+const HYD1_DEFAULT_BITRATE_BPS: u32 = 8_000_000
+const HYD1_DEFAULT_FPS: u32 = 60
+
+/// Parsed contents of `/data/local/tmp/hydraulicsd.state`.
+@derive(Eq, Show)
+pub struct DaemonState {
+    pub version: u32
+    pub pid: u32
+    pub jar_sha256: str
+    pub token_hex: str
+    pub socket: str
+}
+
+/// Result of a single-shell warm daemon probe.
+@derive(Eq, Show)
+pub struct DaemonProbeResult {
+    pub state: DaemonState
+    pub alive: bool
+    pub state_incompatible: bool
+}
+
+priv fn is_daemon_lower_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+}
+
+priv fn is_valid_lower_hex32(s: str) -> bool {
+    if s.len() != 32 {
+        return false
+    }
+    for i in 0..32 {
+        if !is_daemon_lower_hex_byte(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_safe_daemon_socket_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '.'
+        || b == '_'
+        || b == '-'
+}
+
+priv fn is_valid_daemon_socket(s: str) -> bool {
+    if s.is_empty() || s.len() > DAEMON_SOCK_MAX_LEN {
+        return false
+    }
+    for i in 0..s.len() {
+        if !is_safe_daemon_socket_byte(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_strict_u32(s: str) -> Option<u32> {
+    if s.is_empty() || s.len() > 10 {
+        return .None
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+    }
+    let val = std.num.parse_u64(s) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    if val > std.u32.MAX.to_u64() {
+        return .None
+    }
+    .Some(val.to_u32())
+}
+
+/// Parses and strictly validates `/data/local/tmp/hydraulicsd.state`.
+/// Accepts only `version=1`, `pid > 0` (`u32`), 64 lowercase hex `jar_sha256`,
+/// 32 lowercase hex `token`, and safe non-empty `socket` matching `[a-zA-Z0-9._-]+`.
+pub fn parse_daemon_state(raw: str) -> Option<DaemonState> {
+    if raw.is_empty() {
+        return .None
+    }
+    let has_version = false
+    let has_pid = false
+    let has_sha = false
+    let has_token = false
+    let has_socket = false
+    let version: u32 = 0
+    let pid: u32 = 0
+    let jar_sha256 = ""
+    let token_hex = ""
+    let socket = ""
+
+    for raw_line in raw.lines() {
+        let line = if raw_line.ends_with("\r") {
+            let trimmed: view str = raw_line[0..(raw_line.len() - 1)]
+            trimmed.to_owned()
+        } else {
+            raw_line.clone()
+        }
+        if line.is_empty() {
+            continue
+        }
+        let eq_idx = line.find("=") catch {
+            NotFound {} => return .None,
+        }
+        if eq_idx == 0 {
+            return .None
+        }
+        let key = {
+            let key_v: view str = line[0..eq_idx]
+            key_v.to_owned()
+        }
+        let val = {
+            let val_v: view str = line[(eq_idx + 1)..]
+            val_v.to_owned()
+        }
+        match key {
+            "version" => {
+                if has_version { return .None }
+                let .Some(v) = parse_strict_u32(val) else { return .None }
+                if v != hydraulics.proto.HYD1_PROTO_VERSION.to_u32() { return .None }
+                version = v
+                has_version = true
+            }
+            "pid" => {
+                if has_pid { return .None }
+                let .Some(p) = parse_strict_u32(val) else { return .None }
+                if p == 0 { return .None }
+                pid = p
+                has_pid = true
+            }
+            "jar_sha256" => {
+                if has_sha || !is_valid_lower_hex64(val) { return .None }
+                jar_sha256 = val
+                has_sha = true
+            }
+            "token" => {
+                if has_token || !is_valid_lower_hex32(val) { return .None }
+                token_hex = val
+                has_token = true
+            }
+            "socket" => {
+                if has_socket || !is_valid_daemon_socket(val) { return .None }
+                socket = val
+                has_socket = true
+            }
+            _ => ()
+        }
+    }
+    if !has_version || !has_pid || !has_sha || !has_token || !has_socket {
+        return .None
+    }
+    .Some(DaemonState { version, pid, jar_sha256, token_hex, socket })
+}
+
+priv fn extract_probe_pid(state_raw: str) -> u32 {
+    for raw_line in state_raw.lines() {
+        let line = if raw_line.ends_with("\r") {
+            let trimmed: view str = raw_line[0..(raw_line.len() - 1)]
+            trimmed.to_owned()
+        } else {
+            raw_line.clone()
+        }
+        if line.starts_with("pid=") {
+            let val_v: view str = line[4..]
+            if parse_strict_u32(val_v.to_owned()) is .Some(p) && p > 0 {
+                return p
+            }
+        }
+    }
+    0
+}
+
+/// Parses output from `build_daemon_probe_cmd()` (`<state>\n__ALIVE__\n1|0`).
+/// Recognizes unparseable or non-v1 state files with `state_incompatible = true`
+/// so callers kill/replace incompatible daemons instead of silently ignoring them.
+pub fn parse_daemon_probe_output(raw: str) -> Option<DaemonProbeResult> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let marker = "\n__ALIVE__\n"
+    let idx = trimmed.find(marker) catch {
+        NotFound {} => return .None,
+    }
+    let state_raw = {
+        let state_v: view str = trimmed[0..idx]
+        state_v.to_owned()
+    }
+    let alive_str = {
+        let alive_v: view str = trimmed[(idx + marker.len())..]
+        alive_v.trim()
+    }
+    let alive = if alive_str == "1" {
+        true
+    } else if alive_str == "0" {
+        false
+    } else {
+        return .None
+    }
+    match parse_daemon_state(state_raw) {
+        .Some(state) => .Some(DaemonProbeResult { state, alive, state_incompatible: false })
+        .None => .Some(DaemonProbeResult {
+            state: DaemonState {
+                version: 0
+                pid: extract_probe_pid(state_raw)
+                jar_sha256: ""
+                token_hex: ""
+                socket: ""
+            }
+            alive
+            state_incompatible: true
+        })
+    }
+}
+
+/// Single-shell warm daemon probe command (reads state file and checks `/proc/$p`).
+pub fn build_daemon_probe_cmd() -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("if [ -r ")
+    out.push_str(DAEMON_STATE_PATH)
+    out.push_str(" ]; then cat ")
+    out.push_str(DAEMON_STATE_PATH)
+    out.push_str("; echo \"__ALIVE__\"; p=")
+    out.push_byte('$')
+    out.push_str("(sed -n 's/^pid=//p' ")
+    out.push_str(DAEMON_STATE_PATH)
+    out.push_str(" | head -n 1); [ -n \"")
+    out.push_byte('$')
+    out.push_str("p\" ] && [ -d \"/proc/")
+    out.push_byte('$')
+    out.push_str("p\" ] && echo \"1\" || echo \"0\"; fi")
+    out.into_str_lossy()
+}
+
+/// Builds a shell command that safely stops an incompatible/unresponsive `DaemonMain` PID
+/// (verifying `/proc/$pid/cmdline` contains `com.hydraulics.server.DaemonMain` first) and
+/// removes `DAEMON_STATE_PATH`.
+pub fn build_daemon_kill_stale_cmd(pid: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(384)
+    if pid > 0 {
+        out.push_str("if [ -r \"/proc/")
+        out.push_u64(pid.to_u64())
+        out.push_str("/cmdline\" ] && tr '\\0' ' ' < \"/proc/")
+        out.push_u64(pid.to_u64())
+        out.push_str("/cmdline\" 2>/dev/null | grep -q 'com\\.hydraulics\\.server\\.DaemonMain'; then kill ")
+        out.push_u64(pid.to_u64())
+        out.push_str(" 2>/dev/null; for i in 1 2 3 4 5 6; do [ ! -d \"/proc/")
+        out.push_u64(pid.to_u64())
+        out.push_str("\" ] && break; sleep 0.05; done; if [ -d \"/proc/")
+        out.push_u64(pid.to_u64())
+        out.push_str("\" ]; then kill -9 ")
+        out.push_u64(pid.to_u64())
+        out.push_str(" 2>/dev/null; for i in 1 2 3 4 5 6 7 8 9 10; do [ ! -d \"/proc/")
+        out.push_u64(pid.to_u64())
+        out.push_str("\" ] && break; sleep 0.05; done; fi; fi; rm -f ")
+        out.push_str(DAEMON_STATE_PATH)
+        out.push_str("; if [ -r \"/proc/")
+        out.push_u64(pid.to_u64())
+        out.push_str("/cmdline\" ] && tr '\\0' ' ' < \"/proc/")
+        out.push_u64(pid.to_u64())
+        out.push_str("/cmdline\" 2>/dev/null | grep -q 'com\\.hydraulics\\.server\\.DaemonMain'; then echo ALIVE; else echo EXITED; fi")
+    } else {
+        out.push_str("rm -f ")
+        out.push_str(DAEMON_STATE_PATH)
+        out.push_str("; echo EXITED")
+    }
+    out.into_str_lossy()
+}
+
+/// Builds the single detached daemon launch + readiness poll shell command.
+/// Removes dead or non-v1 `hydraulicsd.state` before spawning `app_process`, then verifies
+/// matching `jar_sha256`, a fresh PID (`$new_pid != $old_pid`), and live `/proc/$new_pid`
+/// so a leftover crashed state file can never falsely satisfy readiness.
+pub fn build_daemon_start_cmd(
+    remote_jar: str,
+    jar_sha256: str,
+    idle_timeout_ms: u32,
+) -> Result<str, str> {
+    if !is_valid_safe_server_path(remote_jar) {
+        return .Err("unsafe remote daemon jar path: $remote_jar")
+    }
+    if !is_valid_lower_hex64(jar_sha256) {
+        return .Err("invalid daemon jar_sha256: $jar_sha256")
+    }
+    let eff_idle = if idle_timeout_ms < 1_000 { 1_000 } else { idle_timeout_ms }
+    let out = std.bytes.Bytes.with_capacity(896)
+    out.push_str("old_pid=\"\"; if [ -r ")
+    out.push_str(DAEMON_STATE_PATH)
+    out.push_str(" ]; then old_pid=")
+    out.push_byte('$')
+    out.push_str("(sed -n 's/^pid=//p' ")
+    out.push_str(DAEMON_STATE_PATH)
+    out.push_str(" | head -n 1); old_ver=")
+    out.push_byte('$')
+    out.push_str("(sed -n 's/^version=//p' ")
+    out.push_str(DAEMON_STATE_PATH)
+    out.push_str(" | head -n 1); if [ -z \"")
+    out.push_byte('$')
+    out.push_str("old_pid\" ] || [ ! -d \"/proc/")
+    out.push_byte('$')
+    out.push_str("old_pid\" ] || [ \"")
+    out.push_byte('$')
+    out.push_str("old_ver\" != \"")
+    out.push_u64(hydraulics.proto.HYD1_PROTO_VERSION.to_u64())
+    out.push_str("\" ]; then rm -f ")
+    out.push_str(DAEMON_STATE_PATH)
+    out.push_str("; fi; fi; nohup sh -c 'CLASSPATH=\"")
+    out.push_str(remote_jar)
+    out.push_str("\" exec app_process / com.hydraulics.server.DaemonMain jar_sha256=")
+    out.push_str(jar_sha256)
+    out.push_str(" idle_timeout_ms=")
+    out.push_u64(eff_idle.to_u64())
+    out.push_str(" socket=")
+    out.push_str(DAEMON_SOCKET_NAME)
+    out.push_str(" state_path=")
+    out.push_str(DAEMON_STATE_PATH)
+    out.push_str("' </dev/null >/dev/null 2>&1 & i=0; while [ ")
+    out.push_byte('$')
+    out.push_str("i -lt 50 ]; do if [ -r ")
+    out.push_str(DAEMON_STATE_PATH)
+    out.push_str(" ] && grep -Fxq 'jar_sha256=")
+    out.push_str(jar_sha256)
+    out.push_str("' ")
+    out.push_str(DAEMON_STATE_PATH)
+    out.push_str(" 2>/dev/null; then new_pid=")
+    out.push_byte('$')
+    out.push_str("(sed -n 's/^pid=//p' ")
+    out.push_str(DAEMON_STATE_PATH)
+    out.push_str(" | head -n 1); if [ -n \"")
+    out.push_byte('$')
+    out.push_str("new_pid\" ] && [ \"")
+    out.push_byte('$')
+    out.push_str("new_pid\" != \"")
+    out.push_byte('$')
+    out.push_str("old_pid\" ] && [ -d \"/proc/")
+    out.push_byte('$')
+    out.push_str("new_pid\" ]; then cat ")
+    out.push_str(DAEMON_STATE_PATH)
+    out.push_str("; exit 0; fi; fi; sleep 0.1 2>/dev/null || sleep 1; i=")
+    out.push_byte('$')
+    out.push_str("((i+1)); done; echo '__TIMEOUT__'")
+    .Ok(out.into_str_lossy())
+}
+
+// ---------------------------------------------------------------------------
+// Audio / option -> HYD1 TLV conversion
+// ---------------------------------------------------------------------------
+
+/// Maps `AudioCodec` to the locked 4-byte wire codec identifier.
+pub fn audio_codec_id(codec: hydraulics.core.AudioCodec) -> u32 {
+    match codec {
+        .Opus => hydraulics.proto.AUDIO_CODEC_OPUS
+        .Aac => hydraulics.proto.AUDIO_CODEC_AAC
+        .Flac => hydraulics.proto.AUDIO_CODEC_FLAC
+        .Raw => hydraulics.proto.AUDIO_CODEC_RAW
+    }
+}
+
+priv fn video_source_wire(src: hydraulics.core.VideoSource) -> u8 {
+    match src {
+        .Display => 0
+        .Camera => 1
+    }
+}
+
+priv fn audio_source_wire_ord(src: hydraulics.core.AudioSource) -> u8 {
+    match src {
+        .Auto | .Output => 0
+        .Playback => 1
+        .Mic => 2
+        .MicUnprocessed => 3
+        .MicCamcorder => 4
+        .MicVoiceRecognition => 5
+        .MicVoiceCommunication => 6
+        .VoiceCall => 7
+        .VoiceCallUplink => 8
+        .VoiceCallDownlink => 9
+        .VoicePerformance => 10
+    }
+}
+
+priv fn log_level_wire(level: hydraulics.core.LogLevel) -> u8 {
+    match level {
+        .Verbose => 0
+        .Debug => 1
+        .Info => 2
+        .Warn => 3
+        .Error => 4
+    }
+}
+
+priv fn display_ime_wire(policy: hydraulics.core.DisplayImePolicy) -> Option<u8> {
+    match policy {
+        .Undefined => .None
+        .Local => .Some(0)
+        .Fallback => .Some(1)
+        .Hide => .Some(2)
+    }
+}
+
+priv fn camera_facing_wire(facing: hydraulics.core.CameraFacing) -> Option<u8> {
+    match facing {
+        .Any => .None
+        .Front => .Some(0)
+        .Back => .Some(1)
+        .External => .Some(2)
+    }
+}
+
+priv fn capture_orient_packed(co: hydraulics.core.CaptureOrientation) -> u8 {
+    match co {
+        .None => 0
+        .LockedInitial => 0x10
+        .Exact { orientation, locked } => {
+            orientation.to_u8() | (if locked { 0x08 } else { 0 })
+        }
+    }
+}
+
+/// Parses a decimal FPS string such as `"60"` or `"29.97"` into milli-fps (`60000`, `29970`).
+pub fn parse_max_fps_milli(raw: str) -> u32 {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return 0
+    }
+    let whole: u64 = 0
+    let frac: u64 = 0
+    let frac_digits: u64 = 0
+    let saw_dot = false
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '.' && !saw_dot {
+            saw_dot = true
+            continue
+        }
+        if b < '0' || b > '9' {
+            return 0
+        }
+        let d = (b - '0').to_u64()
+        if !saw_dot {
+            whole = whole.saturating_mul(10).saturating_add(d)
+        } else if frac_digits < 3 {
+            frac = frac.saturating_mul(10).saturating_add(d)
+            frac_digits += 1
+        }
+    }
+    let scaled_frac = if frac_digits == 0 {
+        0
+    } else if frac_digits == 1 {
+        frac * 100
+    } else if frac_digits == 2 {
+        frac * 10
+    } else {
+        frac
+    }
+    let milli = whole.saturating_mul(1_000).saturating_add(scaled_frac)
+    if milli > std.u32.MAX.to_u64() { std.u32.MAX } else { milli.to_u32() }
+}
+
+/// Parses a signed decimal angle string (degrees) into millidegrees.
+pub fn parse_angle_mdeg(raw: str) -> i32 {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return 0
+    }
+    let neg = false
+    let start: u64 = 0
+    if trimmed.byte(0) == '-' {
+        neg = true
+        start = 1
+    } else if trimmed.byte(0) == '+' {
+        start = 1
+    }
+    let rest: view str = trimmed[start..]
+    let mag = parse_max_fps_milli(rest.to_owned())
+    let mag_i64 = mag.to_i64()
+    if neg {
+        (-mag_i64).to_i32()
+    } else {
+        mag_i64.to_i32()
+    }
+}
+
+/// Wire encoding for `Device.DISPLAY_ID_NONE` (`-1` as two's-complement big-endian `i32`).
+pub const HYD1_DISPLAY_ID_NONE_WIRE: u32 = 0xFFFF_FFFF
+
+/// Reports whether `options` can run on the resident `HYD1` daemon without bypassing
+/// Wave 0 crash-resilient per-session watchdog restoration of device settings.
+pub fn options_supported_by_daemon(options: hydraulics.core.Options) -> bool {
+    options_supported_by_native_server(options)
+        && !options.stay_awake
+        && !options.show_touches
+        && !options.power_off_on_close
+        && options.screen_off_timeout_ms == -1
+        && options.display_ime_policy is .Undefined
+        && !options.keep_active
+}
+
+/// Classification of `ServerHello.audio_codec` for a HYD1 session.
+@derive(Eq, Show)
+pub enum Hyd1AudioInit {
+    Enabled(u32)
+    Disabled(str)
+    Fatal(str)
+}
+
+/// Classifies `ServerHello.audio_codec` (`CODEC_ID_DISABLED`, `CODEC_ID_CONFIG_ERROR`, or active codec).
+pub fn classify_hyd1_hello_audio(options: hydraulics.core.Options, audio_codec: u32) -> Hyd1AudioInit {
+    if options.no_audio {
+        return .Disabled("")
+    }
+    if audio_codec == hydraulics.proto.CODEC_ID_DISABLED {
+        if options.require_audio || options.no_video {
+            return .Fatal("audio stream disabled by device (--require-audio / --no-video)")
+        }
+        return .Disabled("audio stream disabled by server")
+    }
+    if audio_codec == hydraulics.proto.CODEC_ID_CONFIG_ERROR {
+        if options.require_audio || options.no_video {
+            return .Fatal("server reported audio config error")
+        }
+        return .Disabled("server reported audio config error")
+    }
+    .Enabled(audio_codec)
+}
+
+/// Classifies a `HYD1_FRAME_ERROR` arriving on `stream_id`.
+/// Returns `.Ok(false)` when an audio-only error is non-fatal and the caller should disable audio,
+/// or `.Err(msg)` when the session must fail.
+pub fn classify_hyd1_error_frame(
+    options: hydraulics.core.Options,
+    stream_id: u16,
+    detail: str,
+) -> Result<bool, str> {
+    if stream_id == hydraulics.proto.HYD1_STREAM_AUDIO_ID {
+        if options.require_audio || options.no_video {
+            return .Err("audio stream unavailable: $detail")
+        }
+        return .Ok(false)
+    }
+    .Err(detail.clone())
+}
+
+/// Computes pending host receive queue depth from buffered `rx_buf` bytes (16 KiB units)
+/// plus any additional queued frame count.
+pub fn compute_abr_queue_depth(rx_buffered_bytes: u64, extra_queued_frames: u32) -> u32 {
+    let rx_units = rx_buffered_bytes / 16_384
+    let capped_units = std.num.min(rx_units, std.u32.MAX.to_u64()).to_u32()
+    capped_units.saturating_add(extra_queued_frames)
+}
+
+/// Reports whether a failed daemon session connect should trigger one bounded replacement retry.
+pub fn should_retry_daemon_connect(warm_hit: bool, err_msg: str) -> bool {
+    warm_hit || err_msg.starts_with("daemon jar_hash mismatch")
+}
+
+/// Builds a `Hyd1SessionConfig` populated from CLI `Options`.
+pub fn build_hyd1_session_config(options: hydraulics.core.Options) -> hydraulics.proto.Hyd1SessionConfig {
+    let max_fps_milli: u32 = match options.max_fps {
+        .Some(v) => parse_max_fps_milli(v)
+        .None => 0
+    }
+    let capture_angle_mdeg: i32 = match options.angle {
+        .Some(v) => parse_angle_mdeg(v)
+        .None => 0
+    }
+    let (has_new_display, new_display) = match options.new_display {
+        .Some(v) => (true, v.clone())
+        .None => (false, "")
+    }
+    let display_id: u32 = if has_new_display {
+        HYD1_DISPLAY_ID_NONE_WIRE
+    } else {
+        options.display_id
+    }
+    hydraulics.proto.Hyd1SessionConfig {
+        video: !options.no_video
+        audio: !options.no_audio
+        control: !options.no_control
+        video_codec: video_codec_id(options.video_codec)
+        audio_codec: audio_codec_id(options.audio_codec)
+        max_size: options.max_size.to_u32()
+        video_bit_rate: options.video_bit_rate
+        audio_bit_rate: options.audio_bit_rate
+        max_fps_milli
+        display_id
+        video_source: video_source_wire(options.video_source)
+        audio_source: audio_source_wire_ord(options.audio_source)
+        audio_dup: options.audio_dup
+        crop: options.crop.clone().unwrap_or("")
+        new_display
+        has_new_display
+        video_encoder: options.video_encoder.clone().unwrap_or("")
+        audio_encoder: options.audio_encoder.clone().unwrap_or("")
+        video_codec_opts: options.video_codec_options.clone().unwrap_or("")
+        audio_codec_opts: options.audio_codec_options.clone().unwrap_or("")
+        capture_orient: capture_orient_packed(options.capture_orientation)
+        capture_angle_mdeg
+        stay_awake: options.stay_awake
+        show_touches: options.show_touches
+        power_off_close: options.power_off_on_close
+        power_on: options.power_on
+        clipboard_auto: options.clipboard_autosync
+        downsize_err: options.downsize_on_error
+        cleanup: options.cleanup
+        display_ime: display_ime_wire(options.display_ime_policy).unwrap_or(0)
+        screen_off_ms: options.screen_off_timeout_ms
+        camera_id: options.camera_id.clone().unwrap_or("")
+        camera_facing: camera_facing_wire(options.camera_facing).unwrap_or(0)
+        camera_size: options.camera_size.clone().unwrap_or("")
+        camera_fps: options.camera_fps.to_u32()
+        camera_high_spd: options.camera_high_speed
+        min_align: options.min_size_alignment
+        ignore_enc_con: options.ignore_video_encoder_constraints
+        flex_display: options.flex_display
+        vd_destroy: options.vd_destroy_content
+        vd_system_dec: options.vd_system_decorations
+        log_level: log_level_wire(options.log_level)
+    }
+}
+
+priv fn push_tlv_bool(mut out: Vec<hydraulics.proto.Hyd1TlvEntry>, tag: u16, value: bool) {
+    let v: Vec<u8> = [if value { 1u8 } else { 0u8 }]
+    out.push(hydraulics.proto.Hyd1TlvEntry { tag, value: v })
+}
+
+priv fn push_tlv_u8(mut out: Vec<hydraulics.proto.Hyd1TlvEntry>, tag: u16, value: u8) {
+    let v: Vec<u8> = [value]
+    out.push(hydraulics.proto.Hyd1TlvEntry { tag, value: v })
+}
+
+priv fn push_tlv_u32(mut out: Vec<hydraulics.proto.Hyd1TlvEntry>, tag: u16, value: u32) {
+    let b = std.bytes.Bytes.with_capacity(4)
+    b.push_u32_be(value)
+    out.push(hydraulics.proto.Hyd1TlvEntry { tag, value: std.bytes.Bytes.into_vec(move b) })
+}
+
+priv fn push_tlv_i32(mut out: Vec<hydraulics.proto.Hyd1TlvEntry>, tag: u16, value: i32) {
+    let b = std.bytes.Bytes.with_capacity(4)
+    b.push_u32_be(value.cast_unsigned())
+    out.push(hydraulics.proto.Hyd1TlvEntry { tag, value: std.bytes.Bytes.into_vec(move b) })
+}
+
+priv fn push_tlv_i64(mut out: Vec<hydraulics.proto.Hyd1TlvEntry>, tag: u16, value: i64) {
+    let b = std.bytes.Bytes.with_capacity(8)
+    b.push_u64_be(value.cast_unsigned())
+    out.push(hydraulics.proto.Hyd1TlvEntry { tag, value: std.bytes.Bytes.into_vec(move b) })
+}
+
+priv fn push_tlv_str(
+    mut out: Vec<hydraulics.proto.Hyd1TlvEntry>,
+    tag: u16,
+    value: str,
+) -> Result<(), str> {
+    if value.len() > 4_096 {
+        return .Err("HYD1 TLV string value exceeds 4096 bytes for tag $tag")
+    }
+    let b = std.bytes.Bytes.with_capacity(value.len())
+    b.push_str(value)
+    out.push(hydraulics.proto.Hyd1TlvEntry { tag, value: std.bytes.Bytes.into_vec(move b) })
+    .Ok(())
+}
+
+/// Builds `Hyd1TlvEntry` list matching `DaemonMain.java` and `ShimLogic.java` byte-for-byte.
+/// Encodes `audio_source` as its canonical UTF-8 string name (`"output"`, `"playback"`, `"mic"`, etc.),
+/// and omits `DISPLAY_IME` / `CAMERA_FACING` when left at `.Undefined` / `.Any` so `ShimLogic`'s `-1`
+/// sentinel defaults are preserved.
+pub fn build_hyd1_session_tlvs(options: hydraulics.core.Options) -> Result<Vec<hydraulics.proto.Hyd1TlvEntry>, str> {
+    let cfg = build_hyd1_session_config(options)
+    let out: Vec<hydraulics.proto.Hyd1TlvEntry> = []
+    push_tlv_bool(mut out, hydraulics.proto.HYD1_TLV_VIDEO, cfg.video)
+    push_tlv_bool(mut out, hydraulics.proto.HYD1_TLV_AUDIO, cfg.audio)
+    push_tlv_bool(mut out, hydraulics.proto.HYD1_TLV_CONTROL, cfg.control)
+    push_tlv_u32(mut out, hydraulics.proto.HYD1_TLV_VIDEO_CODEC, cfg.video_codec)
+    push_tlv_u32(mut out, hydraulics.proto.HYD1_TLV_AUDIO_CODEC, cfg.audio_codec)
+    if cfg.max_size != 0 {
+        push_tlv_u32(mut out, hydraulics.proto.HYD1_TLV_MAX_SIZE, cfg.max_size)
+    }
+    if cfg.video_bit_rate != 0 {
+        push_tlv_u32(mut out, hydraulics.proto.HYD1_TLV_VIDEO_BIT_RATE, cfg.video_bit_rate)
+    }
+    if cfg.audio_bit_rate != 0 {
+        push_tlv_u32(mut out, hydraulics.proto.HYD1_TLV_AUDIO_BIT_RATE, cfg.audio_bit_rate)
+    }
+    if cfg.max_fps_milli != 0 {
+        push_tlv_u32(mut out, hydraulics.proto.HYD1_TLV_MAX_FPS_MILLI, cfg.max_fps_milli)
+    }
+    if cfg.display_id != 0 {
+        push_tlv_u32(mut out, hydraulics.proto.HYD1_TLV_DISPLAY_ID, cfg.display_id)
+    }
+    if cfg.video_source != 0 {
+        push_tlv_u8(mut out, hydraulics.proto.HYD1_TLV_VIDEO_SOURCE, cfg.video_source)
+    }
+    if !options.no_audio && options.audio_source != .Auto && options.audio_source != .Output {
+        push_tlv_str(mut out, hydraulics.proto.HYD1_TLV_AUDIO_SOURCE, options.audio_source.to_name())?
+    }
+    if cfg.audio_dup {
+        push_tlv_bool(mut out, hydraulics.proto.HYD1_TLV_AUDIO_DUP, true)
+    }
+    if !cfg.crop.is_empty() {
+        push_tlv_str(mut out, hydraulics.proto.HYD1_TLV_CROP, cfg.crop)?
+    }
+    if cfg.has_new_display {
+        push_tlv_str(mut out, hydraulics.proto.HYD1_TLV_NEW_DISPLAY, cfg.new_display)?
+    }
+    if !cfg.video_encoder.is_empty() {
+        push_tlv_str(mut out, hydraulics.proto.HYD1_TLV_VIDEO_ENCODER, cfg.video_encoder)?
+    }
+    if !cfg.audio_encoder.is_empty() {
+        push_tlv_str(mut out, hydraulics.proto.HYD1_TLV_AUDIO_ENCODER, cfg.audio_encoder)?
+    }
+    if !cfg.video_codec_opts.is_empty() {
+        push_tlv_str(mut out, hydraulics.proto.HYD1_TLV_VIDEO_CODEC_OPTS, cfg.video_codec_opts)?
+    }
+    if !cfg.audio_codec_opts.is_empty() {
+        push_tlv_str(mut out, hydraulics.proto.HYD1_TLV_AUDIO_CODEC_OPTS, cfg.audio_codec_opts)?
+    }
+    if cfg.capture_orient != 0 {
+        push_tlv_u8(mut out, hydraulics.proto.HYD1_TLV_CAPTURE_ORIENT, cfg.capture_orient)
+    }
+    if cfg.capture_angle_mdeg != 0 {
+        push_tlv_i32(mut out, hydraulics.proto.HYD1_TLV_CAPTURE_ANGLE_MDEG, cfg.capture_angle_mdeg)
+    }
+    if cfg.stay_awake {
+        push_tlv_bool(mut out, hydraulics.proto.HYD1_TLV_STAY_AWAKE, true)
+    }
+    if cfg.show_touches {
+        push_tlv_bool(mut out, hydraulics.proto.HYD1_TLV_SHOW_TOUCHES, true)
+    }
+    if cfg.power_off_close {
+        push_tlv_bool(mut out, hydraulics.proto.HYD1_TLV_POWER_OFF_CLOSE, true)
+    }
+    if !cfg.power_on {
+        push_tlv_bool(mut out, hydraulics.proto.HYD1_TLV_POWER_ON, false)
+    }
+    if !cfg.clipboard_auto {
+        push_tlv_bool(mut out, hydraulics.proto.HYD1_TLV_CLIPBOARD_AUTO, false)
+    }
+    if !cfg.downsize_err {
+        push_tlv_bool(mut out, hydraulics.proto.HYD1_TLV_DOWNSIZE_ERR, false)
+    }
+    if !cfg.cleanup {
+        push_tlv_bool(mut out, hydraulics.proto.HYD1_TLV_CLEANUP, false)
+    }
+    if display_ime_wire(options.display_ime_policy) is .Some(ime) {
+        push_tlv_u8(mut out, hydraulics.proto.HYD1_TLV_DISPLAY_IME, ime)
+    }
+    if cfg.screen_off_ms != -1 {
+        push_tlv_i64(mut out, hydraulics.proto.HYD1_TLV_SCREEN_OFF_MS, cfg.screen_off_ms)
+    }
+    if !cfg.camera_id.is_empty() {
+        push_tlv_str(mut out, hydraulics.proto.HYD1_TLV_CAMERA_ID, cfg.camera_id)?
+    }
+    if camera_facing_wire(options.camera_facing) is .Some(facing) {
+        push_tlv_u8(mut out, hydraulics.proto.HYD1_TLV_CAMERA_FACING, facing)
+    }
+    if !cfg.camera_size.is_empty() {
+        push_tlv_str(mut out, hydraulics.proto.HYD1_TLV_CAMERA_SIZE, cfg.camera_size)?
+    }
+    if cfg.camera_fps != 0 {
+        push_tlv_u32(mut out, hydraulics.proto.HYD1_TLV_CAMERA_FPS, cfg.camera_fps)
+    }
+    if cfg.camera_high_spd {
+        push_tlv_bool(mut out, hydraulics.proto.HYD1_TLV_CAMERA_HIGH_SPD, true)
+    }
+    if cfg.min_align != 1 {
+        push_tlv_u8(mut out, hydraulics.proto.HYD1_TLV_MIN_ALIGN, cfg.min_align)
+    }
+    if cfg.ignore_enc_con {
+        push_tlv_bool(mut out, hydraulics.proto.HYD1_TLV_IGNORE_ENC_CON, true)
+    }
+    if cfg.flex_display {
+        push_tlv_bool(mut out, hydraulics.proto.HYD1_TLV_FLEX_DISPLAY, true)
+    }
+    if !cfg.vd_destroy {
+        push_tlv_bool(mut out, hydraulics.proto.HYD1_TLV_VD_DESTROY, false)
+    }
+    if !cfg.vd_system_dec {
+        push_tlv_bool(mut out, hydraulics.proto.HYD1_TLV_VD_SYSTEM_DEC, false)
+    }
+    push_tlv_u8(mut out, hydraulics.proto.HYD1_TLV_LOG_LEVEL, cfg.log_level)
+    .Ok(out)
+}
+
+/// Computes the `client_caps` bitmask advertised in `CLIENT_HELLO`.
+pub fn build_hyd1_client_caps(options: hydraulics.core.Options) -> u32 {
+    let caps: u32 = hydraulics.proto.HYD1_CAP_PAUSE_RESUME
+    if !options.no_video {
+        caps |= hydraulics.proto.HYD1_CAP_VIDEO
+    }
+    if !options.no_audio {
+        caps |= hydraulics.proto.HYD1_CAP_AUDIO
+    }
+    if !options.no_control {
+        caps |= hydraulics.proto.HYD1_CAP_CONTROL
+    }
+    if options.abr_enabled {
+        caps |= hydraulics.proto.HYD1_CAP_ABR
+    }
+    caps
+}
+
+// ---------------------------------------------------------------------------
+// Deadline-bounded HYD1 stream framing over std.os.Fd
+// ---------------------------------------------------------------------------
+
+priv fn is_hyd1_retryable_io(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true
+        .Other { code } => code == std.os.EINTR
+        _ => false
+    }
+}
+
+priv fn wait_hyd1_fd(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    mut interest_write: bool,
+    want_write: bool,
+    deadline_ns: u64,
+) -> Result<(), str> needs { std.sys.Poll, std.sys.Clock } {
+    if interest_write != want_write {
+        let interest = if want_write {
+            std.sys.Interest.of(.Writable)
+        } else {
+            std.sys.Interest.of(.Readable)
+        }
+        if (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: TOK_HYD1_WAIT }, interest)) is .Err(e) {
+            return .Err("hyd1 poll modify failed: ${e}")
+        }
+        interest_write = want_write
+    }
+    loop {
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            return .Err("hyd1 timed out waiting for socket")
+        }
+        events.clear()
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Poll.wait(mut poller, mut events, .Some(remaining_ns(deadline_ns, now_ns)))?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0) => {
+                if std.sys.Clock.now() >= deadline_ns {
+                    return .Err("hyd1 timed out waiting for socket")
+                }
+            }
+            .Ok(_) => return .Ok(()),
+            .Err(err) => {
+                if err.kind is .Other { code } && code == std.os.EINTR {
+                    continue
+                }
+                return .Err("hyd1 poll wait failed: ${err}")
+            }
+        }
+    }
+}
+
+priv fn hyd1_send_bytes_deadline(
+    fd: std.os.Fd,
+    tx: std.bytes.Bytes,
+    start_off: u64,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    mut interest_write: bool,
+    deadline_ns: u64,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let total = tx.len()
+    loop (off: u64 = start_off) {
+        if off >= total {
+            return .Ok(())
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            return .Err("hyd1 send timed out")
+        }
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(fd, tx, off)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0) => return .Err("hyd1 socket closed during send"),
+            .Ok(n) => continue(off + n),
+            .Err(err) => {
+                if is_hyd1_retryable_io(err) {
+                    wait_hyd1_fd(fd, mut poller, mut events, mut interest_write, true, deadline_ns)?
+                    continue(off)
+                }
+                return .Err("hyd1 send failed: ${err}")
+            }
+        }
+    }
+}
+
+priv fn hyd1_send_bytes_slow_poll(
+    fd: std.os.Fd,
+    tx: std.bytes.Bytes,
+    start_off: u64,
+    deadline_ns: u64,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        return .Err("hyd1 set_nonblocking failed: ${e}")
+    }
+    let poller = std.sys.Poll.open() catch {
+        e => return .Err("hyd1 poll open failed: ${e}"),
+    }
+    defer {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    if (try std.sys.Poll.register_fd(
+        mut poller,
+        fd.borrow(),
+        std.sys.Token { raw: TOK_HYD1_WAIT },
+        std.sys.Interest.of(.Writable),
+    )) is .Err(e) {
+        return .Err("hyd1 poll register failed: ${e}")
+    }
+    let interest_write = true
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    wait_hyd1_fd(fd, mut poller, mut events, mut interest_write, true, deadline_ns)?
+    hyd1_send_bytes_deadline(fd, tx, start_off, mut poller, mut events, mut interest_write, deadline_ns)
+}
+
+priv fn hyd1_send_bytes_fast(
+    fd: std.os.Fd,
+    tx: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let total = tx.len()
+    loop (off: u64 = 0) {
+        if off >= total {
+            return .Ok(())
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            return .Err("hyd1 send timed out")
+        }
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(fd, tx, off)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0) => return .Err("hyd1 socket closed during send"),
+            .Ok(n) => continue(off + n),
+            .Err(err) => {
+                if is_hyd1_retryable_io(err) {
+                    return hyd1_send_bytes_slow_poll(fd, tx, off, deadline_ns)
+                }
+                return .Err("hyd1 send failed: ${err}")
+            }
+        }
+    }
+}
+
+/// Sends a single HYD1 frame over `fd` within monotonic `deadline_ns`, reusing `frame_buf`.
+/// Attempts direct non-blocking `std.sys.Net.send_from` first and only opens a `Poller`
+/// on `WouldBlock`/`EINTR` so steady-state sends perform zero heap allocations when `fd`
+/// is already non-blocking and `frame_buf` has sufficient capacity.
+pub fn hyd1_send_frame_buffered(
+    fd: std.os.Fd,
+    frame_type: u8,
+    flags: u8,
+    stream_id: u16,
+    payload: [u8],
+    mut frame_buf: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if payload.len() > hydraulics.proto.HYD1_MAX_PAYLOAD_LEN.to_u64() {
+        return .Err("hyd1 frame payload exceeds maximum length")
+    }
+    if std.sys.Clock.now() >= deadline_ns {
+        return .Err("hyd1 send timed out")
+    }
+    let hdr = hydraulics.proto.Hyd1FrameHeader {
+        frame_type
+        flags
+        stream_id
+        payload_len: payload.len().to_u32()
+    }
+    if payload.len() <= 65_536 {
+        frame_buf.clear()
+        hydraulics.proto.encode_hyd1_frame_header(hdr, mut frame_buf)
+        if !payload.is_empty() {
+            frame_buf.push_bytes(payload)
+        }
+        hyd1_send_bytes_fast(fd, frame_buf, deadline_ns)
+    } else {
+        frame_buf.clear()
+        hydraulics.proto.encode_hyd1_frame_header(hdr, mut frame_buf)
+        hyd1_send_bytes_fast(fd, frame_buf, deadline_ns)?
+        let body_buf = std.bytes.Bytes.with_capacity(payload.len())
+        body_buf.push_bytes(payload)
+        hyd1_send_bytes_fast(fd, body_buf, deadline_ns)
+    }
+}
+
+/// Sends a single HYD1 frame over `fd` within monotonic `deadline_ns`.
+/// Handles partial writes and `WouldBlock`/`EINTR` via `std.sys.Poll`.
+pub fn hyd1_send_frame(
+    fd: std.os.Fd,
+    frame_type: u8,
+    flags: u8,
+    stream_id: u16,
+    payload: [u8],
+    deadline_ns: u64,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if payload.len() > hydraulics.proto.HYD1_MAX_PAYLOAD_LEN.to_u64() {
+        return .Err("hyd1 frame payload exceeds maximum length")
+    }
+    if std.sys.Clock.now() >= deadline_ns {
+        return .Err("hyd1 send timed out")
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        return .Err("hyd1 set_nonblocking failed: ${e}")
+    }
+    let frame_cap = if payload.len() <= 65_536 {
+        hydraulics.proto.HYD1_FRAME_HEADER_LEN + payload.len()
+    } else {
+        hydraulics.proto.HYD1_FRAME_HEADER_LEN
+    }
+    let frame_buf = std.bytes.Bytes.with_capacity(frame_cap)
+    hyd1_send_frame_buffered(fd, frame_type, flags, stream_id, payload, mut frame_buf, deadline_ns)
+}
+
+/// Attempts to pop one complete HYD1 frame from `rx_buf` without touching the socket.
+/// Leaves `rx_buf` untouched if only a partial header or partial payload is buffered (zero frame tearing).
+pub fn hyd1_try_pop_frame(
+    mut rx_buf: std.bytes.Bytes,
+    mut out_header: hydraulics.proto.Hyd1FrameHeader,
+    mut out_payload: std.bytes.Bytes,
+) -> Result<bool, str> {
+    if rx_buf.len() < hydraulics.proto.HYD1_FRAME_HEADER_LEN {
+        return .Ok(false)
+    }
+    let hdr = hydraulics.proto.decode_hyd1_frame_header(
+        rx_buf.view_range(0, hydraulics.proto.HYD1_FRAME_HEADER_LEN),
+    ) catch {
+        e => return .Err("invalid HYD1 frame header: ${e}"),
+    }
+    let total = hydraulics.proto.HYD1_FRAME_HEADER_LEN + hdr.payload_len.to_u64()
+    if rx_buf.len() < total {
+        return .Ok(false)
+    }
+    out_payload.clear()
+    if hdr.payload_len > 0 {
+        out_payload.push_bytes(rx_buf.view_range(hydraulics.proto.HYD1_FRAME_HEADER_LEN, total))
+    }
+    rx_buf.consume(total)
+    out_header = hdr
+    .Ok(true)
+}
+
+/// Reads exactly one HYD1 frame from `fd` into `out_header`/`out_payload` within `deadline_ns`.
+/// Reads at most the remaining header or payload bytes so trailing frames are never over-consumed.
+pub fn hyd1_recv_frame(
+    fd: std.os.Fd,
+    mut rx_buf: std.bytes.Bytes,
+    mut out_header: hydraulics.proto.Hyd1FrameHeader,
+    mut out_payload: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if hyd1_try_pop_frame(mut rx_buf, mut out_header, mut out_payload)? {
+        return .Ok(())
+    }
+    if std.sys.Clock.now() >= deadline_ns {
+        return .Err("hyd1 recv timed out")
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        return .Err("hyd1 set_nonblocking failed: ${e}")
+    }
+    let poller = std.sys.Poll.open() catch {
+        e => return .Err("hyd1 poll open failed: ${e}"),
+    }
+    defer {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    if (try std.sys.Poll.register_fd(
+        mut poller,
+        fd.borrow(),
+        std.sys.Token { raw: TOK_HYD1_WAIT },
+        std.sys.Interest.of(.Readable),
+    )) is .Err(e) {
+        return .Err("hyd1 poll register failed: ${e}")
+    }
+    let interest_write = false
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    loop {
+        if hyd1_try_pop_frame(mut rx_buf, mut out_header, mut out_payload)? {
+            return .Ok(())
+        }
+        let want: u64 = if rx_buf.len() < hydraulics.proto.HYD1_FRAME_HEADER_LEN {
+            hydraulics.proto.HYD1_FRAME_HEADER_LEN - rx_buf.len()
+        } else {
+            let hdr = hydraulics.proto.decode_hyd1_frame_header(
+                rx_buf.view_range(0, hydraulics.proto.HYD1_FRAME_HEADER_LEN),
+            ) catch {
+                e => return .Err("invalid HYD1 frame header: ${e}"),
+            }
+            let total = hydraulics.proto.HYD1_FRAME_HEADER_LEN + hdr.payload_len.to_u64()
+            if rx_buf.len() < total {
+                std.num.min(total - rx_buf.len(), HYD1_RX_CHUNK)
+            } else {
+                continue
+            }
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            return .Err("hyd1 recv timed out")
+        }
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut rx_buf, want)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0) => return .Err("hyd1 unexpected EOF"),
+            .Ok(_) => continue,
+            .Err(err) => {
+                if is_hyd1_retryable_io(err) {
+                    wait_hyd1_fd(fd, mut poller, mut events, mut interest_write, false, deadline_ns)?
+                    continue
+                }
+                return .Err("hyd1 recv failed: ${err}")
+            }
+        }
+    }
+}
+
+/// Sends a 9-byte `HYD1_FRAME_STREAM_CTRL` command reusing `payload_buf` and `frame_buf`.
+pub fn hyd1_send_stream_ctrl_buffered(
+    fd: std.os.Fd,
+    action: u8,
+    arg0: u32,
+    arg1: u32,
+    mut payload_buf: std.bytes.Bytes,
+    mut frame_buf: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    payload_buf.clear()
+    hydraulics.proto.encode_hyd1_stream_ctrl(
+        hydraulics.proto.Hyd1StreamCtrl { action, arg0, arg1 },
+        mut payload_buf,
+    )
+    hyd1_send_frame_buffered(
+        fd,
+        hydraulics.proto.HYD1_FRAME_STREAM_CTRL,
+        0,
+        hydraulics.proto.HYD1_STREAM_CTRL_ID,
+        payload_buf.view_of(),
+        mut frame_buf,
+        deadline_ns,
+    )
+}
+
+/// Sends a 9-byte `HYD1_FRAME_STREAM_CTRL` command.
+priv fn hyd1_send_stream_ctrl(
+    fd: std.os.Fd,
+    action: u8,
+    arg0: u32,
+    arg1: u32,
+    deadline_ns: u64,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        return .Err("hyd1 set_nonblocking failed: ${e}")
+    }
+    let body = std.bytes.Bytes.with_capacity(hydraulics.proto.HYD1_STREAM_CTRL_LEN)
+    let frame_buf = std.bytes.Bytes.with_capacity(
+        hydraulics.proto.HYD1_FRAME_HEADER_LEN + hydraulics.proto.HYD1_STREAM_CTRL_LEN,
+    )
+    hyd1_send_stream_ctrl_buffered(fd, action, arg0, arg1, mut body, mut frame_buf, deadline_ns)
+}
+
+/// Sends an 8-byte `HYD1_FRAME_PING` probe reusing `payload_buf` and `frame_buf`.
+pub fn hyd1_send_ping_buffered(
+    fd: std.os.Fd,
+    client_mono_us: u64,
+    mut payload_buf: std.bytes.Bytes,
+    mut frame_buf: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    payload_buf.clear()
+    hydraulics.proto.encode_hyd1_ping(hydraulics.proto.Hyd1Ping { client_mono_us }, mut payload_buf)
+    hyd1_send_frame_buffered(
+        fd,
+        hydraulics.proto.HYD1_FRAME_PING,
+        0,
+        hydraulics.proto.HYD1_STREAM_CTRL_ID,
+        payload_buf.view_of(),
+        mut frame_buf,
+        deadline_ns,
+    )
+}
+
+/// Sends an 8-byte `HYD1_FRAME_PING` probe containing the caller's monotonic timestamp in us.
+priv fn hyd1_send_ping(
+    fd: std.os.Fd,
+    client_mono_us: u64,
+    deadline_ns: u64,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        return .Err("hyd1 set_nonblocking failed: ${e}")
+    }
+    let body = std.bytes.Bytes.with_capacity(hydraulics.proto.HYD1_PING_LEN)
+    let frame_buf = std.bytes.Bytes.with_capacity(
+        hydraulics.proto.HYD1_FRAME_HEADER_LEN + hydraulics.proto.HYD1_PING_LEN,
+    )
+    hyd1_send_ping_buffered(fd, client_mono_us, mut body, mut frame_buf, deadline_ns)
+}
+
+/// Serializes and sends a scrcpy v5.2 `ControlMessage` wrapped in `HYD1_FRAME_CONTROL`,
+/// reusing `payload_buf` and `frame_buf`.
+pub fn hyd1_send_control_msg_buffered(
+    fd: std.os.Fd,
+    msg: hydraulics.proto.ControlMessage,
+    mut payload_buf: std.bytes.Bytes,
+    mut frame_buf: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    payload_buf.clear()
+    hydraulics.proto.serialize_control_msg(msg, mut payload_buf) catch {
+        e => return .Err("failed encoding control message: ${e}"),
+    }
+    hyd1_send_frame_buffered(
+        fd,
+        hydraulics.proto.HYD1_FRAME_CONTROL,
+        0,
+        hydraulics.proto.HYD1_STREAM_CTRL_ID,
+        payload_buf.view_of(),
+        mut frame_buf,
+        deadline_ns,
+    )
+}
+
+/// Serializes and sends a scrcpy v5.2 `ControlMessage` wrapped in `HYD1_FRAME_CONTROL`.
+pub fn hyd1_send_control_msg(
+    fd: std.os.Fd,
+    msg: hydraulics.proto.ControlMessage,
+    deadline_ns: u64,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        return .Err("hyd1 set_nonblocking failed: ${e}")
+    }
+    let body = std.bytes.Bytes.with_capacity(64)
+    let frame_buf = std.bytes.Bytes.with_capacity(hydraulics.proto.HYD1_FRAME_HEADER_LEN + 64)
+    hyd1_send_control_msg_buffered(fd, msg, mut body, mut frame_buf, deadline_ns)
+}
+
+priv fn hyd1_handshake_on_fd(
+    fd: std.os.Fd,
+    token_hex: str,
+    client_caps: u32,
+    move tlvs: Vec<hydraulics.proto.Hyd1TlvEntry>,
+    expected_jar_sha256: Option<str>,
+    deadline_ns: u64,
+) -> Result<hydraulics.proto.Hyd1ServerHello, str> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    let token = hydraulics.proto.decode_hex_token_16(token_hex) catch {
+        e => return .Err("invalid daemon auth token: ${e}"),
+    }
+    let hello = hydraulics.proto.Hyd1ClientHello {
+        proto_ver: hydraulics.proto.HYD1_PROTO_VERSION
+        token
+        client_caps
+        tlvs
+    }
+    let tx = std.bytes.Bytes.with_capacity(256)
+    hydraulics.proto.encode_hyd1_client_hello(hello, mut tx) catch {
+        e => return .Err("failed encoding HYD1 ClientHello: ${e}"),
+    }
+    hyd1_send_frame(
+        fd,
+        hydraulics.proto.HYD1_FRAME_CLIENT_HELLO,
+        0,
+        hydraulics.proto.HYD1_STREAM_CTRL_ID,
+        tx.view_of(),
+        deadline_ns,
+    )?
+    let rx_buf = std.bytes.Bytes.with_capacity(256)
+    let hdr = hydraulics.proto.Hyd1FrameHeader { frame_type: 0, flags: 0, stream_id: 0, payload_len: 0 }
+    let payload = std.bytes.Bytes.with_capacity(256)
+    hyd1_recv_frame(fd, mut rx_buf, mut hdr, mut payload, deadline_ns)?
+    if hdr.frame_type == hydraulics.proto.HYD1_FRAME_ERROR {
+        let err_frame = hydraulics.proto.decode_hyd1_error(payload.view_of()) catch {
+            e => return .Err("daemon returned malformed ERROR frame: ${e}"),
+        }
+        return .Err("daemon error (${err_frame.code}): ${err_frame.message}")
+    }
+    if hdr.frame_type != hydraulics.proto.HYD1_FRAME_SERVER_HELLO {
+        return .Err("expected HYD1 SERVER_HELLO, got frame type ${hdr.frame_type}")
+    }
+    let server_hello = hydraulics.proto.decode_hyd1_server_hello(payload.view_of()) catch {
+        e => return .Err("failed decoding HYD1 ServerHello: ${e}"),
+    }
+    if server_hello.status != 0 {
+        return .Err("daemon rejected session with status ${server_hello.status}")
+    }
+    if expected_jar_sha256 is .Some(expected) {
+        if expected.is_empty() || server_hello.jar_hash != expected {
+            return .Err("daemon jar_hash mismatch (expected $expected, got ${server_hello.jar_hash})")
+        }
+    }
+    .Ok(server_hello)
+}
+
+/// Performs the 1-RTT `HYD1` `CLIENT_HELLO` / `SERVER_HELLO` handshake over `fd`,
+/// strictly verifying `hello.jar_hash == expected_jar_sha256`.
+/// On error or hash mismatch, closes `fd` and returns a clean error string.
+pub fn hyd1_connect_session(
+    move fd: std.os.Fd,
+    token_hex: str,
+    client_caps: u32,
+    move tlvs: Vec<hydraulics.proto.Hyd1TlvEntry>,
+    expected_jar_sha256: str,
+    warm_hit: bool,
+    deadline_ns: u64,
+) -> Result<(std.os.Fd, hydraulics.proto.Hyd1ServerHello, bool), str> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    match hyd1_handshake_on_fd(
+        fd,
+        token_hex,
+        client_caps,
+        move tlvs,
+        .Some(expected_jar_sha256.clone()),
+        deadline_ns,
+    ) {
+        .Ok(server_hello) => .Ok((move fd, server_hello, warm_hit))
+        .Err(msg) => {
+            std.sys.Net.close_quiet(move fd)
+            .Err(msg)
+        }
+    }
+}
+
+/// Sends one `HYD1_FRAME_RPC_REQ` and awaits its `HYD1_FRAME_RPC_RESP`.
+pub fn hyd1_rpc_call(
+    fd: std.os.Fd,
+    opcode: u16,
+    body: [u8],
+    deadline_ns: u64,
+) -> Result<(u16, str), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let req = std.bytes.Bytes.with_capacity(hydraulics.proto.HYD1_RPC_HEADER_LEN + body.len())
+    hydraulics.proto.encode_hyd1_rpc_header(
+        hydraulics.proto.Hyd1RpcHeader { opcode, status: 0 },
+        mut req,
+    )
+    if !body.is_empty() {
+        req.push_bytes(body)
+    }
+    hyd1_send_frame(
+        fd,
+        hydraulics.proto.HYD1_FRAME_RPC_REQ,
+        0,
+        hydraulics.proto.HYD1_STREAM_RPC_MIN_ID,
+        req.view_of(),
+        deadline_ns,
+    )?
+    let rx_buf = std.bytes.Bytes.with_capacity(256)
+    let hdr = hydraulics.proto.Hyd1FrameHeader { frame_type: 0, flags: 0, stream_id: 0, payload_len: 0 }
+    let payload = std.bytes.Bytes.with_capacity(256)
+    hyd1_recv_frame(fd, mut rx_buf, mut hdr, mut payload, deadline_ns)?
+    if hdr.frame_type == hydraulics.proto.HYD1_FRAME_ERROR {
+        let err_frame = hydraulics.proto.decode_hyd1_error(payload.view_of()) catch {
+            e => return .Err("daemon RPC returned malformed ERROR frame: ${e}"),
+        }
+        return .Err("daemon error (${err_frame.code}): ${err_frame.message}")
+    }
+    if hdr.frame_type != hydraulics.proto.HYD1_FRAME_RPC_RESP {
+        return .Err("expected HYD1 RPC_RESP, got frame type ${hdr.frame_type}")
+    }
+    let resp_hdr = hydraulics.proto.decode_hyd1_rpc_header(payload.view_of()) catch {
+        e => return .Err("malformed HYD1 RPC_RESP header: ${e}"),
+    }
+    let raw_body: [u8] = if payload.len() > hydraulics.proto.HYD1_RPC_HEADER_LEN {
+        payload.view_range(hydraulics.proto.HYD1_RPC_HEADER_LEN, payload.len())
+    } else {
+        []
+    }
+    let text = std.text.from_utf8_slice(raw_body) catch {
+        std.Malformed { .. } => return .Err("daemon RPC_RESP body is not valid UTF-8"),
+    }
+    .Ok((resp_hdr.status, text))
+}
+
+// ---------------------------------------------------------------------------
+// Daemon discovery, warm probe, cold bootstrap, and CLI commands
+// ---------------------------------------------------------------------------
+
+/// Connects to `localabstract:<socket_name>` on `serial` within `deadline_ns`.
+pub fn smart_open_localabstract_deadline(
+    endpoint: hydraulics.adb.Endpoint,
+    serial: str,
+    socket_name: str,
+    deadline_ns: u64,
+) -> Result<std.os.Fd, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let fd = hydraulics.adb.smart_open_transport_deadline(endpoint, serial, deadline_ns) catch {
+        e => return .Err("adb transport open failed: ${e}"),
+    }
+    if (try hydraulics.adb.smart_open_localabstract_on_transport_deadline(fd, socket_name, deadline_ns)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err("adb localabstract:$socket_name failed: ${e}")
+    }
+    .Ok(move fd)
+}
+
+/// Executes the single-shell warm probe against `serial`.
+pub fn probe_daemon_state(
+    endpoint: hydraulics.adb.Endpoint,
+    serial: str,
+    timeout_ns: u64,
+) -> Result<Option<DaemonProbeResult>, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let raw = hydraulics.adb.smart_shell_output_bounded(
+        endpoint,
+        serial,
+        build_daemon_probe_cmd(),
+        DAEMON_PROBE_MAX_BYTES,
+        timeout_ns,
+    ) catch {
+        e => return .Err("daemon probe shell failed: ${e}"),
+    }
+    if raw.trim().is_empty() {
+        return .Ok(.None)
+    }
+    .Ok(parse_daemon_probe_output(raw))
+}
+
+priv fn send_daemon_rpc(
+    endpoint: hydraulics.adb.Endpoint,
+    serial: str,
+    state: DaemonState,
+    opcode: u16,
+    body: [u8],
+    timeout_ns: u64,
+) -> Result<(u16, str), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = std.sys.Clock.now().saturating_add(timeout_ns)
+    let fd = smart_open_localabstract_deadline(endpoint, serial, state.socket, deadline_ns)?
+    let empty_tlvs: Vec<hydraulics.proto.Hyd1TlvEntry> = []
+    let (conn_fd, _hello, _warm) = hyd1_connect_session(
+        move fd,
+        state.token_hex,
+        hydraulics.proto.HYD1_CAP_RPC_ONLY,
+        move empty_tlvs,
+        state.jar_sha256,
+        true,
+        deadline_ns,
+    )?
+    defer std.sys.Net.close_quiet(move conn_fd)
+    hyd1_rpc_call(conn_fd, opcode, body, deadline_ns)
+}
+
+priv fn send_daemon_shutdown_rpc(
+    endpoint: hydraulics.adb.Endpoint,
+    serial: str,
+    state: DaemonState,
+    timeout_ns: u64,
+) -> Result<(u16, str), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = std.sys.Clock.now().saturating_add(timeout_ns)
+    let fd = smart_open_localabstract_deadline(endpoint, serial, state.socket, deadline_ns)?
+    defer std.sys.Net.close_quiet(move fd)
+    let empty_tlvs: Vec<hydraulics.proto.Hyd1TlvEntry> = []
+    let _hello = hyd1_handshake_on_fd(
+        fd,
+        state.token_hex,
+        hydraulics.proto.HYD1_CAP_RPC_ONLY,
+        move empty_tlvs,
+        .None,
+        deadline_ns,
+    )?
+    hyd1_rpc_call(fd, hydraulics.proto.HYD1_RPC_SHUTDOWN, [], deadline_ns)
+}
+
+priv fn build_daemon_wait_exit_cmd(pid: u32) -> str {
+    "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ ! -d \"/proc/$pid\" ] && echo EXITED && exit 0; sleep 0.05; done; echo ALIVE"
+}
+
+priv fn terminate_daemon_best_effort(
+    endpoint: hydraulics.adb.Endpoint,
+    serial: str,
+    state: DaemonState,
+    state_incompatible: bool,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let exited_cleanly = if !state_incompatible {
+        match send_daemon_shutdown_rpc(endpoint, serial, state, DAEMON_SHUTDOWN_TIMEOUT_NS) {
+            .Ok((0, _)) => {
+                // Wait up to 1s for the old daemon PID (and its listening abstract socket)
+                // to finish teardown before spawning a replacement.
+                match try hydraulics.adb.smart_shell_output_bounded(
+                    endpoint,
+                    serial,
+                    build_daemon_wait_exit_cmd(state.pid),
+                    64,
+                    2_000_000_000,
+                ) {
+                    .Ok(wait_out) => wait_out.trim() == "EXITED"
+                    .Err(_) => false
+                }
+            }
+            _ => false
+        }
+    } else {
+        false
+    }
+    if !exited_cleanly {
+        let kill_out = hydraulics.adb.smart_shell_output_bounded(
+            endpoint,
+            serial,
+            build_daemon_kill_stale_cmd(state.pid),
+            DAEMON_PROBE_MAX_BYTES,
+            DAEMON_RPC_TIMEOUT_NS,
+        ) catch {
+            e => return .Err("failed stopping stale hydraulicsd (pid=${state.pid}): ${e}"),
+        }
+        if kill_out.trim() != "EXITED" {
+            return .Err("stale hydraulicsd (pid=${state.pid}) remained alive after kill fallback")
+        }
+    }
+    .Ok(())
+}
+
+/// Ensures the verified resident daemon matching `jar_sha256` is running and listening.
+/// Returns `(state, warm_hit)`.
+pub fn ensure_daemon_running(
+    endpoint: hydraulics.adb.Endpoint,
+    serial: str,
+    jar_bytes: [u8],
+    jar_sha256: str,
+    idle_timeout_ms: u32,
+) -> Result<(DaemonState, bool), str> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    let probe_opt = probe_daemon_state(endpoint, serial, DAEMON_RPC_TIMEOUT_NS)?
+    if probe_opt is .Some(probe) {
+        if probe.alive && !probe.state_incompatible && probe.state.jar_sha256 == jar_sha256 {
+            return .Ok((probe.state, true))
+        }
+    }
+    let prep = prepare_server_jar_on_device(
+        endpoint,
+        serial,
+        jar_bytes,
+        false,
+        SERVER_PUSH_TIMEOUT_NS,
+    )?
+    if probe_opt is .Some(stale) {
+        if stale.alive {
+            terminate_daemon_best_effort(endpoint, serial, stale.state, stale.state_incompatible)?
+        }
+    }
+    let start_cmd = build_daemon_start_cmd(prep.remote_path, jar_sha256, idle_timeout_ms)?
+    let raw_state = hydraulics.adb.smart_shell_output_bounded(
+        endpoint,
+        serial,
+        start_cmd,
+        DAEMON_START_MAX_BYTES,
+        DAEMON_START_TIMEOUT_NS,
+    ) catch {
+        e => return .Err("failed starting hydraulicsd: ${e}"),
+    }
+    let trimmed = raw_state.trim()
+    if trimmed == "__TIMEOUT__" || trimmed.is_empty() {
+        return .Err("timed out waiting for hydraulicsd state file")
+    }
+    let .Some(new_state) = parse_daemon_state(trimmed) else {
+        return .Err("invalid daemon state after start: $trimmed")
+    }
+    if new_state.jar_sha256 != jar_sha256 {
+        return .Err("started daemon jar_sha256 mismatch (expected $jar_sha256, got ${new_state.jar_sha256})")
+    }
+    .Ok((new_state, false))
+}
+
+/// Active connected HYD1 daemon session returned by `hyd1_connect_mirror`.
+pub linear struct Hyd1ConnectedSession {
+    pub fd: std.os.Fd
+    pub hello: hydraulics.proto.Hyd1ServerHello
+    pub warm_hit: bool
+    pub jar_sha256: str
+}
+
+/// Closes the underlying socket of `Hyd1ConnectedSession`.
+pub fn Hyd1ConnectedSession.close(move s: Hyd1ConnectedSession) needs { std.sys.Net } {
+    let Hyd1ConnectedSession { fd, hello: _, warm_hit: _, jar_sha256: _ } = s
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Outcome of attempting to attach a mirror or headless session to `hydraulicsd`.
+pub linear enum Hyd1ConnectOutcome {
+    Connected(Hyd1ConnectedSession)
+    Fallback(str)
+    Error(str)
+}
+
+/// Resolves and hashes the native `hydraulics-server.jar` from a pre-resolved lookup.
+pub fn resolve_daemon_jar_from_lookup(
+    endpoint: hydraulics.adb.Endpoint,
+    serial: str,
+    lookup: NativeServerLookup,
+) -> Result<Option<(Vec<u8>, str)>, str> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+} {
+    match lookup {
+        .Use(path) => {
+            let jar_bytes = std.sys.Fs.read(path) catch {
+                e => return .Err("failed reading native server jar '$path': ${e}"),
+            }
+            if !is_native_server_jar(jar_bytes) {
+                return .Ok(.None)
+            }
+            let sha = full_sha256_hex(jar_bytes)
+            .Ok(.Some((jar_bytes, sha)))
+        }
+        .Fallback => .Ok(.None)
+        .NeedProbe(native_path) => {
+            let raw_opt: Option<str> = match try hydraulics.adb.smart_shell_output_bounded(
+                endpoint,
+                serial,
+                "getprop ro.product.cpu.abi; getprop ro.build.version.sdk",
+                256,
+                2_000_000_000,
+            ) {
+                .Ok(raw_info) => .Some(raw_info)
+                .Err(_) => .None
+            }
+            if raw_opt is .Some(raw_info) {
+                if parse_abi_sdk_output(raw_info) is .Some((abi, sdk)) {
+                    store_cached_abi_sdk(serial, abi, sdk)
+                    if native_server_abi_sdk_supported(abi, sdk)
+                        && jar_file_contains_abi(native_path, abi)
+                    {
+                        let jar_bytes = std.sys.Fs.read(native_path) catch {
+                            e => return .Err("failed reading native server jar '$native_path': ${e}"),
+                        }
+                        if is_native_server_jar(jar_bytes) {
+                            let sha = full_sha256_hex(jar_bytes)
+                            return .Ok(.Some((jar_bytes, sha)))
+                        }
+                    }
+                }
+            }
+            .Ok(.None)
+        }
+    }
+}
+
+priv fn resolve_daemon_jar(
+    endpoint: hydraulics.adb.Endpoint,
+    serial: str,
+    options: hydraulics.core.Options,
+) -> Result<Option<(Vec<u8>, str)>, str> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+} {
+    let lookup = check_native_server_candidate(endpoint, serial, options, .None)?
+    resolve_daemon_jar_from_lookup(endpoint, serial, lookup)
+}
+
+priv fn connect_to_daemon_state(
+    endpoint: hydraulics.adb.Endpoint,
+    serial: str,
+    state: DaemonState,
+    options: hydraulics.core.Options,
+    warm_hit: bool,
+    jar_sha256: str,
+) -> Result<Hyd1ConnectedSession, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let tlvs = build_hyd1_session_tlvs(options)?
+    let caps = build_hyd1_client_caps(options)
+    let deadline_ns = std.sys.Clock.now().saturating_add(HANDSHAKE_TIMEOUT_NS)
+    let fd = smart_open_localabstract_deadline(endpoint, serial, state.socket, deadline_ns)?
+    let (conn_fd, hello, is_warm) = hyd1_connect_session(
+        move fd,
+        state.token_hex,
+        caps,
+        move tlvs,
+        jar_sha256,
+        warm_hit,
+        deadline_ns,
+    )?
+    .Ok(Hyd1ConnectedSession {
+        fd: move conn_fd
+        hello
+        warm_hit: is_warm
+        jar_sha256: jar_sha256.clone()
+    })
+}
+
+/// Worker-safe variant of `hyd1_connect_mirror` taking already-loaded server JAR bytes
+/// and SHA-256 hex digest so callers can run it inside a `fork` without capturing
+/// non-shareable `IoSinkSys`.
+pub fn hyd1_connect_mirror_with_jar(
+    endpoint: hydraulics.adb.Endpoint,
+    serial: str,
+    options: hydraulics.core.Options,
+    jar_bytes: Vec<u8>,
+    jar_sha256: str,
+) -> Hyd1ConnectOutcome needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    let (state, warm_hit) = match ensure_daemon_running(
+        endpoint,
+        serial,
+        jar_bytes,
+        jar_sha256,
+        options.daemon_idle_ms,
+    ) {
+        .Ok(pair) => pair
+        .Err(msg) => return .Error(msg),
+    }
+    match connect_to_daemon_state(endpoint, serial, state, options, warm_hit, jar_sha256) {
+        .Ok(sess) => .Connected(move sess)
+        .Err(first_err) => {
+            if !should_retry_daemon_connect(warm_hit, first_err) {
+                return .Error(first_err)
+            }
+            // Race or jar_hash mismatch guard: shut down the stale/mismatched daemon
+            // and perform one bounded cold replacement retry.
+            std.sys.Stdio.eprintln("[hydraulics] warn: daemon connect failed ($first_err); replacing daemon")
+            if terminate_daemon_best_effort(endpoint, serial, state, false) is .Err(msg) {
+                return .Error("cannot replace hydraulicsd: $msg")
+            }
+            let prep = match prepare_server_jar_on_device(
+                endpoint,
+                serial,
+                jar_bytes,
+                false,
+                SERVER_PUSH_TIMEOUT_NS,
+            ) {
+                .Ok(p) => p
+                .Err(msg) => return .Error(msg),
+            }
+            let start_cmd = match build_daemon_start_cmd(prep.remote_path, jar_sha256, options.daemon_idle_ms) {
+                .Ok(cmd) => cmd
+                .Err(msg) => return .Error(msg),
+            }
+            let raw_state = hydraulics.adb.smart_shell_output_bounded(
+                endpoint,
+                serial,
+                start_cmd,
+                DAEMON_START_MAX_BYTES,
+                DAEMON_START_TIMEOUT_NS,
+            ) catch {
+                e => return .Error("failed cold-starting hydraulicsd: ${e}"),
+            }
+            let .Some(new_state) = parse_daemon_state(raw_state.trim()) else {
+                return .Error("invalid daemon state after retry start")
+            }
+            if new_state.jar_sha256 != jar_sha256 {
+                return .Error("daemon jar_sha256 mismatch after retry start")
+            }
+            match connect_to_daemon_state(endpoint, serial, new_state, options, false, jar_sha256) {
+                .Ok(sess) => .Connected(move sess)
+                .Err(msg) => .Error(msg),
+            }
+        }
+    }
+}
+
+/// Attempts warm-first `HYD1` resident daemon session setup with one cold-boot retry
+/// if a daemon exited between probe and connect.
+pub fn hyd1_connect_mirror(
+    endpoint: hydraulics.adb.Endpoint,
+    serial: str,
+    options: hydraulics.core.Options,
+) -> Hyd1ConnectOutcome needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+} {
+    let (jar_bytes, jar_sha256) = match resolve_daemon_jar(endpoint, serial, options) {
+        .Ok(.Some(pair)) => pair
+        .Ok(.None) => return .Fallback("no compatible native hydraulics-server.jar found"),
+        .Err(msg) => return .Error(msg),
+    }
+    hyd1_connect_mirror_with_jar(endpoint, serial, options, jar_bytes, jar_sha256)
+}
+
+priv fn inject_daemon_status_fields(raw_json: str, warm: bool) -> str {
+    let trimmed = raw_json.trim()
+    let warm_s = if warm { "true" } else { "false" }
+    if trimmed.starts_with("{") && trimmed.ends_with("}") && trimmed.len() >= 2 {
+        let rest: view str = trimmed[1..]
+        return "{\"running\":true,\"warm\":$warm_s,${rest.to_owned()}"
+    }
+    "{\"running\":true,\"warm\":$warm_s,\"status\":\"ok\"}"
+}
+
+/// Implements `hydraulics --daemon-status`.
+pub fn run_daemon_status(options: hydraulics.core.Options) -> u8 needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    let endpoint = resolve_adb_endpoint()
+    let serial = match select_device_serial(endpoint, options) {
+        .Ok(s) => s
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+            return 1
+        }
+    }
+    let probe_opt = match probe_daemon_state(endpoint, serial, DAEMON_RPC_TIMEOUT_NS) {
+        .Ok(opt) => opt
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+            return 1
+        }
+    }
+    let .Some(probe) = probe_opt else {
+        return if write_out_line("{\"running\":false}") { 0 } else { 1 }
+    }
+    if !probe.alive {
+        if probe.state_incompatible {
+            return if write_out_line("{\"running\":false,\"incompatible\":true}") { 0 } else { 1 }
+        }
+        return if write_out_line("{\"running\":false}") { 0 } else { 1 }
+    }
+    if probe.state_incompatible {
+        return if write_out_line("{\"running\":true,\"incompatible\":true,\"pid\":${probe.state.pid}}") { 0 } else { 1 }
+    }
+    match send_daemon_rpc(
+        endpoint,
+        serial,
+        probe.state,
+        hydraulics.proto.HYD1_RPC_STATUS,
+        [],
+        DAEMON_RPC_TIMEOUT_NS,
+    ) {
+        .Ok((0, body)) => {
+            let out = inject_daemon_status_fields(body, true)
+            if write_out_line(out) { 0 } else { 1 }
+        }
+        .Ok((status, body)) => {
+            std.sys.Stdio.eprintln("[hydraulics] error: daemon status RPC failed (status=$status): $body")
+            1
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+            1
+        }
+    }
+}
+
+/// Implements `hydraulics --daemon-stop`.
+pub fn run_daemon_stop(options: hydraulics.core.Options) -> u8 needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    let endpoint = resolve_adb_endpoint()
+    let serial = match select_device_serial(endpoint, options) {
+        .Ok(s) => s
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+            return 1
+        }
+    }
+    let probe_opt = match probe_daemon_state(endpoint, serial, DAEMON_RPC_TIMEOUT_NS) {
+        .Ok(opt) => opt
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+            return 1
+        }
+    }
+    let .Some(probe) = probe_opt else {
+        return if write_out_line("{\"running\":false,\"stopped\":false}") { 0 } else { 1 }
+    }
+    if !probe.alive {
+        if probe.state_incompatible {
+            if (try hydraulics.adb.smart_shell_output_bounded(
+                endpoint,
+                serial,
+                build_daemon_kill_stale_cmd(0),
+                DAEMON_PROBE_MAX_BYTES,
+                DAEMON_RPC_TIMEOUT_NS,
+            )) is .Err(e) {
+                std.sys.Stdio.eprintln("[hydraulics] warn: failed removing incompatible daemon state: ${e}")
+            }
+            return if write_out_line("{\"running\":false,\"stopped\":false,\"incompatible\":true}") { 0 } else { 1 }
+        }
+        return if write_out_line("{\"running\":false,\"stopped\":false}") { 0 } else { 1 }
+    }
+    let pid = probe.state.pid
+    if probe.state_incompatible {
+        if terminate_daemon_best_effort(endpoint, serial, probe.state, true) is .Err(msg) {
+            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+            return 1
+        }
+        return if write_out_line("{\"running\":false,\"stopped\":true,\"incompatible\":true,\"pid\":$pid}") { 0 } else { 1 }
+    }
+    match send_daemon_shutdown_rpc(
+        endpoint,
+        serial,
+        probe.state,
+        DAEMON_RPC_TIMEOUT_NS,
+    ) {
+        .Ok((0, _)) => {
+            if write_out_line("{\"running\":false,\"stopped\":true,\"pid\":$pid}") { 0 } else { 1 }
+        }
+        .Ok((status, body)) => {
+            std.sys.Stdio.eprintln("[hydraulics] error: daemon stop RPC failed (status=$status): $body")
+            1
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+            1
+        }
+    }
+}
+
+/// Implements `hydraulics --daemon-start`.
+pub fn run_daemon_start(options: hydraulics.core.Options) -> u8 needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+} {
+    let endpoint = resolve_adb_endpoint()
+    let serial = match select_device_serial(endpoint, options) {
+        .Ok(s) => s
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+            return 1
+        }
+    }
+    let (jar_bytes, jar_sha256) = match resolve_daemon_jar(endpoint, serial, options) {
+        .Ok(.Some(pair)) => pair
+        .Ok(.None) => {
+            std.sys.Stdio.eprintln("[hydraulics] error: no compatible native hydraulics-server.jar found")
+            return 1
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+            return 1
+        }
+    }
+    match ensure_daemon_running(endpoint, serial, jar_bytes, jar_sha256, options.daemon_idle_ms) {
+        .Ok((state, warm_hit)) => {
+            let warm_s = if warm_hit { "true" } else { "false" }
+            let out = "{\"running\":true,\"warm\":$warm_s,\"pid\":${state.pid},\"jar_sha256\":\"${state.jar_sha256}\",\"socket\":\"${state.socket}\"}"
+            if write_out_line(out) { 0 } else { 1 }
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+            1
+        }
+    }
+}
+
+/// Constructs an `AbrController` matching session options.
+pub fn build_session_abr(options: hydraulics.core.Options) -> hydraulics.core.AbrController {
+    let init_bps = if options.video_bit_rate > 0 {
+        options.video_bit_rate
+    } else {
+        HYD1_DEFAULT_BITRATE_BPS
+    }
+    let max_bps = std.num.max(init_bps, 16_000_000)
+    let min_bps = std.num.min(init_bps, 500_000)
+    let req_fps = match options.max_fps {
+        .Some(raw) => {
+            let milli = parse_max_fps_milli(raw)
+            if milli >= 1_000 { milli / 1_000 } else { HYD1_DEFAULT_FPS }
+        }
+        .None => HYD1_DEFAULT_FPS
+    }
+    let min_fps = std.num.min(req_fps, 15)
+    hydraulics.core.AbrController.new(hydraulics.core.AbrConfig {
+        min_bitrate_bps: min_bps
+        max_bitrate_bps: max_bps
+        initial_bitrate_bps: init_bps
+        min_fps
+        max_fps: req_fps
+        down_cooldown_ns: hydraulics.core.ABR_MIN_DOWN_COOLDOWN_NS
+        up_cooldown_ns: hydraulics.core.ABR_MIN_UP_COOLDOWN_NS
+    })
+}
+
+/// Sends any changed ABR bitrate/fps/keyframe commands over `HYD1_FRAME_STREAM_CTRL`,
+/// reusing `payload_buf` and `frame_buf`.
+pub fn apply_abr_action_hyd1_buffered(
+    fd: std.os.Fd,
+    action: hydraulics.core.AbrAction,
+    mut last_fps: u32,
+    mut payload_buf: std.bytes.Bytes,
+    mut frame_buf: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !action.changed {
+        return .Ok(())
+    }
+    hyd1_send_stream_ctrl_buffered(
+        fd,
+        hydraulics.proto.HYD1_SCTRL_SET_BITRATE,
+        action.bitrate_bps,
+        0,
+        mut payload_buf,
+        mut frame_buf,
+        deadline_ns,
+    )?
+    if action.max_fps != last_fps {
+        hyd1_send_stream_ctrl_buffered(
+            fd,
+            hydraulics.proto.HYD1_SCTRL_SET_MAX_FPS,
+            action.max_fps.saturating_mul(1_000),
+            0,
+            mut payload_buf,
+            mut frame_buf,
+            deadline_ns,
+        )?
+        last_fps = action.max_fps
+    }
+    if action.request_keyframe {
+        hyd1_send_stream_ctrl_buffered(
+            fd,
+            hydraulics.proto.HYD1_SCTRL_REQUEST_KEYFRAME,
+            0,
+            0,
+            mut payload_buf,
+            mut frame_buf,
+            deadline_ns,
+        )?
+    }
+    .Ok(())
+}
+
+/// Sends any changed ABR bitrate/fps/keyframe commands over `HYD1_FRAME_STREAM_CTRL`.
+pub fn apply_abr_action_hyd1(
+    fd: std.os.Fd,
+    action: hydraulics.core.AbrAction,
+    mut last_fps: u32,
+    deadline_ns: u64,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !action.changed {
+        return .Ok(())
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        return .Err("hyd1 set_nonblocking failed: ${e}")
+    }
+    let payload_buf = std.bytes.Bytes.with_capacity(hydraulics.proto.HYD1_STREAM_CTRL_LEN)
+    let frame_buf = std.bytes.Bytes.with_capacity(
+        hydraulics.proto.HYD1_FRAME_HEADER_LEN + hydraulics.proto.HYD1_STREAM_CTRL_LEN,
+    )
+    apply_abr_action_hyd1_buffered(
+        fd,
+        action,
+        mut last_fps,
+        mut payload_buf,
+        mut frame_buf,
+        deadline_ns,
+    )
+}
+
+/// Runs a headless `HYD1` session (`--no-window`, `--headless-probe`, `--no-playback`, `--no-video-playback`)
+/// when daemon mode is enabled and a compatible native server JAR is available.
+/// Returns `.None` to fall back cleanly to the legacy v1 `run_loopback` path.
+pub fn run_hyd1_headless(options: hydraulics.core.Options) -> Option<u8> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.AudioSys,
+    hydraulics.media.native.IoSinkSys,
+    hydraulics.media.native.UsbSys,
+} {
+    let endpoint = resolve_adb_endpoint()
+    let serial = match select_device_serial(endpoint, options) {
+        .Ok(s) => s
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+            return .Some(1)
+        }
+    }
+    let conn = match hyd1_connect_mirror(endpoint, serial, options) {
+        .Connected(sess) => move sess
+        .Fallback(_) => return .None,
+        .Error(msg) => {
+            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+            return .Some(1)
+        }
+    }
+    defer conn.close()
+    let mode_label = if conn.warm_hit { "warm" } else { "cold" }
+    write_line("[hydraulics] daemon_mode: $mode_label")
+    write_line("[hydraulics] device_ready: ${conn.hello.model}")
+
+    let recorder = match LiveRecorder.from_options(options) {
+        .Ok(r) => move r
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+            return .Some(2)
+        }
+    }
+    defer recorder.close_quiet()
+
+    let vcodec = if conn.hello.video_codec != 0 {
+        conn.hello.video_codec
+    } else {
+        video_codec_id(options.video_codec)
+    }
+    let audio_enabled = false
+    let acodec: u32 = hydraulics.proto.CODEC_ID_DISABLED
+    match classify_hyd1_hello_audio(options, conn.hello.audio_codec) {
+        .Enabled(cid) => {
+            audio_enabled = true
+            acodec = cid
+        }
+        .Disabled(reason) => {
+            if !reason.is_empty() {
+                std.sys.Stdio.eprintln("[hydraulics] warn: $reason")
+            }
+            if !options.no_audio {
+                if recorder.on_audio_disabled() is .Err(msg) {
+                    std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                    return .Some(1)
+                }
+            }
+        }
+        .Fatal(msg) => {
+            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+            return .Some(1)
+        }
+    }
+    let session_w = conn.hello.display_w
+    let session_h = conn.hello.display_h
+    if session_w > 0 && session_h > 0 {
+        write_line("[hydraulics] session_ready: ${session_w}x${session_h} codec=${codec_label(vcodec)}")
+    }
+    if recorder.on_video_codec(vcodec) is .Err(msg) {
+        std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+        return .Some(1)
+    }
+    if session_w > 0 && session_h > 0 {
+        if recorder.on_video_session(session_w, session_h) is .Err(msg) {
+            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+            return .Some(1)
+        }
+    }
+    let audio_pipe = AudioPipe.new(options)
+    defer audio_pipe.close()
+    if audio_enabled && audio_pipe.is_enabled() {
+        if audio_pipe.on_codec_ready(options, acodec) is .Err(msg) {
+            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+            return .Some(1)
+        }
+    }
+    if audio_enabled {
+        if recorder.on_audio_codec(acodec) is .Err(msg) {
+            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+            return .Some(1)
+        }
+    }
+
+    let v4l2_sink: ActiveV4l2 = .None
+    defer v4l2_sink.close()
+    let decoder: ActiveDecoder = .None
+    defer decoder.close()
+    let want_v4l2 = !options.no_video && options.v4l2_sink is .Some(_)
+    if want_v4l2 {
+        if (try hydraulics.media.native.VideoDecoder.open(vcodec, hwdec_to_native(options.hwdec))) is .Ok(pre_dec) {
+            ActiveDecoder.close(std.mem.replace(mut decoder, .Open(move pre_dec)))
+        }
+        if session_w > 0 && session_h > 0 {
+            if options.v4l2_sink is .Some(dev_path) {
+                match open_v4l2_sink(dev_path, session_w, session_h) {
+                    .Ok(sink) => ActiveV4l2.close(std.mem.replace(mut v4l2_sink, .Open(move sink)))
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                        return .Some(1)
+                    }
+                }
+            }
+        }
+    }
+
+    let poller = std.sys.Poll.open() catch {
+        e => {
+            std.sys.Stdio.eprintln("[hydraulics] error: failed opening poller: ${e}")
+            return .Some(1)
+        }
+    }
+    defer {
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    if (try std.sys.Net.set_nonblocking(conn.fd, true)) is .Err(e) {
+        std.sys.Stdio.eprintln("[hydraulics] error: failed setting HYD1 socket non-blocking: ${e}")
+        return .Some(1)
+    }
+    if (try std.sys.Poll.register_fd(
+        mut poller,
+        conn.fd.borrow(),
+        std.sys.Token { raw: TOK_VIDEO },
+        std.sys.Interest.of(.Readable),
+    )) is .Err(e) {
+        std.sys.Stdio.eprintln("[hydraulics] error: failed registering HYD1 socket: ${e}")
+        return .Some(1)
+    }
+    defer deregister_quiet(mut poller, conn.fd)
+
+    if !options.no_control && options.turn_screen_off {
+        let dl = std.sys.Clock.now().saturating_add(DAEMON_RPC_TIMEOUT_NS)
+        if hyd1_send_control_msg(conn.fd, .SetDisplayPower { on: false }, dl) is .Err(msg) {
+            std.sys.Stdio.eprintln("[hydraulics] warn: failed turning screen off: $msg")
+        }
+    }
+
+    let rx_buf = std.bytes.Bytes.with_capacity(1_048_576)
+    let rx_frame_payload_buf = std.bytes.Bytes.with_capacity(1_048_576)
+    let merged_video = std.bytes.Bytes.with_capacity(1_048_576)
+    let audio_scratch = std.bytes.Bytes.with_capacity(AUDIO_READ_CHUNK)
+    let ping_payload_buf = std.bytes.Bytes.with_capacity(hydraulics.proto.HYD1_PING_LEN)
+    let ctrl_payload_buf = std.bytes.Bytes.with_capacity(256)
+    let tx_frame_buf = std.bytes.Bytes.with_capacity(256)
+    let v_merger = hydraulics.core.PacketMerger.new()
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+    let hdr = hydraulics.proto.Hyd1FrameHeader { frame_type: 0, flags: 0, stream_id: 0, payload_len: 0 }
+    let telemetry = hydraulics.media.TelemetryTracker.new(hydraulics.media.DEFAULT_TELEMETRY_CAPACITY)
+    let abr = build_session_abr(options)
+    let abr_last_fps = abr.max_fps()
+    let start_ns = std.sys.Clock.now()
+    let has_limit = options.time_limit_ms > 0
+    let limit_deadline_ns: u64 = if has_limit {
+        start_ns.saturating_add(options.time_limit_ms.saturating_mul(1_000_000))
+    } else {
+        0
+    }
+    let handshake_deadline_ns = start_ns.saturating_add(HANDSHAKE_TIMEOUT_NS)
+    let next_ping_ns = start_ns.saturating_add(HYD1_PING_INTERVAL_NS)
+    let last_encode_us: u64 = 0
+    let dev_enc_vals: Vec<u64> = Vec.filled(hydraulics.media.DEFAULT_TELEMETRY_CAPACITY, 0)
+    let dev_enc_head: u64 = 0
+    let dev_enc_count: u64 = 0
+    let dropped_total: u64 = 0
+    let last_abr_dropped: u64 = 0
+    let peak_burst_frames: u32 = 0
+    let session_ready = session_w > 0 && session_h > 0
+    let first_frame_emitted = false
+    let packets: u64 = 0
+    let media_packets: u64 = 0
+    let keyframes: u64 = 0
+    let total_bytes: u64 = 0
+    let audio_packets: u64 = 0
+    let audio_bytes: u64 = 0
+    let steady_alloc_base: u64 = 0
+    let steady_armed = false
+    let exit_code: u8 = 0
+    let stop_loop = false
+    let fps_counter = hydraulics.client.FpsCounter.new()
+    if options.print_fps {
+        fps_counter.start(start_ns)
+    }
+
+    while !stop_loop {
+        let now_ns = std.sys.Clock.now()
+        if has_limit && now_ns >= limit_deadline_ns {
+            break
+        }
+        if !first_frame_emitted && !options.no_video && now_ns >= handshake_deadline_ns {
+            std.sys.Stdio.eprintln("[hydraulics] error: timed out waiting for first HYD1 video frame")
+            exit_code = 1
+            break
+        }
+        if options.abr_enabled && now_ns >= next_ping_ns {
+            let dl = now_ns.saturating_add(DAEMON_RPC_TIMEOUT_NS)
+            if hyd1_send_ping_buffered(
+                conn.fd,
+                now_ns / 1_000,
+                mut ping_payload_buf,
+                mut tx_frame_buf,
+                dl,
+            ) is .Err(msg) {
+                std.sys.Stdio.eprintln("[hydraulics] warn: failed sending HYD1 PING: $msg")
+            }
+            next_ping_ns = now_ns.saturating_add(HYD1_PING_INTERVAL_NS)
+        }
+        let timeout_opt: Option<u64> = if has_limit {
+            .Some(remaining_ns(limit_deadline_ns, now_ns))
+        } else {
+            .Some(remaining_ns(handshake_deadline_ns, now_ns))
+        }
+        if first_frame_emitted && !has_limit {
+            timeout_opt = .None
+        }
+        if options.abr_enabled {
+            let ping_wait = remaining_ns(next_ping_ns, now_ns)
+            timeout_opt = match timeout_opt {
+                .Some(cur) => .Some(std.num.min(cur, ping_wait))
+                .None => .Some(ping_wait)
+            }
+        }
+        events.clear()
+        let _ready = std.sys.Poll.wait(mut poller, mut events, timeout_opt) catch {
+            e => {
+                std.sys.Stdio.eprintln("[hydraulics] error: poll wait failed: ${e}")
+                exit_code = 1
+                break
+            }
+        }
+        let sock_ready = false
+        for ev in events {
+            if ev.token.raw == TOK_VIDEO && (ev.readable || ev.hangup || ev.error) {
+                sock_ready = true
+            }
+        }
+        if !sock_ready {
+            continue
+        }
+        let burst_video_frames: u32 = 0
+        loop {
+            let step: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.Net.recv_upto(conn.fd, mut rx_buf, HYD1_RX_CHUNK)?)
+            } catch {
+                e => .Err(e),
+            }
+            let got_eof = false
+            let got_bytes = false
+            match step {
+                .Ok(0) => got_eof = true
+                .Ok(_) => got_bytes = true
+                .Err(std.sys.IoError { kind, path }) => {
+                    if !(kind is .WouldBlock) {
+                        std.sys.Stdio.eprintln("[hydraulics] error: HYD1 read failed: ${kind.message()} ($path)")
+                        exit_code = 1
+                        stop_loop = true
+                        break
+                    }
+                }
+            }
+            loop {
+                let popped = match hyd1_try_pop_frame(mut rx_buf, mut hdr, mut rx_frame_payload_buf) {
+                    .Ok(b) => b
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                        exit_code = 1
+                        stop_loop = true
+                        break
+                    }
+                }
+                if !popped {
+                    break
+                }
+                let ftype = hdr.frame_type
+                let fflags = hdr.flags
+                if ftype == hydraulics.proto.HYD1_FRAME_ERROR {
+                    let err_detail = match try hydraulics.proto.decode_hyd1_error(rx_frame_payload_buf.view_of()) {
+                        .Ok(ef) => "daemon error (${ef.code}): ${ef.message}"
+                        .Err(e) => "malformed HYD1 ERROR frame: ${e}"
+                    }
+                    match classify_hyd1_error_frame(options, hdr.stream_id, err_detail) {
+                        .Ok(false) => {
+                            std.sys.Stdio.eprintln("[hydraulics] warn: audio stream unavailable: $err_detail")
+                            audio_enabled = false
+                            if recorder.on_audio_disabled() is .Err(msg) {
+                                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                                exit_code = 1
+                                stop_loop = true
+                                break
+                            }
+                            continue
+                        }
+                        .Ok(true) => continue,
+                        .Err(msg) => {
+                            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                            exit_code = 1
+                            stop_loop = true
+                            break
+                        }
+                    }
+                } else if ftype == hydraulics.proto.HYD1_FRAME_VIDEO {
+                    if (fflags & hydraulics.proto.HYD1_FLAG_SESSION_RESET) != 0 {
+                        if (try hydraulics.proto.decode_hyd1_video_reset(rx_frame_payload_buf.view_of())) is .Ok(reset) {
+                            session_w = reset.width
+                            session_h = reset.height
+                            if want_v4l2 {
+                                let _ = reset_active_decoder(mut decoder)
+                                if options.v4l2_sink is .Some(dev_path) {
+                                    ActiveV4l2.close(std.mem.replace(mut v4l2_sink, .None))
+                                    if open_v4l2_sink(dev_path, session_w, session_h) is .Ok(sink) {
+                                        ActiveV4l2.close(std.mem.replace(mut v4l2_sink, .Open(move sink)))
+                                    }
+                                }
+                            }
+                            if recorder.on_video_session(session_w, session_h) is .Err(msg) {
+                                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                                exit_code = 1
+                                stop_loop = true
+                                break
+                            }
+                        }
+                        continue
+                    }
+                    let meta = match try hydraulics.proto.decode_hyd1_video_meta(rx_frame_payload_buf.view_of()) {
+                        .Ok(m) => m
+                        .Err(e) => {
+                            std.sys.Stdio.eprintln("[hydraulics] error: invalid HYD1 video meta: ${e}")
+                            exit_code = 1
+                            stop_loop = true
+                            break
+                        }
+                    }
+                    let es_raw: [u8] = rx_frame_payload_buf.view_range(
+                        hydraulics.proto.HYD1_VIDEO_META_LEN,
+                        rx_frame_payload_buf.len(),
+                    )
+                    let is_cfg = (fflags & hydraulics.proto.HYD1_FLAG_CONFIG) != 0
+                    let is_key = (fflags & hydraulics.proto.HYD1_FLAG_KEY_FRAME) != 0
+                    packets += 1
+                    total_bytes += es_raw.len()
+                    if !is_cfg {
+                        burst_video_frames = burst_video_frames.saturating_add(1)
+                        if burst_video_frames > peak_burst_frames {
+                            peak_burst_frames = burst_video_frames
+                        }
+                    }
+                    if is_cfg {
+                        if hydraulics.client.codec_needs_config_merge(vcodec) {
+                            v_merger.on_config(es_raw)
+                        }
+                        if recorder.on_video_config(es_raw) is .Err(msg) {
+                            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                            exit_code = 1
+                            stop_loop = true
+                            break
+                        }
+                        continue
+                    }
+                    if meta.encode_done_mono_us >= meta.capture_mono_us {
+                        last_encode_us = meta.encode_done_mono_us - meta.capture_mono_us
+                        dev_enc_vals[dev_enc_head] = last_encode_us
+                        let next_eh = dev_enc_head + 1
+                        dev_enc_head = if next_eh >= hydraulics.media.DEFAULT_TELEMETRY_CAPACITY { 0 } else { next_eh }
+                        if dev_enc_count < hydraulics.media.DEFAULT_TELEMETRY_CAPACITY {
+                            dev_enc_count += 1
+                        }
+                    }
+                    let pkt_recv_ns = std.sys.Clock.now()
+                    merged_video.clear()
+                    if is_key && hydraulics.client.codec_needs_config_merge(vcodec) {
+                        v_merger.merge_media_into(true, [], mut merged_video)
+                    }
+                    merged_video.push_bytes(es_raw)
+                    let pkt_view = merged_video.view_of()
+                    media_packets += 1
+                    if is_key {
+                        keyframes += 1
+                    }
+                    if !first_frame_emitted {
+                        first_frame_emitted = true
+                        if !session_ready {
+                            session_ready = true
+                            write_line("[hydraulics] session_ready: ${session_w}x${session_h} codec=${codec_label(vcodec)}")
+                        }
+                        write_line("[hydraulics] first_frame: ${session_w}x${session_h} codec=${codec_label(vcodec)}")
+                    }
+                    if recorder.is_enabled() {
+                        if recorder.write_video_packet(pkt_view, meta.pts_us, is_key) is .Err(msg) {
+                            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                            exit_code = 1
+                            stop_loop = true
+                            break
+                        }
+                    }
+                    if want_v4l2 {
+                        if decode_and_write_v4l2(mut decoder, mut v4l2_sink, pkt_view, meta.pts_us) is .Err(msg) {
+                            std.sys.Stdio.eprintln("[hydraulics] warn: $msg")
+                            dropped_total += 1
+                            telemetry.record_drop()
+                        }
+                    }
+                    let t_now = std.sys.Clock.now()
+                    let host_proc_us = t_now.saturating_sub(pkt_recv_ns) / 1_000
+                    telemetry.record(hydraulics.media.TelemetrySample {
+                        recv_to_decode_us: 0
+                        decode_us: 0
+                        present_us: 0
+                        total_host_us: host_proc_us
+                    })
+                    if !steady_armed && media_packets >= 2 && (!recorder.is_enabled() || recorder.is_started()) {
+                        steady_alloc_base = std.perf.heap_allocs()
+                        steady_armed = true
+                    }
+                    if options.print_fps {
+                        if fps_counter.add_rendered(t_now) is .Some(sample) {
+                            print_fps_sample(sample)
+                        }
+                    }
+                } else if ftype == hydraulics.proto.HYD1_FRAME_AUDIO {
+                    if !audio_enabled {
+                        continue
+                    }
+                    let meta = match try hydraulics.proto.decode_hyd1_audio_meta(rx_frame_payload_buf.view_of()) {
+                        .Ok(m) => m
+                        .Err(e) => {
+                            std.sys.Stdio.eprintln("[hydraulics] error: invalid HYD1 audio meta: ${e}")
+                            exit_code = 1
+                            stop_loop = true
+                            break
+                        }
+                    }
+                    let raw_a: [u8] = rx_frame_payload_buf.view_range(
+                        hydraulics.proto.HYD1_AUDIO_META_LEN,
+                        rx_frame_payload_buf.len(),
+                    )
+                    let is_cfg = (fflags & hydraulics.proto.HYD1_FLAG_CONFIG) != 0
+                    audio_packets += 1
+                    audio_bytes += raw_a.len()
+                    if is_cfg {
+                        audio_scratch.clear()
+                        if acodec == hydraulics.proto.AUDIO_CODEC_OPUS
+                            && raw_a.len() >= 8
+                            && std.bytes.load_u64_be(raw_a, 0) == 0x414f_5055_5348_4452
+                        {
+                            if (try hydraulics.proto.strip_opus_config_header(raw_a)) is .Ok(stripped) {
+                                audio_scratch.push_bytes(stripped)
+                            } else {
+                                audio_scratch.push_bytes(raw_a)
+                            }
+                        } else if acodec == hydraulics.proto.AUDIO_CODEC_FLAC
+                            && raw_a.len() >= 4
+                            && std.bytes.load_u32_be(raw_a, 0) == 0x664c_6143
+                        {
+                            if (try hydraulics.proto.strip_flac_config_header(raw_a)) is .Ok(stripped) {
+                                audio_scratch.push_bytes(stripped)
+                            } else {
+                                audio_scratch.push_bytes(raw_a)
+                            }
+                        } else {
+                            audio_scratch.push_bytes(raw_a)
+                        }
+                        if audio_pipe.is_enabled() {
+                            if audio_pipe.on_config(audio_scratch.view_of()) is .Err(msg) {
+                                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                                exit_code = 1
+                                stop_loop = true
+                                break
+                            }
+                        }
+                        if recorder.on_audio_config(audio_scratch.view_of()) is .Err(msg) {
+                            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                            exit_code = 1
+                            stop_loop = true
+                            break
+                        }
+                    } else {
+                        if recorder.is_enabled() {
+                            if recorder.write_audio_packet(raw_a, meta.pts_us) is .Err(msg) {
+                                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                                exit_code = 1
+                                stop_loop = true
+                                break
+                            }
+                        }
+                        if audio_pipe.is_enabled() {
+                            if audio_pipe.on_packet(raw_a, meta.pts_us) is .Err(msg) {
+                                std.sys.Stdio.eprintln("[hydraulics] warn: $msg")
+                            }
+                        }
+                    }
+                } else if ftype == hydraulics.proto.HYD1_FRAME_PONG {
+                    if options.abr_enabled {
+                        if (try hydraulics.proto.decode_hyd1_pong(rx_frame_payload_buf.view_of())) is .Ok(pong) {
+                            let cur_ns = std.sys.Clock.now()
+                            let rtt_us = (cur_ns / 1_000).saturating_sub(pong.client_mono_us)
+                            let cur_drops = dropped_total
+                            let dropped_delta = if cur_drops >= last_abr_dropped {
+                                (cur_drops - last_abr_dropped).to_u32()
+                            } else {
+                                0
+                            }
+                            last_abr_dropped = cur_drops
+                            let queue_depth = compute_abr_queue_depth(rx_buf.len(), peak_burst_frames)
+                            peak_burst_frames = 0
+                            burst_video_frames = 0
+                            let action = abr.on_sample(hydraulics.core.AbrSample {
+                                now_ns: cur_ns
+                                rtt_us
+                                queue_depth
+                                dropped_frames: dropped_delta
+                                encode_us: last_encode_us
+                            })
+                            let dl = cur_ns.saturating_add(DAEMON_RPC_TIMEOUT_NS)
+                            if apply_abr_action_hyd1_buffered(
+                                conn.fd,
+                                action,
+                                mut abr_last_fps,
+                                mut ctrl_payload_buf,
+                                mut tx_frame_buf,
+                                dl,
+                            ) is .Err(msg) {
+                                std.sys.Stdio.eprintln("[hydraulics] warn: ABR control send failed: $msg")
+                            }
+                        }
+                    }
+                }
+            }
+            if stop_loop {
+                break
+            }
+            if got_eof {
+                if !has_limit || std.sys.Clock.now() < limit_deadline_ns {
+                    std.sys.Stdio.eprintln("[hydraulics] error: unexpected EOF on HYD1 daemon connection")
+                    exit_code = 1
+                }
+                stop_loop = true
+                break
+            }
+            if !got_bytes {
+                break
+            }
+        }
+    }
+
+    let steady_allocs: u64 = if steady_armed {
+        let end_allocs = std.perf.heap_allocs()
+        if end_allocs >= steady_alloc_base { end_allocs - steady_alloc_base } else { 0 }
+    } else {
+        0
+    }
+    if exit_code == 0 && options.power_off_on_close && !options.no_control {
+        let dl = std.sys.Clock.now().saturating_add(DAEMON_RPC_TIMEOUT_NS)
+        if hyd1_send_control_msg_buffered(
+            conn.fd,
+            .SetDisplayPower { on: false },
+            mut ctrl_payload_buf,
+            mut tx_frame_buf,
+            dl,
+        ) is .Err(msg) {
+            std.sys.Stdio.eprintln("[hydraulics] warn: failed powering off device on close: $msg")
+        }
+    }
+    if recorder.finish(exit_code == 0) is .Err(msg) {
+        std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+        exit_code = 1
+    }
+    let summary = telemetry.summarize()
+    let dev_enc_p50_us: u64 = if dev_enc_count == 0 {
+        0
+    } else {
+        let sorted_enc: Vec<u64> = Vec.with_capacity(dev_enc_count)
+        for i in 0..dev_enc_count {
+            sorted_enc.push(dev_enc_vals[i])
+        }
+        sorted_enc.sort()
+        let rank = (dev_enc_count + 1) / 2
+        let idx = if rank == 0 { 0 } else { rank - 1 }
+        sorted_enc[idx]
+    }
+    let steady_unmeasured = !steady_armed && media_packets > 0
+    if options.telemetry {
+        let raw_json = hydraulics.media.format_summary_json(summary, "hyd1-headless", steady_allocs)
+        let json = if steady_unmeasured {
+            raw_json.replace("\"steady_allocs\":0,", "\"steady_allocs\":null,")
+        } else {
+            raw_json
+        }
+        write_line("[hydraulics] telemetry: $json")
+    }
+    if exit_code == 0 {
+        let steady_label = if steady_unmeasured { "unmeasured" } else { "$steady_allocs" }
+        write_line("[hydraulics] summary: frames=$media_packets packets=$packets keyframes=$keyframes bytes=$total_bytes audio_packets=$audio_packets audio_bytes=$audio_bytes dropped=${summary.dropped} device_encode_p50_us=$dev_enc_p50_us steady_allocs=$steady_label")
+    }
+    .Some(exit_code)
+}

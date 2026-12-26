@@ -1,0 +1,1225 @@
+namespace hydraulics
+
+priv fn make_test_hash64(ch: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(64)
+    for _ in 0..64 {
+        b.push_byte(ch)
+    }
+    b.into_str_lossy()
+}
+
+priv fn make_test_tok32(ch: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(32)
+    for _ in 0..32 {
+        b.push_byte(ch)
+    }
+    b.into_str_lossy()
+}
+
+priv fn send_raw_bytes(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    if data.is_empty() {
+        return
+    }
+    let tx = std.bytes.Bytes.with_capacity(data.len())
+    tx.push_bytes(data)
+    let off: u64 = 0
+    while off < tx.len() {
+        let n = std.sys.Net.send_from(fd, tx, off)?
+        assert n > 0
+        off += n
+    }
+}
+
+priv fn send_frame_fragmented(
+    fd: std.os.Fd,
+    frame_type: u8,
+    flags: u8,
+    stream_id: u16,
+    payload: [u8],
+    chunk_size: u64,
+) needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(hydraulics.proto.HYD1_FRAME_HEADER_LEN + payload.len())
+    hydraulics.proto.encode_hyd1_frame_header(
+        hydraulics.proto.Hyd1FrameHeader {
+            frame_type
+            flags
+            stream_id
+            payload_len: payload.len().to_u32()
+        },
+        mut buf,
+    )
+    if !payload.is_empty() {
+        buf.push_bytes(payload)
+    }
+    let raw = buf.view_of()
+    let off: u64 = 0
+    while off < raw.len() {
+        let take = std.num.min(chunk_size, raw.len() - off)
+        send_raw_bytes(fd, raw[off..(off + take)])?
+        off += take
+    }
+}
+
+priv fn test_deadline_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now().saturating_add(5_000_000_000)
+}
+
+test "parse_daemon_state accepts valid state and CRLF line endings" {
+    let sha = make_test_hash64('a')
+    let tok = make_test_tok32('f')
+    let raw = "version=1\npid=4242\njar_sha256=$sha\ntoken=$tok\nsocket=hydraulicsd\n"
+    let .Some(st) = parse_daemon_state(raw) else {
+        assert false
+        return
+    }
+    assert st.version == 1
+    assert st.pid == 4242
+    assert st.jar_sha256 == sha
+    assert st.token_hex == tok
+    assert st.socket == "hydraulicsd"
+
+    let crlf = "version=1\r\npid=99\r\njar_sha256=$sha\r\ntoken=$tok\r\nsocket=hyd_1.0-test\r\n"
+    let .Some(st2) = parse_daemon_state(crlf) else {
+        assert false
+        return
+    }
+    assert st2.pid == 99
+    assert st2.socket == "hyd_1.0-test"
+}
+
+test "parse_daemon_state rejects corrupt hex, bad version, bad pid, bad socket, and truncated inputs" {
+    let sha = make_test_hash64('a')
+    let tok = make_test_tok32('0')
+    let bad_sha_upper = make_test_hash64('A')
+    let bad_tok_upper = make_test_tok32('F')
+
+    assert parse_daemon_state("").is_none()
+    assert parse_daemon_state("version=2\npid=10\njar_sha256=$sha\ntoken=$tok\nsocket=hydraulicsd\n").is_none()
+    assert parse_daemon_state("version=0\npid=10\njar_sha256=$sha\ntoken=$tok\nsocket=hydraulicsd\n").is_none()
+    assert parse_daemon_state("version=1\npid=0\njar_sha256=$sha\ntoken=$tok\nsocket=hydraulicsd\n").is_none()
+    assert parse_daemon_state("version=1\npid=-5\njar_sha256=$sha\ntoken=$tok\nsocket=hydraulicsd\n").is_none()
+    assert parse_daemon_state("version=1\npid=10\njar_sha256=$bad_sha_upper\ntoken=$tok\nsocket=hydraulicsd\n").is_none()
+    assert parse_daemon_state("version=1\npid=10\njar_sha256=deadbeef\ntoken=$tok\nsocket=hydraulicsd\n").is_none()
+    assert parse_daemon_state("version=1\npid=10\njar_sha256=$sha\ntoken=$bad_tok_upper\nsocket=hydraulicsd\n").is_none()
+    assert parse_daemon_state("version=1\npid=10\njar_sha256=$sha\ntoken=1234\nsocket=hydraulicsd\n").is_none()
+    assert parse_daemon_state("version=1\npid=10\njar_sha256=$sha\ntoken=$tok\nsocket=../bad\n").is_none()
+    assert parse_daemon_state("version=1\npid=10\njar_sha256=$sha\ntoken=$tok\nsocket=a;id\n").is_none()
+    assert parse_daemon_state("version=1\npid=10\njar_sha256=$sha\ntoken=$tok\nsocket=\n").is_none()
+    assert parse_daemon_state("version=1\npid=10\njar_sha256=$sha\ntoken=$tok\n").is_none()
+    assert parse_daemon_state("version=1\npid=10\nmalformed_line\njar_sha256=$sha\ntoken=$tok\nsocket=hyd\n").is_none()
+}
+
+test "parse_daemon_probe_output parses alive=1 and alive=0 and rejects malformed output" {
+    let sha = make_test_hash64('b')
+    let tok = make_test_tok32('c')
+    let alive_raw = "version=1\npid=123\njar_sha256=$sha\ntoken=$tok\nsocket=hydraulicsd\n__ALIVE__\n1\n"
+    let .Some(p1) = parse_daemon_probe_output(alive_raw) else {
+        assert false
+        return
+    }
+    assert p1.alive
+    assert !p1.state_incompatible
+    assert p1.state.pid == 123
+
+    let dead_raw = "version=1\npid=123\njar_sha256=$sha\ntoken=$tok\nsocket=hydraulicsd\n__ALIVE__\n0\n"
+    let .Some(p0) = parse_daemon_probe_output(dead_raw) else {
+        assert false
+        return
+    }
+    assert !p0.alive
+    assert !p0.state_incompatible
+
+    let bad_ver_raw = "version=2\npid=555\njar_sha256=$sha\ntoken=$tok\nsocket=hydraulicsd\n__ALIVE__\n1\n"
+    let .Some(pi) = parse_daemon_probe_output(bad_ver_raw) else {
+        assert false
+        return
+    }
+    assert pi.alive
+    assert pi.state_incompatible
+    assert pi.state.pid == 555
+
+    let corrupt_raw = "garbage-state\n__ALIVE__\n0\n"
+    let .Some(pc) = parse_daemon_probe_output(corrupt_raw) else {
+        assert false
+        return
+    }
+    assert !pc.alive
+    assert pc.state_incompatible
+    assert pc.state.pid == 0
+
+    assert parse_daemon_probe_output("").is_none()
+    assert parse_daemon_probe_output("version=1\npid=1\n__ALIVE__\nmaybe\n").is_none()
+}
+
+test "build_daemon_start_cmd cleans stale state and guards readiness poll" {
+    let sha = make_test_hash64('d')
+    let good_jar = "/data/local/tmp/hydraulics-server-0123456789abcdef0123456789abcdef.jar"
+    let .Ok(cmd) = build_daemon_start_cmd(good_jar, sha, 120_000) else {
+        assert false
+        return
+    }
+    let rm_idx: u64 = cmd.find("rm -f /data/local/tmp/hydraulicsd.state") catch {
+        NotFound {} => {
+            assert false
+            0
+        }
+    }
+    let spawn_idx: u64 = cmd.find("com.hydraulics.server.DaemonMain") catch {
+        NotFound {} => {
+            assert false
+            0
+        }
+    }
+    assert rm_idx < spawn_idx
+    assert cmd.contains("[ -z \"$$old_pid\" ] || [ ! -d \"/proc/$$old_pid\" ] || [ \"$$old_ver\" != \"1\" ]")
+    assert cmd.contains("grep -Fxq 'jar_sha256=$sha'")
+    assert cmd.contains("[ \"$$new_pid\" != \"$$old_pid\" ]")
+    assert cmd.contains("[ -d \"/proc/$$new_pid\" ]")
+    assert cmd.contains("idle_timeout_ms=120000")
+    assert cmd.contains("</dev/null >/dev/null 2>&1 &")
+    assert build_daemon_start_cmd("/tmp/evil';id", sha, 120_000) is .Err(_)
+    assert build_daemon_start_cmd(good_jar, "short", 120_000) is .Err(_)
+
+    let kill_cmd = build_daemon_kill_stale_cmd(4321)
+    assert kill_cmd.contains("com\\.hydraulics\\.server\\.DaemonMain")
+    assert kill_cmd.contains("kill 4321")
+    assert kill_cmd.contains("rm -f /data/local/tmp/hydraulicsd.state")
+
+    assert parse_max_fps_milli("60") == 60_000
+    assert parse_max_fps_milli("29.97") == 29_970
+    assert parse_max_fps_milli("14.5") == 14_500
+    assert parse_max_fps_milli("bad") == 0
+    assert parse_angle_mdeg("-90.5") == -90_500
+}
+
+test "build_hyd1_session_tlvs emits empty HYD1_TLV_NEW_DISPLAY and display_id=-1" {
+    let opts = hydraulics.core.Options.default()
+    opts.new_display = .Some("")
+    let cfg = build_hyd1_session_config(opts)
+    assert cfg.has_new_display
+    assert cfg.new_display == ""
+    assert cfg.display_id.cast_signed() == -1
+
+    let .Ok(tlvs) = build_hyd1_session_tlvs(opts) else {
+        assert false
+        return
+    }
+    let saw_new_display = false
+    let saw_display_id = false
+    for entry in tlvs {
+        if entry.tag == hydraulics.proto.HYD1_TLV_NEW_DISPLAY {
+            assert entry.value.is_empty()
+            saw_new_display = true
+        }
+        if entry.tag == hydraulics.proto.HYD1_TLV_DISPLAY_ID {
+            assert entry.value.len() == 4
+            assert std.bytes.load_u32_be(entry.value, 0).cast_signed() == -1
+            saw_display_id = true
+        }
+    }
+    assert saw_new_display
+    assert saw_display_id
+}
+
+test "options_supported_by_daemon routes watchdog-managed device options to v1" {
+    assert options_supported_by_daemon(hydraulics.core.Options.default())
+    assert !options_supported_by_daemon(hydraulics.core.Options { stay_awake: true })
+    assert !options_supported_by_daemon(hydraulics.core.Options { show_touches: true })
+    assert !options_supported_by_daemon(hydraulics.core.Options { power_off_on_close: true })
+    assert !options_supported_by_daemon(hydraulics.core.Options { screen_off_timeout_ms: 30_000 })
+    assert !options_supported_by_daemon(hydraulics.core.Options { display_ime_policy: .Local })
+    assert !options_supported_by_daemon(hydraulics.core.Options { keep_active: true })
+    assert !options_supported_by_daemon(hydraulics.core.Options { list_encoders: true })
+}
+
+test "build_hyd1_session_tlvs encodes audio_source as UTF-8 name and preserves ShimLogic defaults" {
+    let opts = hydraulics.core.Options.default()
+    opts.audio_source = .Mic
+    opts.capture_orientation = .Exact { orientation: .Orient90, locked: true }
+    let .Ok(tlvs) = build_hyd1_session_tlvs(opts) else {
+        assert false
+        return
+    }
+    let saw_audio_src = false
+    let saw_display_ime = false
+    let saw_camera_facing = false
+    let saw_orient = false
+    for entry in tlvs {
+        if entry.tag == hydraulics.proto.HYD1_TLV_AUDIO_SOURCE {
+            match try std.text.from_utf8_slice(entry.value) {
+                .Ok(s) => assert s == "mic"
+                .Err(_) => assert false
+            }
+            saw_audio_src = true
+        }
+        if entry.tag == hydraulics.proto.HYD1_TLV_DISPLAY_IME {
+            saw_display_ime = true
+        }
+        if entry.tag == hydraulics.proto.HYD1_TLV_CAMERA_FACING {
+            saw_camera_facing = true
+        }
+        if entry.tag == hydraulics.proto.HYD1_TLV_CAPTURE_ORIENT {
+            assert entry.value.len() == 1
+            assert entry.value[0] == (1u8 | 0x08u8)
+            saw_orient = true
+        }
+    }
+    assert saw_audio_src
+    assert saw_orient
+    assert !saw_display_ime
+    assert !saw_camera_facing
+}
+
+priv fn fake_daemon_full_session(
+    listener: std.os.Fd,
+    tok_hex: str,
+    sha: str,
+    srv_ok: std.sync.Atomic<bool>,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let sfd = std.sys.Net.accept(listener) catch {
+        e => return .Err("accept failed: ${e}"),
+    }
+    defer std.sys.Net.close_quiet(move sfd)
+    let dl = test_deadline_ns()
+    let rx = std.bytes.Bytes.with_capacity(1024)
+    let hdr = hydraulics.proto.Hyd1FrameHeader { frame_type: 0, flags: 0, stream_id: 0, payload_len: 0 }
+    let pay = std.bytes.Bytes.with_capacity(1024)
+
+    // 1. Validate CLIENT_HELLO
+    hyd1_recv_frame(sfd, mut rx, mut hdr, mut pay, dl)?
+    if hdr.frame_type != hydraulics.proto.HYD1_FRAME_CLIENT_HELLO {
+        return .Err("expected CLIENT_HELLO")
+    }
+    let ch = hydraulics.proto.decode_hyd1_client_hello(pay.view_of()) catch {
+        e => return .Err("bad CLIENT_HELLO: ${e}"),
+    }
+    let expected_tok = hydraulics.proto.decode_hex_token_16(tok_hex) catch {
+        e => return .Err("tok decode: ${e}"),
+    }
+    if !std.bytes.eq(ch.token, expected_tok) {
+        return .Err("token mismatch")
+    }
+
+    // 2. Send SERVER_HELLO fragmented across 5-byte TCP chunks
+    let sh_buf = std.bytes.Bytes.with_capacity(128)
+    hydraulics.proto.encode_hyd1_server_hello(
+        hydraulics.proto.Hyd1ServerHello {
+            proto_ver: hydraulics.proto.HYD1_PROTO_VERSION
+            status: 0
+            server_caps: hydraulics.proto.HYD1_CAP_VIDEO
+                | hydraulics.proto.HYD1_CAP_AUDIO
+                | hydraulics.proto.HYD1_CAP_CONTROL
+                | hydraulics.proto.HYD1_CAP_ABR
+                | hydraulics.proto.HYD1_CAP_PAUSE_RESUME
+            device_sdk: 35
+            display_w: 1080
+            display_h: 2400
+            video_codec: hydraulics.proto.VIDEO_CODEC_H264
+            audio_codec: hydraulics.proto.AUDIO_CODEC_OPUS
+            model: "Pixel-Sim"
+            abi: "arm64-v8a"
+            jar_hash: sha.clone()
+        },
+        mut sh_buf,
+    ) catch {
+        e => return .Err("encode SERVER_HELLO: ${e}"),
+    }
+    send_frame_fragmented(
+        sfd,
+        hydraulics.proto.HYD1_FRAME_SERVER_HELLO,
+        0,
+        hydraulics.proto.HYD1_STREAM_CTRL_ID,
+        sh_buf.view_of(),
+        5,
+    ) catch {
+        e => return .Err("send SERVER_HELLO: ${e}"),
+    }
+
+    // 3. Send fragmented video keyframe + audio packet + clipboard device message
+    let v_buf = std.bytes.Bytes.with_capacity(64)
+    hydraulics.proto.encode_hyd1_video_meta(
+        hydraulics.proto.Hyd1VideoMeta {
+            pts_us: 100_000
+            capture_mono_us: 100_000
+            encode_done_mono_us: 104_500
+        },
+        mut v_buf,
+    )
+    v_buf.push_bytes(b"\x00\x00\x00\x01\x65ABCD")
+    send_frame_fragmented(
+        sfd,
+        hydraulics.proto.HYD1_FRAME_VIDEO,
+        hydraulics.proto.HYD1_FLAG_KEY_FRAME,
+        hydraulics.proto.HYD1_STREAM_VIDEO_ID,
+        v_buf.view_of(),
+        3,
+    ) catch {
+        e => return .Err("send VIDEO: ${e}"),
+    }
+
+    let a_buf = std.bytes.Bytes.with_capacity(32)
+    hydraulics.proto.encode_hyd1_audio_meta(
+        hydraulics.proto.Hyd1AudioMeta { pts_us: 102_000, capture_mono_us: 102_000 },
+        mut a_buf,
+    )
+    a_buf.push_bytes(b"OPUSDATA")
+    send_frame_fragmented(
+        sfd,
+        hydraulics.proto.HYD1_FRAME_AUDIO,
+        0,
+        hydraulics.proto.HYD1_STREAM_AUDIO_ID,
+        a_buf.view_of(),
+        4,
+    ) catch {
+        e => return .Err("send AUDIO: ${e}"),
+    }
+
+    let dm_buf = std.bytes.Bytes.with_capacity(32)
+    hydraulics.proto.serialize_device_msg(.Clipboard { text: "hello-hyd1" }, mut dm_buf) catch {
+        e => return .Err("encode device msg: ${e}"),
+    }
+    send_frame_fragmented(
+        sfd,
+        hydraulics.proto.HYD1_FRAME_DEVICE_MSG,
+        0,
+        hydraulics.proto.HYD1_STREAM_CTRL_ID,
+        dm_buf.view_of(),
+        7,
+    ) catch {
+        e => return .Err("send DEVICE_MSG: ${e}"),
+    }
+
+    // 4. Receive CONTROL + PAUSE + RESUME + PING, reply with PONG
+    hyd1_recv_frame(sfd, mut rx, mut hdr, mut pay, dl)?
+    if hdr.frame_type != hydraulics.proto.HYD1_FRAME_CONTROL {
+        return .Err("expected CONTROL frame")
+    }
+    hyd1_recv_frame(sfd, mut rx, mut hdr, mut pay, dl)?
+    if hdr.frame_type != hydraulics.proto.HYD1_FRAME_STREAM_CTRL {
+        return .Err("expected PAUSE STREAM_CTRL")
+    }
+    let sc1 = hydraulics.proto.decode_hyd1_stream_ctrl(pay.view_of()) catch {
+        e => return .Err("bad sc1: ${e}"),
+    }
+    if sc1.action != hydraulics.proto.HYD1_SCTRL_PAUSE_STREAM {
+        return .Err("expected PAUSE action")
+    }
+    hyd1_recv_frame(sfd, mut rx, mut hdr, mut pay, dl)?
+    let sc2 = hydraulics.proto.decode_hyd1_stream_ctrl(pay.view_of()) catch {
+        e => return .Err("bad sc2: ${e}"),
+    }
+    if sc2.action != hydraulics.proto.HYD1_SCTRL_RESUME_STREAM {
+        return .Err("expected RESUME action")
+    }
+    hyd1_recv_frame(sfd, mut rx, mut hdr, mut pay, dl)?
+    if hdr.frame_type != hydraulics.proto.HYD1_FRAME_PING {
+        return .Err("expected PING frame")
+    }
+    let ping = hydraulics.proto.decode_hyd1_ping(pay.view_of()) catch {
+        e => return .Err("bad ping: ${e}"),
+    }
+    let pong_buf = std.bytes.Bytes.with_capacity(16)
+    hydraulics.proto.encode_hyd1_pong(
+        hydraulics.proto.Hyd1Pong { client_mono_us: ping.client_mono_us, server_mono_us: ping.client_mono_us + 2_000 },
+        mut pong_buf,
+    )
+    hyd1_send_frame(
+        sfd,
+        hydraulics.proto.HYD1_FRAME_PONG,
+        0,
+        hydraulics.proto.HYD1_STREAM_CTRL_ID,
+        pong_buf.view_of(),
+        dl,
+    )?
+    srv_ok.store(true, .Release)
+    .Ok(())
+}
+
+priv fn client_full_session(
+    port: u16,
+    tok_hex: str,
+    expected_sha: str,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let opts = hydraulics.core.Options.default()
+    let tlvs = build_hyd1_session_tlvs(opts)?
+    let dl = test_deadline_ns()
+    let cfd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+        e => return .Err("connect failed: ${e}"),
+    }
+    let (conn_fd, hello, warm) = hyd1_connect_session(
+        move cfd,
+        tok_hex,
+        build_hyd1_client_caps(opts),
+        move tlvs,
+        expected_sha,
+        true,
+        dl,
+    )?
+    defer std.sys.Net.close_quiet(move conn_fd)
+    assert warm
+    assert hello.model == "Pixel-Sim"
+    assert hello.display_w == 1080
+    assert hello.display_h == 2400
+
+    let crx = std.bytes.Bytes.with_capacity(256)
+    let chdr = hydraulics.proto.Hyd1FrameHeader { frame_type: 0, flags: 0, stream_id: 0, payload_len: 0 }
+    let cpay = std.bytes.Bytes.with_capacity(256)
+
+    // Video
+    hyd1_recv_frame(conn_fd, mut crx, mut chdr, mut cpay, dl)?
+    assert chdr.frame_type == hydraulics.proto.HYD1_FRAME_VIDEO
+    assert (chdr.flags & hydraulics.proto.HYD1_FLAG_KEY_FRAME) != 0
+    let vmeta = hydraulics.proto.decode_hyd1_video_meta(cpay.view_of()) catch {
+        e => return .Err("decode vmeta: ${e}"),
+    }
+    assert vmeta.encode_done_mono_us - vmeta.capture_mono_us == 4_500
+    let ves = cpay.view_range(hydraulics.proto.HYD1_VIDEO_META_LEN, cpay.len())
+    assert std.bytes.eq(ves, b"\x00\x00\x00\x01\x65ABCD")
+
+    // Audio
+    hyd1_recv_frame(conn_fd, mut crx, mut chdr, mut cpay, dl)?
+    assert chdr.frame_type == hydraulics.proto.HYD1_FRAME_AUDIO
+    let ameta = hydraulics.proto.decode_hyd1_audio_meta(cpay.view_of()) catch {
+        e => return .Err("decode ameta: ${e}"),
+    }
+    assert ameta.pts_us == 102_000
+    assert std.bytes.eq(cpay.view_range(hydraulics.proto.HYD1_AUDIO_META_LEN, cpay.len()), b"OPUSDATA")
+
+    // DeviceMsg
+    hyd1_recv_frame(conn_fd, mut crx, mut chdr, mut cpay, dl)?
+    assert chdr.frame_type == hydraulics.proto.HYD1_FRAME_DEVICE_MSG
+    let dm_opt = hydraulics.proto.parse_device_msg_slices(cpay.view_of()) catch {
+        e => return .Err("decode device msg: ${e}"),
+    }
+    let .Some((.Clipboard { raw_start, raw_len }, _)) = dm_opt else {
+        return .Err("expected clipboard device msg")
+    }
+    let clip_text = std.text.from_utf8_slice(cpay.view_range(raw_start, raw_start + raw_len)) catch {
+        std.Malformed { .. } => return .Err("bad clip utf8"),
+    }
+    assert clip_text == "hello-hyd1"
+
+    // Control + Pause + Resume + Ping/Pong
+    hyd1_send_control_msg(conn_fd, .SetDisplayPower { on: false }, dl)?
+    hyd1_send_stream_ctrl(conn_fd, hydraulics.proto.HYD1_SCTRL_PAUSE_STREAM, 0, 0, dl)?
+    hyd1_send_stream_ctrl(conn_fd, hydraulics.proto.HYD1_SCTRL_RESUME_STREAM, 0, 0, dl)?
+    hyd1_send_ping(conn_fd, 555_000, dl)?
+    hyd1_recv_frame(conn_fd, mut crx, mut chdr, mut cpay, dl)?
+    assert chdr.frame_type == hydraulics.proto.HYD1_FRAME_PONG
+    let pong = hydraulics.proto.decode_hyd1_pong(cpay.view_of()) catch {
+        e => return .Err("decode pong: ${e}"),
+    }
+    assert pong.client_mono_us == 555_000
+    assert pong.server_mono_us == 557_000
+    .Ok(())
+}
+
+test "HYD1 loopback: 1-RTT hello, fragmented video/audio/device_msg, control, pause/resume, ping/pong" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tok_hex = "00112233445566778899aabbccddeeff"
+        let sha = make_test_hash64('e')
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { reuse_addr: true, backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let srv_ok = std.sync.Atomic.new<bool>(false)
+        let res: Result<(), str> = scope {
+            let server_task = fork {
+                fake_daemon_full_session(listener, tok_hex, sha, srv_ok)
+            }
+            let cres = client_full_session(port, tok_hex, sha)
+            let sres = std.tasks.Task.join_ok(move server_task)
+            match cres {
+                .Ok(()) => sres
+                .Err(e) => .Err(e)
+            }
+        }
+        assert res is .Ok(())
+        assert srv_ok.load(.Acquire)
+    }
+}
+
+priv fn fake_daemon_auth_and_rpc(listener: std.os.Fd) -> Result<(), str> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    // Connection 1: reject bad token with HYD1_ERR_AUTH_FAILED
+    let s1 = std.sys.Net.accept(listener) catch {
+        e => return .Err("accept1: ${e}"),
+    }
+    let dl = test_deadline_ns()
+    let rx1 = std.bytes.Bytes.with_capacity(256)
+    let h1 = hydraulics.proto.Hyd1FrameHeader { frame_type: 0, flags: 0, stream_id: 0, payload_len: 0 }
+    let p1 = std.bytes.Bytes.with_capacity(256)
+    if hyd1_recv_frame(s1, mut rx1, mut h1, mut p1, dl) is .Err(e) {
+        std.sys.Net.close_quiet(move s1)
+        return .Err(e)
+    }
+    let err_buf = std.bytes.Bytes.with_capacity(64)
+    hydraulics.proto.encode_hyd1_error(
+        hydraulics.proto.Hyd1ErrorFrame {
+            code: hydraulics.proto.HYD1_ERR_AUTH_FAILED
+            message: "authentication failed"
+        },
+        mut err_buf,
+    ) catch {
+        e => {
+            std.sys.Net.close_quiet(move s1)
+            return .Err("encode err: ${e}")
+        }
+    }
+    let _ = hyd1_send_frame(
+        s1,
+        hydraulics.proto.HYD1_FRAME_ERROR,
+        0,
+        hydraulics.proto.HYD1_STREAM_CTRL_ID,
+        err_buf.view_of(),
+        dl,
+    )
+    std.sys.Net.close_quiet(move s1)
+
+    // Connection 2: accept RPC_ONLY and respond to HYD1_RPC_STATUS
+    let s2 = std.sys.Net.accept(listener) catch {
+        e => return .Err("accept2: ${e}"),
+    }
+    defer std.sys.Net.close_quiet(move s2)
+    let rx2 = std.bytes.Bytes.with_capacity(256)
+    let h2 = hydraulics.proto.Hyd1FrameHeader { frame_type: 0, flags: 0, stream_id: 0, payload_len: 0 }
+    let p2 = std.bytes.Bytes.with_capacity(256)
+    hyd1_recv_frame(s2, mut rx2, mut h2, mut p2, dl)?
+    let sh_buf = std.bytes.Bytes.with_capacity(64)
+    hydraulics.proto.encode_hyd1_server_hello(
+        hydraulics.proto.Hyd1ServerHello {
+            proto_ver: hydraulics.proto.HYD1_PROTO_VERSION
+            status: 0
+            server_caps: hydraulics.proto.HYD1_CAP_RPC_ONLY
+            device_sdk: 35
+            display_w: 0
+            display_h: 0
+            video_codec: 0
+            audio_codec: 0
+            model: "Pixel-Sim"
+            abi: "arm64-v8a"
+            jar_hash: make_test_hash64('a')
+        },
+        mut sh_buf,
+    ) catch {
+        e => return .Err("encode sh2: ${e}"),
+    }
+    hyd1_send_frame(
+        s2,
+        hydraulics.proto.HYD1_FRAME_SERVER_HELLO,
+        0,
+        hydraulics.proto.HYD1_STREAM_CTRL_ID,
+        sh_buf.view_of(),
+        dl,
+    )?
+    hyd1_recv_frame(s2, mut rx2, mut h2, mut p2, dl)?
+    let rh = hydraulics.proto.decode_hyd1_rpc_header(p2.view_of()) catch {
+        e => return .Err("decode rpc req: ${e}"),
+    }
+    if rh.opcode != hydraulics.proto.HYD1_RPC_STATUS {
+        return .Err("expected HYD1_RPC_STATUS")
+    }
+    let rbuf = std.bytes.Bytes.with_capacity(64)
+    hydraulics.proto.encode_hyd1_rpc_header(
+        hydraulics.proto.Hyd1RpcHeader { opcode: hydraulics.proto.HYD1_RPC_STATUS, status: 0 },
+        mut rbuf,
+    )
+    rbuf.push_str("{\"pid\":77,\"active_clients\":1}")
+    hyd1_send_frame(
+        s2,
+        hydraulics.proto.HYD1_FRAME_RPC_RESP,
+        0,
+        hydraulics.proto.HYD1_STREAM_RPC_MIN_ID,
+        rbuf.view_of(),
+        dl,
+    )
+}
+
+priv fn client_auth_and_rpc(
+    port: u16,
+    good_tok: str,
+    bad_tok: str,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let dl = test_deadline_ns()
+    let c1 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+        e => return .Err("connect1: ${e}"),
+    }
+    let empty_tlvs1: Vec<hydraulics.proto.Hyd1TlvEntry> = []
+    let auth_res = hyd1_connect_session(
+        move c1,
+        bad_tok,
+        hydraulics.proto.HYD1_CAP_RPC_ONLY,
+        move empty_tlvs1,
+        make_test_hash64('a'),
+        true,
+        dl,
+    )
+    match auth_res {
+        .Ok((bad_fd, _, _)) => {
+            std.sys.Net.close_quiet(move bad_fd)
+            return .Err("expected auth rejection")
+        }
+        .Err(msg) => {
+            if !msg.contains("authentication failed") {
+                return .Err("unexpected auth error: $msg")
+            }
+        }
+    }
+
+    let c2 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+        e => return .Err("connect2: ${e}"),
+    }
+    let empty_tlvs2: Vec<hydraulics.proto.Hyd1TlvEntry> = []
+    let (rpc_fd, _sh2, _w2) = hyd1_connect_session(
+        move c2,
+        good_tok,
+        hydraulics.proto.HYD1_CAP_RPC_ONLY,
+        move empty_tlvs2,
+        make_test_hash64('a'),
+        true,
+        dl,
+    )?
+    defer std.sys.Net.close_quiet(move rpc_fd)
+    let (status, body) = hyd1_rpc_call(rpc_fd, hydraulics.proto.HYD1_RPC_STATUS, [], dl)?
+    assert status == 0
+    assert body == "{\"pid\":77,\"active_clients\":1}"
+    .Ok(())
+}
+
+test "HYD1 loopback: ERROR(AuthFailed) rejection and RPC_STATUS round-trip" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let good_tok = "11223344556677889900aabbccddeeff"
+        let bad_tok = "00000000000000000000000000000000"
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { reuse_addr: true, backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let res: Result<(), str> = scope {
+            let server_task = fork {
+                fake_daemon_auth_and_rpc(listener)
+            }
+            let cres = client_auth_and_rpc(port, good_tok, bad_tok)
+            let sres = std.tasks.Task.join_ok(move server_task)
+            match cres {
+                .Ok(()) => sres
+                .Err(e) => .Err(e)
+            }
+        }
+        assert res is .Ok(())
+    }
+}
+
+priv fn fake_daemon_jar_hash_retry(
+    listener: std.os.Fd,
+    bad_sha: str,
+    good_sha: str,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let dl = test_deadline_ns()
+    for attempt in 0..2 {
+        let sfd = std.sys.Net.accept(listener) catch {
+            e => return .Err("accept attempt $attempt: ${e}"),
+        }
+        let rx = std.bytes.Bytes.with_capacity(256)
+        let hdr = hydraulics.proto.Hyd1FrameHeader { frame_type: 0, flags: 0, stream_id: 0, payload_len: 0 }
+        let pay = std.bytes.Bytes.with_capacity(256)
+        if hyd1_recv_frame(sfd, mut rx, mut hdr, mut pay, dl) is .Err(e) {
+            std.sys.Net.close_quiet(move sfd)
+            return .Err(e)
+        }
+        let sh_buf = std.bytes.Bytes.with_capacity(128)
+        let hash_to_send = if attempt == 0 { bad_sha.clone() } else { good_sha.clone() }
+        hydraulics.proto.encode_hyd1_server_hello(
+            hydraulics.proto.Hyd1ServerHello {
+                proto_ver: hydraulics.proto.HYD1_PROTO_VERSION
+                status: 0
+                server_caps: hydraulics.proto.HYD1_CAP_VIDEO
+                device_sdk: 35
+                display_w: 1080
+                display_h: 2400
+                video_codec: hydraulics.proto.VIDEO_CODEC_H264
+                audio_codec: hydraulics.proto.CODEC_ID_DISABLED
+                model: "Pixel-Sim"
+                abi: "arm64-v8a"
+                jar_hash: hash_to_send
+            },
+            mut sh_buf,
+        ) catch {
+            e => {
+                std.sys.Net.close_quiet(move sfd)
+                return .Err("encode sh: ${e}")
+            }
+        }
+        let _ = hyd1_send_frame(
+            sfd,
+            hydraulics.proto.HYD1_FRAME_SERVER_HELLO,
+            0,
+            hydraulics.proto.HYD1_STREAM_CTRL_ID,
+            sh_buf.view_of(),
+            dl,
+        )
+        std.sys.Net.close_quiet(move sfd)
+    }
+    .Ok(())
+}
+
+priv fn client_jar_hash_retry(
+    port: u16,
+    tok_hex: str,
+    good_sha: str,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let dl = test_deadline_ns()
+    let c1 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+        e => return .Err("connect1: ${e}"),
+    }
+    let tlvs1: Vec<hydraulics.proto.Hyd1TlvEntry> = []
+    let r1 = hyd1_connect_session(
+        move c1,
+        tok_hex,
+        hydraulics.proto.HYD1_CAP_VIDEO,
+        move tlvs1,
+        good_sha,
+        false,
+        dl,
+    )
+    match r1 {
+        .Ok((fd, _, _)) => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err("expected jar_hash mismatch rejection")
+        }
+        .Err(msg) => {
+            if !should_retry_daemon_connect(false, msg) {
+                return .Err("expected mismatch to allow replacement retry: $msg")
+            }
+        }
+    }
+    let c2 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+        e => return .Err("connect2: ${e}"),
+    }
+    let tlvs2: Vec<hydraulics.proto.Hyd1TlvEntry> = []
+    let (conn2, hello2, _) = hyd1_connect_session(
+        move c2,
+        tok_hex,
+        hydraulics.proto.HYD1_CAP_VIDEO,
+        move tlvs2,
+        good_sha,
+        false,
+        dl,
+    )?
+    std.sys.Net.close_quiet(move conn2)
+    assert hello2.jar_hash == good_sha
+    assert !should_retry_daemon_connect(false, "authentication failed")
+    .Ok(())
+}
+
+test "HYD1 loopback: jar_hash mismatch is rejected and triggers bounded retry" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tok_hex = "aabbccddeeff00112233445566778899"
+        let bad_sha = make_test_hash64('0')
+        let good_sha = make_test_hash64('9')
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { reuse_addr: true, backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let res: Result<(), str> = scope {
+            let server_task = fork {
+                fake_daemon_jar_hash_retry(listener, bad_sha, good_sha)
+            }
+            let cres = client_jar_hash_retry(port, tok_hex, good_sha)
+            let sres = std.tasks.Task.join_ok(move server_task)
+            match cres {
+                .Ok(()) => sres
+                .Err(e) => .Err(e)
+            }
+        }
+        assert res is .Ok(())
+    }
+}
+
+priv fn fake_daemon_audio_error(
+    listener: std.os.Fd,
+    sha: str,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let sfd = std.sys.Net.accept(listener) catch {
+        e => return .Err("accept: ${e}"),
+    }
+    defer std.sys.Net.close_quiet(move sfd)
+    let dl = test_deadline_ns()
+    let rx = std.bytes.Bytes.with_capacity(256)
+    let hdr = hydraulics.proto.Hyd1FrameHeader { frame_type: 0, flags: 0, stream_id: 0, payload_len: 0 }
+    let pay = std.bytes.Bytes.with_capacity(256)
+    hyd1_recv_frame(sfd, mut rx, mut hdr, mut pay, dl)?
+
+    let sh_buf = std.bytes.Bytes.with_capacity(128)
+    hydraulics.proto.encode_hyd1_server_hello(
+        hydraulics.proto.Hyd1ServerHello {
+            proto_ver: hydraulics.proto.HYD1_PROTO_VERSION
+            status: 0
+            server_caps: hydraulics.proto.HYD1_CAP_VIDEO | hydraulics.proto.HYD1_CAP_AUDIO
+            device_sdk: 35
+            display_w: 1080
+            display_h: 2400
+            video_codec: hydraulics.proto.VIDEO_CODEC_H264
+            audio_codec: hydraulics.proto.AUDIO_CODEC_OPUS
+            model: "Pixel-Sim"
+            abi: "arm64-v8a"
+            jar_hash: sha.clone()
+        },
+        mut sh_buf,
+    ) catch {
+        e => return .Err("encode sh: ${e}"),
+    }
+    hyd1_send_frame(
+        sfd,
+        hydraulics.proto.HYD1_FRAME_SERVER_HELLO,
+        0,
+        hydraulics.proto.HYD1_STREAM_CTRL_ID,
+        sh_buf.view_of(),
+        dl,
+    )?
+
+    let err_buf = std.bytes.Bytes.with_capacity(64)
+    hydraulics.proto.encode_hyd1_error(
+        hydraulics.proto.Hyd1ErrorFrame {
+            code: hydraulics.proto.HYD1_ERR_ENCODER_FAILED
+            message: "audio capture denied"
+        },
+        mut err_buf,
+    ) catch {
+        e => return .Err("encode audio err: ${e}"),
+    }
+    hyd1_send_frame(
+        sfd,
+        hydraulics.proto.HYD1_FRAME_ERROR,
+        0,
+        hydraulics.proto.HYD1_STREAM_AUDIO_ID,
+        err_buf.view_of(),
+        dl,
+    )
+}
+
+priv fn client_audio_error(
+    port: u16,
+    tok_hex: str,
+    sha: str,
+    opt_def: hydraulics.core.Options,
+    opt_req: hydraulics.core.Options,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let dl = test_deadline_ns()
+    let cfd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+        e => return .Err("connect: ${e}"),
+    }
+    let tlvs: Vec<hydraulics.proto.Hyd1TlvEntry> = []
+    let (conn_fd, _hello, _) = hyd1_connect_session(
+        move cfd,
+        tok_hex,
+        hydraulics.proto.HYD1_CAP_VIDEO | hydraulics.proto.HYD1_CAP_AUDIO,
+        move tlvs,
+        sha,
+        true,
+        dl,
+    )?
+    defer std.sys.Net.close_quiet(move conn_fd)
+    let rx = std.bytes.Bytes.with_capacity(256)
+    let hdr = hydraulics.proto.Hyd1FrameHeader { frame_type: 0, flags: 0, stream_id: 0, payload_len: 0 }
+    let pay = std.bytes.Bytes.with_capacity(256)
+    hyd1_recv_frame(conn_fd, mut rx, mut hdr, mut pay, dl)?
+    assert hdr.frame_type == hydraulics.proto.HYD1_FRAME_ERROR
+    assert hdr.stream_id == hydraulics.proto.HYD1_STREAM_AUDIO_ID
+    let ef = hydraulics.proto.decode_hyd1_error(pay.view_of()) catch {
+        e => return .Err("decode err: ${e}"),
+    }
+    let detail = "daemon error (${ef.code}): ${ef.message}"
+    assert classify_hyd1_error_frame(opt_def, hdr.stream_id, detail) is .Ok(false)
+    assert classify_hyd1_error_frame(opt_req, hdr.stream_id, detail) is .Err(_)
+    .Ok(())
+}
+
+test "HYD1 loopback: audio stream ERROR fails with require_audio and disables audio otherwise" {
+    let opt_def = hydraulics.core.Options.default()
+    let opt_req = hydraulics.core.Options { require_audio: true }
+    assert classify_hyd1_hello_audio(opt_def, hydraulics.proto.CODEC_ID_DISABLED) is .Disabled(_)
+    assert classify_hyd1_hello_audio(opt_def, hydraulics.proto.CODEC_ID_CONFIG_ERROR) is .Disabled(_)
+    assert classify_hyd1_hello_audio(opt_req, hydraulics.proto.CODEC_ID_DISABLED) is .Fatal(_)
+    assert classify_hyd1_hello_audio(opt_req, hydraulics.proto.CODEC_ID_CONFIG_ERROR) is .Fatal(_)
+    assert classify_hyd1_hello_audio(opt_req, hydraulics.proto.AUDIO_CODEC_OPUS) is .Enabled(_)
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tok_hex = "00112233445566778899aabbccddeeff"
+        let sha = make_test_hash64('7')
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { reuse_addr: true, backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let res: Result<(), str> = scope {
+            let server_task = fork {
+                fake_daemon_audio_error(listener, sha)
+            }
+            let cres = client_audio_error(port, tok_hex, sha, opt_def, opt_req)
+            let sres = std.tasks.Task.join_ok(move server_task)
+            match cres {
+                .Ok(()) => sres
+                .Err(e) => .Err(e)
+            }
+        }
+        assert res is .Ok(())
+    }
+}
+
+priv fn sim_wan_faults_for_tick(tick: u64) -> std.sim.NetFaults {
+    if tick >= 6 && tick <= 14 {
+        // Simulated WAN/SSH congestion burst: 85..125 ms one-way delay.
+        std.sim.NetFaults {
+            base_delay_ns: 85_000_000
+            max_jitter_ns: 40_000_000
+        }
+    } else {
+        // Healthy WAN/SSH baseline: ~8..12 ms one-way delay.
+        std.sim.NetFaults {
+            base_delay_ns: 8_000_000
+            max_jitter_ns: 4_000_000
+        }
+    }
+}
+
+priv fn sim_measure_ping_rtt_us(
+    client_fd: std.os.Fd,
+    server_fd: std.os.Fd,
+    faults: std.sim.NetFaults,
+) -> u64 needs { std.sim.ClockCtrl, std.sim.NetCtrl, std.sys.Net } fails { std.sys.IoError } {
+    let t0_ns = std.sim.Env.now_ns()
+    let t0_us = t0_ns / 1_000
+    let ping_pkt = std.bytes.Bytes.with_capacity(hydraulics.proto.HYD1_FRAME_HEADER_LEN + hydraulics.proto.HYD1_PING_LEN)
+    hydraulics.proto.encode_hyd1_frame_header(
+        hydraulics.proto.Hyd1FrameHeader {
+            frame_type: hydraulics.proto.HYD1_FRAME_PING
+            flags: 0
+            stream_id: hydraulics.proto.HYD1_STREAM_CTRL_ID
+            payload_len: hydraulics.proto.HYD1_PING_LEN.to_u32()
+        },
+        mut ping_pkt,
+    )
+    hydraulics.proto.encode_hyd1_ping(hydraulics.proto.Hyd1Ping { client_mono_us: t0_us }, mut ping_pkt)
+    std.sim.Env.set_net_faults(faults)
+    std.sys.Net.send(client_fd, ping_pkt.view_of())?
+
+    // Advance virtual clock to exact delivery of PING at daemon.
+    while (std.sim.NetCtrl.next_delivery_ns()) is .Some(deliv_ns) {
+        let cur = std.sim.Env.now_ns()
+        if deliv_ns > cur {
+            std.sim.Env.advance_ns(deliv_ns - cur)
+        }
+        break
+    }
+    let rx_s = std.bytes.Bytes.with_capacity(32)
+    let _ = std.sys.Net.recv_upto(server_fd, mut rx_s, 32)?
+    let ping_client_us: u64 = match try hydraulics.proto.decode_hyd1_ping(
+        rx_s.view_range(hydraulics.proto.HYD1_FRAME_HEADER_LEN, rx_s.len()),
+    ) {
+        .Ok(p) => p.client_mono_us
+        .Err(_) => {
+            assert false
+            0
+        }
+    }
+
+    // Daemon echoes PONG over the same simulated WAN/SSH link.
+    let pong_pkt = std.bytes.Bytes.with_capacity(hydraulics.proto.HYD1_FRAME_HEADER_LEN + hydraulics.proto.HYD1_PONG_LEN)
+    hydraulics.proto.encode_hyd1_frame_header(
+        hydraulics.proto.Hyd1FrameHeader {
+            frame_type: hydraulics.proto.HYD1_FRAME_PONG
+            flags: 0
+            stream_id: hydraulics.proto.HYD1_STREAM_CTRL_ID
+            payload_len: hydraulics.proto.HYD1_PONG_LEN.to_u32()
+        },
+        mut pong_pkt,
+    )
+    hydraulics.proto.encode_hyd1_pong(
+        hydraulics.proto.Hyd1Pong { client_mono_us: ping_client_us, server_mono_us: std.sim.Env.now_ns() / 1_000 },
+        mut pong_pkt,
+    )
+    std.sim.Env.set_net_faults(faults)
+    std.sys.Net.send(server_fd, pong_pkt.view_of())?
+
+    while (std.sim.NetCtrl.next_delivery_ns()) is .Some(deliv_ns) {
+        let cur = std.sim.Env.now_ns()
+        if deliv_ns > cur {
+            std.sim.Env.advance_ns(deliv_ns - cur)
+        }
+        break
+    }
+    let rx_c = std.bytes.Bytes.with_capacity(32)
+    let _ = std.sys.Net.recv_upto(client_fd, mut rx_c, 32)?
+    let pong_client_us: u64 = match try hydraulics.proto.decode_hyd1_pong(
+        rx_c.view_range(hydraulics.proto.HYD1_FRAME_HEADER_LEN, rx_c.len()),
+    ) {
+        .Ok(p) => p.client_mono_us
+        .Err(_) => {
+            assert false
+            0
+        }
+    }
+    (std.sim.Env.now_ns() / 1_000).saturating_sub(pong_client_us)
+}
+
+test "std.sim.NetEnv ABR simulation: multiplicative backoff on WAN/SSH burst and smooth recovery" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.tasks.Tasks.Deterministic } {
+        std.sim.Env.seed(404u64)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let client_fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move client_fd)
+        let server_fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move server_fd)
+
+        let abr = hydraulics.core.AbrController.new(hydraulics.core.AbrConfig {
+            min_bitrate_bps: 500_000
+            max_bitrate_bps: 8_000_000
+            initial_bitrate_bps: 4_000_000
+            min_fps: 15
+            max_fps: 60
+            down_cooldown_ns: hydraulics.core.ABR_MIN_DOWN_COOLDOWN_NS
+            up_cooldown_ns: hydraulics.core.ABR_MIN_UP_COOLDOWN_NS
+        })
+
+        let initial_bps = abr.bitrate_bps()
+        let min_seen_bps = initial_bps
+        let saw_backoff_keyframe = false
+        let recovery_steps: u32 = 0
+        let backoff_steps: u32 = 0
+        let last_tick_ns: u64 = 0
+
+        for tick in 0u64..42u64 {
+            let target_ns = tick * HYD1_PING_INTERVAL_NS
+            let cur_ns = std.sim.Env.now_ns()
+            if target_ns > cur_ns {
+                std.sim.Env.advance_ns(target_ns - cur_ns)
+            }
+            let rtt_us = sim_measure_ping_rtt_us(client_fd, server_fd, sim_wan_faults_for_tick(tick))?
+            let prev_bps = abr.bitrate_bps()
+            let sample_ns = std.sim.Env.now_ns()
+            let action = abr.on_sample(hydraulics.core.AbrSample {
+                now_ns: sample_ns
+                rtt_us
+                queue_depth: 0
+                dropped_frames: 0
+                encode_us: 4_000
+            })
+            if action.changed && action.bitrate_bps < prev_bps {
+                backoff_steps += 1
+                assert action.request_keyframe
+                saw_backoff_keyframe = true
+                // Enforce hysteresis cooldown between multiplicative backoff events.
+                if last_tick_ns > 0 {
+                    assert sample_ns.saturating_sub(last_tick_ns) >= hydraulics.core.ABR_MIN_DOWN_COOLDOWN_NS
+                }
+                last_tick_ns = sample_ns
+            }
+            if action.changed && action.bitrate_bps > prev_bps {
+                assert !action.request_keyframe
+                recovery_steps += 1
+            }
+            if abr.bitrate_bps() < min_seen_bps {
+                min_seen_bps = abr.bitrate_bps()
+            }
+        }
+
+        // Burst caused decisive multiplicative backoff (<= 75% of initial bitrate).
+        assert saw_backoff_keyframe
+        assert backoff_steps >= 2
+        assert min_seen_bps <= 3_000_000
+        // Clearing jitter produced smooth additive recovery above the trough.
+        assert recovery_steps >= 2
+        assert abr.bitrate_bps() > min_seen_bps
+        assert abr.bitrate_bps() <= 8_000_000
+
+        // Pause immunity: huge latency spike while paused and immediately after resume does not back off.
+        let paused_bps = abr.bitrate_bps()
+        abr.pause()
+        let p_act = abr.on_sample(hydraulics.core.AbrSample {
+            now_ns: std.sim.Env.now_ns() + 2_000_000_000
+            rtt_us: 500_000
+            queue_depth: 10
+            dropped_frames: 5
+            encode_us: 30_000
+        })
+        assert !p_act.changed
+        assert abr.bitrate_bps() == paused_bps
+        abr.resume()
+        let r_act = abr.on_sample(hydraulics.core.AbrSample {
+            now_ns: std.sim.Env.now_ns() + 2_500_000_000
+            rtt_us: 500_000
+            queue_depth: 10
+            dropped_frames: 5
+            encode_us: 30_000
+        })
+        assert !r_act.changed
+        assert abr.bitrate_bps() == paused_bps
+
+        // Queue buildup (5 queued video frames in a single poll burst) under healthy RTT
+        // triggers immediate backoff once cooldown has elapsed.
+        let q_depth = compute_abr_queue_depth(0, 5)
+        assert q_depth == 5
+        let q_base_ns = std.sim.Env.now_ns() + 4_500_000_000
+        let before_q_bps = abr.bitrate_bps()
+        let q_act = abr.on_sample(hydraulics.core.AbrSample {
+            now_ns: q_base_ns
+            rtt_us: 10_000
+            queue_depth: q_depth
+            dropped_frames: 0
+            encode_us: 4_000
+        })
+        assert q_act.changed
+        assert q_act.request_keyframe
+        assert q_act.bitrate_bps < before_q_bps
+
+        // Dropped frames under healthy RTT and empty queue trigger another backoff after cooldown.
+        let d_base_ns = q_base_ns + hydraulics.core.ABR_MIN_DOWN_COOLDOWN_NS
+        let before_d_bps = abr.bitrate_bps()
+        let d_act = abr.on_sample(hydraulics.core.AbrSample {
+            now_ns: d_base_ns
+            rtt_us: 10_000
+            queue_depth: compute_abr_queue_depth(0, 0)
+            dropped_frames: 2
+            encode_us: 4_000
+        })
+        assert d_act.changed
+        assert d_act.request_keyframe
+        assert d_act.bitrate_bps < before_d_bps
+
+        // Recovery after queue drains and frame drops cease.
+        let drop_trough_bps = abr.bitrate_bps()
+        let recovered = false
+        for s in 1u64..10u64 {
+            let rec_act = abr.on_sample(hydraulics.core.AbrSample {
+                now_ns: d_base_ns + s * 1_000_000_000
+                rtt_us: 10_000
+                queue_depth: 0
+                dropped_frames: 0
+                encode_us: 4_000
+            })
+            if rec_act.changed && rec_act.bitrate_bps > drop_trough_bps {
+                assert !rec_act.request_keyframe
+                recovered = true
+                break
+            }
+        }
+        assert recovered
+    }
+}

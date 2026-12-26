@@ -24,6 +24,17 @@ test "simd yuv to bgra matches scalar across formats matrices and odd widths" {
     }
 }
 
+test "wayland suspended state transition parsing and invalid handles" {
+    provide { VkWlSys } {
+        assert VkWlSys.wl_is_suspended(0) == 0
+        assert VkWlSys.wl_self_test_suspended() == 0
+    }
+    provide { Sdl3Sys } {
+        assert Sdl3Sys.is_suspended(0) == 0
+        assert Sdl3Sys.is_suspended(0xDEAD_BEEF) == 0
+    }
+}
+
 test "vk probe reports live Vulkan Video decode capabilities" {
     provide { VkWlSys } {
         let caps = probe_vk_caps()?

@@ -479,6 +479,10 @@ pub struct Options {
     pub telemetry: bool = false
     pub headless_probe: bool = false
     pub probe_usb: bool = false
+    pub use_daemon: bool = true
+    pub abr_enabled: bool = true
+    pub daemon_idle_ms: u32 = 300_000
+    pub daemon_cmd: str = ""
 }
 
 /// Returns default scrcpy v5.2 + hydraulics options.

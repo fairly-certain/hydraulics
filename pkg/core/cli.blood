@@ -984,6 +984,44 @@ priv fn apply_long_option(
             if eq_val is .Some(_) { return .Err("--probe-usb does not take a value") }
             opts.probe_usb = true
         }
+        "no-daemon" => {
+            if eq_val is .Some(_) { return .Err("--no-daemon does not take a value") }
+            opts.use_daemon = false
+        }
+        "no-abr" => {
+            if eq_val is .Some(_) { return .Err("--no-abr does not take a value") }
+            opts.abr_enabled = false
+        }
+        "daemon-idle-ms" => {
+            opts.daemon_idle_ms = parse_integer_arg(
+                take_value(args, mut idx, move eq_val, "--daemon-idle-ms")?,
+                false,
+                5_000,
+                3_600_000,
+                "daemon-idle-ms",
+            )?.to_u32()
+        }
+        "daemon-status" => {
+            if eq_val is .Some(_) { return .Err("--daemon-status does not take a value") }
+            if !opts.daemon_cmd.is_empty() && opts.daemon_cmd != "status" {
+                return .Err("conflicting daemon commands")
+            }
+            opts.daemon_cmd = "status"
+        }
+        "daemon-stop" => {
+            if eq_val is .Some(_) { return .Err("--daemon-stop does not take a value") }
+            if !opts.daemon_cmd.is_empty() && opts.daemon_cmd != "stop" {
+                return .Err("conflicting daemon commands")
+            }
+            opts.daemon_cmd = "stop"
+        }
+        "daemon-start" => {
+            if eq_val is .Some(_) { return .Err("--daemon-start does not take a value") }
+            if !opts.daemon_cmd.is_empty() && opts.daemon_cmd != "start" {
+                return .Err("conflicting daemon commands")
+            }
+            opts.daemon_cmd = "start"
+        }
         _ => return .Err("unknown option: --$name")
     }
     .Ok(())
@@ -1067,7 +1105,7 @@ priv fn apply_short_group(
 }
 
 priv fn validate_and_resolve(mut opts: Options) -> Result<(), str> {
-    if opts.list_sessions || opts.probe_usb {
+    if opts.list_sessions || opts.probe_usb || !opts.daemon_cmd.is_empty() {
         return .Ok(())
     }
 

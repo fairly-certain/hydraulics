@@ -120,12 +120,17 @@ final class VideoAudioBridge {
     private static final int API_37_ANDROID_17 = 37;
 
     private final AtomicBoolean stopped = new AtomicBoolean();
+    private final AtomicBoolean paused = new AtomicBoolean();
+    private final AtomicBoolean keyframePending = new AtomicBoolean();
     private final AtomicBoolean resetRequested = new AtomicBoolean();
     private final AtomicReference<int[]> pendingResize = new AtomicReference<>();
     private final Object vencLock = new Object(), audioLock = new Object();
     private long activeVenc;
     private MediaCodec activeFallbackVideoCodec;
     private AudioRecord activeAudioRecord;
+    private volatile int overrideBitRate;
+    private volatile float overrideMaxFps = -1f;
+    private volatile float activeConfigMaxFps = -1f;
     private volatile CameraCaptureBridge activeCamera;
     private volatile BinderShim.DisplayInfo activeDisplayInfo;
     private boolean initialOrientCaptured;
@@ -140,6 +145,90 @@ final class VideoAudioBridge {
     }
 
     void requestReset() { resetRequested.set(true); signalStop(); }
+
+    void setVideoBitrate(int bps) {
+        if (bps <= 0) { return; }
+        overrideBitRate = bps;
+        synchronized (vencLock) {
+            if (activeVenc != 0) {
+                int rc = NativeBridge.nativeVencSetBitrate(activeVenc, bps);
+                if (rc != 0) { Log.w("nativeVencSetBitrate(" + bps + ") failed: " + rc); }
+            } else if (activeFallbackVideoCodec != null) {
+                try {
+                    Bundle b = new Bundle();
+                    b.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bps);
+                    activeFallbackVideoCodec.setParameters(b);
+                } catch (IllegalStateException ignored) {}
+            }
+        }
+    }
+
+    void requestKeyframe() {
+        synchronized (vencLock) {
+            if (activeVenc != 0) {
+                int rc = NativeBridge.nativeVencRequestKeyframe(activeVenc);
+                if (rc != 0) { Log.w("nativeVencRequestKeyframe failed: " + rc); }
+            } else if (activeFallbackVideoCodec != null) {
+                try {
+                    Bundle b = new Bundle();
+                    b.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
+                    activeFallbackVideoCodec.setParameters(b);
+                } catch (IllegalStateException ignored) {}
+            }
+        }
+    }
+
+    void setPaused(boolean pause) {
+        boolean wasPaused = paused.getAndSet(pause);
+        synchronized (vencLock) {
+            if (activeVenc != 0) {
+                NativeBridge.nativeVencSetPaused(activeVenc, pause);
+            } else if (activeFallbackVideoCodec != null) {
+                try {
+                    if (pause) {
+                        Bundle b = new Bundle();
+                        b.putInt(MediaCodec.PARAMETER_KEY_SUSPEND, 1);
+                        activeFallbackVideoCodec.setParameters(b);
+                    } else if (wasPaused) {
+                        keyframePending.set(true);
+                        Bundle b = new Bundle();
+                        b.putInt(MediaCodec.PARAMETER_KEY_SUSPEND, 0);
+                        b.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
+                        activeFallbackVideoCodec.setParameters(b);
+                    }
+                } catch (IllegalStateException ignored) {}
+            }
+        }
+        if (wasPaused && !pause) {
+            keyframePending.set(true);
+        }
+    }
+
+    void setMaxFps(float fps) {
+        if (fps < 0f || Float.isNaN(fps) || Float.isInfinite(fps)) { return; }
+        float normalized = fps == 0f ? 0f : fps;
+        boolean changed;
+        synchronized (vencLock) {
+            float prevEff = overrideMaxFps >= 0f ? overrideMaxFps : activeConfigMaxFps;
+            overrideMaxFps = normalized;
+            changed = Float.compare(prevEff, normalized) != 0
+                    && (activeVenc != 0 || activeFallbackVideoCodec != null);
+        }
+        if (changed) {
+            requestReset();
+        }
+    }
+
+    private int effectiveBitRate(VideoConfig cfg) {
+        int ov = overrideBitRate;
+        if (ov > 0) { return ov; }
+        return cfg.bitRate > 0 ? cfg.bitRate : 8_000_000;
+    }
+
+    private float effectiveMaxFps(VideoConfig cfg) {
+        float ov = overrideMaxFps;
+        return ov >= 0f ? ov : cfg.maxFps;
+    }
 
     void onCameraTorch(int mode) {
         CameraCaptureBridge cam = activeCamera;
@@ -208,15 +297,23 @@ final class VideoAudioBridge {
     void runVideo(int videoFd, VideoConfig cfg, BinderCallbacks callbacks) throws IOException {
         Looper.prepare();
         if (cfg.videoSource == NativeBridge.VIDEO_SOURCE_CAMERA) {
-            runCameraVideo(videoFd, cfg);
+            runCameraVideo(videoFd, 0L, cfg);
             return;
         }
-        runDisplayVideo(videoFd, cfg, callbacks);
+        runDisplayVideo(videoFd, 0L, cfg, callbacks);
     }
 
-    private void runCameraVideo(int videoFd, VideoConfig cfg) throws IOException {
+    void runVideoHyd1(long hyd1Conn, VideoConfig cfg, BinderCallbacks callbacks) throws IOException {
+        Looper.prepare();
+        if (cfg.videoSource == NativeBridge.VIDEO_SOURCE_CAMERA) {
+            runCameraVideo(-1, hyd1Conn, cfg);
+            return;
+        }
+        runDisplayVideo(-1, hyd1Conn, cfg, callbacks);
+    }
+
+    private void runCameraVideo(int videoFd, long hyd1Conn, VideoConfig cfg) throws IOException {
         int effCodec = cfg.codecId == 0 ? NativeBridge.CODEC_ID_H264 : cfg.codecId;
-        int effBitRate = cfg.bitRate > 0 ? cfg.bitRate : 8_000_000;
         int effAlign = resolveVideoAlignment(cfg);
         int effMaxSize = cfg.maxSize;
         boolean sentCodecHeader = false;
@@ -224,17 +321,22 @@ final class VideoAudioBridge {
         int consecutiveErrors = 0;
         int[] vencStatus = new int[1];
 
+        synchronized (vencLock) {
+            activeConfigMaxFps = cfg.maxFps;
+        }
         CameraCaptureBridge cam = new CameraCaptureBridge(cfg, this::requestReset);
         cam.open(effMaxSize);
         activeCamera = cam;
         try {
             while (!stopped.get() && !cam.isClosed()) {
                 resetRequested.set(false);
+                int effBitRate = effectiveBitRate(cfg);
+                float effMaxFps = effectiveMaxFps(cfg);
                 int[] size = cam.prepare(effMaxSize, effAlign);
                 int w = size[0], h = size[1];
 
                 Object[] surfaceBox = new Object[1];
-                long venc = NativeBridge.nativeVencOpen(effCodec, w, h, effBitRate, cfg.maxFps,
+                long venc = NativeBridge.nativeVencOpen(effCodec, w, h, effBitRate, effMaxFps,
                         DEFAULT_IFRAME_INTERVAL_SEC, REPEAT_PREV_FRAME_US, cfg.encoderName, cfg.codecOptions, surfaceBox);
                 Surface surface = (venc != 0 && surfaceBox[0] instanceof Surface) ? (Surface) surfaceBox[0] : null;
                 if (venc != 0 && surface == null) { NativeBridge.nativeVencClose(venc); venc = 0; }
@@ -263,10 +365,21 @@ final class VideoAudioBridge {
                         boolean shouldRun;
                         synchronized (vencLock) {
                             shouldRun = !stopped.get() && !resetRequested.get() && !cam.isClosed();
-                            if (shouldRun) { activeVenc = venc; }
+                            if (shouldRun) {
+                                activeConfigMaxFps = effMaxFps;
+                                if (Float.compare(effMaxFps, effectiveMaxFps(cfg)) != 0) {
+                                    shouldRun = false;
+                                    resetRequested.set(true);
+                                } else {
+                                    activeVenc = venc;
+                                    if (paused.get()) { NativeBridge.nativeVencSetPaused(venc, true); }
+                                }
+                            }
                         }
                         if (shouldRun) {
-                            rc = NativeBridge.nativeVencRunLoop(venc, videoFd, loopCodecId, cfg.sendStreamMeta, cfg.sendFrameMeta, w, h, false, vencStatus);
+                            rc = hyd1Conn != 0L
+                                    ? NativeBridge.nativeVencRunLoopHyd1(venc, hyd1Conn, loopCodecId, w, h, false, vencStatus)
+                                    : NativeBridge.nativeVencRunLoop(venc, videoFd, loopCodecId, cfg.sendStreamMeta, cfg.sendFrameMeta, w, h, false, vencStatus);
                         }
                     } finally {
                         if ((vencStatus[0] & NativeBridge.VENC_STATUS_HEADER_SENT) != 0) { sentCodecHeader = true; }
@@ -300,7 +413,7 @@ final class VideoAudioBridge {
                     Log.w("nativeVencOpen returned 0; using Java MediaCodec camera fallback");
                     vencStatus[0] = 0;
                     try {
-                        runFallbackCameraVideo(videoFd, effCodec, !sentCodecHeader, cam, w, h, effBitRate, cfg, vencStatus);
+                        runFallbackCameraVideo(videoFd, hyd1Conn, effCodec, !sentCodecHeader, cam, w, h, effBitRate, effMaxFps, cfg, vencStatus);
                     } finally {
                         if ((vencStatus[0] & NativeBridge.VENC_STATUS_HEADER_SENT) != 0) { sentCodecHeader = true; }
                         if ((vencStatus[0] & NativeBridge.VENC_STATUS_FRAME_SENT) != 0) { firstFrameSent = true; consecutiveErrors = 0; }
@@ -314,8 +427,8 @@ final class VideoAudioBridge {
         }
     }
 
-    private void runFallbackCameraVideo(int videoFd, int codecId, boolean writeCodecHdr, CameraCaptureBridge cam,
-                                        int w, int h, int bitRate, VideoConfig cfg, int[] outStatus) throws IOException {
+    private void runFallbackCameraVideo(int videoFd, long hyd1Conn, int codecId, boolean writeCodecHdr, CameraCaptureBridge cam,
+                                        int w, int h, int bitRate, float maxFps, VideoConfig cfg, int[] outStatus) throws IOException {
         String mime = videoMime(codecId);
         MediaCodec codec = (cfg.encoderName != null && !cfg.encoderName.isEmpty())
                 ? MediaCodec.createByCodecName(cfg.encoderName) : MediaCodec.createEncoderByType(mime);
@@ -324,7 +437,7 @@ final class VideoAudioBridge {
         boolean camStarted = false;
         ByteBuffer[] scratch = new ByteBuffer[1];
         try {
-            MediaFormat fmt = createVideoFormat(mime, w, h, bitRate, cfg.maxFps, cfg.codecOptions);
+            MediaFormat fmt = createVideoFormat(mime, w, h, bitRate, maxFps, cfg.codecOptions);
             codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
             surface = codec.createInputSurface();
             cam.start(surface);
@@ -333,16 +446,35 @@ final class VideoAudioBridge {
             started = true;
             synchronized (vencLock) {
                 if (stopped.get() || resetRequested.get() || cam.isClosed()) { return; }
+                activeConfigMaxFps = maxFps;
+                if (Float.compare(maxFps, effectiveMaxFps(cfg)) != 0) {
+                    resetRequested.set(true);
+                    return;
+                }
                 activeFallbackVideoCodec = codec;
+                if (paused.get()) {
+                    try {
+                        Bundle b = new Bundle();
+                        b.putInt(MediaCodec.PARAMETER_KEY_SUSPEND, 1);
+                        codec.setParameters(b);
+                    } catch (IllegalStateException ignored) {}
+                }
             }
-            if (cfg.sendStreamMeta) {
+            if (hyd1Conn == 0L && cfg.sendStreamMeta) {
                 if (writeCodecHdr) {
                     checkRc(NativeBridge.nativeWriteCodecHeader(videoFd, codecId), "nativeWriteCodecHeader(camera)");
                     outStatus[0] |= NativeBridge.VENC_STATUS_HEADER_SENT;
                 }
                 checkRc(NativeBridge.nativeWriteSessionHeader(videoFd, false, w, h), "nativeWriteSessionHeader(camera)");
             }
-            drainFallbackEncoder(codec, videoFd, cfg.sendFrameMeta, scratch, outStatus);
+            if (hyd1Conn != 0L) {
+                checkRc(NativeBridge.nativeHyd1WriteVideoReset(hyd1Conn, w, h, 0),
+                        "nativeHyd1WriteVideoReset(camera)");
+                outStatus[0] |= NativeBridge.VENC_STATUS_HEADER_SENT;
+                drainFallbackEncoderHyd1(codec, hyd1Conn, scratch, outStatus);
+            } else {
+                drainFallbackEncoder(codec, videoFd, cfg.sendFrameMeta, scratch, outStatus);
+            }
         } finally {
             if (camStarted) { cam.stopCapture(); }
             synchronized (vencLock) {
@@ -355,10 +487,9 @@ final class VideoAudioBridge {
         }
     }
 
-    private void runDisplayVideo(int videoFd, VideoConfig cfg, BinderCallbacks callbacks) throws IOException {
+    private void runDisplayVideo(int videoFd, long hyd1Conn, VideoConfig cfg, BinderCallbacks callbacks) throws IOException {
         String displayName = (cfg.vdName == null || cfg.vdName.isEmpty()) ? "scrcpy" : cfg.vdName;
         int effCodec = cfg.codecId == 0 ? NativeBridge.CODEC_ID_H264 : cfg.codecId;
-        int effBitRate = cfg.bitRate > 0 ? cfg.bitRate : 8_000_000;
         int effAlign = resolveVideoAlignment(cfg);
         boolean isNew = cfg.displayId == BinderShim.DISPLAY_ID_NONE;
         if (isNew && cfg.flexDisplay && cfg.cropSpec != null && !cfg.cropSpec.isEmpty()) {
@@ -389,6 +520,9 @@ final class VideoAudioBridge {
         int effMaxSize = cfg.maxSize;
         int consecutiveErrors = 0;
         int[] vencStatus = new int[1];
+        synchronized (vencLock) {
+            activeConfigMaxFps = cfg.maxFps;
+        }
         int activeVdDisplayId = BinderShim.DISPLAY_ID_NONE;
         Looper mainLooper = Looper.getMainLooper();
         Object listener = (isNew || mainLooper == null) ? null : registerDisplayChangeListener(cfg.displayId, mainLooper);
@@ -466,8 +600,10 @@ final class VideoAudioBridge {
                     plan = buildDisplayPlan(cfg, info, effMaxSize, effAlign);
                 }
 
+                int effBitRate = effectiveBitRate(cfg);
+                float effMaxFps = effectiveMaxFps(cfg);
                 Object[] surfaceBox = new Object[1];
-                long venc = NativeBridge.nativeVencOpen(effCodec, plan.encW, plan.encH, effBitRate, cfg.maxFps,
+                long venc = NativeBridge.nativeVencOpen(effCodec, plan.encW, plan.encH, effBitRate, effMaxFps,
                         DEFAULT_IFRAME_INTERVAL_SEC, REPEAT_PREV_FRAME_US, cfg.encoderName, cfg.codecOptions, surfaceBox);
                 Surface encoderSurface = (venc != 0 && surfaceBox[0] instanceof Surface) ? (Surface) surfaceBox[0] : null;
                 if (venc != 0 && encoderSurface == null) { NativeBridge.nativeVencClose(venc); venc = 0; }
@@ -520,11 +656,22 @@ final class VideoAudioBridge {
                         boolean shouldRun;
                         synchronized (vencLock) {
                             shouldRun = !stopped.get() && !resetRequested.get();
-                            if (shouldRun) { activeVenc = venc; }
+                            if (shouldRun) {
+                                activeConfigMaxFps = effMaxFps;
+                                if (Float.compare(effMaxFps, effectiveMaxFps(cfg)) != 0) {
+                                    shouldRun = false;
+                                    resetRequested.set(true);
+                                } else {
+                                    activeVenc = venc;
+                                    if (paused.get()) { NativeBridge.nativeVencSetPaused(venc, true); }
+                                }
+                            }
                         }
                         if (shouldRun) {
-                            rc = NativeBridge.nativeVencRunLoop(venc, videoFd, loopCodecId, cfg.sendStreamMeta, cfg.sendFrameMeta,
-                                    plan.encW, plan.encH, isResized, vencStatus);
+                            rc = hyd1Conn != 0L
+                                    ? NativeBridge.nativeVencRunLoopHyd1(venc, hyd1Conn, loopCodecId, plan.encW, plan.encH, isResized, vencStatus)
+                                    : NativeBridge.nativeVencRunLoop(venc, videoFd, loopCodecId, cfg.sendStreamMeta, cfg.sendFrameMeta,
+                                            plan.encW, plan.encH, isResized, vencStatus);
                         }
                     } finally {
                         if ((vencStatus[0] & NativeBridge.VENC_STATUS_HEADER_SENT) != 0) { sentCodecHeader = true; }
@@ -572,8 +719,8 @@ final class VideoAudioBridge {
                     vencStatus[0] = 0;
                     DisplayAtt att = null;
                     try {
-                        att = runFallbackVideo(videoFd, effCodec, !sentCodecHeader, displayName, plan, cfg,
-                                info, isNew, effBitRate, isResized, vd, sc, callbacks, vencStatus);
+                        att = runFallbackVideo(videoFd, hyd1Conn, effCodec, !sentCodecHeader, displayName, plan, cfg,
+                                info, isNew, effBitRate, effMaxFps, isResized, vd, sc, callbacks, vencStatus);
                     } finally {
                         if ((vencStatus[0] & NativeBridge.VENC_STATUS_HEADER_SENT) != 0) { sentCodecHeader = true; }
                         if ((vencStatus[0] & NativeBridge.VENC_STATUS_FRAME_SENT) != 0) { firstFrameSent = true; consecutiveErrors = 0; }
@@ -806,9 +953,45 @@ final class VideoAudioBridge {
         }
     }
 
-    private DisplayAtt runFallbackVideo(int videoFd, int codecId, boolean writeCodecHdr, String displayName,
+    private void drainFallbackEncoderHyd1(MediaCodec codec, long hyd1Conn, ByteBuffer[] scratch,
+                                          int[] outStatus) throws IOException {
+        MediaCodec.BufferInfo bi = new MediaCodec.BufferInfo();
+        while (!stopped.get() && !resetRequested.get()) {
+            if (keyframePending.getAndSet(false)) {
+                try {
+                    Bundle b = new Bundle();
+                    b.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
+                    codec.setParameters(b);
+                } catch (IllegalStateException ignored) {}
+            }
+            int idx = codec.dequeueOutputBuffer(bi, 10_000L);
+            if (idx < 0) { continue; }
+            try {
+                boolean isCfg = (bi.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
+                boolean isKey = (bi.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
+                if (bi.size > 0 && (!paused.get() || isCfg)) {
+                    ByteBuffer buf = codec.getOutputBuffer(idx);
+                    if (buf != null) {
+                        int hflags = (isCfg ? ShimLogic.HYD1_FLAG_CONFIG : 0)
+                                | (isKey ? ShimLogic.HYD1_FLAG_KEY_FRAME : 0);
+                        long encDoneUs = NativeBridge.nativeHyd1MonoUs();
+                        long ptsUs = Math.max(0L, bi.presentationTimeUs);
+                        long captureUs = (ptsUs > 0L && ptsUs <= encDoneUs) ? ptsUs : encDoneUs;
+                        writeMediaBufferHyd1Video(hyd1Conn, hflags, ptsUs, captureUs, encDoneUs,
+                                buf, bi.offset, bi.size, scratch, 262144);
+                        if (!isCfg && outStatus != null) {
+                            outStatus[0] |= NativeBridge.VENC_STATUS_FRAME_SENT;
+                        }
+                    }
+                }
+                if ((bi.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) { break; }
+            } finally { codec.releaseOutputBuffer(idx, false); }
+        }
+    }
+
+    private DisplayAtt runFallbackVideo(int videoFd, long hyd1Conn, int codecId, boolean writeCodecHdr, String displayName,
                                         DisplayPlan plan, VideoConfig cfg, BinderShim.DisplayInfo info,
-                                        boolean isNew, int bitRate, boolean isResized,
+                                        boolean isNew, int bitRate, float maxFps, boolean isResized,
                                         VirtualDisplay prevVd, IBinder prevSc, BinderCallbacks callbacks,
                                         int[] outStatus) throws IOException {
         String mime = videoMime(codecId);
@@ -821,7 +1004,7 @@ final class VideoAudioBridge {
         boolean started = false;
         ByteBuffer[] scratch = new ByteBuffer[1];
         try {
-            MediaFormat fmt = createVideoFormat(mime, plan.encW, plan.encH, bitRate, cfg.maxFps, cfg.codecOptions);
+            MediaFormat fmt = createVideoFormat(mime, plan.encW, plan.encH, bitRate, maxFps, cfg.codecOptions);
             codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
             encoderSurface = codec.createInputSurface();
             Surface captureSurface = encoderSurface;
@@ -839,16 +1022,35 @@ final class VideoAudioBridge {
             started = true;
             synchronized (vencLock) {
                 if (stopped.get() || resetRequested.get()) { return new DisplayAtt(curVd, curSc); }
+                activeConfigMaxFps = maxFps;
+                if (Float.compare(maxFps, effectiveMaxFps(cfg)) != 0) {
+                    resetRequested.set(true);
+                    return new DisplayAtt(curVd, curSc);
+                }
                 activeFallbackVideoCodec = codec;
+                if (paused.get()) {
+                    try {
+                        Bundle b = new Bundle();
+                        b.putInt(MediaCodec.PARAMETER_KEY_SUSPEND, 1);
+                        codec.setParameters(b);
+                    } catch (IllegalStateException ignored) {}
+                }
             }
-            if (cfg.sendStreamMeta) {
+            if (hyd1Conn == 0L && cfg.sendStreamMeta) {
                 if (writeCodecHdr) {
                     checkRc(NativeBridge.nativeWriteCodecHeader(videoFd, codecId), "nativeWriteCodecHeader(video)");
                     outStatus[0] |= NativeBridge.VENC_STATUS_HEADER_SENT;
                 }
                 checkRc(NativeBridge.nativeWriteSessionHeader(videoFd, isResized, plan.encW, plan.encH), "nativeWriteSessionHeader");
             }
-            drainFallbackEncoder(codec, videoFd, cfg.sendFrameMeta, scratch, outStatus);
+            if (hyd1Conn != 0L) {
+                checkRc(NativeBridge.nativeHyd1WriteVideoReset(hyd1Conn, plan.encW, plan.encH, isResized ? 1 : 0),
+                        "nativeHyd1WriteVideoReset");
+                outStatus[0] |= NativeBridge.VENC_STATUS_HEADER_SENT;
+                drainFallbackEncoderHyd1(codec, hyd1Conn, scratch, outStatus);
+            } else {
+                drainFallbackEncoder(codec, videoFd, cfg.sendFrameMeta, scratch, outStatus);
+            }
             return new DisplayAtt(curVd, curSc);
         } finally {
             if (glFilter != null) {
@@ -867,6 +1069,40 @@ final class VideoAudioBridge {
             if (glFilter != null) { glFilter.close(); }
             if (encoderSurface != null) { encoderSurface.release(); }
         }
+    }
+
+    private static void writeMediaBufferHyd1Video(long hyd1Conn, int flags, long ptsUs, long captureUs, long encodeDoneUs,
+                                                  ByteBuffer buf, int off, int len, ByteBuffer[] scratch, int minScratch) throws IOException {
+        int rc;
+        if (buf.isDirect()) {
+            rc = NativeBridge.nativeHyd1WriteVideoPacketDirect(hyd1Conn, flags, ptsUs, captureUs, encodeDoneUs, buf, off, len);
+        } else {
+            if (scratch[0] == null || scratch[0].capacity() < len) {
+                scratch[0] = ByteBuffer.allocateDirect(Math.max(len, minScratch));
+            }
+            scratch[0].clear();
+            buf.position(off).limit(off + len);
+            scratch[0].put(buf).flip();
+            rc = NativeBridge.nativeHyd1WriteVideoPacketDirect(hyd1Conn, flags, ptsUs, captureUs, encodeDoneUs, scratch[0], 0, len);
+        }
+        checkRc(rc, "nativeHyd1WriteVideoPacketDirect");
+    }
+
+    private static void writeMediaBufferHyd1Audio(long hyd1Conn, int flags, long ptsUs, long captureUs,
+                                                  ByteBuffer buf, int off, int len, ByteBuffer[] scratch, int minScratch) throws IOException {
+        int rc;
+        if (buf.isDirect()) {
+            rc = NativeBridge.nativeHyd1WriteAudioPacketDirect(hyd1Conn, flags, ptsUs, captureUs, buf, off, len);
+        } else {
+            if (scratch[0] == null || scratch[0].capacity() < len) {
+                scratch[0] = ByteBuffer.allocateDirect(Math.max(len, minScratch));
+            }
+            scratch[0].clear();
+            buf.position(off).limit(off + len);
+            scratch[0].put(buf).flip();
+            rc = NativeBridge.nativeHyd1WriteAudioPacketDirect(hyd1Conn, flags, ptsUs, captureUs, scratch[0], 0, len);
+        }
+        checkRc(rc, "nativeHyd1WriteAudioPacketDirect");
     }
 
     private static void writeMediaBuffer(int fd, ByteBuffer buf, int off, int len, long pts,
@@ -960,22 +1196,60 @@ final class VideoAudioBridge {
 
     void runAudio(int audioFd, int codecId, int bitRate, boolean sendStreamMeta, boolean sendFrameMeta,
                   String encoderName, String codecOptions, String audioSource, boolean audioDup) throws IOException {
+        runAudioImpl(audioFd, 0L, codecId, bitRate, sendStreamMeta, sendFrameMeta, encoderName, codecOptions, audioSource, audioDup);
+    }
+
+    private static void sendHyd1AudioError(long hyd1Conn, String reason) {
+        if (hyd1Conn != 0L) {
+            NativeBridge.nativeHyd1WriteError(hyd1Conn, ShimLogic.HYD1_STREAM_AUDIO,
+                    ShimLogic.HYD1_ERR_ENCODER_FAILED, reason);
+        }
+    }
+
+    void runAudioHyd1(long hyd1Conn, int codecId, int bitRate,
+                      String encoderName, String codecOptions, String audioSource, boolean audioDup) throws IOException {
+        try {
+            runAudioImpl(-1, hyd1Conn, codecId, bitRate, false, false, encoderName, codecOptions, audioSource, audioDup);
+        } catch (Throwable t) {
+            if (!stopped.get()) {
+                String reason = (t.getMessage() != null && !t.getMessage().isEmpty())
+                        ? t.getMessage() : t.getClass().getSimpleName();
+                sendHyd1AudioError(hyd1Conn, reason);
+            }
+            if (t instanceof IOException) { throw (IOException) t; }
+            if (t instanceof RuntimeException) { throw (RuntimeException) t; }
+            if (t instanceof Error) { throw (Error) t; }
+            throw new IOException("audio stream failed", t);
+        }
+    }
+
+    private void runAudioImpl(int audioFd, long hyd1Conn, int codecId, int bitRate, boolean sendStreamMeta, boolean sendFrameMeta,
+                              String encoderName, String codecOptions, String audioSource, boolean audioDup) throws IOException {
+        if (stopped.get()) {
+            return;
+        }
         if (Build.VERSION.SDK_INT < 30) {
-            Log.w("Audio disabled: requires Android 11+");
-            NativeBridge.nativeWriteCodecHeader(audioFd, NativeBridge.CODEC_ID_DISABLED);
+            String reason = "Audio disabled: requires Android 11+";
+            Log.w(reason);
+            if (hyd1Conn != 0L) { sendHyd1AudioError(hyd1Conn, reason); }
+            else { NativeBridge.nativeWriteCodecHeader(audioFd, NativeBridge.CODEC_ID_DISABLED); }
             return;
         }
         if (audioDup && Build.VERSION.SDK_INT < 33) {
-            Log.w("Audio disabled: audio duplication requires Android 13+");
-            NativeBridge.nativeWriteCodecHeader(audioFd, NativeBridge.CODEC_ID_DISABLED);
+            String reason = "Audio disabled: audio duplication requires Android 13+";
+            Log.w(reason);
+            if (hyd1Conn != 0L) { sendHyd1AudioError(hyd1Conn, reason); }
+            else { NativeBridge.nativeWriteCodecHeader(audioFd, NativeBridge.CODEC_ID_DISABLED); }
             return;
         }
         int effCodec = codecId == 0 ? NativeBridge.CODEC_ID_OPUS : codecId;
         String srcName = (audioSource == null || audioSource.isEmpty()) ? "output" : audioSource;
         AudioSession session = openAudioRecorder(srcName, audioDup);
         if (session == null) {
-            Log.w("Audio disabled: capture unavailable for '" + srcName + "'");
-            NativeBridge.nativeWriteCodecHeader(audioFd, NativeBridge.CODEC_ID_DISABLED);
+            String reason = "Audio disabled: capture unavailable for '" + srcName + "'";
+            Log.w(reason);
+            if (hyd1Conn != 0L && !stopped.get()) { sendHyd1AudioError(hyd1Conn, reason); }
+            else if (hyd1Conn == 0L) { NativeBridge.nativeWriteCodecHeader(audioFd, NativeBridge.CODEC_ID_DISABLED); }
             return;
         }
         synchronized (audioLock) {
@@ -983,8 +1257,8 @@ final class VideoAudioBridge {
             activeAudioRecord = session.record;
         }
         try {
-            if (effCodec == NativeBridge.CODEC_ID_RAW) { runAudioRaw(audioFd, session.record, sendStreamMeta, sendFrameMeta); }
-            else { runAudioEncoded(audioFd, session.record, effCodec, bitRate > 0 ? bitRate : 128_000, sendStreamMeta, sendFrameMeta, encoderName, codecOptions); }
+            if (effCodec == NativeBridge.CODEC_ID_RAW) { runAudioRaw(audioFd, hyd1Conn, session.record, sendStreamMeta, sendFrameMeta); }
+            else { runAudioEncoded(audioFd, hyd1Conn, session.record, effCodec, bitRate > 0 ? bitRate : 128_000, sendStreamMeta, sendFrameMeta, encoderName, codecOptions); }
         } finally {
             synchronized (audioLock) {
                 if (activeAudioRecord == session.record) { activeAudioRecord = null; }
@@ -994,8 +1268,8 @@ final class VideoAudioBridge {
         }
     }
 
-    private void runAudioRaw(int audioFd, AudioRecord rec, boolean sendStreamMeta, boolean sendFrameMeta) throws IOException {
-        if (sendStreamMeta) { checkRc(NativeBridge.nativeWriteCodecHeader(audioFd, NativeBridge.CODEC_ID_RAW), "nativeWriteCodecHeader(audio)"); }
+    private void runAudioRaw(int audioFd, long hyd1Conn, AudioRecord rec, boolean sendStreamMeta, boolean sendFrameMeta) throws IOException {
+        if (hyd1Conn == 0L && sendStreamMeta) { checkRc(NativeBridge.nativeWriteCodecHeader(audioFd, NativeBridge.CODEC_ID_RAW), "nativeWriteCodecHeader(audio)"); }
         ByteBuffer direct = ByteBuffer.allocateDirect(MAX_AUDIO_READ);
         AudioTimestamp ts = new AudioTimestamp();
         long prevNano = -1L, prevPts = 0L, nextPts = 0L;
@@ -1008,11 +1282,20 @@ final class VideoAudioBridge {
             long pts = computeAudioPts(rec, ts, prevNano, prevPts, nextPts);
             prevNano = ts.nanoTime; prevPts = pts;
             nextPts = pts + (n * 1_000_000L) / (CHANNELS * BYTES_PER_SAMPLE * SAMPLE_RATE);
-            checkRc(NativeBridge.nativeWritePacketDirect(audioFd, direct, 0, n, pts, false, false, sendFrameMeta), "nativeWritePacketDirect(audio-raw)");
+            if (hyd1Conn != 0L) {
+                if (!paused.get()) {
+                    long capUs = NativeBridge.nativeHyd1MonoUs();
+                    checkRc(NativeBridge.nativeHyd1WriteAudioPacketDirect(hyd1Conn, 0, pts, capUs, direct, 0, n),
+                            "nativeHyd1WriteAudioPacketDirect(audio-raw)");
+                }
+            } else {
+                checkRc(NativeBridge.nativeWritePacketDirect(audioFd, direct, 0, n, pts, false, false, sendFrameMeta),
+                        "nativeWritePacketDirect(audio-raw)");
+            }
         }
     }
 
-    private void runAudioEncoded(int audioFd, AudioRecord rec, int codecId, int bitRate,
+    private void runAudioEncoded(int audioFd, long hyd1Conn, AudioRecord rec, int codecId, int bitRate,
                                  boolean sendStreamMeta, boolean sendFrameMeta, String encoderName, String codecOptions) throws IOException {
         String mime = codecId == NativeBridge.CODEC_ID_AAC ? MediaFormat.MIMETYPE_AUDIO_AAC
                 : codecId == NativeBridge.CODEC_ID_FLAC ? MediaFormat.MIMETYPE_AUDIO_FLAC : MediaFormat.MIMETYPE_AUDIO_OPUS;
@@ -1028,7 +1311,7 @@ final class VideoAudioBridge {
             codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
             codec.start();
             started = true;
-            if (sendStreamMeta) { checkRc(NativeBridge.nativeWriteCodecHeader(audioFd, codecId), "nativeWriteCodecHeader(audio)"); }
+            if (hyd1Conn == 0L && sendStreamMeta) { checkRc(NativeBridge.nativeWriteCodecHeader(audioFd, codecId), "nativeWriteCodecHeader(audio)"); }
             MediaCodec.BufferInfo bi = new MediaCodec.BufferInfo();
             AudioTimestamp ts = new AudioTimestamp();
             long prevNano = -1L, prevInPts = 0L, nextInPts = 0L, prevOutPts = 0L;
@@ -1060,7 +1343,16 @@ final class VideoAudioBridge {
                                 if (prevOutPts != 0) { pts = (System.nanoTime() / 1000L) - (bi.presentationTimeUs - prevOutPts); }
                                 prevOutPts = bi.presentationTimeUs;
                             }
-                            writeMediaBuffer(audioFd, out, bi.offset, bi.size, pts, isCfg, false, sendFrameMeta, scratch, 16384);
+                            if (hyd1Conn != 0L) {
+                                if (!paused.get() || isCfg) {
+                                    int hflags = isCfg ? ShimLogic.HYD1_FLAG_CONFIG : 0;
+                                    long capUs = NativeBridge.nativeHyd1MonoUs();
+                                    writeMediaBufferHyd1Audio(hyd1Conn, hflags, Math.max(0L, pts), capUs,
+                                            out, bi.offset, bi.size, scratch, 16384);
+                                }
+                            } else {
+                                writeMediaBuffer(audioFd, out, bi.offset, bi.size, pts, isCfg, false, sendFrameMeta, scratch, 16384);
+                            }
                         }
                     } finally { codec.releaseOutputBuffer(outIdx, false); }
                 }

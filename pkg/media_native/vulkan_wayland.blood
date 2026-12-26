@@ -57,6 +57,7 @@ pub extern service VkWlSys {
 
     fn vdec_self_test_simd() -> i32 = "hyd_vdec_self_test_simd"
     fn vk_self_test_pipeline_cache(tmp_dir: std.ffi.CStr) -> i32 = "hyd_vk_self_test_pipeline_cache"
+    fn wl_self_test_suspended() -> i32 = "hyd_wl_self_test_suspended"
 
     fn wl_open(
         title: std.ffi.CStr,
@@ -87,6 +88,7 @@ pub extern service VkWlSys {
     ) -> i32 = "hyd_wl_map"
 
     fn wl_get_fd(handle: u64) -> i32 = "hyd_wl_get_fd"
+    fn wl_is_suspended(handle: u64) -> i32 = "hyd_wl_is_suspended"
 
     fn wl_poll_events(
         handle: u64,
@@ -310,6 +312,16 @@ pub fn WaylandWindow.present_backend(w: WaylandWindow) -> u32 {
 /// Returns the Wayland display socket fd for non-blocking `poll` integration.
 pub fn WaylandWindow.fd(w: WaylandWindow) -> i32 needs { VkWlSys } {
     VkWlSys.wl_get_fd(w.handle)
+}
+
+/// Returns whether the compositor currently reports this window as suspended
+/// (`XDG_TOPLEVEL_STATE_SUSPENDED` / `LIBDECOR_WINDOW_STATE_SUSPENDED`).
+/// Updated during `poll_events`.
+pub fn WaylandWindow.is_suspended(w: WaylandWindow) -> bool needs { VkWlSys } {
+    if w.handle == 0 {
+        return false
+    }
+    VkWlSys.wl_is_suspended(w.handle) > 0
 }
 
 /// Non-blocking pump draining up to `out_events.len()` input events.
