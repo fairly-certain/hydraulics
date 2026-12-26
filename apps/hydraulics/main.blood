@@ -1,7 +1,7 @@
 namespace hydraulics
 
 priv fn usage_text() -> str {
-    "Usage: hydraulics [OPTIONS]\n  -h, --help                   Show this help message\n  -v, --version                Show version information\n      --list-sessions          List live hydraulics sessions\n      --focus-serial <serial>  Raise window of live session for <serial>\n      --json                   Format --list-sessions output as JSON\n      --list-encoders          List device video/audio encoders and exit\n      --list-displays          List device displays and exit\n      --list-cameras           List device cameras and exit\n      --list-camera-sizes      List device camera sizes and exit\n      --list-apps              List installed device apps and exit\n      --bench <name> <iters> [--time]\n                               Run paired C-oracle benchmark workload\n      --no-window              Run headless stream loopback\n      --no-playback            Disable video and audio playback\n      --no-video-playback      Disable video playback\n      --no-audio-playback      Disable audio playback\n      --no-video               Disable video capture (audio-only)\n      --no-audio               Disable audio stream\n      --no-control             Disable control socket\n      --probe-stream           Headless stream probe without window playback\n      --probe-usb              Probe libusb direct-USB ADB readiness (JSON) and exit\n  -s, --serial <serial>        Target ADB device serial\n  -d, --select-usb             Target the single online USB device\n  -e, --select-tcpip           Target the single online TCP/IP/mDNS/emulator device\n      --direct-usb             Use direct USB ADB bulk transport (libusb) with ADB fallback\n      --otg                    Run AOA2 HID keyboard/mouse over direct USB\n      --video-backend=<name>   auto|vulkan|vulkan-wayland|sdl3\n      --video-codec=<codec>    h264|h265|av1|vp8|vp9\n      --audio-backend=<name>   auto|pipewire|sdl3|null\n      --audio-buffer=<ms>      Target audio playback buffer in ms\n      --hwdec=<mode>           auto|vulkan-video|vaapi|disabled\n      --record=<file>          Record stream to file\n      --record-format=<fmt>    auto|mkv|mp4|mka|m4a|opus|flac|wav\n      --v4l2-sink=<path>       Output decoded frames to Linux V4L2 device\n  -x, --flex-display           Resize virtual display with host window\n  -S, --turn-screen-off        Turn device screen off after connecting\n      --power-off-on-close     Turn device screen off on clean exit\n      --telemetry              Print JSON latency summary on exit\n      --time-limit=<secs>      Stop streaming after <secs> seconds\n      --print-fps              Print FPS samples while streaming\n      --no-daemon              Bypass resident HYD1 daemon (legacy v1 direct launch)\n      --no-abr                 Disable closed-loop adaptive bitrate control\n      --daemon-idle-ms=<ms>    Resident daemon idle exit timeout (5000..3600000)\n      --daemon-start           Ensure resident HYD1 daemon is running (JSON)\n      --daemon-status          Query resident HYD1 daemon status (JSON)\n      --daemon-stop            Stop resident HYD1 daemon cleanly (JSON)\n      --server-path=<path>     Path to scrcpy-server jar (or $$SCRCPY_SERVER_PATH)\n"
+    "Usage: hydraulics [OPTIONS]\n  -h, --help                   Show this help message\n  -v, --version                Show version information\n      --list-sessions          List live hydraulics sessions\n      --focus-serial <serial>  Raise window of live session for <serial>\n      --json                   Format --list-sessions output as JSON\n      --list-encoders          List device video/audio encoders and exit\n      --list-displays          List device displays and exit\n      --list-cameras           List device cameras and exit\n      --list-camera-sizes      List device camera sizes and exit\n      --list-apps              List installed device apps and exit\n      --bench <name> <iters> [--time]\n                               Run paired C-oracle benchmark workload\n      --no-window              Run headless stream loopback\n      --no-playback            Disable video and audio playback\n      --no-video-playback      Disable video playback\n      --no-audio-playback      Disable audio playback\n      --no-video               Disable video capture (audio-only)\n      --no-audio               Disable audio stream\n      --no-control             Disable control socket\n      --probe-stream           Headless stream probe without window playback\n      --probe-usb              Probe libusb direct-USB ADB readiness (JSON) and exit\n  -s, --serial <serial>        Target ADB device serial\n  -d, --select-usb             Target the single online USB device\n  -e, --select-tcpip           Target the single online TCP/IP/mDNS/emulator device\n      --peer <ssh-host>        Forward remote ADB (127.0.0.1:5037) over OpenSSH ControlMaster\n      --direct-usb             Use direct USB ADB bulk transport (libusb) with ADB fallback\n      --otg                    Run AOA2 HID keyboard/mouse over direct USB\n      --video-backend=<name>   auto|vulkan|vulkan-wayland|sdl3\n      --video-codec=<codec>    h264|h265|av1|vp8|vp9\n      --audio-backend=<name>   auto|pipewire|sdl3|null\n      --audio-buffer=<ms>      Target audio playback buffer in ms\n      --hwdec=<mode>           auto|vulkan-video|vaapi|disabled\n      --record=<file>          Record stream to file\n      --record-format=<fmt>    auto|mkv|mp4|mka|m4a|opus|flac|wav\n      --v4l2-sink=<path>       Output decoded frames to Linux V4L2 device\n  -x, --flex-display           Resize virtual display with host window\n  -S, --turn-screen-off        Turn device screen off after connecting\n      --power-off-on-close     Turn device screen off on clean exit\n      --telemetry              Print JSON latency summary on exit\n      --time-limit=<secs>      Stop streaming after <secs> seconds\n      --print-fps              Print FPS samples while streaming\n      --no-daemon              Bypass resident HYD1 daemon (legacy v1 direct launch)\n      --no-abr                 Disable closed-loop adaptive bitrate control\n      --daemon-idle-ms=<ms>    Resident daemon idle exit timeout (5000..3600000)\n      --daemon-start           Ensure resident HYD1 daemon is running (JSON)\n      --daemon-status          Query resident HYD1 daemon status (JSON)\n      --daemon-stop            Stop resident HYD1 daemon cleanly (JSON)\n      --server-path=<path>     Path to scrcpy-server jar (or $$SCRCPY_SERVER_PATH)\n"
 }
 
 pub fn bytes_contains(haystack: [u8], needle: [u8]) -> bool {
@@ -260,6 +260,34 @@ priv fn probe_usb_cmd() -> u8 needs { std.sys.Stdio, hydraulics.media.native.Usb
     }
 }
 
+priv fn close_signal_watcher_opt(move opt: Option<std.sys.SignalWatcher>) needs { std.sys.Signals, std.sys.Stdio } {
+    if move opt is .Some(w) {
+        if (try std.sys.Signals.close(move w)) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] warn: failed closing signal watcher: ${e}")
+        }
+    }
+}
+
+pub fn poll_signal_opt(opt: Option<std.sys.SignalWatcher>) -> Option<std.sys.Signal> needs { std.sys.Signals, std.sys.Stdio } {
+    let .Some(w) = opt else {
+        return .None
+    }
+    std.sys.Signals.try_recv(w) catch {
+        e => {
+            std.sys.Stdio.eprintln("[hydraulics] warn: failed reading signal watcher: ${e}")
+            .None
+        }
+    }
+}
+
+priv fn close_peer_tunnel_opt(move opt: Option<hydraulics.adb.SshPeerTunnel>) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    if move opt is .Some(t) {
+        if t.close() is .Err(msg) {
+            std.sys.Stdio.eprintln("[hydraulics] warn: SSH peer tunnel teardown failed: $msg")
+        }
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -291,34 +319,102 @@ pub fn main() -> u8 {
                 2
             }
             .Ok { options, .. } => {
-                if options.daemon_cmd == "status" {
-                    return run_daemon_status(options)
-                }
-                if options.daemon_cmd == "stop" {
-                    return run_daemon_stop(options)
-                }
-                if options.daemon_cmd == "start" {
-                    return provide { hydraulics.media.native.IoSinkSys } {
-                        run_daemon_start(options)
-                    }
-                }
                 if options.list_sessions {
                     return list_sessions_cmd(options.json_output)
                 }
                 if options.focus_serial is .Some(serial) {
-                    return focus_serial_cmd(serial)
+                    return focus_serial_cmd(serial, options.peer)
                 }
                 if options.probe_usb {
                     return provide { hydraulics.media.native.UsbSys } {
                         probe_usb_cmd()
                     }
                 }
-                if options.list_flags() != 0 {
-                    return provide { hydraulics.media.native.IoSinkSys } {
-                        run_device_query(options, server_path)
+                let will_mirror = options.daemon_cmd.is_empty()
+                    && options.list_flags() == 0
+                    && !options.otg
+                    && !options.no_window
+                    && !options.headless_probe
+                    && !options.no_playback
+                    && !options.no_video_playback
+                let will_headless = options.daemon_cmd.is_empty()
+                    && options.list_flags() == 0
+                    && !options.otg
+                    && (options.no_window || options.headless_probe || options.no_playback || options.no_video_playback)
+                // Open signal watcher before SshPeerTunnel.open and before spawning any
+                // worker thread so SIGINT/SIGTERM are blocked process-wide from the start
+                // and deferred SSH tunnel cancellation runs across mirror, headless,
+                // daemon, and device-query paths.
+                let sig_watcher_opt: Option<std.sys.SignalWatcher> = if will_mirror || will_headless || !options.peer.is_empty() {
+                    match try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) {
+                        .Ok(w) => .Some(move w)
+                        .Err(e) => {
+                            std.sys.Stdio.eprintln("[hydraulics] warn: failed watching SIGINT/SIGTERM: ${e}")
+                            .None
+                        }
+                    }
+                } else {
+                    .None
+                }
+                defer close_signal_watcher_opt(move sig_watcher_opt)
+
+                let cancelled_by: Option<std.sys.Signal> = .None
+                let peer_tunnel: Option<hydraulics.adb.SshPeerTunnel> = if options.peer.is_empty() {
+                    .None
+                } else {
+                    match hydraulics.adb.SshPeerTunnel.open_with_signals(options.peer, sig_watcher_opt, mut cancelled_by) {
+                        .Ok(t) => .Some(move t)
+                        .Err(msg) => {
+                            if cancelled_by is .Some(sig) {
+                                return (128 + sig.number()).to_u8()
+                            }
+                            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                            return 1
+                        }
                     }
                 }
+                defer close_peer_tunnel_opt(move peer_tunnel)
+                if peer_tunnel is .Some(t) {
+                    options.peer_adb_port = t.port
+                }
+                if poll_signal_opt(sig_watcher_opt) is .Some(sig) {
+                    return (128 + sig.number()).to_u8()
+                }
+                if options.daemon_cmd == "status" {
+                    let rc = run_daemon_status(options)
+                    if poll_signal_opt(sig_watcher_opt) is .Some(sig) {
+                        return (128 + sig.number()).to_u8()
+                    }
+                    return rc
+                }
+                if options.daemon_cmd == "stop" {
+                    let rc = run_daemon_stop(options)
+                    if poll_signal_opt(sig_watcher_opt) is .Some(sig) {
+                        return (128 + sig.number()).to_u8()
+                    }
+                    return rc
+                }
+                if options.daemon_cmd == "start" {
+                    let rc = provide { hydraulics.media.native.IoSinkSys } {
+                        run_daemon_start(options)
+                    }
+                    if poll_signal_opt(sig_watcher_opt) is .Some(sig) {
+                        return (128 + sig.number()).to_u8()
+                    }
+                    return rc
+                }
+                if options.list_flags() != 0 {
+                    let rc = provide { hydraulics.media.native.IoSinkSys } {
+                        run_device_query(options, server_path)
+                    }
+                    if poll_signal_opt(sig_watcher_opt) is .Some(sig) {
+                        return (128 + sig.number()).to_u8()
+                    }
+                    return rc
+                }
                 if options.otg {
+                    let taken = std.mem.replace(mut sig_watcher_opt, .None)
+                    close_signal_watcher_opt(move taken)
                     return provide {
                         hydraulics.media.native.VkWlSys,
                         hydraulics.media.native.Sdl3Sys,
@@ -345,11 +441,11 @@ pub fn main() -> u8 {
                             && std.sys.Env.var_non_empty("SCRCPY_SERVER_PATH") is .None
                             && std.sys.Env.var_non_empty("HYDRAULICS_SKIP_PUSH") != .Some("1")
                         {
-                            if run_hyd1_headless(options) is .Some(rc) {
+                            if run_hyd1_headless(options, sig_watcher_opt) is .Some(rc) {
                                 return rc
                             }
                         }
-                        run_loopback(options, server_path)
+                        run_loopback(options, server_path, sig_watcher_opt)
                     }
                 }
                 return provide {
@@ -360,7 +456,7 @@ pub fn main() -> u8 {
                     hydraulics.media.native.IoSinkSys,
                     hydraulics.media.native.UsbSys,
                 } {
-                    run_mirror(options, server_path)
+                    run_mirror(options, server_path, sig_watcher_opt)
                 }
             }
         }

@@ -146,6 +146,7 @@ pub linear struct LiveRecorder {
     warned_video_overflow: bool
     warned_audio_overflow: bool
     started: bool
+    pts_origin_set: bool
     rec: ActiveRecorder
 }
 
@@ -170,6 +171,7 @@ pub fn LiveRecorder.disabled() -> LiveRecorder {
         warned_video_overflow: false
         warned_audio_overflow: false
         started: false
+        pts_origin_set: false
         rec: .None
     }
 }
@@ -202,6 +204,7 @@ pub fn LiveRecorder.from_options(options: hydraulics.core.Options) -> Result<Liv
         warned_video_overflow: false
         warned_audio_overflow: false
         started: false
+        pts_origin_set: false
         rec: .None
     })
 }
@@ -225,6 +228,54 @@ priv fn LiveRecorder.headers_ready(r: LiveRecorder) -> bool {
         || (r.audio_codec_id != 0
             && (!audio_expects_extradata(r.audio_codec_id) || r.has_audio_cfg))
     v_ready && a_ready
+}
+
+/// Eagerly validates headers and opens the output recording file before the first packet
+/// arrives (used by IPC `record_start` so path/permission/codec errors fail immediately).
+/// `pts_origin` is set lazily when the first real video or audio packet is written.
+pub fn LiveRecorder.open_eager(
+    mut r: LiveRecorder,
+) -> Result<(), str> needs { std.sys.Stdio, hydraulics.media.native.IoSinkSys } {
+    if !r.enabled {
+        return .Err("recorder is disabled")
+    }
+    if r.started {
+        return .Ok(())
+    }
+    if !r.headers_ready() {
+        return .Err("recording stream headers not ready")
+    }
+    let v_cid = if r.expect_video { r.video_codec_id } else { 0 }
+    let v_w = if r.expect_video { r.video_w } else { 0 }
+    let v_h = if r.expect_video { r.video_h } else { 0 }
+    let a_cid = if r.expect_audio && !r.audio_disabled { r.audio_codec_id } else { 0 }
+    if v_cid == 0 && a_cid == 0 {
+        return .Err("cannot start recording: both video and audio streams are disabled")
+    }
+    let rec = hydraulics.media.native.Recorder.open(r.path, r.format, v_cid, v_w, v_h, a_cid) catch {
+        e => return .Err("failed opening recorder '${r.path}': ${e}"),
+    }
+    if v_cid != 0 && r.has_video_cfg {
+        if (try rec.set_video_config(r.video_cfg.view_of())) is .Err(e) {
+            if (try hydraulics.media.native.Recorder.close(move rec)) is .Err(ce) {
+                std.sys.Stdio.eprintln("[hydraulics] warn: failed closing recorder after video config error: ${ce}")
+            }
+            return .Err("failed setting video recording config: ${e}")
+        }
+    }
+    if a_cid != 0 && r.has_audio_cfg {
+        if (try rec.set_audio_config(r.audio_cfg.view_of())) is .Err(e) {
+            if (try hydraulics.media.native.Recorder.close(move rec)) is .Err(ce) {
+                std.sys.Stdio.eprintln("[hydraulics] warn: failed closing recorder after audio config error: ${ce}")
+            }
+            return .Err("failed setting audio recording config: ${e}")
+        }
+    }
+    ActiveRecorder.close_quiet(std.mem.replace(mut r.rec, .Open(move rec)))
+    r.started = true
+    r.pts_origin_set = false
+    write_line("INFO: Recording started to ${r.path}")
+    .Ok(())
 }
 
 priv fn LiveRecorder.try_start(
@@ -328,6 +379,7 @@ priv fn LiveRecorder.try_start(
     }
     ActiveRecorder.close_quiet(std.mem.replace(mut r.rec, .Open(move rec)))
     r.started = true
+    r.pts_origin_set = true
     write_line("INFO: Recording started to ${r.path}")
     .Ok(())
 }
@@ -442,6 +494,13 @@ priv fn LiveRecorder.write_video_packet_direct(
     match move std.mem.replace(mut r.rec, .None) {
         .None => .Ok(())
         .Open(rec) => {
+            if !r.pts_origin_set {
+                if (try rec.set_pts_origin(pts_us.to_i64())) is .Err(e) {
+                    ActiveRecorder.close_quiet(std.mem.replace(mut r.rec, .Open(move rec)))
+                    return .Err("failed setting recording pts origin: ${e}")
+                }
+                r.pts_origin_set = true
+            }
             let kind = hydraulics.media.native.PacketKind.Video { keyframe: key_frame }
             let res = match try rec.write_packet(kind, payload, pts_us.to_i64()) {
                 .Ok(()) => .Ok(())
@@ -461,6 +520,13 @@ priv fn LiveRecorder.write_audio_packet_direct(
     match move std.mem.replace(mut r.rec, .None) {
         .None => .Ok(())
         .Open(rec) => {
+            if !r.pts_origin_set {
+                if (try rec.set_pts_origin(pts_us.to_i64())) is .Err(e) {
+                    ActiveRecorder.close_quiet(std.mem.replace(mut r.rec, .Open(move rec)))
+                    return .Err("failed setting recording pts origin: ${e}")
+                }
+                r.pts_origin_set = true
+            }
             let res = match try rec.write_packet(.Audio, payload, pts_us.to_i64()) {
                 .Ok(()) => .Ok(())
                 .Err(e) => .Err("failed writing audio packet to '${r.path}': ${e}"),
@@ -556,6 +622,7 @@ pub fn LiveRecorder.finish(
     let rec_state = std.mem.replace(mut r.rec, .None)
     let was_started = r.started
     r.started = false
+    r.pts_origin_set = false
     r.enabled = false
     r.pending_video.clear()
     r.pending_audio.clear()
@@ -598,6 +665,7 @@ pub fn LiveRecorder.close_quiet(move r: LiveRecorder) needs { std.sys.Stdio, hyd
         warned_video_overflow: _,
         warned_audio_overflow: _,
         started: _,
+        pts_origin_set: _,
         rec,
     } = r
     ActiveRecorder.close_quiet(move rec)

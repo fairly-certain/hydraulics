@@ -999,9 +999,9 @@ priv fn check_zero_alloc_control_fps_ack(mut q: ControlQueue, mut fps: FpsCounte
     assert sample == .Some(FpsSample { rendered_per_second: 2, skipped: 1, window_end_ns: 1_000_000_100 })
     assert fps.rendered() == 1
     assert fps.skipped() == 0
-    // Jumping multiple seconds emits the previous window and advances by multiples of 1s.
+    // Jumping multiple seconds emits 0 for the most recent silent window and advances by multiples of 1s.
     let jump = fps.advance(3_500_000_100)
-    assert jump == .Some(FpsSample { rendered_per_second: 1, skipped: 0, window_end_ns: 2_000_000_100 })
+    assert jump == .Some(FpsSample { rendered_per_second: 0, skipped: 0, window_end_ns: 3_000_000_100 })
     fps.stop()
     assert fps.add_rendered(5_000_000_000) is .None
 
@@ -1025,4 +1025,60 @@ test "ControlQueue, FpsCounter, and AckSync allocate zero heap bytes" {
     let fps = FpsCounter.new()
     let ack = AckSync.new()
     check_zero_alloc_control_fps_ack(mut q, mut fps, mut ack)
+}
+
+test "FpsCounter drops to zero after silent windows and stalls (M3)" {
+    let fps = FpsCounter.new()
+    fps.start(0)
+    for i in 0..60 {
+        assert fps.add_rendered(i * 10_000_000) is .None
+    }
+    // (a) 60 frames in second 1 -> 60 fps.
+    let s1 = fps.advance(FPS_WINDOW_NS)
+    assert s1 == .Some(FpsSample { rendered_per_second: 60, skipped: 0, window_end_ns: FPS_WINDOW_NS })
+    assert fps.last_sample() == s1
+
+    // (b) Advancing 2 seconds with no frames -> 0 fps (never repeats stale 60).
+    let s_jump = fps.advance(FPS_WINDOW_NS * 3)
+    assert s_jump == .Some(FpsSample { rendered_per_second: 0, skipped: 0, window_end_ns: FPS_WINDOW_NS * 3 })
+    assert fps.last_sample() == s_jump
+
+    // (c) Skipping directly over a busy window + a silent window also reports 0 fps,
+    // and a paused/stalled stream drops to 0 on the very next 1 s tick.
+    let fps2 = FpsCounter.new()
+    fps2.start(0)
+    for i in 0..60 {
+        assert fps2.add_rendered(i * 10_000_000) is .None
+    }
+    assert fps2.advance(FPS_WINDOW_NS * 2) == .Some(FpsSample {
+        rendered_per_second: 0
+        skipped: 0
+        window_end_ns: FPS_WINDOW_NS * 2
+    })
+    assert fps2.last_sample() == .Some(FpsSample {
+        rendered_per_second: 0
+        skipped: 0
+        window_end_ns: FPS_WINDOW_NS * 2
+    })
+
+    let fps3 = FpsCounter.new()
+    fps3.start(0)
+    for i in 0..60 {
+        assert fps3.add_rendered(i * 10_000_000) is .None
+    }
+    assert fps3.advance(FPS_WINDOW_NS) == .Some(FpsSample {
+        rendered_per_second: 60
+        skipped: 0
+        window_end_ns: FPS_WINDOW_NS
+    })
+    assert fps3.advance(FPS_WINDOW_NS * 2) == .Some(FpsSample {
+        rendered_per_second: 0
+        skipped: 0
+        window_end_ns: FPS_WINDOW_NS * 2
+    })
+    assert fps3.last_sample() == .Some(FpsSample {
+        rendered_per_second: 0
+        skipped: 0
+        window_end_ns: FPS_WINDOW_NS * 2
+    })
 }

@@ -483,6 +483,8 @@ pub struct Options {
     pub abr_enabled: bool = true
     pub daemon_idle_ms: u32 = 300_000
     pub daemon_cmd: str = ""
+    pub peer: str = ""
+    pub peer_adb_port: u16 = 0
 }
 
 /// Returns default scrcpy v5.2 + hydraulics options.

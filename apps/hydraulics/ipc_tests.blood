@@ -18,15 +18,164 @@ test "ipc is_valid_activation_token enforces printable non-whitespace ASCII and 
     assert !is_valid_activation_token(exact_256)
 }
 
-test "ipc parse_ipc_command parses focus, focus token, ping, and rejects malformed inputs" {
-    assert parse_ipc_command("focus") == .Focus(.None)
-    assert parse_ipc_command("focus xdg-token-42") == .Focus(.Some("xdg-token-42"))
-    assert parse_ipc_command("ping") == .Ping
-    assert parse_ipc_command("focus ") == .Invalid
-    assert parse_ipc_command("focus bad token") == .Invalid
-    assert parse_ipc_command("focus bad\ntoken") == .Invalid
-    assert parse_ipc_command("unknown") == .Invalid
-    assert parse_ipc_command("") == .Invalid
+test "ipc parse_ipc_command parses legacy focus, focus token, ping, and rejects malformed inputs" {
+    assert parse_ipc_command("focus") == .Focus { token: .None, json_reply: false }
+    assert parse_ipc_command("focus xdg-token-42") == .Focus { token: .Some("xdg-token-42"), json_reply: false }
+    assert parse_ipc_command("ping") == .Ping { json_reply: false }
+    assert parse_ipc_command("focus ") is .Invalid { json_reply: false, .. }
+    assert parse_ipc_command("focus bad token") is .Invalid { json_reply: false, .. }
+    assert parse_ipc_command("focus bad\ntoken") is .Invalid { json_reply: false, .. }
+    assert parse_ipc_command("unknown") is .Invalid { json_reply: false, .. }
+    assert parse_ipc_command("") is .Invalid { json_reply: false, .. }
+}
+
+test "ipc parse_ipc_command parses all JSON-lines v2 commands and rejects invalid inputs" {
+    assert parse_ipc_command("{\"op\":\"focus\"}") == .Focus { token: .None, json_reply: true }
+    assert parse_ipc_command("{\"op\":\"focus\",\"token\":\"tok-9\"}") == .Focus { token: .Some("tok-9"), json_reply: true }
+    assert parse_ipc_command("{\"op\":\"ping\"}") == .Ping { json_reply: true }
+    assert parse_ipc_command("{\"op\":\"quit\"}") == .Quit
+    assert parse_ipc_command("{\"op\":\"stats\"}") == .Stats
+    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.png\"}") == .Snapshot { path: "/tmp/a.png", format: "png" }
+    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.jpg\"}") == .Snapshot { path: "/tmp/a.jpg", format: "jpeg" }
+    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.out\",\"format\":\"JPEG\"}") == .Snapshot { path: "/tmp/a.out", format: "jpeg" }
+    assert parse_ipc_command("{\"op\":\"open_url\",\"url\":\"https://example.com/a?b=1\"}") == .OpenUrl { url: "https://example.com/a?b=1" }
+    assert parse_ipc_command("{\"op\":\"input\",\"kind\":\"key\",\"keycode\":4}") == .InputKey { keycode: 4 }
+    assert parse_ipc_command("{\"op\":\"input\",\"kind\":\"tap\",\"x\":120,\"y\":340}") == .InputTap { x: 120, y: 340 }
+    assert parse_ipc_command("{\"op\":\"input\",\"kind\":\"text\",\"text\":\"hello world\"}") == .InputText { text: "hello world" }
+    assert parse_ipc_command("{\"op\":\"rotate\"}") == .Rotate
+    assert parse_ipc_command("{\"op\":\"set_bitrate\",\"bitrate_bps\":4000000}") == .SetBitrate { bitrate_bps: 4_000_000 }
+    assert parse_ipc_command("{\"op\":\"toggle_audio\"}") == .ToggleAudio
+    assert parse_ipc_command("{\"op\":\"record_start\",\"path\":\"/tmp/rec.mp4\"}") == .RecordStart { path: "/tmp/rec.mp4" }
+    assert parse_ipc_command("{\"op\":\"record_stop\"}") == .RecordStop
+    assert parse_ipc_command("{\"op\":\"subscribe\"}") == .Subscribe
+
+    // Invalid JSON and missing/out-of-range fields
+    assert parse_ipc_command("{") is .Invalid { json_reply: true, .. }
+    assert parse_ipc_command("{\"op\":\"ping\"} junk") is .Invalid { json_reply: true, .. }
+    assert parse_ipc_command("{}") is .Invalid { json_reply: true, .. }
+    assert parse_ipc_command("{\"cmd\":\"ping\"}") is .Invalid { json_reply: true, .. }
+    assert parse_ipc_command("{\"op\":\"bogus\"}") is .Invalid { json_reply: true, .. }
+    assert parse_ipc_command("{\"op\":\"focus\",\"token\":\"bad tok\"}") is .Invalid { json_reply: true, .. }
+    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.bmp\",\"format\":\"bmp\"}") is .Invalid { json_reply: true, .. }
+    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/\"}") is .Invalid { json_reply: true, .. }
+    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"rel/shot.png\"}") is .Invalid { json_reply: true, .. }
+    assert parse_ipc_command("{\"op\":\"snapshot\"}") is .Invalid { json_reply: true, .. }
+    assert parse_ipc_command("{\"op\":\"open_url\",\"url\":\"https://x\\ny\"}") is .Invalid { json_reply: true, .. }
+    assert parse_ipc_command("{\"op\":\"open_url\"}") is .Invalid { json_reply: true, .. }
+    assert parse_ipc_command("{\"op\":\"input\",\"kind\":\"swipe\"}") is .Invalid { json_reply: true, .. }
+    assert parse_ipc_command("{\"op\":\"input\",\"kind\":\"key\"}") is .Invalid { json_reply: true, .. }
+    assert parse_ipc_command("{\"op\":\"input\",\"kind\":\"key\",\"keycode\":-1}") is .Invalid { json_reply: true, .. }
+    assert parse_ipc_command("{\"op\":\"input\",\"kind\":\"tap\",\"x\":10}") is .Invalid { json_reply: true, .. }
+    assert parse_ipc_command("{\"op\":\"input\",\"kind\":\"tap\",\"x\":-1,\"y\":10}") is .Invalid { json_reply: true, .. }
+    assert parse_ipc_command("{\"op\":\"input\",\"kind\":\"text\",\"text\":\"\"}") is .Invalid { json_reply: true, .. }
+    assert parse_ipc_command("{\"op\":\"set_bitrate\",\"bitrate_bps\":99999}") is .Invalid { json_reply: true, .. }
+    assert parse_ipc_command("{\"op\":\"set_bitrate\",\"bitrate_bps\":100000001}") is .Invalid { json_reply: true, .. }
+    assert parse_ipc_command("{\"op\":\"set_bitrate\"}") is .Invalid { json_reply: true, .. }
+    assert parse_ipc_command("{\"op\":\"record_start\"}") is .Invalid { json_reply: true, .. }
+}
+
+test "ipc json formatters produce valid newline-terminated JSON objects" {
+    let ok = format_ipc_ok_json()
+    assert ok == "{\"ok\":true,\"status\":\"ok\"}\n"
+    let err = format_ipc_err_json("boom \"quoted\"")
+    assert err.ends_with("\n")
+    let ce = std.json.Cursor.new(std.bytes.of_str(err.trim()))
+    assert !ce.bool_or("ok", true)?
+    assert ce.str_or("error", "")? == "boom \"quoted\""
+
+    let st = IpcStats {
+        serial: "emulator-5554"
+        peer: "macbook"
+        pid: 42
+        width: 1080
+        height: 2400
+        codec: "h264"
+        fps: 60
+        bitrate_bps: 8_000_000
+        decode_p50_us: 1200
+        present_p50_us: 800
+        total_p50_us: 2500
+        dropped: 3
+        suspended: false
+        recording: true
+        audio: true
+    }
+    let st_json = format_ipc_stats_json(st)
+    assert st_json.ends_with("\n")
+    let cs = std.json.Cursor.new(std.bytes.of_str(st_json.trim()))
+    assert cs.bool_or("ok", false)?
+    assert cs.str_or("serial", "")? == "emulator-5554"
+    assert cs.str_or("peer", "")? == "macbook"
+    assert cs.u64_or("pid", 0)? == 42
+    assert cs.u64_or("width", 0)? == 1080
+    assert cs.u64_or("fps", 0)? == 60
+    assert cs.u64_or("bitrate_bps", 0)? == 8_000_000
+    assert cs.bool_or("recording", false)?
+    assert cs.bool_or("audio", false)?
+
+    let ev_json = format_ipc_event_stats_json(st)
+    assert ev_json.ends_with("\n")
+    let cv = std.json.Cursor.new(std.bytes.of_str(ev_json.trim()))
+    assert cv.str_or("event", "")? == "stats"
+
+    let snap_json = format_ipc_snapshot_json("/tmp/x.png", 128, 128, 4096, 3)
+    assert snap_json.ends_with("\n")
+    let cp = std.json.Cursor.new(std.bytes.of_str(snap_json.trim()))
+    assert cp.bool_or("ok", false)?
+    assert cp.u64_or("bytes", 0)? == 4096
+    assert cp.u64_or("elapsed_ms", 99)? == 3
+
+    let cl_json = format_ipc_event_closing_json("ser-1", "mac", 99)
+    assert cl_json.ends_with("\n")
+    let cc = std.json.Cursor.new(std.bytes.of_str(cl_json.trim()))
+    assert cc.str_or("event", "")? == "closing"
+}
+
+test "ipc encode_and_write_snapshot writes PNG and JPEG atomically and validates inputs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hyd_snap_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let w: u32 = 8
+        let h: u32 = 8
+        let px: Vec<u8> = Vec.with_capacity(8 * 8 * 4)
+        for y in 0..8 {
+            for x in 0..8 {
+                px.push((x * 32).to_u8())
+                px.push((y * 32).to_u8())
+                px.push(180)
+                px.push(255)
+            }
+        }
+        let png_path = "${dir.path()}/shot.png"
+        let png_bytes = match encode_and_write_snapshot(px.clone(), w, h, png_path, "png") {
+            .Ok(n) => n
+            .Err(_) => {
+                assert false
+                return ()
+            }
+        }
+        assert png_bytes > 8
+        let got_png = std.sys.Fs.read(png_path)?
+        assert got_png.len() == png_bytes
+        assert got_png[0] == 0x89 && got_png[1] == 'P' && got_png[2] == 'N' && got_png[3] == 'G'
+
+        let jpg_path = "${dir.path()}/shot.jpg"
+        let jpg_bytes = match encode_and_write_snapshot(px.clone(), w, h, jpg_path, "jpeg") {
+            .Ok(n) => n
+            .Err(_) => {
+                assert false
+                return ()
+            }
+        }
+        assert jpg_bytes > 4
+        let got_jpg = std.sys.Fs.read(jpg_path)?
+        assert got_jpg.len() == jpg_bytes
+        assert got_jpg[0] == 0xff && got_jpg[1] == 0xd8
+
+        assert encode_and_write_snapshot(px.clone(), w, h, "${dir.path()}/no/such/dir/a.png", "png").is_err()
+        assert encode_and_write_snapshot(px.clone(), w, h, "${dir.path()}/bad.bmp", "bmp").is_err()
+        assert encode_and_write_snapshot([1, 2, 3], w, h, "${dir.path()}/short.png", "png").is_err()
+    }
 }
 
 test "ipc pick_live_session_for_focus isolates local vs remote peer sessions (B4)" {
@@ -78,7 +227,7 @@ test "ipc SessionIpcServer.accept_ready preserves in-flight client and serves qu
         defer {
             let _ = try std.sys.Poll.close(mut poller)
         }
-        let server = match SessionIpcServer.bind(dir, "ser-m7", pid, mut poller) {
+        let server = match SessionIpcServer.bind_with_peer(dir, "ser-m7", "", pid, mut poller) {
             .Ok(s) => move s
             .Err(_) => {
                 assert false
@@ -148,7 +297,7 @@ test "ipc poll_client_command extends idle deadline on partial reads without mov
         defer {
             let _ = try std.sys.Poll.close(mut poller)
         }
-        let server = match SessionIpcServer.bind(dir, "ser-partial", pid, mut poller) {
+        let server = match SessionIpcServer.bind_with_peer(dir, "ser-partial", "", pid, mut poller) {
             .Ok(s) => move s
             .Err(_) => {
                 assert false
@@ -191,7 +340,7 @@ test "ipc poll_client_command extends idle deadline on partial reads without mov
             std.sys.Net.send(client, b"cus\n") catch { _ => { assert false; return } }
             let cmd = server.poll_client_command(mut poller)
             assert cmd == .Some("focus")
-            assert parse_ipc_command("focus") == .Focus(.None)
+            assert parse_ipc_command("focus") == .Focus { token: .None, json_reply: false }
 
             server.reply_and_close(mut poller, b"ok\n")
             assert server.client_deadline_ns == 0
@@ -213,7 +362,7 @@ test "ipc slowloris dribbling 1 byte is capped at total deadline and evicted for
         defer {
             let _ = try std.sys.Poll.close(mut poller)
         }
-        let server = match SessionIpcServer.bind(dir, "ser-slowloris", pid, mut poller) {
+        let server = match SessionIpcServer.bind_with_peer(dir, "ser-slowloris", "", pid, mut poller) {
             .Ok(s) => move s
             .Err(_) => {
                 assert false
@@ -276,5 +425,244 @@ test "ipc slowloris dribbling 1 byte is capped at total deadline and evicted for
             assert n == 3
             assert reply.into_str_lossy() == "ok\n"
         }
+    }
+}
+
+test "ipc subscribe allows concurrent single-shot requests, caps at 4, evicts dead readers, and sends closing" {
+    provide { std.sys.Host, hydraulics.media.native.IoSinkSys } {
+        let pid = std.os.current_pid()
+        let nonce = std.sys.Clock.now() & 0xffff_ffff
+        let dir = "/tmp/hyd-ipc-sub-${pid}-${nonce}"
+        defer {
+            let _ = try std.sys.Fs.remove(dir)
+        }
+        let poller = std.sys.Poll.open() catch { _ => { assert false; return } }
+        defer {
+            let _ = try std.sys.Poll.close(mut poller)
+        }
+        let server = match SessionIpcServer.bind_with_peer(dir, "ser-sub", "macbook", pid, mut poller) {
+            .Ok(s) => move s
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let sock_path = server.path.clone()
+        let ack = std.bytes.of_str(format_ipc_subscribed_json("ser-sub", "macbook", pid))
+
+        // Open 4 subscribers (max cap = 4) and verify 5th is rejected while single-shot still works.
+        let s1 = std.sys.Unix.connect(sock_path) catch { _ => { server.close(mut poller); assert false; return } }
+        let s2 = std.sys.Unix.connect(sock_path) catch { _ => { std.sys.Net.close_quiet(move s1); server.close(mut poller); assert false; return } }
+        let s3 = std.sys.Unix.connect(sock_path) catch { _ => { std.sys.Net.close_quiet(move s1); std.sys.Net.close_quiet(move s2); server.close(mut poller); assert false; return } }
+        let s4 = std.sys.Unix.connect(sock_path) catch { _ => { std.sys.Net.close_quiet(move s1); std.sys.Net.close_quiet(move s2); std.sys.Net.close_quiet(move s3); server.close(mut poller); assert false; return } }
+        let s5 = std.sys.Unix.connect(sock_path) catch { _ => { std.sys.Net.close_quiet(move s1); std.sys.Net.close_quiet(move s2); std.sys.Net.close_quiet(move s3); std.sys.Net.close_quiet(move s4); server.close(mut poller); assert false; return } }
+        let _ = try std.sys.Net.set_nonblocking(s1, true)
+        let _ = try std.sys.Net.set_nonblocking(s2, true)
+        let _ = try std.sys.Net.set_nonblocking(s3, true)
+        let _ = try std.sys.Net.set_nonblocking(s4, true)
+        let _ = try std.sys.Net.set_nonblocking(s5, true)
+        defer std.sys.Net.close_quiet(move s2)
+        defer std.sys.Net.close_quiet(move s3)
+        defer std.sys.Net.close_quiet(move s4)
+        defer std.sys.Net.close_quiet(move s5)
+
+        for _ in 0..4 {
+            server.accept_ready(mut poller)
+            assert server.promote_to_subscriber(mut poller, ack.view_of())
+        }
+        assert server.subscriber_count() == 4
+
+        // 5th subscriber is rejected cleanly with error JSON.
+        server.accept_ready(mut poller)
+        assert !server.promote_to_subscriber(mut poller, ack.view_of())
+        assert server.subscriber_count() == 4
+        let r5 = std.bytes.Bytes.with_capacity(128)
+        let n5 = std.sys.Net.recv_upto(s5, mut r5, 128) catch {
+            e => {
+                std.sys.Net.close_quiet(move s1)
+                server.close(mut poller)
+                fail e
+            }
+        }
+        assert n5 > 0
+        assert r5.into_str_lossy().contains("too many subscribers")
+
+        // Single-shot client is served immediately despite 4 active subscribers.
+        let shot = std.sys.Unix.connect(sock_path) catch { _ => { std.sys.Net.close_quiet(move s1); server.close(mut poller); assert false; return } }
+        defer std.sys.Net.close_quiet(move shot)
+        let _ = try std.sys.Net.set_nonblocking(shot, true)
+        server.accept_ready(mut poller)
+        assert server.client is .Some(_)
+        server.reply_and_close(mut poller, b"{\"ok\":true,\"status\":\"ok\"}\n")
+        let rshot = std.bytes.Bytes.with_capacity(64)
+        let nshot = std.sys.Net.recv_upto(shot, mut rshot, 64) catch {
+            e => {
+                std.sys.Net.close_quiet(move s1)
+                server.close(mut poller)
+                fail e
+            }
+        }
+        assert nshot > 0
+        assert rshot.into_str_lossy().contains("\"ok\":true")
+
+        // Close s1 so broadcast_event evicts it without affecting s2..s4.
+        std.sys.Net.close_quiet(move s1)
+        let ev = std.bytes.of_str("{\"event\":\"stats\",\"fps\":60}\n")
+        server.broadcast_event(ev.view_of())
+        assert server.subscriber_count() == 3
+
+        let b2 = std.bytes.Bytes.with_capacity(512)
+        let n2 = std.sys.Net.recv_upto(s2, mut b2, 512) catch {
+            e => {
+                server.close(mut poller)
+                fail e
+            }
+        }
+        assert n2 > 0
+        let s2_text = b2.into_str_lossy()
+        assert s2_text.contains("\"event\":\"subscribed\"")
+        assert s2_text.contains("\"event\":\"stats\"")
+
+        // Closing the server delivers {"event":"closing",...}\n to remaining subscribers.
+        server.close(mut poller)
+        let c2 = std.bytes.Bytes.with_capacity(256)
+        let nc2 = std.sys.Net.recv_upto(s2, mut c2, 256)?
+        assert nc2 > 0
+        assert c2.into_str_lossy().contains("\"event\":\"closing\"")
+    }
+}
+
+test "ipc resolve_expected_focus_peer prefers explicit override over env (B1)" {
+    provide { std.sys.Host } {
+        assert resolve_expected_focus_peer("macbook") == "macbook"
+        assert resolve_expected_focus_peer("other-host") == "other-host"
+        assert resolve_expected_focus_peer("") == resolve_session_peer()
+    }
+}
+
+test "ipc redact_url_for_log strips query strings and fragments (M5)" {
+    assert redact_url_for_log("") == ""
+    assert redact_url_for_log("https://example.com/path") == "https://example.com/path"
+    assert redact_url_for_log("https://example.com/path?token=secret&a=1") == "https://example.com/path?<redacted>"
+    assert redact_url_for_log("https://example.com/path#frag=secret") == "https://example.com/path#<redacted>"
+    assert redact_url_for_log("https://example.com/path?a=1#frag") == "https://example.com/path?<redacted>"
+    assert redact_url_for_log("https://example.com/path#frag?a=1") == "https://example.com/path#<redacted>"
+    assert redact_url_for_log("?secret=1") == "?<redacted>"
+    assert redact_url_for_log("#secret") == "#<redacted>"
+}
+
+test "ipc open_url_output_ok requires EXIT:0 and rejects Android failure strings (B3)" {
+    assert open_url_output_ok("Starting: Intent { act=android.intent.action.VIEW dat=https://example.com/ }\nEXIT:0\n") is .Ok(())
+    assert open_url_output_ok("Warning: Activity not started, its current task has been brought to the front\nEXIT:0\n") is .Ok(())
+    assert open_url_output_ok("Warning: Activity not started, intent has been delivered to currently running top-most instance\nEXIT:0\n") is .Ok(())
+    assert open_url_output_ok("Warning: Activity not started, unable to resolve Intent\nEXIT:0\n").is_err()
+    assert open_url_output_ok("EXIT:0") is .Ok(())
+
+    assert open_url_output_ok("Starting: Intent { act=android.intent.action.VIEW }").is_err()
+    assert open_url_output_ok("EXIT:1\n").is_err()
+    assert open_url_output_ok("Error: Activity not started, unable to resolve Intent\nEXIT:0\n").is_err()
+    assert open_url_output_ok("Error type 3\nEXIT:0\n").is_err()
+    assert open_url_output_ok("Activity not started\nEXIT:0\n").is_err()
+    assert open_url_output_ok("java.lang.IllegalArgumentException: bad uri\nEXIT:0\n").is_err()
+    assert open_url_output_ok("SecurityException: denied\nEXIT:0\n").is_err()
+    assert open_url_output_ok("Permission Denial: starting Intent\nEXIT:0\n").is_err()
+
+    // M5: Android Intent error echoing a URL with IPv6/brackets/sub-delimiters + secret query/fragment is redacted.
+    match open_url_output_ok("Error: Activity not started, unable to resolve Intent { act=android.intent.action.VIEW dat=https://[::1]/a,b(1)?token=TOPSECRET#frag }\nEXIT:0\n") {
+        .Ok(()) => assert false
+        .Err(reason) => {
+            assert reason.contains("https://[::1]/a,b(1)?<redacted>")
+            assert !reason.contains("TOPSECRET")
+            assert !reason.contains("frag")
+        }
+    }
+}
+
+test "ipc take_client_for_async unblocks queued clients and delivers async reply (B3)" {
+    provide { std.sys.Host, hydraulics.media.native.IoSinkSys } {
+        let pid = std.os.current_pid()
+        let nonce = std.sys.Clock.now() & 0xffff_ffff
+        let dir = "/tmp/hyd-ipc-async-${pid}-${nonce}"
+        defer {
+            let _ = try std.sys.Fs.remove(dir)
+        }
+        let poller = std.sys.Poll.open() catch { _ => { assert false; return } }
+        defer {
+            let _ = try std.sys.Poll.close(mut poller)
+        }
+        let server = match SessionIpcServer.bind_with_peer(dir, "ser-async", "", pid, mut poller) {
+            .Ok(s) => move s
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        defer server.close(mut poller)
+
+        let sock_path = server.path.clone()
+        // Case 1: no queued peer -> deadlines and buffer are cleared cleanly.
+        let c0 = std.sys.Unix.connect(sock_path) catch { _ => { assert false; return } }
+        defer std.sys.Net.close_quiet(move c0)
+        let _ = try std.sys.Net.set_nonblocking(c0, true)
+        server.accept_ready(mut poller)
+        assert server.client is .Some(_)
+        let c0_fd_opt = server.take_client_for_async(mut poller)
+        assert server.client is .None
+        assert server.client_deadline_ns == 0
+        assert server.client_total_deadline_ns == 0
+        assert server.cmd_buf.is_empty()
+        let .Some(c0_fd) = move c0_fd_opt else {
+            assert false
+            return
+        }
+        send_async_ipc_reply_and_close(move c0_fd, format_ipc_ok_json())
+
+        // Case 2: queued peer c2 is accepted immediately while c1 is held for async reply.
+        let c1 = std.sys.Unix.connect(sock_path) catch { _ => { assert false; return } }
+        defer std.sys.Net.close_quiet(move c1)
+        let c2 = std.sys.Unix.connect(sock_path) catch { _ => { assert false; return } }
+        defer std.sys.Net.close_quiet(move c2)
+        let _ = try std.sys.Net.set_nonblocking(c1, true)
+        let _ = try std.sys.Net.set_nonblocking(c2, true)
+
+        server.accept_ready(mut poller)
+        assert server.client is .Some(_)
+
+        // Taking c1 for async work clears c1's state and immediately accepts queued c2 with fresh deadlines.
+        let async_fd_opt = server.take_client_for_async(mut poller)
+        assert server.client is .Some(_)
+        assert server.client_deadline_ns > 0
+        assert server.client_total_deadline_ns > 0
+        assert server.cmd_buf.is_empty()
+
+        // Queued c2 receives its reply immediately even while c1's async reply has not been sent.
+        server.reply_and_close(mut poller, b"{\"ok\":true,\"status\":\"ok\"}\n")
+        let r2 = std.bytes.Bytes.with_capacity(64)
+        let n2 = std.sys.Net.recv_upto(c2, mut r2, 64) catch {
+            e => {
+                if move async_fd_opt is .Some(afd) {
+                    std.sys.Net.close_quiet(move afd)
+                }
+                fail e
+            }
+        }
+        assert n2 > 0
+        assert r2.into_str_lossy() == "{\"ok\":true,\"status\":\"ok\"}\n"
+
+        // Now complete c1 asynchronously and confirm full reply delivery + clean EOF.
+        let .Some(async_fd) = move async_fd_opt else {
+            assert false
+            return
+        }
+        send_async_ipc_reply_and_close(move async_fd, format_ipc_err_json("Activity not started"))
+        let r1 = std.bytes.Bytes.with_capacity(128)
+        let n1 = std.sys.Net.recv_upto(c1, mut r1, 128) catch { _ => { assert false; return } }
+        assert n1 > 0
+        let got1 = r1.into_str_lossy()
+        assert got1.contains("\"ok\":false")
+        assert got1.contains("Activity not started")
+        let eof_buf = std.bytes.Bytes.with_capacity(16)
+        let n_eof = std.sys.Net.recv_upto(c1, mut eof_buf, 16) catch { _ => { assert false; return } }
+        assert n_eof == 0
     }
 }

@@ -57,6 +57,17 @@ int32_t hyd_vdec_get_bgra(
     uint32_t *out_h,
     uint32_t *out_stride);
 
+/* Snapshot the latest decoded frame into tightly packed RGBA8 (w * h * 4 bytes).
+ * Returns 0 on success, -EAGAIN when no frame has been decoded yet, -ENOBUFS when
+ * out_rgba is NULL or out_cap < w * h * 4 (still writes out_w/out_h), or a negative
+ * errno code on invalid handle, transfer failure, or unsupported pixel format. */
+int32_t hyd_dec_snapshot_rgba(
+    uint64_t dec_handle,
+    uint8_t *out_rgba,
+    size_t out_cap,
+    uint32_t *out_w,
+    uint32_t *out_h);
+
 int32_t hyd_vdec_reset(uint64_t handle);
 
 void hyd_vdec_close(uint64_t handle);

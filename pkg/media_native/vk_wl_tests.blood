@@ -91,6 +91,101 @@ test "h264 decoder decodes Annex-B IDR frame and converts BGRA" {
     }
 }
 
+test "decoder snapshot_rgba handles invalid handle, EAGAIN, ENOBUFS sizing, and packs RGBA8" {
+    provide { VkWlSys } {
+        let empty: Vec<u8> = []
+        let w: u32 = 99
+        let h: u32 = 99
+        assert VkWlSys.dec_snapshot_rgba(0, mut empty, 0, mut w, mut h) < 0
+        assert w == 0 && h == 0
+
+        let dec = VideoDecoder.open(hydraulics.proto.VIDEO_CODEC_H264, 0)?
+        defer dec.close()
+        // Before decoding any frame, snapshot_rgba must fail cleanly (-EAGAIN).
+        assert dec.snapshot_rgba().is_err()
+
+        let pkt = sample_h264_idr_128x128()
+        let got = dec.decode_packet(pkt.view_of(), 0, false)?
+        assert got.is_some()
+
+        // Undersized buffer returns negative errno while reporting exact dimensions.
+        let small: Vec<u8> = Vec.filled(64, 0)
+        let pw: u32 = 0
+        let ph: u32 = 0
+        assert VkWlSys.dec_snapshot_rgba(dec.raw_handle(), mut small, 64, mut pw, mut ph) < 0
+        assert pw == 128 && ph == 128
+
+        let (rgba, sw, sh) = match dec.snapshot_rgba() {
+            .Ok(t) => move t
+            .Err(_) => {
+                assert false
+                return ()
+            }
+        }
+        assert sw == 128 && sh == 128
+        assert rgba.len() == 128 * 128 * 4
+        let i: u64 = 0
+        while i < 128 * 128 {
+            assert rgba[i * 4 + 3] == 255
+            i += 1
+        }
+        let bgra = dec.get_bgra()?
+        assert bgra.width == 128 && bgra.height == 128
+    }
+}
+
+/// Minimal valid 128x128 H.264 Baseline Annex-B SPS + PPS + IDR frame (no SEI)
+/// with four distinct quadrants: TL=red, TR=green, BL=blue, BR=yellow.
+priv fn sample_h264_idr_128x128_rgb_quad() -> Vec<u8> {
+    [
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x1e, 0xd9, 0x02, 0x04, 0x6c,
+        0x04, 0x40, 0x00, 0x00, 0x03, 0x00, 0x40, 0x00, 0x00, 0x0c, 0x83, 0xc5,
+        0x8b, 0x92, 0x00, 0x00, 0x00, 0x01, 0x68, 0xcb, 0x81, 0xb2, 0xc8, 0x00,
+        0x00, 0x01, 0x65, 0x88, 0x84, 0x3f, 0x11, 0x8a, 0x00, 0x02, 0x25, 0xb1,
+        0xc0, 0x00, 0x42, 0x2e, 0x38, 0x00, 0x08, 0xee, 0x49, 0xc9, 0xc9, 0xc4,
+        0x62, 0x80, 0x00, 0x8d, 0x34, 0x70, 0x00, 0x10, 0x83, 0x8e, 0x00, 0x02,
+        0x71, 0x72, 0x72, 0x72, 0x75, 0xd7, 0x5d, 0x74, 0xf5, 0xd7, 0x5d, 0x75,
+        0xd7, 0x5d, 0x3d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x4f, 0x5d, 0x75, 0xcd,
+        0x8a, 0x00, 0x02, 0x1f, 0x71, 0xc0, 0x00, 0x4a, 0x2a, 0x38, 0x00, 0x09,
+        0x18, 0xda, 0xda, 0xda, 0xcc, 0xe2, 0x80, 0x00, 0x8d, 0x64, 0x70, 0x00,
+        0x10, 0x8b, 0x8e, 0x00, 0x02, 0x3b, 0x96, 0xb6, 0xb6, 0xb5, 0xd7, 0x5d,
+        0x74, 0xf5, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x3d, 0x75, 0xd7, 0x5d, 0x75,
+        0xd7, 0x4f, 0x5d, 0x75, 0xe0,
+    ]
+}
+
+test "decoder snapshot_rgba preserves exact RGBA channel order without R/B swap" {
+    provide { VkWlSys } {
+        let dec = VideoDecoder.open(hydraulics.proto.VIDEO_CODEC_H264, 0)?
+        defer dec.close()
+        let pkt = sample_h264_idr_128x128_rgb_quad()
+        let got = dec.decode_packet(pkt.view_of(), 0, false)?
+        assert got.is_some()
+
+        let (rgba, sw, sh) = match dec.snapshot_rgba() {
+            .Ok(t) => move t
+            .Err(_) => {
+                assert false
+                return ()
+            }
+        }
+        assert sw == 128 && sh == 128
+        assert rgba.len() == 128 * 128 * 4
+
+        let tl = (16u64 * 128 + 16) * 4 // Red quadrant
+        assert rgba[tl] > 200 && rgba[tl + 1] < 50 && rgba[tl + 2] < 50 && rgba[tl + 3] == 255
+
+        let tr = (16u64 * 128 + 112) * 4 // Green quadrant
+        assert rgba[tr] < 50 && rgba[tr + 1] > 200 && rgba[tr + 2] < 50 && rgba[tr + 3] == 255
+
+        let bl = (112u64 * 128 + 16) * 4 // Blue quadrant
+        assert rgba[bl] < 50 && rgba[bl + 1] < 50 && rgba[bl + 2] > 200 && rgba[bl + 3] == 255
+
+        let br = (112u64 * 128 + 112) * 4 // Yellow quadrant (R+G high, B low)
+        assert rgba[br] > 200 && rgba[br + 1] > 200 && rgba[br + 2] < 50 && rgba[br + 3] == 255
+    }
+}
+
 test "h265 av1 vp8 vp9 decoders open and close cleanly" {
     provide { VkWlSys } {
         let codecs = [

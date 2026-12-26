@@ -427,3 +427,59 @@ test "cli wave 1 daemon and abr flags" {
     assert expect_err(parse_argv(["--daemon-status", "--daemon-stop"]))
     assert expect_err(parse_argv(["--daemon-start=now"]))
 }
+
+test "cli wave 2 peer option and strict ssh host validation" {
+    let defaults = expect_ok(parse_argv([]))?
+    assert defaults.peer == ""
+    assert defaults.peer_adb_port == 0
+
+    let mac = expect_ok(parse_argv(["--peer", "mac"]))?
+    assert mac.peer == "mac"
+    assert mac.peer_adb_port == 0
+
+    let local = expect_ok(parse_argv(["--peer=dev-box.local"]))?
+    assert local.peer == "dev-box.local"
+
+    let user_host = expect_ok(parse_argv(["--peer=alice@mac-mini.ts.net"]))?
+    assert user_host.peer == "alice@mac-mini.ts.net"
+
+    // Leading dash, whitespace, control chars, shell metacharacters, slashes, %, empty
+    assert expect_err(parse_argv(["--peer", "-oProxyCommand=x"]))
+    assert expect_err(parse_argv(["--peer=-oProxyCommand=x"]))
+    assert expect_err(parse_argv(["--peer", "bad host"]))
+    assert expect_err(parse_argv(["--peer", "a;b"]))
+    assert expect_err(parse_argv(["--peer", "a|b"]))
+    assert expect_err(parse_argv(["--peer", "a&b"]))
+    assert expect_err(parse_argv(["--peer", "a`b"]))
+    assert expect_err(parse_argv(["--peer", "a$$b"]))
+    assert expect_err(parse_argv(["--peer", "a'b"]))
+    assert expect_err(parse_argv(["--peer", "a\"b"]))
+    assert expect_err(parse_argv(["--peer", "a\\b"]))
+    assert expect_err(parse_argv(["--peer", "a/b"]))
+    assert expect_err(parse_argv(["--peer", "a%Cb"]))
+    assert expect_err(parse_argv(["--peer", "bad\nhost"]))
+    assert expect_err(parse_argv(["--peer", ""]))
+    assert expect_err(parse_argv(["--peer="]))
+    assert expect_err(parse_argv(["--peer"]))
+
+    assert is_valid_ssh_peer("mac")
+    assert is_valid_ssh_peer("dev-box.local")
+    assert !is_valid_ssh_peer("")
+    assert !is_valid_ssh_peer("-foo")
+    assert !is_valid_ssh_peer("bad host")
+    assert !is_valid_ssh_peer("a;b")
+
+    // Incompatible --peer transport combinations rejected at parse time
+    match parse_argv(["--peer", "mac", "--direct-usb"]) {
+        .Err(msg) => assert msg.contains("--peer") && msg.contains("--direct-usb")
+        _ => assert false
+    }
+    match parse_argv(["--peer=mac", "--otg"]) {
+        .Err(msg) => assert msg.contains("--peer") && msg.contains("--otg")
+        _ => assert false
+    }
+    match parse_argv(["--peer", "mac", "--probe-usb"]) {
+        .Err(msg) => assert msg.contains("--peer") && msg.contains("--probe-usb")
+        _ => assert false
+    }
+}

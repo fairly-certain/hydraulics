@@ -51,6 +51,14 @@ pub extern service VkWlSys {
         mut out_stride: u32
     ) -> i32 = "hyd_vdec_get_bgra"
 
+    fn dec_snapshot_rgba(
+        dec_handle: u64,
+        @ptr mut out_rgba: [u8],
+        out_cap: u64,
+        mut out_w: u32,
+        mut out_h: u32
+    ) -> i32 = "hyd_dec_snapshot_rgba"
+
     fn vdec_reset(handle: u64) -> i32 = "hyd_vdec_reset"
 
     fn vdec_close(handle: u64) = "hyd_vdec_close"
@@ -222,6 +230,39 @@ pub fn VideoDecoder.get_bgra(d: VideoDecoder) -> BgraFrame needs { VkWlSys } fai
         fail .NoFrame
     }
     BgraFrame { addr: addr, width: w, height: h, stride: stride }
+}
+
+/// Captures the latest decoded frame as tightly packed RGBA8 (`w * h * 4` bytes, A=255).
+/// Zero steady-state overhead: only transfers/converts when called.
+pub fn VideoDecoder.snapshot_rgba(
+    d: VideoDecoder,
+) -> Result<(Vec<u8>, u32, u32), str> needs { VkWlSys } {
+    if d.handle == 0 {
+        return .Err("decoder is closed")
+    }
+    let w: u32 = 0
+    let h: u32 = 0
+    let probe: Vec<u8> = []
+    let probe_rc = VkWlSys.dec_snapshot_rgba(d.handle, mut probe, 0, mut w, mut h)
+    if w == 0 || h == 0 {
+        return .Err("no decoded frame available for snapshot (rc=$probe_rc)")
+    }
+    if w > 16_384 || h > 16_384 {
+        return .Err("invalid snapshot dimensions ${w}x${h}")
+    }
+    let need = w.to_u64() * h.to_u64() * 4
+    let buf: Vec<u8> = Vec.filled(need, 0)
+    let out_w: u32 = 0
+    let out_h: u32 = 0
+    let rc = VkWlSys.dec_snapshot_rgba(d.handle, mut buf, need, mut out_w, mut out_h)
+    if rc < 0 || out_w == 0 || out_h == 0 {
+        return .Err("snapshot capture failed (rc=$rc)")
+    }
+    let actual_need = out_w.to_u64() * out_h.to_u64() * 4
+    if actual_need != need {
+        return .Err("snapshot dimensions changed during capture (${w}x${h} -> ${out_w}x${out_h})")
+    }
+    .Ok((move buf, out_w, out_h))
 }
 
 /// Releases all native decoder contexts and pooled buffers.

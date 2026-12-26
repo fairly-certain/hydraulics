@@ -40,6 +40,15 @@ pub fn resolve_adb_endpoint() -> hydraulics.adb.Endpoint needs { std.sys.Env } {
     }
 }
 
+/// Resolves the ADB server endpoint for `options`, returning the local SSH peer
+/// forward port (`127.0.0.1:<peer_adb_port>`) when `--peer` is active.
+pub fn resolve_adb_endpoint_for(options: hydraulics.core.Options) -> hydraulics.adb.Endpoint needs { std.sys.Env } {
+    if options.peer_adb_port > 0 {
+        return hydraulics.adb.Endpoint { host: "127.0.0.1", port: options.peer_adb_port }
+    }
+    resolve_adb_endpoint()
+}
+
 priv fn probe_server_candidate(path: str) -> Result<bool, str> needs { std.sys.Fs } {
     let exists = std.sys.Fs.exists(path) catch {
         e => return .Err("failed checking server path '$path': ${e}"),
@@ -1489,7 +1498,7 @@ pub fn run_device_query(
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
 } {
-    let endpoint = resolve_adb_endpoint()
+    let endpoint = resolve_adb_endpoint_for(options)
     let serial = match select_device_serial(endpoint, options) {
         .Ok(s) => s
         .Err(msg) => {
@@ -1590,10 +1599,12 @@ pub fn run_device_query(
 pub fn run_loopback(
     options: hydraulics.core.Options,
     server_path_arg: Option<str>,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
 ) -> u8 needs {
     std.tasks.Tasks,
     std.sys.Net,
     std.sys.Poll,
+    std.sys.Signals,
     std.sys.Env,
     std.sys.Fs,
     std.sys.Process,
@@ -1612,8 +1623,12 @@ pub fn run_loopback(
         std.sys.Stdio.eprintln("[hydraulics] error: both video and audio are disabled in loopback mode")
         return 2
     }
+    if options.direct_usb && !options.peer.is_empty() {
+        std.sys.Stdio.eprintln("[hydraulics] error: --peer cannot be combined with --direct-usb")
+        return 2
+    }
 
-    if options.direct_usb {
+    if options.direct_usb && options.peer.is_empty() {
         match DirectUsbBridge.try_start(options) {
             .Active(bridge) => {
                 let info = bridge.info()
@@ -1627,7 +1642,7 @@ pub fn run_loopback(
                     }
                     stop_h.signal_and_release()
                     std.sys.Stdio.eprintln("[hydraulics] warn: failed handing off Direct USB bridge; falling back to ADB smart-socket")
-                    return run_loopback_on(options, server_path_arg, resolve_adb_endpoint(), .None, "smart-abstract")
+                    return run_loopback_on(options, server_path_arg, resolve_adb_endpoint_for(options), .None, "smart-abstract", sig_watcher_opt)
                 }
                 write_line("INFO: Direct USB active (serial=${info.serial}, endpoint=${ep.host}:${ep.port}, max_payload=${info.max_payload}, wMaxPacketSize=${info.max_packet_size})")
                 let rc: u8 = scope {
@@ -1647,7 +1662,7 @@ pub fn run_loopback(
                             std.sys.Stdio.eprintln("[hydraulics] warn: Direct USB bridge exited with error: $msg")
                         }
                     }
-                    run_loopback_on(options, server_path_arg, ep, .Some(info.serial), "direct-usb")
+                    run_loopback_on(options, server_path_arg, ep, .Some(info.serial), "direct-usb", sig_watcher_opt)
                 }
                 return rc
             }
@@ -1656,7 +1671,7 @@ pub fn run_loopback(
             }
         }
     }
-    run_loopback_on(options, server_path_arg, resolve_adb_endpoint(), .None, "smart-abstract")
+    run_loopback_on(options, server_path_arg, resolve_adb_endpoint_for(options), .None, "smart-abstract", sig_watcher_opt)
 }
 
 priv linear enum LoopbackLaunchResult {
@@ -1723,9 +1738,11 @@ priv fn run_loopback_on(
     endpoint: hydraulics.adb.Endpoint,
     forced_serial: Option<str>,
     transport_label: str,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
 ) -> u8 needs {
     std.sys.Net,
     std.sys.Poll,
+    std.sys.Signals,
     std.sys.Env,
     std.sys.Fs,
     std.sys.Process,
@@ -1799,6 +1816,24 @@ priv fn run_loopback_on(
     }
 
     let read_interest = std.sys.Interest.of(.Readable)
+    let sig_registered = false
+    if sig_watcher_opt is .Some(sw) {
+        if std.sys.Signals.poll_fd(sw) is .Some(sfd) {
+            if (try std.sys.Poll.register_fd(mut poller, sfd, std.sys.Token { raw: TOK_SIGNAL }, read_interest)) is .Ok(()) {
+                sig_registered = true
+            }
+        }
+    }
+    defer if sig_registered {
+        if sig_watcher_opt is .Some(sw) {
+            if std.sys.Signals.poll_fd(sw) is .Some(sfd) {
+                if (try std.sys.Poll.deregister_fd(mut poller, sfd)) is .Err(e) {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: failed deregistering signal fd: ${e}")
+                }
+            }
+        }
+    }
+    let terminated_by_sig: Option<std.sys.Signal> = .None
     let shell_buf = std.bytes.Bytes.with_capacity(SHELL_READ_CHUNK)
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
 
@@ -2054,6 +2089,7 @@ priv fn run_loopback_on(
         let video_ready = false
         let audio_ready = false
         let control_ready = false
+        let sig_ready = false
         for ev in events {
             let hit = ev.readable || ev.hangup || ev.error
             if !hit {
@@ -2064,7 +2100,15 @@ priv fn run_loopback_on(
                 TOK_VIDEO => video_ready = true
                 TOK_AUDIO => audio_ready = true
                 TOK_CONTROL => control_ready = true
+                TOK_SIGNAL => sig_ready = true
                 _ => ()
+            }
+        }
+        if sig_ready {
+            if poll_signal_opt(sig_watcher_opt) is .Some(sig) {
+                terminated_by_sig = .Some(sig)
+                stop_loop = true
+                continue
             }
         }
 
@@ -2127,7 +2171,7 @@ priv fn run_loopback_on(
                                     transport: transport_label.clone()
                                     started_at_ms: wall_ms()
                                     backend: "headless"
-                                    peer: resolve_session_peer()
+                                    peer: if !options.peer.is_empty() { options.peer.clone() } else { resolve_session_peer() }
                                 }
                                 let reg_res = try hydraulics.client.register_session(sessions_dir, record)
                                 match reg_res {
@@ -2428,7 +2472,7 @@ priv fn run_loopback_on(
                                     transport: transport_label.clone()
                                     started_at_ms: wall_ms()
                                     backend: "headless-audio"
-                                    peer: resolve_session_peer()
+                                    peer: if !options.peer.is_empty() { options.peer.clone() } else { resolve_session_peer() }
                                 }
                                 match try hydraulics.client.register_session(sessions_dir, record) {
                                     .Ok(_) => session_registered = true
@@ -2484,6 +2528,9 @@ priv fn run_loopback_on(
     if recorder.finish(exit_code == 0) is .Err(msg) {
         std.sys.Stdio.eprintln("[hydraulics] error: $msg")
         exit_code = 1
+    }
+    if terminated_by_sig is .Some(sig) && exit_code == 0 {
+        exit_code = (128 + sig.number()).to_u8()
     }
 
     if exit_code == 0 {

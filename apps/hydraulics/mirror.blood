@@ -7,6 +7,8 @@ const INPUT_EVENT_BATCH: u64 = 32
 const MAX_DROP_PUSH_BYTES: u64 = 268_435_456
 const DROP_QUEUE_CAP: u64 = 64
 const DROP_TRANSFER_TIMEOUT_NS: u64 = 30_000_000_000
+const OPEN_URL_TIMEOUT_NS: u64 = 2_000_000_000
+const IPC_STATS_INTERVAL_NS: u64 = 1_000_000_000
 const REVERSE_SETUP_TIMEOUT_NS: u64 = 2_000_000_000
 const REVERSE_REMOVE_TIMEOUT_NS: u64 = 1_500_000_000
 const SERVER_PUSH_TIMEOUT_NS: u64 = 15_000_000_000
@@ -697,10 +699,42 @@ priv fn pop_window_drop_path(window: ActiveWindow) -> Option<str> needs {
     }
 }
 
-priv struct DropWorkItem {
+priv linear struct DropWorkItem {
     local_path: str
     kind: hydraulics.core.DropKind
     remote_path: str
+    open_url: Option<str>
+    reply_fd: Option<std.os.Fd>
+}
+
+priv fn close_drop_item_with_err(
+    move item: DropWorkItem,
+    reason: str,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    let DropWorkItem { local_path: _, kind: _, remote_path: _, open_url: _, reply_fd } = item
+    if move reply_fd is .Some(fd) {
+        send_async_ipc_reply_and_close(move fd, format_ipc_err_json(reason))
+    }
+}
+
+priv fn posix_single_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte('\'')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\'' {
+            out.push_bytes(b"'\\''")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('\'')
+    out.into_str_lossy()
 }
 
 priv fn enqueue_drop_payload(
@@ -708,7 +742,7 @@ priv fn enqueue_drop_payload(
     push_target: str,
     raw_payload: str,
     is_wayland: bool,
-) needs { std.sys.Stdio } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     if is_wayland {
         let items = hydraulics.core.parse_uri_list_drop(raw_payload, push_target)
         for item in move items {
@@ -716,13 +750,19 @@ priv fn enqueue_drop_payload(
                 local_path: move item.local_path
                 kind: item.kind
                 remote_path: move item.remote_path
+                open_url: .None
+                reply_fd: .None
             }
             if drop_ch.try_send(move work) is .Err(err) {
-                match err {
+                match move err {
                     .Full { item: dropped } => {
                         std.sys.Stdio.eprintln("[hydraulics] warn: drop transfer queue full, skipping '${dropped.local_path}'")
+                        close_drop_item_with_err(move dropped, "worker queue full")
                     }
-                    .Closed { .. } => break
+                    .Closed { item: dropped } => {
+                        close_drop_item_with_err(move dropped, "worker queue closed")
+                        break
+                    }
                 }
             }
         }
@@ -731,13 +771,18 @@ priv fn enqueue_drop_payload(
             local_path: move item.local_path
             kind: item.kind
             remote_path: move item.remote_path
+            open_url: .None
+            reply_fd: .None
         }
         if drop_ch.try_send(move work) is .Err(err) {
-            match err {
+            match move err {
                 .Full { item: dropped } => {
                     std.sys.Stdio.eprintln("[hydraulics] warn: drop transfer queue full, skipping '${dropped.local_path}'")
+                    close_drop_item_with_err(move dropped, "worker queue full")
                 }
-                .Closed { .. } => ()
+                .Closed { item: dropped } => {
+                    close_drop_item_with_err(move dropped, "worker queue closed")
+                }
             }
         }
     }
@@ -779,14 +824,50 @@ priv fn drop_worker_loop(
             std.sync.ChannelClosed {} => break
         }
         if cancel.load(.Acquire) {
+            close_drop_item_with_err(move item, "session closing")
             break
         }
-        match item.kind {
+        let DropWorkItem { local_path, kind, remote_path, open_url, reply_fd } = item
+        if move open_url is .Some(url) {
+            let safe_url = redact_url_for_log(url)
+            let open_cmd = "am start -a android.intent.action.VIEW -d ${posix_single_quote(url)}; echo EXIT:$$?"
+            let reply = match try hydraulics.adb.smart_shell_output_bounded(
+                endpoint,
+                serial,
+                open_cmd,
+                4_096,
+                OPEN_URL_TIMEOUT_NS,
+            ) {
+                .Ok(out) => match open_url_output_ok(out) {
+                    .Ok(()) => {
+                        write_line("INFO: Opened URL $safe_url")
+                        format_ipc_ok_json()
+                    }
+                    .Err(reason) => {
+                        std.sys.Stdio.eprintln("[hydraulics] warn: failed opening URL '$safe_url': $reason")
+                        format_ipc_err_json(reason)
+                    }
+                }
+                .Err(e) => {
+                    let msg = "failed opening URL: ${e}"
+                    std.sys.Stdio.eprintln("[hydraulics] warn: failed opening URL '$safe_url': ${e}")
+                    format_ipc_err_json(msg)
+                }
+            }
+            if move reply_fd is .Some(fd) {
+                send_async_ipc_reply_and_close(move fd, reply)
+            }
+            continue
+        }
+        if move reply_fd is .Some(fd) {
+            send_async_ipc_reply_and_close(move fd, format_ipc_err_json("unsupported drop work item"))
+        }
+        match kind {
             .Apk => {
-                write_line("INFO: Installing ${item.local_path}...")
-                let apk_bytes = std.sys.Fs.read_regular_bounded(item.local_path, MAX_DROP_PUSH_BYTES) catch {
+                write_line("INFO: Installing $local_path...")
+                let apk_bytes = std.sys.Fs.read_regular_bounded(local_path, MAX_DROP_PUSH_BYTES) catch {
                     e => {
-                        std.sys.Stdio.eprintln("[hydraulics] warn: failed reading '${item.local_path}': ${e}")
+                        std.sys.Stdio.eprintln("[hydraulics] warn: failed reading '$local_path': ${e}")
                         continue
                     }
                 }
@@ -803,7 +884,7 @@ priv fn drop_worker_loop(
                     apk_bytes.view_of(),
                     DROP_TRANSFER_TIMEOUT_NS,
                 )) is .Err(e) {
-                    std.sys.Stdio.eprintln("[hydraulics] warn: failed pushing APK '${item.local_path}': ${e}")
+                    std.sys.Stdio.eprintln("[hydraulics] warn: failed pushing APK '$local_path': ${e}")
                     continue
                 }
                 if cancel.load(.Acquire) {
@@ -819,21 +900,21 @@ priv fn drop_worker_loop(
                 ) {
                     .Ok(out) => {
                         if apk_install_output_ok(out) {
-                            write_line("INFO: ${item.local_path} successfully installed")
+                            write_line("INFO: $local_path successfully installed")
                         } else {
-                            std.sys.Stdio.eprintln("[hydraulics] warn: failed installing '${item.local_path}': $out")
+                            std.sys.Stdio.eprintln("[hydraulics] warn: failed installing '$local_path': $out")
                         }
                     }
                     .Err(e) => {
-                        std.sys.Stdio.eprintln("[hydraulics] warn: failed installing '${item.local_path}': ${e}")
+                        std.sys.Stdio.eprintln("[hydraulics] warn: failed installing '$local_path': ${e}")
                     }
                 }
             }
             .PushFile => {
-                write_line("INFO: Pushing ${item.local_path} -> ${item.remote_path}...")
-                let file_bytes = std.sys.Fs.read_regular_bounded(item.local_path, MAX_DROP_PUSH_BYTES) catch {
+                write_line("INFO: Pushing $local_path -> $remote_path...")
+                let file_bytes = std.sys.Fs.read_regular_bounded(local_path, MAX_DROP_PUSH_BYTES) catch {
                     e => {
-                        std.sys.Stdio.eprintln("[hydraulics] warn: failed reading '${item.local_path}': ${e}")
+                        std.sys.Stdio.eprintln("[hydraulics] warn: failed reading '$local_path': ${e}")
                         continue
                     }
                 }
@@ -843,13 +924,13 @@ priv fn drop_worker_loop(
                 match try hydraulics.adb.smart_push_bytes_with_timeout(
                     endpoint,
                     serial,
-                    item.remote_path,
+                    remote_path,
                     0o644,
                     file_bytes.view_of(),
                     DROP_TRANSFER_TIMEOUT_NS,
                 ) {
-                    .Ok(()) => write_line("INFO: ${item.local_path} pushed to ${item.remote_path}")
-                    .Err(e) => std.sys.Stdio.eprintln("[hydraulics] warn: failed pushing '${item.local_path}': ${e}")
+                    .Ok(()) => write_line("INFO: $local_path pushed to $remote_path")
+                    .Err(e) => std.sys.Stdio.eprintln("[hydraulics] warn: failed pushing '$local_path': ${e}")
                 }
             }
         }
@@ -873,6 +954,470 @@ priv fn send_ctrl_msg_mode(
             .Err(e) => .Err("${e}"),
         }
     }
+}
+
+priv fn handle_recorder_error(
+    mut recorder: LiveRecorder,
+    mut recorder_is_ipc: bool,
+    mut exit_code: u8,
+    mut stop_loop: bool,
+    msg: str,
+) -> bool needs { std.sys.Stdio, hydraulics.media.native.IoSinkSys } {
+    if recorder_is_ipc {
+        std.sys.Stdio.eprintln("[hydraulics] warn: IPC recording stopped after error: $msg")
+        LiveRecorder.close_quiet(std.mem.replace(mut recorder, LiveRecorder.disabled()))
+        recorder_is_ipc = false
+        false
+    } else {
+        std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+        exit_code = 1
+        stop_loop = true
+        true
+    }
+}
+
+priv fn build_ipc_stats(
+    serial: str,
+    session_peer: str,
+    pid: u32,
+    width: u32,
+    height: u32,
+    codec: str,
+    mut fps_counter: hydraulics.client.FpsCounter,
+    now_ns: u64,
+    bitrate_bps: u32,
+    telemetry: hydraulics.media.TelemetryTracker,
+    dropped_total: u64,
+    suspended: bool,
+    recording: bool,
+    audio: bool,
+) -> IpcStats {
+    let _ = fps_counter.advance(now_ns)
+    let summary = telemetry.summarize()
+    let fps_val: u64 = match fps_counter.last_sample() {
+        .Some(s) => s.rendered_per_second
+        .None => fps_counter.rendered()
+    }
+    IpcStats {
+        serial: serial.clone()
+        peer: session_peer.clone()
+        pid
+        width
+        height
+        codec: codec.clone()
+        fps: fps_val
+        bitrate_bps
+        decode_p50_us: summary.decode_p50_us
+        present_p50_us: summary.present_p50_us
+        total_p50_us: summary.total_p50_us
+        dropped: if dropped_total > summary.dropped { dropped_total } else { summary.dropped }
+        suspended
+        recording
+        audio
+    }
+}
+
+priv fn ipc_reply_str(
+    mut ipc_server: SessionIpcServer,
+    mut poller: std.sys.Poller,
+    msg: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let b = std.bytes.of_str(msg)
+    ipc_server.reply_and_close(mut poller, b.view_of())
+}
+
+priv fn dispatch_ipc_v2_command(
+    cmd_str: str,
+    mut ipc_server: SessionIpcServer,
+    mut poller: std.sys.Poller,
+    serial: str,
+    session_peer: str,
+    pid: u32,
+    codec_name: str,
+    mut window: ActiveWindow,
+    mut decoder: ActiveDecoder,
+    device_title: str,
+    has_decoded_frame: bool,
+    mut active_pres_tag: u32,
+    session_w: u32,
+    session_h: u32,
+    control_open: bool,
+    control_fd_opt: Option<std.os.Fd>,
+    hyd1_mode: bool,
+    mut sender: hydraulics.client.ControlSender,
+    mut ctrl_payload_buf: std.bytes.Bytes,
+    mut tx_frame_buf: std.bytes.Bytes,
+    drop_ch: std.sync.Channel<DropWorkItem>,
+    options: hydraulics.core.Options,
+    vcodec_id: u32,
+    acodec_id: u32,
+    audio_available: bool,
+    last_video_cfg: std.bytes.Bytes,
+    last_audio_cfg: std.bytes.Bytes,
+    mut recorder: LiveRecorder,
+    mut recorder_is_ipc: bool,
+    audio_pipe: AudioPipe,
+    mut audio_muted: bool,
+    mut fps_counter: hydraulics.client.FpsCounter,
+    mut current_bitrate_bps: u32,
+    telemetry: hydraulics.media.TelemetryTracker,
+    dropped_total: u64,
+    mut next_ipc_stats_ns: u64,
+    mut stop_loop: bool,
+) -> bool needs {
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.Sdl3Sys,
+    hydraulics.media.native.IoSinkSys,
+} {
+    let should_pump_wl = false
+    let cmd = parse_ipc_command(cmd_str)
+    match cmd {
+        .Focus { token, json_reply } => {
+            let (tag, focus_outcome) = raise_active_window(
+                mut window,
+                mut decoder,
+                device_title,
+                has_decoded_frame,
+                token,
+            )
+            if tag != hydraulics.media.native.PRESENT_NONE {
+                active_pres_tag = tag
+            }
+            if json_reply {
+                match focus_outcome {
+                    .Activated => ipc_reply_str(mut ipc_server, mut poller, format_ipc_ok_json())
+                    .Fallback => ipc_reply_str(mut ipc_server, mut poller, format_ipc_ok_status_json("ok_fallback"))
+                    .Failed => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json("focus failed"))
+                }
+            } else {
+                match focus_outcome {
+                    .Activated => ipc_server.reply_and_close(mut poller, b"ok\n")
+                    .Fallback => ipc_server.reply_and_close(mut poller, b"ok_fallback\n")
+                    .Failed => ipc_server.reply_and_close(mut poller, b"err\n")
+                }
+            }
+            should_pump_wl = window is .Wayland(_)
+        }
+        .Ping { json_reply } => {
+            if json_reply {
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_ok_json())
+            } else {
+                ipc_server.reply_and_close(mut poller, b"ok\n")
+            }
+        }
+        .Quit => {
+            ipc_reply_str(mut ipc_server, mut poller, format_ipc_ok_json())
+            stop_loop = true
+        }
+        .Stats => {
+            let st = build_ipc_stats(
+                serial,
+                session_peer,
+                pid,
+                session_w,
+                session_h,
+                codec_name,
+                mut fps_counter,
+                std.sys.Clock.now(),
+                current_bitrate_bps,
+                telemetry,
+                dropped_total,
+                window_is_suspended(window),
+                recorder.is_enabled(),
+                audio_available && audio_pipe.is_enabled() && !audio_muted,
+            )
+            ipc_reply_str(mut ipc_server, mut poller, format_ipc_stats_json(st))
+        }
+        .Snapshot { path, format } => {
+            if !has_decoded_frame {
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json("no decoded frame available"))
+            } else {
+                let t0 = std.sys.Clock.now()
+                let snap_res: Result<(Vec<u8>, u32, u32), str> = match move std.mem.replace(mut decoder, .None) {
+                    .None => .Err("video decoder unavailable")
+                    .Open(dec) => {
+                        let res = dec.snapshot_rgba()
+                        ActiveDecoder.close(std.mem.replace(mut decoder, .Open(move dec)))
+                        res
+                    }
+                }
+                match move snap_res {
+                    .Ok((rgba, w, h)) => {
+                        match encode_and_write_snapshot(move rgba, w, h, path, format) {
+                            .Ok(written) => {
+                                let elapsed_ms = std.sys.Clock.now().saturating_sub(t0) / 1_000_000
+                                ipc_reply_str(
+                                    mut ipc_server,
+                                    mut poller,
+                                    format_ipc_snapshot_json(path, w, h, written, elapsed_ms),
+                                )
+                            }
+                            .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json(msg))
+                        }
+                    }
+                    .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json(msg))
+                }
+            }
+        }
+        .OpenUrl { url } => {
+            if !control_open {
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json("control disabled (--no-control)"))
+            } else {
+                let cfd_opt = ipc_server.take_client_for_async(mut poller)
+                let work = DropWorkItem {
+                    local_path: ""
+                    kind: .PushFile
+                    remote_path: ""
+                    open_url: .Some(url)
+                    reply_fd: move cfd_opt
+                }
+                match drop_ch.try_send(move work) {
+                    .Ok(()) => ()
+                    .Err(.Full { item }) => {
+                        close_drop_item_with_err(move item, "worker queue full")
+                    }
+                    .Err(.Closed { item }) => {
+                        close_drop_item_with_err(move item, "worker queue closed")
+                    }
+                }
+                return false
+            }
+        }
+        .InputKey { keycode } => {
+            if !control_open {
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json("control disabled (--no-control)"))
+            } else if control_fd_opt is .Some(cfd) {
+                let down_msg = hydraulics.proto.ControlMessage.InjectKeycode {
+                    action: hydraulics.core.AKEY_EVENT_ACTION_DOWN.to_u8()
+                    keycode: keycode.to_u32()
+                    repeat: 0
+                    metastate: 0
+                }
+                let up_msg = hydraulics.proto.ControlMessage.InjectKeycode {
+                    action: hydraulics.core.AKEY_EVENT_ACTION_UP.to_u8()
+                    keycode: keycode.to_u32()
+                    repeat: 0
+                    metastate: 0
+                }
+                let r1 = send_ctrl_msg_mode(mut sender, mut ctrl_payload_buf, mut tx_frame_buf, cfd, down_msg, hyd1_mode)
+                match r1 {
+                    .Ok(()) => match send_ctrl_msg_mode(mut sender, mut ctrl_payload_buf, mut tx_frame_buf, cfd, up_msg, hyd1_mode) {
+                        .Ok(()) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_ok_json())
+                        .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json(msg))
+                    }
+                    .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json(msg))
+                }
+            } else {
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json("control socket closed"))
+            }
+        }
+        .InputTap { x, y } => {
+            if !control_open {
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json("control disabled (--no-control)"))
+            } else if session_w == 0 || session_h == 0 {
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json("no active video session"))
+            } else if control_fd_opt is .Some(cfd) {
+                let cx = std.num.clamp(x, 0, (session_w - 1).to_i32())
+                let cy = std.num.clamp(y, 0, (session_h - 1).to_i32())
+                let pos = hydraulics.proto.Position {
+                    point: hydraulics.proto.Point { x: cx, y: cy }
+                    screen_size: hydraulics.proto.ScreenSize {
+                        width: std.num.min(session_w, 65_535).to_u16()
+                        height: std.num.min(session_h, 65_535).to_u16()
+                    }
+                }
+                let down_msg = hydraulics.proto.ControlMessage.InjectTouchEvent {
+                    action: hydraulics.core.AMOTION_EVENT_ACTION_DOWN.to_u8()
+                    pointer_id: hydraulics.proto.POINTER_ID_GENERIC_FINGER
+                    position: pos
+                    pressure: 1.0
+                    action_button: hydraulics.core.AMOTION_EVENT_BUTTON_PRIMARY
+                    buttons: hydraulics.core.AMOTION_EVENT_BUTTON_PRIMARY
+                }
+                let up_msg = hydraulics.proto.ControlMessage.InjectTouchEvent {
+                    action: hydraulics.core.AMOTION_EVENT_ACTION_UP.to_u8()
+                    pointer_id: hydraulics.proto.POINTER_ID_GENERIC_FINGER
+                    position: pos
+                    pressure: 0.0
+                    action_button: hydraulics.core.AMOTION_EVENT_BUTTON_PRIMARY
+                    buttons: 0
+                }
+                let r1 = send_ctrl_msg_mode(mut sender, mut ctrl_payload_buf, mut tx_frame_buf, cfd, down_msg, hyd1_mode)
+                match r1 {
+                    .Ok(()) => match send_ctrl_msg_mode(mut sender, mut ctrl_payload_buf, mut tx_frame_buf, cfd, up_msg, hyd1_mode) {
+                        .Ok(()) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_ok_json())
+                        .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json(msg))
+                    }
+                    .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json(msg))
+                }
+            } else {
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json("control socket closed"))
+            }
+        }
+        .InputText { text } => {
+            if !control_open {
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json("control disabled (--no-control)"))
+            } else if control_fd_opt is .Some(cfd) {
+                match send_ctrl_msg_mode(mut sender, mut ctrl_payload_buf, mut tx_frame_buf, cfd, .InjectText { text }, hyd1_mode) {
+                    .Ok(()) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_ok_json())
+                    .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json(msg))
+                }
+            } else {
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json("control socket closed"))
+            }
+        }
+        .Rotate => {
+            if !control_open {
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json("control disabled (--no-control)"))
+            } else if control_fd_opt is .Some(cfd) {
+                match send_ctrl_msg_mode(mut sender, mut ctrl_payload_buf, mut tx_frame_buf, cfd, .RotateDevice, hyd1_mode) {
+                    .Ok(()) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_ok_json())
+                    .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json(msg))
+                }
+            } else {
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json("control socket closed"))
+            }
+        }
+        .SetBitrate { bitrate_bps } => {
+            if !control_open {
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json("control disabled (--no-control)"))
+            } else if !hyd1_mode {
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json("dynamic bitrate requires HYD1 daemon mode"))
+            } else if control_fd_opt is .Some(cfd) {
+                let dl = std.sys.Clock.now().saturating_add(DAEMON_RPC_TIMEOUT_NS)
+                match hyd1_send_stream_ctrl_buffered(
+                    cfd,
+                    hydraulics.proto.HYD1_SCTRL_SET_BITRATE,
+                    bitrate_bps,
+                    0,
+                    mut ctrl_payload_buf,
+                    mut tx_frame_buf,
+                    dl,
+                ) {
+                    .Ok(()) => {
+                        current_bitrate_bps = bitrate_bps
+                        ipc_reply_str(mut ipc_server, mut poller, format_ipc_ok_json())
+                    }
+                    .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json(msg))
+                }
+            } else {
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json("control socket closed"))
+            }
+        }
+        .ToggleAudio => {
+            if !audio_available || !audio_pipe.is_enabled() {
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json("audio playback disabled"))
+            } else {
+                audio_muted = !audio_muted
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_audio_json(!audio_muted))
+            }
+        }
+        .RecordStart { path } => {
+            if recorder.is_enabled() {
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json("already recording"))
+            } else if vcodec_id == 0 || session_w == 0 || session_h == 0 {
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json("video session not ready"))
+            } else {
+                let rec_opts = options.clone()
+                rec_opts.record_filename = .Some(path.clone())
+                rec_opts.record_format = .Auto
+                rec_opts.no_audio = !audio_available || acodec_id == 0
+                match LiveRecorder.from_options(rec_opts) {
+                    .Ok(new_rec) => {
+                        let prime_err: Option<str> = .None
+                        if new_rec.on_video_codec(vcodec_id) is .Err(m) {
+                            prime_err = .Some(m)
+                        }
+                        if prime_err is .None {
+                            if new_rec.on_video_session(session_w, session_h) is .Err(m) {
+                                prime_err = .Some(m)
+                            }
+                        }
+                        if prime_err is .None && !last_video_cfg.is_empty() {
+                            if new_rec.on_video_config(last_video_cfg.view_of()) is .Err(m) {
+                                prime_err = .Some(m)
+                            }
+                        }
+                        if prime_err is .None && audio_available && acodec_id != 0 {
+                            if new_rec.on_audio_codec(acodec_id) is .Err(m) {
+                                prime_err = .Some(m)
+                            }
+                            if prime_err is .None && !last_audio_cfg.is_empty() {
+                                if new_rec.on_audio_config(last_audio_cfg.view_of()) is .Err(m) {
+                                    prime_err = .Some(m)
+                                }
+                            }
+                        }
+                        if prime_err is .None {
+                            if new_rec.open_eager() is .Err(m) {
+                                prime_err = .Some(m)
+                            }
+                        }
+                        match prime_err {
+                            .Some(m) => {
+                                new_rec.close_quiet()
+                                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json(m))
+                            }
+                            .None => {
+                                LiveRecorder.close_quiet(std.mem.replace(mut recorder, move new_rec))
+                                recorder_is_ipc = true
+                                if hyd1_mode && control_open && control_fd_opt is .Some(cfd) {
+                                    let dl = std.sys.Clock.now().saturating_add(DAEMON_RPC_TIMEOUT_NS)
+                                    let _ = hyd1_send_stream_ctrl_buffered(
+                                        cfd,
+                                        hydraulics.proto.HYD1_SCTRL_REQUEST_KEYFRAME,
+                                        0,
+                                        0,
+                                        mut ctrl_payload_buf,
+                                        mut tx_frame_buf,
+                                        dl,
+                                    )
+                                }
+                                ipc_reply_str(mut ipc_server, mut poller, format_ipc_record_json(true, path))
+                            }
+                        }
+                    }
+                    .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json(msg))
+                }
+            }
+        }
+        .RecordStop => {
+            if !recorder.is_enabled() {
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json("not recording"))
+            } else {
+                let stop_res = recorder.finish(true)
+                LiveRecorder.close_quiet(std.mem.replace(mut recorder, LiveRecorder.disabled()))
+                recorder_is_ipc = false
+                match stop_res {
+                    .Ok(()) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_record_json(false, ""))
+                    .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json(msg))
+                }
+            }
+        }
+        .Subscribe => {
+            let had_none = ipc_server.subscriber_count() == 0
+            let ack = std.bytes.of_str(format_ipc_subscribed_json(serial, session_peer, pid))
+            if ipc_server.promote_to_subscriber(mut poller, ack.view_of()) && had_none {
+                next_ipc_stats_ns = std.sys.Clock.now().saturating_add(IPC_STATS_INTERVAL_NS)
+            }
+            return false
+        }
+        .Invalid { json_reply, reason } => {
+            if json_reply {
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json(reason))
+            } else {
+                ipc_server.reply_and_close(mut poller, b"err\n")
+            }
+        }
+    }
+    ipc_server.accept_ready(mut poller)
+    should_pump_wl
 }
 
 priv fn window_is_suspended(window: ActiveWindow) -> bool needs {
@@ -949,10 +1494,8 @@ priv fn apply_input_actions(
             }
             .ToggleFpsCounter => {
                 fps_enabled = !fps_enabled
-                if fps_enabled {
+                if !fps_counter.is_started() {
                     fps_counter.start(std.sys.Clock.now())
-                } else {
-                    fps_counter.stop()
                 }
             }
             .RotateClientLeft
@@ -2301,14 +2844,6 @@ priv fn raise_active_window(
 /// and optional control fds inside a single `std.sys.Poll` (`epoll`) loop.
 /// Supports live PipeWire/SDL3 audio playback, recording, V4L2 sink, flex-display,
 /// screen power toggles, and `--focus-serial` IPC.
-priv fn close_signal_watcher_quiet(move opt: Option<std.sys.SignalWatcher>) needs { std.sys.Signals, std.sys.Stdio } {
-    if move opt is .Some(w) {
-        if (try std.sys.Signals.close(move w)) is .Err(e) {
-            std.sys.Stdio.eprintln("[hydraulics] warn: failed closing signal watcher: ${e}")
-        }
-    }
-}
-
 priv fn poll_pending_signal(opt: Option<std.sys.SignalWatcher>) -> Option<std.sys.Signal> needs { std.sys.Signals, std.sys.Stdio } {
     let .Some(w) = opt else {
         return .None
@@ -2328,6 +2863,7 @@ priv fn signal_exit_code(sig: std.sys.Signal) -> u8 {
 pub fn run_mirror(
     options: hydraulics.core.Options,
     server_path_arg: Option<str>,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
 ) -> u8 needs {
     std.tasks.Tasks,
     std.sys.Net,
@@ -2353,17 +2889,12 @@ pub fn run_mirror(
         std.sys.Stdio.eprintln("[hydraulics] error: --no-video is not supported in mirror mode")
         return 2
     }
-
-    // Open signal watcher before spawning any worker thread so workers inherit the blocked mask.
-    let sig_watcher_opt: Option<std.sys.SignalWatcher> = match try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) {
-        .Ok(w) => .Some(move w)
-        .Err(e) => {
-            std.sys.Stdio.eprintln("[hydraulics] warn: failed watching SIGINT/SIGTERM: ${e}")
-            .None
-        }
+    if !options.peer.is_empty() && options.direct_usb {
+        std.sys.Stdio.eprintln("[hydraulics] error: --peer and --direct-usb cannot be used together")
+        return 2
     }
 
-    if options.direct_usb {
+    if options.direct_usb && options.peer.is_empty() {
         match DirectUsbBridge.try_start(options) {
             .Active(bridge) => {
                 let info = bridge.info()
@@ -2377,7 +2908,7 @@ pub fn run_mirror(
                     }
                     stop_h.signal_and_release()
                     std.sys.Stdio.eprintln("[hydraulics] warn: failed handing off Direct USB bridge; falling back to ADB smart-socket")
-                    return run_mirror_on(options, server_path_arg, resolve_adb_endpoint(), .None, "smart-abstract", move sig_watcher_opt)
+                    return run_mirror_on(options, server_path_arg, resolve_adb_endpoint_for(options), .None, "smart-abstract", sig_watcher_opt)
                 }
                 write_line("INFO: Direct USB active (serial=${info.serial}, endpoint=${ep.host}:${ep.port}, max_payload=${info.max_payload}, wMaxPacketSize=${info.max_packet_size})")
                 let rc: u8 = scope {
@@ -2397,7 +2928,7 @@ pub fn run_mirror(
                             std.sys.Stdio.eprintln("[hydraulics] warn: Direct USB bridge exited with error: $msg")
                         }
                     }
-                    run_mirror_on(options, server_path_arg, ep, .Some(info.serial), "direct-usb", move sig_watcher_opt)
+                    run_mirror_on(options, server_path_arg, ep, .Some(info.serial), "direct-usb", sig_watcher_opt)
                 }
                 return rc
             }
@@ -2406,7 +2937,7 @@ pub fn run_mirror(
             }
         }
     }
-    run_mirror_on(options, server_path_arg, resolve_adb_endpoint(), .None, "smart-abstract", move sig_watcher_opt)
+    run_mirror_on(options, server_path_arg, resolve_adb_endpoint_for(options), .None, "smart-abstract", sig_watcher_opt)
 }
 
 priv fn run_mirror_on(
@@ -2415,7 +2946,7 @@ priv fn run_mirror_on(
     endpoint: hydraulics.adb.Endpoint,
     forced_serial: Option<str>,
     transport_label: str,
-    move sig_watcher_opt: Option<std.sys.SignalWatcher>,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
 ) -> u8 needs {
     std.tasks.Tasks,
     std.sys.Net,
@@ -2432,7 +2963,6 @@ priv fn run_mirror_on(
     hydraulics.media.native.AudioSys,
     hydraulics.media.native.IoSinkSys,
 } {
-    defer close_signal_watcher_quiet(move sig_watcher_opt)
     let recorder = match LiveRecorder.from_options(options) {
         .Ok(r) => move r
         .Err(msg) => {
@@ -2639,7 +3169,6 @@ priv fn run_mirror_on(
         if move hyd_outcome_opt is .Some(outcome) {
             match move outcome {
                 .Connected(hconn) => {
-                    let moved_sig = std.mem.replace(mut sig_watcher_opt, .None)
                     let moved_rec = std.mem.replace(mut recorder, LiveRecorder.disabled())
                     let moved_wl = std.mem.replace(mut prepared_wl, .None)
                     let moved_sdl3 = std.mem.replace(mut prepared_sdl3, .None)
@@ -2658,7 +3187,7 @@ priv fn run_mirror_on(
                         transport_label,
                         move hconn,
                         move moved_rec,
-                        move moved_sig,
+                        sig_watcher_opt,
                         move moved_wl,
                         move moved_sdl3,
                     )
@@ -3150,7 +3679,9 @@ priv fn run_mirror_on(
         .None => ""
     }
     let drop_ch = std.sync.Channel.new<DropWorkItem>(DROP_QUEUE_CAP)
-    defer std.sync.Channel.release(move drop_ch)
+    defer std.sync.Channel.close_drain(move drop_ch, { move item =>
+        close_drop_item_with_err(move item, "session closing")
+    })
     let drop_cancel = std.sync.Atomic.new<bool>(!control_open)
     if !control_open {
         std.sync.Channel.close(drop_ch)
@@ -3167,10 +3698,22 @@ priv fn run_mirror_on(
 
     let fps_enabled = options.print_fps
     let fps_counter = hydraulics.client.FpsCounter.new()
-    if fps_enabled {
-        fps_counter.start(start_ns)
-    }
+    fps_counter.start(start_ns)
+    let next_fps_tick_ns = start_ns.saturating_add(hydraulics.client.FPS_WINDOW_NS)
+    let recorder_is_ipc = false
 
+    let session_peer = if !options.peer.is_empty() {
+        options.peer.clone()
+    } else {
+        resolve_session_peer()
+    }
+    let vcodec_id: u32 = 0
+    let acodec_id: u32 = 0
+    let audio_muted = false
+    let current_bitrate_bps: u32 = options.video_bit_rate
+    let last_video_cfg = std.bytes.Bytes.new()
+    let last_audio_cfg = std.bytes.Bytes.new()
+    let next_ipc_stats_ns = start_ns.saturating_add(IPC_STATS_INTERVAL_NS)
     let device_title = "hydraulics"
     let v1_dropped_total: u64 = 0
     let session_ready = false
@@ -3251,6 +3794,20 @@ priv fn run_mirror_on(
             timeout_opt = match timeout_opt {
                 .Some(cur) => .Some(std.num.min(cur, ipc_wait_ns))
                 .None => .Some(ipc_wait_ns)
+            }
+        }
+        if session_ready {
+            let fps_wait_ns = remaining_ns(next_fps_tick_ns, now_ns)
+            timeout_opt = match timeout_opt {
+                .Some(cur) => .Some(std.num.min(cur, fps_wait_ns))
+                .None => .Some(fps_wait_ns)
+            }
+        }
+        if ipc_server.subscriber_count() > 0 {
+            let stats_wait_ns = remaining_ns(next_ipc_stats_ns, now_ns)
+            timeout_opt = match timeout_opt {
+                .Some(cur) => .Some(std.num.min(cur, stats_wait_ns))
+                .None => .Some(stats_wait_ns)
             }
         }
 
@@ -3354,6 +3911,7 @@ priv fn run_mirror_on(
                             }
                         }
                         .CodecReady(cid) => {
+                            vcodec_id = cid
                             if preopened_codec_id == cid {
                                 preopened_codec_id = 0
                             } else {
@@ -3371,10 +3929,9 @@ priv fn run_mirror_on(
                             }
                             has_decoded_frame = false
                             if recorder.on_video_codec(cid) is .Err(msg) {
-                                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-                                exit_code = 1
-                                stop_loop = true
-                                break
+                                if handle_recorder_error(mut recorder, mut recorder_is_ipc, mut exit_code, mut stop_loop, msg) {
+                                    break
+                                }
                             }
                         }
                         .CodecDisabled => {
@@ -3435,7 +3992,7 @@ priv fn run_mirror_on(
                                     }
                                 }
                                 if sessions_dir_ok {
-                                    match SessionIpcServer.bind(sessions_dir, serial, pid, mut poller) {
+                                    match SessionIpcServer.bind_with_peer(sessions_dir, serial, session_peer, pid, mut poller) {
                                         .Ok(srv) => {
                                             let old_srv = std.mem.replace(mut ipc_server, move srv)
                                             old_srv.close(mut poller)
@@ -3449,7 +4006,7 @@ priv fn run_mirror_on(
                                         transport: transport_label.clone()
                                         started_at_ms: wall_ms()
                                         backend: pres_name
-                                        peer: resolve_session_peer()
+                                        peer: session_peer.clone()
                                     }
                                     let reg_res = try hydraulics.client.register_session(sessions_dir, record)
                                     match reg_res {
@@ -3497,10 +4054,9 @@ priv fn run_mirror_on(
                                 }
                             }
                             if recorder.on_video_session(width, height) is .Err(msg) {
-                                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-                                exit_code = 1
-                                stop_loop = true
-                                break
+                                if handle_recorder_error(mut recorder, mut recorder_is_ipc, mut exit_code, mut stop_loop, msg) {
+                                    break
+                                }
                             }
                             let orient = input_state.orientation
                             let fit = compute_oriented_fit_rect(session_w, session_h, win_w, win_h, orient)
@@ -3509,20 +4065,20 @@ priv fn run_mirror_on(
                         }
                         .Packet { config, key_frame, pts_us, .. } => {
                             if config {
+                                last_video_cfg.clear()
+                                last_video_cfg.push_bytes(video_stream.payload.view_of())
                                 if recorder.on_video_config(video_stream.payload.view_of()) is .Err(msg) {
-                                    std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-                                    exit_code = 1
-                                    stop_loop = true
-                                    break
+                                    if handle_recorder_error(mut recorder, mut recorder_is_ipc, mut exit_code, mut stop_loop, msg) {
+                                        break
+                                    }
                                 }
                                 continue
                             }
                             if recorder.is_enabled() {
                                 if recorder.write_video_packet(video_stream.payload.view_of(), pts_us, key_frame) is .Err(msg) {
-                                    std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-                                    exit_code = 1
-                                    stop_loop = true
-                                    break
+                                    if handle_recorder_error(mut recorder, mut recorder_is_ipc, mut exit_code, mut stop_loop, msg) {
+                                        break
+                                    }
                                 }
                             }
                             let t_pkt_ready = std.sys.Clock.now()
@@ -3561,8 +4117,8 @@ priv fn run_mirror_on(
                                         steady_alloc_base = std.perf.heap_allocs()
                                         steady_armed = true
                                     }
-                                    if fps_enabled {
-                                        if fps_counter.add_rendered(std.sys.Clock.now()) is .Some(sample) {
+                                    if fps_counter.add_rendered(std.sys.Clock.now()) is .Some(sample) {
+                                        if fps_enabled {
                                             print_fps_sample(sample)
                                         }
                                     }
@@ -3652,61 +4208,113 @@ priv fn run_mirror_on(
         }
         if !stop_loop && ipc_client_ready {
             if ipc_server.poll_client_command(mut poller) is .Some(cmd) {
-                match parse_ipc_command(cmd) {
-                    .Focus(token_opt) => {
-                        let (tag, focus_outcome) = raise_active_window(
-                            mut window,
-                            mut decoder,
-                            device_title,
-                            has_decoded_frame,
-                            token_opt,
-                        )
-                        if tag != hydraulics.media.native.PRESENT_NONE {
-                            active_pres_tag = tag
-                        }
-                        match focus_outcome {
-                            .Activated => ipc_server.reply_and_close(mut poller, b"ok\n")
-                            .Fallback => ipc_server.reply_and_close(mut poller, b"ok_fallback\n")
-                            .Failed => ipc_server.reply_and_close(mut poller, b"err\n")
-                        }
-                        if window is .Wayland(_) {
-                            pump_window_events(
-                                mut window,
-                                mut decoder,
-                                mut ev_buf,
-                                mut input_state,
-                                drop_ch,
-                                push_target,
-                                session_w,
-                                session_h,
-                                mut win_w,
-                                mut win_h,
-                                mut sender,
-                                mut std.bytes.Bytes.new(),
-                                mut std.bytes.Bytes.new(),
-                                control_open,
-                                control_fd_opt,
-                                false,
-                                mut is_fullscreen,
-                                mut display_paused,
-                                has_decoded_frame,
-                                mut active_pres_tag,
-                                mut last_clipboard,
-                                mut fps_enabled,
-                                mut fps_counter,
-                                mut resizer,
-                                options.flex_display,
-                                mut stop_loop,
-                            )
-                            if stop_loop {
-                                break
-                            }
-                        }
-                    }
-                    .Ping => ipc_server.reply_and_close(mut poller, b"ok\n")
-                    .Invalid => ipc_server.reply_and_close(mut poller, b"err\n")
+                let pump_wl = dispatch_ipc_v2_command(
+                    cmd,
+                    mut ipc_server,
+                    mut poller,
+                    serial,
+                    session_peer,
+                    pid,
+                    if vcodec_id != 0 { codec_label(vcodec_id) } else { codec_label(video_codec_id(options.video_codec)) },
+                    mut window,
+                    mut decoder,
+                    device_title,
+                    has_decoded_frame,
+                    mut active_pres_tag,
+                    session_w,
+                    session_h,
+                    control_open,
+                    control_fd_opt,
+                    false,
+                    mut sender,
+                    mut std.bytes.Bytes.new(),
+                    mut std.bytes.Bytes.new(),
+                    drop_ch,
+                    options,
+                    vcodec_id,
+                    acodec_id,
+                    audio_open && !options.no_audio,
+                    last_video_cfg,
+                    last_audio_cfg,
+                    mut recorder,
+                    mut recorder_is_ipc,
+                    audio_pipe,
+                    mut audio_muted,
+                    mut fps_counter,
+                    mut current_bitrate_bps,
+                    telemetry,
+                    v1_dropped_total,
+                    mut next_ipc_stats_ns,
+                    mut stop_loop,
+                )
+                if pump_wl {
+                    pump_window_events(
+                        mut window,
+                        mut decoder,
+                        mut ev_buf,
+                        mut input_state,
+                        drop_ch,
+                        push_target,
+                        session_w,
+                        session_h,
+                        mut win_w,
+                        mut win_h,
+                        mut sender,
+                        mut std.bytes.Bytes.new(),
+                        mut std.bytes.Bytes.new(),
+                        control_open,
+                        control_fd_opt,
+                        false,
+                        mut is_fullscreen,
+                        mut display_paused,
+                        has_decoded_frame,
+                        mut active_pres_tag,
+                        mut last_clipboard,
+                        mut fps_enabled,
+                        mut fps_counter,
+                        mut resizer,
+                        options.flex_display,
+                        mut stop_loop,
+                    )
                 }
-                ipc_server.accept_ready(mut poller)
+                if stop_loop {
+                    break
+                }
+            }
+        }
+        if !stop_loop {
+            let fps_now = std.sys.Clock.now()
+            if fps_now >= next_fps_tick_ns {
+                next_fps_tick_ns = fps_now.saturating_add(hydraulics.client.FPS_WINDOW_NS)
+                if fps_counter.advance(fps_now) is .Some(sample) {
+                    if fps_enabled {
+                        print_fps_sample(sample)
+                    }
+                }
+            }
+        }
+        if !stop_loop && ipc_server.subscriber_count() > 0 {
+            let stat_now = std.sys.Clock.now()
+            if stat_now >= next_ipc_stats_ns {
+                next_ipc_stats_ns = stat_now.saturating_add(IPC_STATS_INTERVAL_NS)
+                let st = build_ipc_stats(
+                    serial,
+                    session_peer,
+                    pid,
+                    session_w,
+                    session_h,
+                    if vcodec_id != 0 { codec_label(vcodec_id) } else { codec_label(video_codec_id(options.video_codec)) },
+                    mut fps_counter,
+                    stat_now,
+                    current_bitrate_bps,
+                    telemetry,
+                    v1_dropped_total,
+                    window_is_suspended(window),
+                    recorder.is_enabled(),
+                    audio_open && !options.no_audio && audio_pipe.is_enabled() && !audio_muted,
+                )
+                let ev_bytes = std.bytes.of_str(format_ipc_event_stats_json(st))
+                ipc_server.broadcast_event(ev_bytes.view_of())
             }
         }
 
@@ -3738,6 +4346,7 @@ priv fn run_mirror_on(
                     let .Some(ev) = ev_opt else { break }
                     match ev {
                         .CodecReady(cid) => {
+                            acodec_id = cid
                             if audio_pipe.is_enabled() {
                                 if audio_pipe.on_codec_ready(options, cid) is .Err(msg) {
                                     std.sys.Stdio.eprintln("[hydraulics] error: $msg")
@@ -3747,10 +4356,9 @@ priv fn run_mirror_on(
                                 }
                             }
                             if recorder.on_audio_codec(cid) is .Err(msg) {
-                                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-                                exit_code = 1
-                                stop_loop = true
-                                break
+                                if handle_recorder_error(mut recorder, mut recorder_is_ipc, mut exit_code, mut stop_loop, msg) {
+                                    break
+                                }
                             }
                         }
                         .CodecDisabled => {
@@ -3763,9 +4371,7 @@ priv fn run_mirror_on(
                             audio_open = false
                             deregister_quiet(mut poller, afd)
                             if recorder.on_audio_disabled() is .Err(msg) {
-                                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-                                exit_code = 1
-                                stop_loop = true
+                                let _ = handle_recorder_error(mut recorder, mut recorder_is_ipc, mut exit_code, mut stop_loop, msg)
                             }
                             break
                         }
@@ -3777,6 +4383,8 @@ priv fn run_mirror_on(
                         }
                         .Packet { config, pts_us, .. } => {
                             if config {
+                                last_audio_cfg.clear()
+                                last_audio_cfg.push_bytes(audio_stream.payload.view_of())
                                 if audio_pipe.is_enabled() {
                                     if audio_pipe.on_config(audio_stream.payload.view_of()) is .Err(msg) {
                                         std.sys.Stdio.eprintln("[hydraulics] error: $msg")
@@ -3786,21 +4394,19 @@ priv fn run_mirror_on(
                                     }
                                 }
                                 if recorder.on_audio_config(audio_stream.payload.view_of()) is .Err(msg) {
-                                    std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-                                    exit_code = 1
-                                    stop_loop = true
-                                    break
+                                    if handle_recorder_error(mut recorder, mut recorder_is_ipc, mut exit_code, mut stop_loop, msg) {
+                                        break
+                                    }
                                 }
                             } else {
                                 if recorder.is_enabled() {
                                     if recorder.write_audio_packet(audio_stream.payload.view_of(), pts_us) is .Err(msg) {
-                                        std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-                                        exit_code = 1
-                                        stop_loop = true
-                                        break
+                                        if handle_recorder_error(mut recorder, mut recorder_is_ipc, mut exit_code, mut stop_loop, msg) {
+                                            break
+                                        }
                                     }
                                 }
-                                if audio_pipe.is_enabled() {
+                                if !audio_muted && audio_pipe.is_enabled() {
                                     if audio_pipe.on_packet(audio_stream.payload.view_of(), pts_us) is .Err(msg) {
                                         std.sys.Stdio.eprintln("[hydraulics] warn: $msg")
                                     }
@@ -3863,8 +4469,12 @@ priv fn run_mirror_on(
         }
     }
     if recorder.finish(clean_ok) is .Err(msg) {
-        std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-        exit_code = 1
+        if recorder_is_ipc {
+            std.sys.Stdio.eprintln("[hydraulics] warn: IPC recording finalize failed: $msg")
+        } else {
+            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+            exit_code = 1
+        }
     }
 
     let summary = telemetry.summarize()
@@ -3899,7 +4509,7 @@ priv fn run_mirror_hyd1(
     transport_label: str,
     move conn: Hyd1ConnectedSession,
     move recorder: LiveRecorder,
-    move sig_watcher_opt: Option<std.sys.SignalWatcher>,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
     move prepared_wl: PreparedWayland,
     move prepared_sdl3: PreparedSdl3,
 ) -> u8 needs {
@@ -3918,7 +4528,6 @@ priv fn run_mirror_hyd1(
     hydraulics.media.native.AudioSys,
     hydraulics.media.native.IoSinkSys,
 } {
-    defer close_signal_watcher_quiet(move sig_watcher_opt)
     defer recorder.close_quiet()
     defer prepared_wl.close()
     defer prepared_sdl3.close()
@@ -4118,7 +4727,9 @@ priv fn run_mirror_hyd1(
         .None => ""
     }
     let drop_ch = std.sync.Channel.new<DropWorkItem>(DROP_QUEUE_CAP)
-    defer std.sync.Channel.release(move drop_ch)
+    defer std.sync.Channel.close_drain(move drop_ch, { move item =>
+        close_drop_item_with_err(move item, "session closing")
+    })
     let drop_cancel = std.sync.Atomic.new<bool>(!control_open)
     if !control_open {
         std.sync.Channel.close(drop_ch)
@@ -4158,9 +4769,24 @@ priv fn run_mirror_hyd1(
     let next_ping_ns = start_ns.saturating_add(HYD1_PING_INTERVAL_NS)
     let fps_enabled = options.print_fps
     let fps_counter = hydraulics.client.FpsCounter.new()
-    if fps_enabled {
-        fps_counter.start(start_ns)
+    fps_counter.start(start_ns)
+    let next_fps_tick_ns = start_ns.saturating_add(hydraulics.client.FPS_WINDOW_NS)
+    let recorder_is_ipc = false
+
+    let session_peer = if !options.peer.is_empty() {
+        options.peer.clone()
+    } else {
+        resolve_session_peer()
     }
+    let audio_muted = false
+    let current_bitrate_bps: u32 = if options.video_bit_rate > 0 {
+        options.video_bit_rate
+    } else {
+        abr.bitrate_bps()
+    }
+    let last_video_cfg = std.bytes.Bytes.new()
+    let last_audio_cfg = std.bytes.Bytes.new()
+    let next_ipc_stats_ns = start_ns.saturating_add(IPC_STATS_INTERVAL_NS)
 
     if session_w > 0 && session_h > 0 {
         let (init_w, init_h) = compute_initial_window_size(options, session_w, session_h)
@@ -4205,7 +4831,7 @@ priv fn run_mirror_hyd1(
             return 1
         }
         if sessions_dir_ok {
-            match SessionIpcServer.bind(sessions_dir, serial, pid, mut poller) {
+            match SessionIpcServer.bind_with_peer(sessions_dir, serial, session_peer, pid, mut poller) {
                 .Ok(srv) => {
                     let old_srv = std.mem.replace(mut ipc_server, move srv)
                     old_srv.close(mut poller)
@@ -4219,7 +4845,7 @@ priv fn run_mirror_hyd1(
                 transport: transport_label.clone()
                 started_at_ms: wall_ms()
                 backend: pres_name
-                peer: resolve_session_peer()
+                peer: session_peer.clone()
             }
             match try hydraulics.client.register_session(sessions_dir, record) {
                 .Ok(_) => session_registered = true
@@ -4340,6 +4966,20 @@ priv fn run_mirror_hyd1(
                 .None => .Some(ipc_wait_ns)
             }
         }
+        if session_ready {
+            let fps_wait_ns = remaining_ns(next_fps_tick_ns, now_ns)
+            timeout_opt = match timeout_opt {
+                .Some(cur) => .Some(std.num.min(cur, fps_wait_ns))
+                .None => .Some(fps_wait_ns)
+            }
+        }
+        if ipc_server.subscriber_count() > 0 {
+            let stats_wait_ns = remaining_ns(next_ipc_stats_ns, now_ns)
+            timeout_opt = match timeout_opt {
+                .Some(cur) => .Some(std.num.min(cur, stats_wait_ns))
+                .None => .Some(stats_wait_ns)
+            }
+        }
 
         events.clear()
         let _ready_count = std.sys.Poll.wait(mut poller, mut events, timeout_opt) catch {
@@ -4429,10 +5069,9 @@ priv fn run_mirror_hyd1(
                                 std.sys.Stdio.eprintln("[hydraulics] warn: audio stream unavailable: $err_detail")
                                 audio_enabled = false
                                 if recorder.on_audio_disabled() is .Err(msg) {
-                                    std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-                                    exit_code = 1
-                                    stop_loop = true
-                                    break
+                                    if handle_recorder_error(mut recorder, mut recorder_is_ipc, mut exit_code, mut stop_loop, msg) {
+                                        break
+                                    }
                                 }
                                 continue
                             }
@@ -4494,7 +5133,7 @@ priv fn run_mirror_hyd1(
                                         }
                                     }
                                     if sessions_dir_ok {
-                                        match SessionIpcServer.bind(sessions_dir, serial, pid, mut poller) {
+                                        match SessionIpcServer.bind_with_peer(sessions_dir, serial, session_peer, pid, mut poller) {
                                             .Ok(srv) => {
                                                 let old_srv = std.mem.replace(mut ipc_server, move srv)
                                                 old_srv.close(mut poller)
@@ -4508,7 +5147,7 @@ priv fn run_mirror_hyd1(
                                             transport: transport_label.clone()
                                             started_at_ms: wall_ms()
                                             backend: pres_name
-                                            peer: resolve_session_peer()
+                                            peer: session_peer.clone()
                                         }
                                         match try hydraulics.client.register_session(sessions_dir, record) {
                                             .Ok(_) => session_registered = true
@@ -4559,10 +5198,9 @@ priv fn run_mirror_hyd1(
                                     }
                                 }
                                 if recorder.on_video_session(session_w, session_h) is .Err(msg) {
-                                    std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-                                    exit_code = 1
-                                    stop_loop = true
-                                    break
+                                    if handle_recorder_error(mut recorder, mut recorder_is_ipc, mut exit_code, mut stop_loop, msg) {
+                                        break
+                                    }
                                 }
                                 let orient = input_state.orientation
                                 let fit = compute_oriented_fit_rect(session_w, session_h, win_w, win_h, orient)
@@ -4593,14 +5231,15 @@ priv fn run_mirror_hyd1(
                             }
                         }
                         if is_cfg {
+                            last_video_cfg.clear()
+                            last_video_cfg.push_bytes(es_raw)
                             if hydraulics.client.codec_needs_config_merge(vcodec) {
                                 v_merger.on_config(es_raw)
                             }
                             if recorder.on_video_config(es_raw) is .Err(msg) {
-                                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-                                exit_code = 1
-                                stop_loop = true
-                                break
+                                if handle_recorder_error(mut recorder, mut recorder_is_ipc, mut exit_code, mut stop_loop, msg) {
+                                    break
+                                }
                             }
                             continue
                         }
@@ -4615,10 +5254,9 @@ priv fn run_mirror_hyd1(
                         let pkt_view = merged_video.view_of()
                         if recorder.is_enabled() {
                             if recorder.write_video_packet(pkt_view, meta.pts_us, is_key) is .Err(msg) {
-                                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-                                exit_code = 1
-                                stop_loop = true
-                                break
+                                if handle_recorder_error(mut recorder, mut recorder_is_ipc, mut exit_code, mut stop_loop, msg) {
+                                    break
+                                }
                             }
                         }
                         let t_pkt_ready = std.sys.Clock.now()
@@ -4659,8 +5297,8 @@ priv fn run_mirror_hyd1(
                                     steady_alloc_base = std.perf.heap_allocs()
                                     steady_armed = true
                                 }
-                                if fps_enabled {
-                                    if fps_counter.add_rendered(std.sys.Clock.now()) is .Some(sample) {
+                                if fps_counter.add_rendered(std.sys.Clock.now()) is .Some(sample) {
+                                    if fps_enabled {
                                         print_fps_sample(sample)
                                     }
                                 }
@@ -4709,6 +5347,8 @@ priv fn run_mirror_hyd1(
                             } else {
                                 audio_scratch.push_bytes(raw_a)
                             }
+                            last_audio_cfg.clear()
+                            last_audio_cfg.push_bytes(audio_scratch.view_of())
                             if audio_pipe.is_enabled() {
                                 if audio_pipe.on_config(audio_scratch.view_of()) is .Err(msg) {
                                     std.sys.Stdio.eprintln("[hydraulics] error: $msg")
@@ -4718,21 +5358,19 @@ priv fn run_mirror_hyd1(
                                 }
                             }
                             if recorder.on_audio_config(audio_scratch.view_of()) is .Err(msg) {
-                                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-                                exit_code = 1
-                                stop_loop = true
-                                break
+                                if handle_recorder_error(mut recorder, mut recorder_is_ipc, mut exit_code, mut stop_loop, msg) {
+                                    break
+                                }
                             }
                         } else {
                             if recorder.is_enabled() {
                                 if recorder.write_audio_packet(raw_a, meta.pts_us) is .Err(msg) {
-                                    std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-                                    exit_code = 1
-                                    stop_loop = true
-                                    break
+                                    if handle_recorder_error(mut recorder, mut recorder_is_ipc, mut exit_code, mut stop_loop, msg) {
+                                        break
+                                    }
                                 }
                             }
-                            if audio_pipe.is_enabled() {
+                            if !audio_muted && audio_pipe.is_enabled() {
                                 if audio_pipe.on_packet(raw_a, meta.pts_us) is .Err(msg) {
                                     std.sys.Stdio.eprintln("[hydraulics] warn: $msg")
                                 }
@@ -4779,15 +5417,20 @@ priv fn run_mirror_hyd1(
                                     encode_us: last_encode_us
                                 })
                                 let dl = cur_ns.saturating_add(DAEMON_RPC_TIMEOUT_NS)
-                                if apply_abr_action_hyd1_buffered(
+                                match apply_abr_action_hyd1_buffered(
                                     hyd_fd,
                                     action,
                                     mut abr_last_fps,
                                     mut ctrl_payload_buf,
                                     mut tx_frame_buf,
                                     dl,
-                                ) is .Err(msg) {
-                                    std.sys.Stdio.eprintln("[hydraulics] warn: ABR control send failed: $msg")
+                                ) {
+                                    .Ok(()) => {
+                                        if action.changed {
+                                            current_bitrate_bps = action.bitrate_bps
+                                        }
+                                    }
+                                    .Err(msg) => std.sys.Stdio.eprintln("[hydraulics] warn: ABR control send failed: $msg")
                                 }
                             }
                         }
@@ -4923,61 +5566,113 @@ priv fn run_mirror_hyd1(
         }
         if !stop_loop && ipc_client_ready {
             if ipc_server.poll_client_command(mut poller) is .Some(cmd) {
-                match parse_ipc_command(cmd) {
-                    .Focus(token_opt) => {
-                        let (tag, focus_outcome) = raise_active_window(
-                            mut window,
-                            mut decoder,
-                            device_title,
-                            has_decoded_frame,
-                            token_opt,
-                        )
-                        if tag != hydraulics.media.native.PRESENT_NONE {
-                            active_pres_tag = tag
-                        }
-                        match focus_outcome {
-                            .Activated => ipc_server.reply_and_close(mut poller, b"ok\n")
-                            .Fallback => ipc_server.reply_and_close(mut poller, b"ok_fallback\n")
-                            .Failed => ipc_server.reply_and_close(mut poller, b"err\n")
-                        }
-                        if window is .Wayland(_) {
-                            pump_window_events(
-                                mut window,
-                                mut decoder,
-                                mut ev_buf,
-                                mut input_state,
-                                drop_ch,
-                                push_target,
-                                session_w,
-                                session_h,
-                                mut win_w,
-                                mut win_h,
-                                mut sender,
-                                mut ctrl_payload_buf,
-                                mut tx_frame_buf,
-                                control_open,
-                                control_fd_opt,
-                                true,
-                                mut is_fullscreen,
-                                mut display_paused,
-                                has_decoded_frame,
-                                mut active_pres_tag,
-                                mut last_clipboard,
-                                mut fps_enabled,
-                                mut fps_counter,
-                                mut resizer,
-                                options.flex_display,
-                                mut stop_loop,
-                            )
-                            if stop_loop {
-                                break
-                            }
-                        }
-                    }
-                    .Ping => ipc_server.reply_and_close(mut poller, b"ok\n")
-                    .Invalid => ipc_server.reply_and_close(mut poller, b"err\n")
+                let pump_wl = dispatch_ipc_v2_command(
+                    cmd,
+                    mut ipc_server,
+                    mut poller,
+                    serial,
+                    session_peer,
+                    pid,
+                    codec_label(vcodec),
+                    mut window,
+                    mut decoder,
+                    device_title,
+                    has_decoded_frame,
+                    mut active_pres_tag,
+                    session_w,
+                    session_h,
+                    control_open,
+                    control_fd_opt,
+                    true,
+                    mut sender,
+                    mut ctrl_payload_buf,
+                    mut tx_frame_buf,
+                    drop_ch,
+                    options,
+                    vcodec,
+                    acodec,
+                    audio_enabled,
+                    last_video_cfg,
+                    last_audio_cfg,
+                    mut recorder,
+                    mut recorder_is_ipc,
+                    audio_pipe,
+                    mut audio_muted,
+                    mut fps_counter,
+                    mut current_bitrate_bps,
+                    telemetry,
+                    dropped_total,
+                    mut next_ipc_stats_ns,
+                    mut stop_loop,
+                )
+                if pump_wl {
+                    pump_window_events(
+                        mut window,
+                        mut decoder,
+                        mut ev_buf,
+                        mut input_state,
+                        drop_ch,
+                        push_target,
+                        session_w,
+                        session_h,
+                        mut win_w,
+                        mut win_h,
+                        mut sender,
+                        mut ctrl_payload_buf,
+                        mut tx_frame_buf,
+                        control_open,
+                        control_fd_opt,
+                        true,
+                        mut is_fullscreen,
+                        mut display_paused,
+                        has_decoded_frame,
+                        mut active_pres_tag,
+                        mut last_clipboard,
+                        mut fps_enabled,
+                        mut fps_counter,
+                        mut resizer,
+                        options.flex_display,
+                        mut stop_loop,
+                    )
                 }
-                ipc_server.accept_ready(mut poller)
+                if stop_loop {
+                    break
+                }
+            }
+        }
+        if !stop_loop {
+            let fps_now = std.sys.Clock.now()
+            if fps_now >= next_fps_tick_ns {
+                next_fps_tick_ns = fps_now.saturating_add(hydraulics.client.FPS_WINDOW_NS)
+                if fps_counter.advance(fps_now) is .Some(sample) {
+                    if fps_enabled {
+                        print_fps_sample(sample)
+                    }
+                }
+            }
+        }
+        if !stop_loop && ipc_server.subscriber_count() > 0 {
+            let stat_now = std.sys.Clock.now()
+            if stat_now >= next_ipc_stats_ns {
+                next_ipc_stats_ns = stat_now.saturating_add(IPC_STATS_INTERVAL_NS)
+                let st = build_ipc_stats(
+                    serial,
+                    session_peer,
+                    pid,
+                    session_w,
+                    session_h,
+                    codec_label(vcodec),
+                    mut fps_counter,
+                    stat_now,
+                    current_bitrate_bps,
+                    telemetry,
+                    dropped_total,
+                    window_is_suspended(window),
+                    recorder.is_enabled(),
+                    audio_enabled && audio_pipe.is_enabled() && !audio_muted,
+                )
+                let ev_bytes = std.bytes.of_str(format_ipc_event_stats_json(st))
+                ipc_server.broadcast_event(ev_bytes.view_of())
             }
         }
     }
@@ -5004,8 +5699,12 @@ priv fn run_mirror_hyd1(
         }
     }
     if recorder.finish(clean_ok) is .Err(msg) {
-        std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-        exit_code = 1
+        if recorder_is_ipc {
+            std.sys.Stdio.eprintln("[hydraulics] warn: IPC recording finalize failed: $msg")
+        } else {
+            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+            exit_code = 1
+        }
     }
 
     let summary = telemetry.summarize()

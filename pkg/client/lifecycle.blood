@@ -263,18 +263,29 @@ pub fn FpsCounter.last_sample(c: FpsCounter) -> Option<FpsSample> {
 }
 
 /// Advances the 1-second window if `now_ns >= next_timestamp_ns`, emitting the completed sample.
+/// When more than one full window elapsed (`elapsed_slices > 1`), the most recent completed
+/// 1-second window had zero rendered and zero skipped frames, so `{ 0, 0 }` is emitted instead
+/// of repeating an older non-zero window.
 pub fn FpsCounter.advance(mut c: FpsCounter, now_ns: u64) -> Option<FpsSample> {
     if !c.started || now_ns < c.next_timestamp_ns {
         return .None
     }
-    let sample = FpsSample {
-        rendered_per_second: c.nr_rendered
-        skipped: c.nr_skipped
-        window_end_ns: c.next_timestamp_ns
+    let elapsed_slices = (now_ns - c.next_timestamp_ns) / FPS_WINDOW_NS + 1
+    let sample = if elapsed_slices > 1 {
+        FpsSample {
+            rendered_per_second: 0
+            skipped: 0
+            window_end_ns: c.next_timestamp_ns.saturating_add(FPS_WINDOW_NS.saturating_mul(elapsed_slices - 1))
+        }
+    } else {
+        FpsSample {
+            rendered_per_second: c.nr_rendered
+            skipped: c.nr_skipped
+            window_end_ns: c.next_timestamp_ns
+        }
     }
     c.nr_rendered = 0
     c.nr_skipped = 0
-    let elapsed_slices = (now_ns - c.next_timestamp_ns) / FPS_WINDOW_NS + 1
     c.next_timestamp_ns = c.next_timestamp_ns.saturating_add(FPS_WINDOW_NS.saturating_mul(elapsed_slices))
     c.last_sample = .Some(sample)
     .Some(sample)

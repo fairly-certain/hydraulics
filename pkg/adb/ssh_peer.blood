@@ -1,0 +1,733 @@
+namespace hydraulics.adb
+
+/// Maximum directory path length for OpenSSH ControlPath base directory.
+/// Leaves room for `/%C` (41 bytes) plus OpenSSH's `.rbuf` / temporary suffix (17 bytes)
+/// within macOS's 104-byte `sockaddr_un.sun_path` limit (`45 + 41 + 17 = 103 < 104`).
+pub const SSH_CONTROL_DIR_MAX_LEN: u64 = 45
+
+const SSH_OPEN_TIMEOUT_NS: u64 = 5_000_000_000
+const SSH_CLOSE_TIMEOUT_NS: u64 = 2_000_000_000
+const SSH_POLL_SLICE_NS: u64 = 50_000_000
+const SSH_PORT_RETRY_LIMIT: u64 = 3
+const SSH_REMOTE_ADB_PORT: u16 = 5037
+const SSH_STDERR_MAX_BYTES: u64 = 4_096
+
+/// Active OpenSSH ControlMaster (or isolated fallback) local port-forward tunnel
+/// mapping `127.0.0.1:<port>` on the host to `127.0.0.1:5037` on `peer`.
+pub linear struct SshPeerTunnel {
+    pub peer: str
+    pub port: u16
+    ctl_dir: str
+    isolated_ctl: Option<str>
+    used_mux: bool
+    closed: bool
+    ssh_bin: str
+}
+
+priv fn is_safe_control_path(s: str) -> bool {
+    let n = s.len()
+    if n == 0 || n > SSH_CONTROL_DIR_MAX_LEN {
+        return false
+    }
+    for i in 0..n {
+        let b = s.byte(i)
+        if b <= 0x20 || b == 0x7f || b == '%' {
+            return false
+        }
+    }
+    true
+}
+
+/// Selects a short, safe OpenSSH ControlPath base directory under `$XDG_RUNTIME_DIR`
+/// or `$HOME/.cache`, strictly enforcing `len <= 45` so `%C` fits macOS `sun_path`.
+pub fn select_ssh_control_dir(xdg_runtime: Option<str>, home: Option<str>) -> Option<str> {
+    if xdg_runtime is .Some(xdg) {
+        if !xdg.is_empty() {
+            let cand = std.path.join(xdg, "hydraulics-ssh")
+            if is_safe_control_path(cand) {
+                return .Some(cand)
+            }
+        }
+    }
+    if home is .Some(h) {
+        if !h.is_empty() {
+            let cand = std.path.join(h, ".cache/hydraulics-ssh")
+            if is_safe_control_path(cand) {
+                return .Some(cand)
+            }
+        }
+    }
+    .None
+}
+
+/// Builds argv for adding a local ADB forward on an existing OpenSSH ControlMaster.
+pub fn build_ssh_mux_forward_args(peer: str, port: u16, ctl_dir: str) -> Vec<str> {
+    [
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=3",
+        "-o", "ControlPath=$ctl_dir/%C",
+        "-O", "forward",
+        "-L", "127.0.0.1:$port:127.0.0.1:$SSH_REMOTE_ADB_PORT",
+        "--", peer.clone(),
+    ]
+}
+
+/// Builds argv for starting (or reusing) a persistent OpenSSH ControlMaster.
+pub fn build_ssh_mux_start_args(peer: str, ctl_dir: str) -> Vec<str> {
+    [
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=3",
+        "-o", "ControlMaster=auto",
+        "-o", "ControlPath=$ctl_dir/%C",
+        "-o", "ControlPersist=60",
+        "--", peer.clone(),
+        "true",
+    ]
+}
+
+/// Builds argv for cancelling a previously forwarded local ADB port on a ControlMaster.
+pub fn build_ssh_mux_cancel_args(peer: str, port: u16, ctl_dir: str) -> Vec<str> {
+    [
+        "-o", "ControlPath=$ctl_dir/%C",
+        "-O", "cancel",
+        "-L", "127.0.0.1:$port:127.0.0.1:$SSH_REMOTE_ADB_PORT",
+        "--", peer.clone(),
+    ]
+}
+
+/// Builds argv for a standalone backgrounded OpenSSH ControlMaster forward when no short
+/// shared control directory is available.
+pub fn build_ssh_isolated_forward_args(peer: str, port: u16, ctl_sock: str) -> Vec<str> {
+    [
+        "-f", "-N", "-M",
+        "-S", ctl_sock.clone(),
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=3",
+        "-o", "ExitOnForwardFailure=yes",
+        "-o", "ControlPersist=no",
+        "-L", "127.0.0.1:$port:127.0.0.1:$SSH_REMOTE_ADB_PORT",
+        "--", peer.clone(),
+    ]
+}
+
+/// Builds argv for cleanly terminating an isolated OpenSSH ControlMaster.
+pub fn build_ssh_isolated_exit_args(peer: str, ctl_sock: str) -> Vec<str> {
+    [
+        "-S", ctl_sock.clone(),
+        "-O", "exit",
+        "--", peer.clone(),
+    ]
+}
+
+priv fn drain_ssh_stderr(mut child: std.sys.IoChild) -> str {
+    let err_buf = std.bytes.Bytes.with_capacity(512)
+    loop (reads: u64 = 0) {
+        if reads >= 16 || err_buf.len() >= SSH_STDERR_MAX_BYTES {
+            break
+        }
+        let chunk: Result<u64, std.sys.IoError> = try {
+            .Ok(child.read_stderr_within(mut err_buf, 10_000_000)?)
+        } catch {
+            e => .Err(e),
+        }
+        match chunk {
+            .Ok(0) => break,
+            .Ok(_) => continue(reads + 1),
+            .Err(_) => break,
+        }
+    }
+    std.text.from_utf8_lossy(err_buf.view_of()).trim()
+}
+
+priv fn finish_ssh_child(move child: std.sys.IoChild, exit: std.sys.Exit) -> Result<(std.sys.Exit, str), str> needs { std.sys.Process } {
+    if exit is .Code { code: 0 } {
+        let final_exit = child.wait() catch {
+            e => return .Err("ssh wait failed: ${e}")
+        }
+        .Ok((final_exit, ""))
+    } else {
+        let stderr_text = drain_ssh_stderr(mut child)
+        let wait_note = try {
+            let _ = child.wait()?
+            ""
+        } catch {
+            std.sys.IoError { kind, .. } => " (wait error: ${kind.message()})",
+        }
+        let combined = if stderr_text.is_empty() {
+            wait_note.trim()
+        } else {
+            "$stderr_text$wait_note"
+        }
+        .Ok((exit, combined))
+    }
+}
+
+priv fn spawn_ssh_child(ssh_bin: str, args: Vec<str>, timeout_ns: u64) -> Result<std.sys.IoChild, str> needs {
+    std.sys.Process,
+} {
+    let cmd = std.sys.command(ssh_bin)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.timeout_ns = timeout_ns
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        e => return .Err("failed spawning ssh '$ssh_bin': ${e}")
+    }
+    .Ok(child)
+}
+
+priv fn run_ssh_bounded_no_sig(
+    ssh_bin: str,
+    args: Vec<str>,
+    timeout_ns: u64,
+) -> Result<(std.sys.Exit, str), str> needs { std.sys.Process } {
+    let child = spawn_ssh_child(ssh_bin, args, timeout_ns)?
+    let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+        .Ok(child.wait_within(timeout_ns)?)
+    } catch {
+        e => .Err(e)
+    }
+    match move waited {
+        .Ok(.Some(exit)) => finish_ssh_child(move child, exit)
+        .Ok(.None) => {
+            child.abort()
+            .Err("ssh timed out after ${timeout_ns / 1_000_000} ms")
+        }
+        .Err(err) => {
+            child.abort()
+            .Err("ssh wait failed: ${err}")
+        }
+    }
+}
+
+priv fn run_ssh_bounded_with_signals(
+    ssh_bin: str,
+    args: Vec<str>,
+    timeout_ns: u64,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
+    mut cancelled_by: Option<std.sys.Signal>,
+) -> Result<(std.sys.Exit, str), str> needs { std.sys.Process, std.sys.Signals, std.sys.Clock } {
+    if sig_watcher_opt is .Some(w) {
+        match try std.sys.Signals.try_recv(w) {
+            .Ok(.Some(sig)) => {
+                cancelled_by = .Some(sig)
+                return .Err("ssh interrupted by signal ${sig.number()}")
+            }
+            .Ok(.None) => ()
+            .Err(_) => ()
+        }
+    } else {
+        return run_ssh_bounded_no_sig(ssh_bin, args, timeout_ns)
+    }
+    let child = spawn_ssh_child(ssh_bin, args, timeout_ns)?
+    let deadline_ns = std.sys.Clock.now().saturating_add(timeout_ns)
+    loop {
+        if sig_watcher_opt is .Some(w) {
+            match try std.sys.Signals.try_recv(w) {
+                .Ok(.Some(sig)) => {
+                    child.abort()
+                    cancelled_by = .Some(sig)
+                    return .Err("ssh interrupted by signal ${sig.number()}")
+                }
+                .Ok(.None) => ()
+                .Err(_) => ()
+            }
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            child.abort()
+            return .Err("ssh timed out after ${timeout_ns / 1_000_000} ms")
+        }
+        let rem = deadline_ns - now
+        let slice = if rem < SSH_POLL_SLICE_NS { rem } else { SSH_POLL_SLICE_NS }
+        let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+            .Ok(child.wait_within(slice)?)
+        } catch {
+            e => .Err(e)
+        }
+        match move waited {
+            .Ok(.Some(exit)) => return finish_ssh_child(move child, exit)
+            .Ok(.None) => continue
+            .Err(err) => {
+                child.abort()
+                return .Err("ssh wait failed: ${err}")
+            }
+        }
+    }
+}
+
+priv fn format_ssh_exit_err(action: str, exit: std.sys.Exit, stderr_text: str) -> str {
+    let status = match exit {
+        .Code { code } => "exit $code"
+        .Signal { number } => "signal $number"
+        .Unknown => "unknown exit"
+    }
+    if stderr_text.is_empty() {
+        "$action failed ($status)"
+    } else {
+        "$action failed ($status): $stderr_text"
+    }
+}
+
+priv fn allocate_ephemeral_port() -> Result<u16, str> needs { std.sys.Net } {
+    let listen_opts = std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: false,
+        backlog: 1,
+    }
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), listen_opts) catch {
+        e => return .Err("failed binding ephemeral port for SSH peer tunnel: ${e}")
+    }
+    let port_res: Result<u16, std.sys.IoError> = try {
+        .Ok(std.sys.Net.local_port(fd)?)
+    } catch {
+        e => .Err(e)
+    }
+    std.sys.Net.close_quiet(move fd)
+    match port_res {
+        .Ok(0) => .Err("OS returned port 0 for ephemeral SSH peer listener")
+        .Ok(p) => .Ok(p)
+        .Err(e) => .Err("failed reading local port for SSH peer tunnel: ${e}")
+    }
+}
+
+priv fn parse_octal_u32(s: view str) -> Option<u32> {
+    if s.is_empty() {
+        return .None
+    }
+    let acc: u32 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '7' {
+            return .None
+        }
+        acc = (acc << 3) | (b - '0').to_u32()
+    }
+    .Some(acc)
+}
+
+priv fn is_ascii_directory(s: view str) -> bool {
+    let want: [u8; 9] = b"directory"
+    if s.len() != 9 {
+        return false
+    }
+    for i in 0..9 {
+        let b = s.byte(i)
+        let lo = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if lo != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Verifies via `lstat` (no symlink following) that `path` is a real directory owned by
+/// the effective user ID with no group/other permission bits (`(mode & 0o077) == 0`).
+pub fn verify_private_dir(path: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    if path.is_empty() || path.starts_with("-") {
+        return .Err("SSH control path '$path' is invalid")
+    }
+    let .Some(euid) = std.os.current_euid() else {
+        return .Err("cannot verify SSH control dir ownership on this platform")
+    }
+    let st = std.sys.Fs.lstat(path) catch {
+        e => return .Err("failed inspecting SSH control dir '$path': ${e}")
+    }
+    if !(st.kind is .Dir) {
+        return .Err("SSH control path '$path' is not a directory (symlinks rejected)")
+    }
+    if (st.mode & 0o077) != 0 {
+        return .Err("SSH control dir '$path' has insecure permissions (expected 0700)")
+    }
+    // Check directory owner and re-verify non-symlink type/mode without requiring .Ffi.
+    let (fmt_flag, fmt_spec) = if std.os.target() is .MacOs {
+        ("-f", "%HT:%u:%Lp")
+    } else if std.os.target() is .Linux {
+        ("-c", "%F:%u:%a")
+    } else {
+        return .Err("cannot verify SSH control dir ownership on this platform")
+    }
+    let cmd = std.sys.command("stat")
+    std.sys.arg(mut cmd, fmt_flag)
+    std.sys.arg(mut cmd, fmt_spec)
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, path)
+    cmd.timeout_ns = 1_000_000_000
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, path: ep } => {
+            return .Err("failed verifying SSH control dir owner for '$path': ${kind.message()} ($ep)")
+        }
+        std.sys.Nonzero { output } => {
+            let err_s = output.stderr.trim()
+            return .Err("stat failed while verifying SSH control dir owner for '$path': $err_s")
+        }
+    }
+    let line = out.stdout.trim()
+    let parts = line.split(":")
+    if parts.len() != 3 {
+        return .Err("unexpected stat output while verifying SSH control dir '$path': '$line'")
+    }
+    if !is_ascii_directory(parts[0]) {
+        return .Err("SSH control path '$path' is not a directory (symlinks rejected)")
+    }
+    let uid_u64 = std.num.parse_u64(parts[1]) catch {
+        _ => return .Err("invalid uid in stat output for SSH control dir '$path': '${parts[1]}'")
+    }
+    if uid_u64 != euid.to_u64() {
+        return .Err("SSH control dir '$path' owned by uid $uid_u64, expected $euid")
+    }
+    let .Some(mode_oct) = parse_octal_u32(parts[2]) else {
+        return .Err("invalid mode in stat output for SSH control dir '$path': '${parts[2]}'")
+    }
+    if (mode_oct & 0o077) != 0 {
+        return .Err("SSH control dir '$path' has insecure permissions (expected 0700)")
+    }
+    .Ok(())
+}
+
+priv fn ensure_private_dir(path: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let created: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.create_dir_mode(path, 0o700)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    match created {
+        .Ok(()) => verify_private_dir(path)
+        .Err(std.sys.IoError { kind: .Exists, .. }) => verify_private_dir(path)
+        .Err(_) => {
+            if (try std.path.parent(path)) is .Ok(parent) {
+                if !parent.is_empty() && parent != path {
+                    std.sys.Fs.make_dir_all(parent) catch {
+                        e => return .Err("failed creating parent dir '$parent' for SSH control dir: ${e}")
+                    }
+                }
+            }
+            let retry_res: Result<(), std.sys.IoError> = try {
+                std.sys.Fs.create_dir_mode(path, 0o700)?
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+            match retry_res {
+                .Ok(()) => verify_private_dir(path)
+                .Err(std.sys.IoError { kind: .Exists, .. }) => verify_private_dir(path)
+                .Err(e) => .Err("failed creating SSH control dir '$path': ${e}")
+            }
+        }
+    }
+}
+
+priv fn remove_tree_best_effort(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    if path.is_empty() {
+        return .Ok(())
+    }
+    std.sys.Fs.remove_tree(path) catch {
+        e => return .Err("failed removing temporary SSH control dir '$path': ${e}")
+    }
+    .Ok(())
+}
+
+priv fn format_hex_u32(v: u32) -> str {
+    let digits: [u8; 16] = b"0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(8)
+    let i: u32 = 8
+    while i > 0 {
+        i -= 1
+        let nib = ((v >> (i * 4)) & 0x0f).to_u64()
+        b.push_byte(digits[nib])
+    }
+    b.into_str_lossy()
+}
+
+priv fn create_isolated_ctl_dir() -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let (pid, seed_nonce) = std.sys.Fs.temp_seed("hyd-ssh")
+    loop (attempt: u64 = 0) {
+        if attempt >= 4 {
+            break .Err("failed creating unique temporary SSH control directory in /tmp")
+        }
+        let now = std.sys.Clock.now()
+        let mixed = ((seed_nonce ^ now ^ (attempt << 16)) & 0xFFFF_FFFF).to_u32()
+        let pid_u = if pid < 0 { 0 } else { pid.to_u64() }
+        let dir = "/tmp/hyd-ssh-$pid_u-${format_hex_u32(mixed)}"
+        let res: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        match res {
+            .Ok(()) => break .Ok(dir)
+            .Err(std.sys.IoError { kind: .Exists, .. }) => continue(attempt + 1)
+            .Err(e) => break .Err("failed creating temporary SSH control dir '$dir': ${e}")
+        }
+    }
+}
+
+/// Opens an OpenSSH local port-forward tunnel using the given `ssh_bin`, control directory
+/// env candidates, and optional `SignalWatcher` (polled during bounded SSH waits).
+pub fn SshPeerTunnel.open_with_ssh_bin(
+    peer: str,
+    ssh_bin: str,
+    xdg_runtime: Option<str>,
+    home: Option<str>,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
+    mut cancelled_by: Option<std.sys.Signal>,
+) -> Result<SshPeerTunnel, str> needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Signals,
+    std.sys.Clock,
+} {
+    if !hydraulics.core.is_valid_ssh_peer(peer) {
+        return .Err("invalid SSH peer host: $peer")
+    }
+    let ctl_dir_opt = select_ssh_control_dir(xdg_runtime, home)
+    let usable_ctl_dir: Option<str> = match ctl_dir_opt {
+        .Some(dir) => match ensure_private_dir(dir) {
+            .Ok(()) => .Some(dir)
+            .Err(_) => .None
+        }
+        .None => .None
+    }
+
+    if usable_ctl_dir is .Some(ctl_dir) {
+        let last_err = "SSH mux forward failed"
+        let started_mux = false
+        for _attempt in 0..SSH_PORT_RETRY_LIMIT {
+            let port = allocate_ephemeral_port()?
+            let fwd_args = build_ssh_mux_forward_args(peer, port, ctl_dir)
+            match run_ssh_bounded_with_signals(ssh_bin, fwd_args, SSH_OPEN_TIMEOUT_NS, sig_watcher_opt, mut cancelled_by) {
+                .Ok((.Code { code: 0 }, _)) => {
+                    return .Ok(SshPeerTunnel {
+                        peer: peer.clone(),
+                        port,
+                        ctl_dir,
+                        isolated_ctl: .None,
+                        used_mux: true,
+                        closed: false,
+                        ssh_bin: ssh_bin.clone(),
+                    })
+                }
+                .Ok((exit, stderr_text)) => {
+                    last_err = format_ssh_exit_err("ssh -O forward", exit, stderr_text)
+                }
+                .Err(msg) => {
+                    if cancelled_by is .Some(_) {
+                        // Compensate in case ssh master accepted the forward right as the signal arrived.
+                        let cancel_args = build_ssh_mux_cancel_args(peer, port, ctl_dir)
+                        let _comp = match run_ssh_bounded_no_sig(ssh_bin, cancel_args, SSH_CLOSE_TIMEOUT_NS) {
+                            .Ok(_) => true
+                            .Err(_) => false
+                        }
+                        return .Err(msg)
+                    }
+                    last_err = msg
+                }
+            }
+            if !started_mux {
+                started_mux = true
+                let start_args = build_ssh_mux_start_args(peer, ctl_dir)
+                match run_ssh_bounded_with_signals(ssh_bin, start_args, SSH_OPEN_TIMEOUT_NS, sig_watcher_opt, mut cancelled_by) {
+                    .Ok((.Code { code: 0 }, _)) => {
+                        let retry_args = build_ssh_mux_forward_args(peer, port, ctl_dir)
+                        match run_ssh_bounded_with_signals(ssh_bin, retry_args, SSH_OPEN_TIMEOUT_NS, sig_watcher_opt, mut cancelled_by) {
+                            .Ok((.Code { code: 0 }, _)) => {
+                                return .Ok(SshPeerTunnel {
+                                    peer: peer.clone(),
+                                    port,
+                                    ctl_dir,
+                                    isolated_ctl: .None,
+                                    used_mux: true,
+                                    closed: false,
+                                    ssh_bin: ssh_bin.clone(),
+                                })
+                            }
+                            .Ok((exit, stderr_text)) => {
+                                last_err = format_ssh_exit_err("ssh -O forward", exit, stderr_text)
+                            }
+                            .Err(msg) => {
+                                if cancelled_by is .Some(_) {
+                                    let cancel_args = build_ssh_mux_cancel_args(peer, port, ctl_dir)
+                                    let _comp = match run_ssh_bounded_no_sig(ssh_bin, cancel_args, SSH_CLOSE_TIMEOUT_NS) {
+                                        .Ok(_) => true
+                                        .Err(_) => false
+                                    }
+                                    return .Err(msg)
+                                }
+                                last_err = msg
+                            }
+                        }
+                    }
+                    .Ok((exit, stderr_text)) => {
+                        return .Err(format_ssh_exit_err("ssh ControlMaster start", exit, stderr_text))
+                    }
+                    .Err(msg) => {
+                        return .Err(msg)
+                    }
+                }
+            }
+        }
+        return .Err(last_err)
+    }
+
+    let tmp_dir = create_isolated_ctl_dir()?
+    let ctl_sock = "$tmp_dir/s"
+    let last_err = "SSH isolated forward failed"
+    for _attempt in 0..SSH_PORT_RETRY_LIMIT {
+        let port = match allocate_ephemeral_port() {
+            .Ok(p) => p
+            .Err(msg) => {
+                if remove_tree_best_effort(tmp_dir) is .Err(cleanup_err) {
+                    return .Err("$msg ($cleanup_err)")
+                }
+                return .Err(msg)
+            }
+        }
+        let iso_args = build_ssh_isolated_forward_args(peer, port, ctl_sock)
+        match run_ssh_bounded_with_signals(ssh_bin, iso_args, SSH_OPEN_TIMEOUT_NS, sig_watcher_opt, mut cancelled_by) {
+            .Ok((.Code { code: 0 }, _)) => {
+                return .Ok(SshPeerTunnel {
+                    peer: peer.clone(),
+                    port,
+                    ctl_dir: tmp_dir,
+                    isolated_ctl: .Some(ctl_sock),
+                    used_mux: false,
+                    closed: false,
+                    ssh_bin: ssh_bin.clone(),
+                })
+            }
+            .Ok((exit, stderr_text)) => {
+                last_err = format_ssh_exit_err("ssh isolated forward", exit, stderr_text)
+            }
+            .Err(msg) => {
+                last_err = msg
+                if cancelled_by is .Some(_) {
+                    let exit_args = build_ssh_isolated_exit_args(peer, ctl_sock)
+                    let _comp = match run_ssh_bounded_no_sig(ssh_bin, exit_args, SSH_CLOSE_TIMEOUT_NS) {
+                        .Ok(_) => true
+                        .Err(_) => false
+                    }
+                    if remove_tree_best_effort(tmp_dir) is .Err(cleanup_err) {
+                        return .Err("$last_err ($cleanup_err)")
+                    }
+                    return .Err(last_err)
+                }
+            }
+        }
+    }
+    if remove_tree_best_effort(tmp_dir) is .Err(cleanup_err) {
+        return .Err("$last_err ($cleanup_err)")
+    }
+    .Err(last_err)
+}
+
+/// Opens an OpenSSH local port-forward tunnel (`127.0.0.1:<port> -> 127.0.0.1:5037`)
+/// to `peer`, polling `sig_watcher_opt` during bounded SSH waits and setting `cancelled_by`
+/// if interrupted by a watched signal.
+pub fn SshPeerTunnel.open_with_signals(
+    peer: str,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
+    mut cancelled_by: Option<std.sys.Signal>,
+) -> Result<SshPeerTunnel, str> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Signals,
+    std.sys.Clock,
+} {
+    SshPeerTunnel.open_with_ssh_bin(
+        peer,
+        "ssh",
+        std.sys.Env.var_non_empty("XDG_RUNTIME_DIR"),
+        std.sys.Env.var_non_empty("HOME"),
+        sig_watcher_opt,
+        mut cancelled_by,
+    )
+}
+
+/// Opens an OpenSSH local port-forward tunnel (`127.0.0.1:<port> -> 127.0.0.1:5037`)
+/// to `peer`, preferring a warm shared ControlMaster and falling back to an isolated
+/// temporary control socket when no short shared control path is available.
+priv fn drop_sig_opt(move opt: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    if move opt is .Some(w) {
+        let _closed = match try std.sys.Signals.close(move w) {
+            .Ok(()) => true
+            .Err(_) => false
+        }
+    }
+}
+
+pub fn SshPeerTunnel.open(peer: str) -> Result<SshPeerTunnel, str> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Signals,
+    std.sys.Clock,
+} {
+    let no_sig: Option<std.sys.SignalWatcher> = .None
+    defer drop_sig_opt(move no_sig)
+    let ignored_sig: Option<std.sys.Signal> = .None
+    SshPeerTunnel.open_with_signals(peer, no_sig, mut ignored_sig)
+}
+
+/// Closes the SSH peer tunnel with a bounded 2 s timeout, returning any `-O cancel`,
+/// `-O exit`, or temporary directory cleanup failure instead of discarding it.
+pub fn SshPeerTunnel.close_checked(
+    move t: SshPeerTunnel,
+) -> Result<(), str> needs { std.sys.Process, std.sys.Fs } {
+    let SshPeerTunnel { peer, port, ctl_dir, isolated_ctl, used_mux, closed, ssh_bin } = move t
+    if closed {
+        return .Ok(())
+    }
+    match isolated_ctl {
+        .Some(ctl_sock) => {
+            let args = build_ssh_isolated_exit_args(peer, ctl_sock)
+            let ssh_err: Option<str> = match run_ssh_bounded_no_sig(ssh_bin, args, SSH_CLOSE_TIMEOUT_NS) {
+                .Ok((.Code { code: 0 }, _)) => .None
+                .Ok((exit, stderr_text)) => .Some(format_ssh_exit_err("ssh -O exit", exit, stderr_text))
+                .Err(msg) => .Some(msg)
+            }
+            let cleanup_err: Option<str> = match remove_tree_best_effort(ctl_dir) {
+                .Ok(()) => .None
+                .Err(msg) => .Some(msg)
+            }
+            match (ssh_err, cleanup_err) {
+                (.None, .None) => .Ok(())
+                (.Some(e1), .None) => .Err(e1)
+                (.None, .Some(e2)) => .Err(e2)
+                (.Some(e1), .Some(e2)) => .Err("$e1; $e2")
+            }
+        }
+        .None => {
+            if used_mux && !ctl_dir.is_empty() {
+                let args = build_ssh_mux_cancel_args(peer, port, ctl_dir)
+                match run_ssh_bounded_no_sig(ssh_bin, args, SSH_CLOSE_TIMEOUT_NS) {
+                    .Ok((.Code { code: 0 }, _)) => .Ok(())
+                    .Ok((exit, stderr_text)) => .Err(format_ssh_exit_err("ssh -O cancel", exit, stderr_text))
+                    .Err(msg) => .Err(msg)
+                }
+            } else {
+                .Ok(())
+            }
+        }
+    }
+}
+
+/// Closes the SSH peer tunnel with a bounded 2 s timeout, returning any `-O cancel`,
+/// `-O exit`, or temporary directory cleanup failure so callers cannot silently discard it.
+pub fn SshPeerTunnel.close(
+    move t: SshPeerTunnel,
+) -> Result<(), str> needs { std.sys.Process, std.sys.Fs } {
+    t.close_checked()
+}

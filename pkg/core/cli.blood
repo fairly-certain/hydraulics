@@ -275,6 +275,30 @@ priv fn parse_ipv4(move s: str) -> Result<str, str> {
     .Ok(s)
 }
 
+/// Validates an OpenSSH peer alias or hostname passed via `--peer`.
+/// Requires non-empty, `<= 128` bytes, no leading `-`, printable ASCII (`0x21..=0x7e`),
+/// and excludes shell metacharacters, slashes, and `%` ControlPath expansion tokens.
+pub fn is_valid_ssh_peer(s: str) -> bool {
+    let n = s.len()
+    if n == 0 || n > 128 {
+        return false
+    }
+    if s.byte(0) == '-' {
+        return false
+    }
+    for i in 0..n {
+        let b = s.byte(i)
+        if b < 0x21 || b > 0x7e {
+            return false
+        }
+        match b {
+            ';' | '|' | '&' | '`' | '$' | '\'' | '"' | '\\' | '/' | '%' => return false
+            _ => ()
+        }
+    }
+    true
+}
+
 priv fn parse_hex_char(c: u8) -> Option<u8> {
     if c >= '0' && c <= '9' { return .Some(c - '0') }
     if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
@@ -1022,6 +1046,13 @@ priv fn apply_long_option(
             }
             opts.daemon_cmd = "start"
         }
+        "peer" => {
+            let host = take_value(args, mut idx, move eq_val, "--peer")?
+            if !is_valid_ssh_peer(host) {
+                return .Err("invalid --peer SSH host: $host")
+            }
+            opts.peer = host
+        }
         _ => return .Err("unknown option: --$name")
     }
     .Ok(())
@@ -1105,6 +1136,18 @@ priv fn apply_short_group(
 }
 
 priv fn validate_and_resolve(mut opts: Options) -> Result<(), str> {
+    if !opts.peer.is_empty() {
+        if opts.direct_usb {
+            return .Err("--peer cannot be combined with --direct-usb")
+        }
+        if opts.otg {
+            return .Err("--peer cannot be combined with --otg")
+        }
+        if opts.probe_usb {
+            return .Err("--peer cannot be combined with --probe-usb")
+        }
+    }
+
     if opts.list_sessions || opts.probe_usb || !opts.daemon_cmd.is_empty() {
         return .Ok(())
     }

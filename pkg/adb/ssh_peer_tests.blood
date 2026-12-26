@@ -1,0 +1,375 @@
+namespace hydraulics.adb
+
+priv fn assert_double_dash_before_peer(args: [str], peer: str) {
+    let n = args.len()
+    let found_idx: Option<u64> = loop (i: u64 = 0) {
+        if i >= n {
+            break .None
+        }
+        if args[i] == "--" {
+            break .Some(i)
+        }
+        continue(i + 1)
+    }
+    let .Some(idx) = found_idx else {
+        assert false
+    }
+    assert idx + 1 < n
+    assert args[idx + 1] == peer
+}
+
+test "ssh_peer select_ssh_control_dir enforces macOS sun_path length cap and safety" {
+    assert select_ssh_control_dir(.Some("/run/user/1000"), .Some("/home/user"))
+        == .Some("/run/user/1000/hydraulics-ssh")
+
+    assert select_ssh_control_dir(.None, .Some("/home/alice"))
+        == .Some("/home/alice/.cache/hydraulics-ssh")
+
+    // Exactly 45 bytes passes: 30-byte base + "/hydraulics-ssh" (15 bytes) = 45
+    let exact_base = "/tmp/1234567890123456789012345"
+    let exact_cand = "$exact_base/hydraulics-ssh"
+    assert exact_cand.len() == SSH_CONTROL_DIR_MAX_LEN
+    assert select_ssh_control_dir(.Some(exact_base), .None) == .Some(exact_cand)
+
+    // 46 bytes rejected, falls back to shorter HOME
+    let too_long_xdg = "/tmp/12345678901234567890123456"
+    assert ("$too_long_xdg/hydraulics-ssh").len() == SSH_CONTROL_DIR_MAX_LEN + 1
+    assert select_ssh_control_dir(.Some(too_long_xdg.clone()), .Some("/Users/m"))
+        == .Some("/Users/m/.cache/hydraulics-ssh")
+
+    // Both too long -> None (triggers isolated temp control socket fallback)
+    assert select_ssh_control_dir(.Some(too_long_xdg), .Some("/Users/very-long-account-name-exceeds-cap"))
+        == .None
+
+    // Unsafe characters rejected: whitespace, %, control chars
+    assert select_ssh_control_dir(.Some("/tmp/has space"), .Some("/home/ok"))
+        == .Some("/home/ok/.cache/hydraulics-ssh")
+    assert select_ssh_control_dir(.Some("/tmp/bad%dir"), .Some("/home/ok"))
+        == .Some("/home/ok/.cache/hydraulics-ssh")
+    assert select_ssh_control_dir(.Some("/tmp/bad\tdir"), .None) == .None
+    assert select_ssh_control_dir(.Some("/tmp/bad\ndir"), .None) == .None
+    assert select_ssh_control_dir(.Some(""), .Some("")) == .None
+    assert select_ssh_control_dir(.None, .None) == .None
+}
+
+test "ssh_peer argv builders include exact options and -- separator before peer" {
+    let ctl_dir = "/run/user/1000/hydraulics-ssh"
+    let ctl_sock = "/tmp/hyd-ssh-1234-deadbeef/s"
+    let peer = "mac"
+
+    let fwd = build_ssh_mux_forward_args(peer, 45037, ctl_dir)
+    assert fwd == [
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=3",
+        "-o", "ControlPath=/run/user/1000/hydraulics-ssh/%C",
+        "-O", "forward",
+        "-L", "127.0.0.1:45037:127.0.0.1:5037",
+        "--", "mac",
+    ]
+    assert_double_dash_before_peer(fwd, peer)
+
+    let start = build_ssh_mux_start_args(peer, ctl_dir)
+    assert start == [
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=3",
+        "-o", "ControlMaster=auto",
+        "-o", "ControlPath=/run/user/1000/hydraulics-ssh/%C",
+        "-o", "ControlPersist=60",
+        "--", "mac",
+        "true",
+    ]
+    assert_double_dash_before_peer(start, peer)
+
+    let cancel = build_ssh_mux_cancel_args(peer, 45037, ctl_dir)
+    assert cancel == [
+        "-o", "ControlPath=/run/user/1000/hydraulics-ssh/%C",
+        "-O", "cancel",
+        "-L", "127.0.0.1:45037:127.0.0.1:5037",
+        "--", "mac",
+    ]
+    assert_double_dash_before_peer(cancel, peer)
+
+    let iso = build_ssh_isolated_forward_args("dev-box.local", 46037, ctl_sock)
+    assert iso == [
+        "-f", "-N", "-M",
+        "-S", "/tmp/hyd-ssh-1234-deadbeef/s",
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=3",
+        "-o", "ExitOnForwardFailure=yes",
+        "-o", "ControlPersist=no",
+        "-L", "127.0.0.1:46037:127.0.0.1:5037",
+        "--", "dev-box.local",
+    ]
+    assert_double_dash_before_peer(iso, "dev-box.local")
+
+    let iso_exit = build_ssh_isolated_exit_args("dev-box.local", ctl_sock)
+    assert iso_exit == [
+        "-S", "/tmp/hyd-ssh-1234-deadbeef/s",
+        "-O", "exit",
+        "--", "dev-box.local",
+    ]
+    assert_double_dash_before_peer(iso_exit, "dev-box.local")
+}
+
+priv fn assert_open_rejected(peer: str) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Signals,
+    std.sys.Clock,
+} {
+    match SshPeerTunnel.open(peer) {
+        .Err(_) => ()
+        .Ok(t) => {
+            let _ = t.close()
+            assert false
+        }
+    }
+}
+
+test "ssh_peer open rejects invalid peer names before touching network or ssh" {
+    provide { std.sys.Host } {
+        assert_open_rejected("")
+        assert_open_rejected("-oProxyCommand=id")
+        assert_open_rejected("bad host")
+        assert_open_rejected("a;b")
+        assert_open_rejected("host/sub")
+        assert_open_rejected("host%C")
+    }
+}
+
+priv fn write_fake_ssh(dir: str, name: str, body: str) -> str needs {
+    std.sys.Fs,
+    std.sys.Process,
+} fails {
+    std.sys.IoError,
+    std.sys.Nonzero,
+} {
+    let path = std.path.join(dir, name)
+    std.sys.write_text(path, body)?
+    let cmd = std.sys.command("/bin/chmod")
+    std.sys.arg(mut cmd, "0755")
+    std.sys.arg(mut cmd, path)
+    let _ = std.sys.Process.run(cmd)?
+    path
+}
+
+priv fn run_sh_cmd(cmd_args: [str]) needs {
+    std.sys.Process,
+} fails {
+    std.sys.IoError,
+    std.sys.Nonzero,
+} {
+    let cmd = std.sys.command(cmd_args[0])
+    for i in 1..cmd_args.len() {
+        std.sys.arg(mut cmd, cmd_args[i])
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+test "ssh_peer verify_private_dir accepts 0700 and rejects 0755 and symlinks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hs_perm_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let good_dir = std.path.join(tmp.path(), "good")
+        std.sys.Fs.create_dir_mode(good_dir, 0o700)?
+        assert verify_private_dir(good_dir) is .Ok(())
+
+        let bad_dir = std.path.join(tmp.path(), "bad")
+        std.sys.Fs.create_dir_mode(bad_dir, 0o755)?
+        // Ensure umask didn't strip group/other bits.
+        run_sh_cmd(["/bin/chmod", "0755", bad_dir.clone()])?
+        match verify_private_dir(bad_dir) {
+            .Err(msg) => assert msg.contains("permissions")
+            .Ok(()) => assert false
+        }
+
+        let link_path = std.path.join(tmp.path(), "link")
+        run_sh_cmd(["/bin/ln", "-s", good_dir.clone(), link_path.clone()])?
+        match verify_private_dir(link_path) {
+            .Err(msg) => assert msg.contains("not a directory")
+            .Ok(()) => assert false
+        }
+    }
+}
+
+priv fn make_short_ctl_base(tag: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let (pid, seed) = std.sys.Fs.temp_seed(tag)
+    let now = std.sys.Clock.now()
+    let short_nonce = (seed ^ now) & 0xFFFF
+    let pid_u = if pid < 0 { 0 } else { pid.to_u64() }
+    let dir = "/tmp/$tag-$pid_u-$short_nonce"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    dir
+}
+
+priv fn remove_short_dir_quiet(dir: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
+
+test "ssh_peer warm mux opens forwards and close_checked runs exact -O cancel args" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hs_m_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let short_base = make_short_ctl_base("hm")?
+        defer remove_short_dir_quiet(short_base)
+        let ctl_dir = std.path.join(short_base, "hydraulics-ssh")
+        assert ctl_dir.len() <= SSH_CONTROL_DIR_MAX_LEN
+
+        let log_path = std.path.join(tmp.path(), "args.log")
+        let script = "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '$log_path'\nexit 0\n"
+        let fake_ssh = write_fake_ssh(tmp.path(), "fake-ssh", script)?
+
+        let no_sig: Option<std.sys.SignalWatcher> = .None
+        defer drop_sig_opt(move no_sig)
+        let cancelled_by: Option<std.sys.Signal> = .None
+        let tunnel = match SshPeerTunnel.open_with_ssh_bin(
+            "mac",
+            fake_ssh,
+            .Some(short_base.clone()),
+            .None,
+            no_sig,
+            mut cancelled_by,
+        ) {
+            .Ok(t) => move t
+            .Err(_) => {
+                assert false
+                return ()
+            }
+        }
+        assert cancelled_by is .None
+        let port = tunnel.port
+        assert port > 0
+        assert tunnel.used_mux
+        assert tunnel.close_checked() is .Ok(())
+
+        let logged = std.sys.Fs.read_text(log_path)?
+        let lines = logged.trim().split("\n")
+        assert lines.len() == 2
+        assert lines[0] == std.text.join(build_ssh_mux_forward_args("mac", port, ctl_dir), " ")
+        assert lines[1] == std.text.join(build_ssh_mux_cancel_args("mac", port, ctl_dir), " ")
+    }
+}
+
+test "ssh_peer isolated fallback creates 0700 dir runs -O exit and cleans up" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hs_i_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let short_base = make_short_ctl_base("hi")?
+        defer remove_short_dir_quiet(short_base)
+
+        let log_path = std.path.join(tmp.path(), "args.log")
+        let script = "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '$log_path'\nexit 0\n"
+        let fake_ssh = write_fake_ssh(tmp.path(), "fake-ssh", script)?
+
+        // Create a 0755 shared dir under a short base path to prove verify_private_dir
+        // rejects it and forces fallback to an isolated 0700 temp dir.
+        let insecure_shared = std.path.join(short_base, "hydraulics-ssh")
+        assert insecure_shared.len() <= SSH_CONTROL_DIR_MAX_LEN
+        std.sys.Fs.create_dir_mode(insecure_shared, 0o755)?
+        run_sh_cmd(["/bin/chmod", "0755", insecure_shared.clone()])?
+
+        let no_sig: Option<std.sys.SignalWatcher> = .None
+        defer drop_sig_opt(move no_sig)
+        let cancelled_by: Option<std.sys.Signal> = .None
+        let tunnel = match SshPeerTunnel.open_with_ssh_bin(
+            "dev-box.local",
+            fake_ssh,
+            .Some(short_base.clone()),
+            .None,
+            no_sig,
+            mut cancelled_by,
+        ) {
+            .Ok(t) => move t
+            .Err(_) => {
+                assert false
+                return ()
+            }
+        }
+        let port = tunnel.port
+        assert !tunnel.used_mux
+        let iso_dir = tunnel.ctl_dir.clone()
+        assert iso_dir != insecure_shared
+        assert verify_private_dir(iso_dir) is .Ok(())
+        let ctl_sock = "$iso_dir/s"
+
+        assert tunnel.close_checked() is .Ok(())
+        assert !std.sys.Fs.exists(iso_dir)?
+
+        let logged = std.sys.Fs.read_text(log_path)?
+        let lines = logged.trim().split("\n")
+        assert lines.len() == 2
+        assert lines[0] == std.text.join(build_ssh_isolated_forward_args("dev-box.local", port, ctl_sock), " ")
+        assert lines[1] == std.text.join(build_ssh_isolated_exit_args("dev-box.local", ctl_sock), " ")
+    }
+}
+
+test "ssh_peer close_checked surfaces non-zero exit and stderr on mux cancel and isolated exit" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hs_f_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let short_base = make_short_ctl_base("hf")?
+        defer remove_short_dir_quiet(short_base)
+        assert std.path.join(short_base, "hydraulics-ssh").len() <= SSH_CONTROL_DIR_MAX_LEN
+
+        let script = "#!/bin/sh\ncase \" $* \" in\n  *\" -O cancel \"*|*\" -O exit \"*) echo \"mux master gone\" >&2; exit 255 ;;\nesac\nexit 0\n"
+        let fake_ssh = write_fake_ssh(tmp.path(), "fake-ssh", script)?
+
+        // Warm mux cancel failure
+        let no_sig: Option<std.sys.SignalWatcher> = .None
+        defer drop_sig_opt(move no_sig)
+        let cancelled_by: Option<std.sys.Signal> = .None
+        let mux_tunnel = match SshPeerTunnel.open_with_ssh_bin(
+            "mac",
+            fake_ssh,
+            .Some(short_base.clone()),
+            .None,
+            no_sig,
+            mut cancelled_by,
+        ) {
+            .Ok(t) => move t
+            .Err(_) => {
+                assert false
+                return ()
+            }
+        }
+        assert mux_tunnel.used_mux
+        match mux_tunnel.close_checked() {
+            .Err(msg) => {
+                assert msg.contains("ssh -O cancel")
+                assert msg.contains("255")
+                assert msg.contains("mux master gone")
+            }
+            .Ok(()) => assert false
+        }
+
+        // Isolated exit failure still removes temporary dir and reports exit + stderr
+        let iso_tunnel = match SshPeerTunnel.open_with_ssh_bin(
+            "mac",
+            fake_ssh,
+            .None,
+            .None,
+            no_sig,
+            mut cancelled_by,
+        ) {
+            .Ok(t) => move t
+            .Err(_) => {
+                assert false
+                return ()
+            }
+        }
+        assert !iso_tunnel.used_mux
+        let iso_dir = iso_tunnel.ctl_dir.clone()
+        match iso_tunnel.close_checked() {
+            .Err(msg) => {
+                assert msg.contains("ssh -O exit")
+                assert msg.contains("255")
+                assert msg.contains("mux master gone")
+            }
+            .Ok(()) => assert false
+        }
+        assert !std.sys.Fs.exists(iso_dir)?
+    }
+}

@@ -2788,6 +2788,78 @@ int32_t hyd_vdec_get_bgra(
     return 0;
 }
 
+static void hyd_bgra_to_rgba_inplace(uint8_t *buf, size_t pixels) {
+    for (size_t i = 0; i < pixels; i++) {
+        uint8_t *p = buf + i * 4u;
+        uint8_t b = p[0];
+        p[0] = p[2];
+        p[2] = b;
+        p[3] = 255u;
+    }
+}
+
+int32_t hyd_dec_snapshot_rgba(
+    uint64_t dec_handle,
+    uint8_t *out_rgba,
+    size_t out_cap,
+    uint32_t *out_w,
+    uint32_t *out_h) {
+    if (out_w != NULL) *out_w = 0;
+    if (out_h != NULL) *out_h = 0;
+
+    HydVideoDecoder *dec = (HydVideoDecoder *)(uintptr_t)dec_handle;
+    if (dec == NULL) {
+        return -EINVAL;
+    }
+    if (!dec->has_frame || dec->latest_frame == NULL) {
+        return -EAGAIN;
+    }
+    const AVFrame *sw = hyd_vdec_ensure_sw_frame(dec);
+    if (sw == NULL) {
+        return -EIO;
+    }
+    int w_i = sw->width;
+    int h_i = sw->height;
+    if (w_i <= 0 || h_i <= 0 ||
+        (uint32_t)w_i > HYD_MAX_DIM || (uint32_t)h_i > HYD_MAX_DIM) {
+        return -EINVAL;
+    }
+    uint32_t w = (uint32_t)w_i;
+    uint32_t h = (uint32_t)h_i;
+    if (out_w != NULL) *out_w = w;
+    if (out_h != NULL) *out_h = h;
+
+    size_t row_bytes = (size_t)w * 4u;
+    if ((size_t)h > SIZE_MAX / row_bytes) {
+        return -EOVERFLOW;
+    }
+    size_t need = row_bytes * (size_t)h;
+    if (out_rgba == NULL || out_cap < need) {
+        return -ENOBUFS;
+    }
+
+    if (sw->format == AV_PIX_FMT_RGBA) {
+        const uint8_t *sp = sw->data[0];
+        if (sp == NULL || sw->linesize[0] < 0 || (size_t)sw->linesize[0] < row_bytes) {
+            return -EINVAL;
+        }
+        for (uint32_t y = 0; y < h; y++) {
+            uint8_t *d = out_rgba + (size_t)y * row_bytes;
+            memcpy(d, sp + (size_t)y * (size_t)sw->linesize[0], row_bytes);
+            for (uint32_t x = 0; x < w; x++) {
+                d[(size_t)x * 4u + 3u] = 255u;
+            }
+        }
+        return 0;
+    }
+
+    if (hyd_convert_frame_to_bgra(sw, out_rgba, (uint32_t)row_bytes) < 0) {
+        return -ENOTSUP;
+    }
+    hyd_bgra_to_rgba_inplace(out_rgba, (size_t)w * (size_t)h);
+    return 0;
+}
+
 int32_t hyd_vdec_reset(uint64_t handle) {
     HydVideoDecoder *dec = (HydVideoDecoder *)(uintptr_t)handle;
     if (dec == NULL || dec->ctx == NULL) {

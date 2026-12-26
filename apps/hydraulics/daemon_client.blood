@@ -1838,7 +1838,7 @@ pub fn run_daemon_status(options: hydraulics.core.Options) -> u8 needs {
     std.sys.Clock,
     std.sys.Stdio,
 } {
-    let endpoint = resolve_adb_endpoint()
+    let endpoint = resolve_adb_endpoint_for(options)
     let serial = match select_device_serial(endpoint, options) {
         .Ok(s) => s
         .Err(msg) => {
@@ -1896,7 +1896,7 @@ pub fn run_daemon_stop(options: hydraulics.core.Options) -> u8 needs {
     std.sys.Clock,
     std.sys.Stdio,
 } {
-    let endpoint = resolve_adb_endpoint()
+    let endpoint = resolve_adb_endpoint_for(options)
     let serial = match select_device_serial(endpoint, options) {
         .Ok(s) => s
         .Err(msg) => {
@@ -1967,7 +1967,7 @@ pub fn run_daemon_start(options: hydraulics.core.Options) -> u8 needs {
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
 } {
-    let endpoint = resolve_adb_endpoint()
+    let endpoint = resolve_adb_endpoint_for(options)
     let serial = match select_device_serial(endpoint, options) {
         .Ok(s) => s
         .Err(msg) => {
@@ -2105,9 +2105,13 @@ pub fn apply_abr_action_hyd1(
 /// Runs a headless `HYD1` session (`--no-window`, `--headless-probe`, `--no-playback`, `--no-video-playback`)
 /// when daemon mode is enabled and a compatible native server JAR is available.
 /// Returns `.None` to fall back cleanly to the legacy v1 `run_loopback` path.
-pub fn run_hyd1_headless(options: hydraulics.core.Options) -> Option<u8> needs {
+pub fn run_hyd1_headless(
+    options: hydraulics.core.Options,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
+) -> Option<u8> needs {
     std.sys.Net,
     std.sys.Poll,
+    std.sys.Signals,
     std.sys.Env,
     std.sys.Fs,
     std.sys.Clock,
@@ -2117,7 +2121,7 @@ pub fn run_hyd1_headless(options: hydraulics.core.Options) -> Option<u8> needs {
     hydraulics.media.native.IoSinkSys,
     hydraulics.media.native.UsbSys,
 } {
-    let endpoint = resolve_adb_endpoint()
+    let endpoint = resolve_adb_endpoint_for(options)
     let serial = match select_device_serial(endpoint, options) {
         .Ok(s) => s
         .Err(msg) => {
@@ -2250,6 +2254,24 @@ pub fn run_hyd1_headless(options: hydraulics.core.Options) -> Option<u8> needs {
         return .Some(1)
     }
     defer deregister_quiet(mut poller, conn.fd)
+    let sig_registered = false
+    if sig_watcher_opt is .Some(sw) {
+        if std.sys.Signals.poll_fd(sw) is .Some(sfd) {
+            if (try std.sys.Poll.register_fd(mut poller, sfd, std.sys.Token { raw: TOK_SIGNAL }, std.sys.Interest.of(.Readable))) is .Ok(()) {
+                sig_registered = true
+            }
+        }
+    }
+    defer if sig_registered {
+        if sig_watcher_opt is .Some(sw) {
+            if std.sys.Signals.poll_fd(sw) is .Some(sfd) {
+                if (try std.sys.Poll.deregister_fd(mut poller, sfd)) is .Err(e) {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: failed deregistering signal fd: ${e}")
+                }
+            }
+        }
+    }
+    let terminated_by_sig: Option<std.sys.Signal> = .None
 
     if !options.no_control && options.turn_screen_off {
         let dl = std.sys.Clock.now().saturating_add(DAEMON_RPC_TIMEOUT_NS)
@@ -2351,9 +2373,19 @@ pub fn run_hyd1_headless(options: hydraulics.core.Options) -> Option<u8> needs {
             }
         }
         let sock_ready = false
+        let sig_ready = false
         for ev in events {
             if ev.token.raw == TOK_VIDEO && (ev.readable || ev.hangup || ev.error) {
                 sock_ready = true
+            } else if ev.token.raw == TOK_SIGNAL && (ev.readable || ev.hangup || ev.error) {
+                sig_ready = true
+            }
+        }
+        if sig_ready {
+            if poll_signal_opt(sig_watcher_opt) is .Some(sig) {
+                terminated_by_sig = .Some(sig)
+                stop_loop = true
+                continue
             }
         }
         if !sock_ready {
@@ -2682,9 +2714,13 @@ pub fn run_hyd1_headless(options: hydraulics.core.Options) -> Option<u8> needs {
             std.sys.Stdio.eprintln("[hydraulics] warn: failed powering off device on close: $msg")
         }
     }
-    if recorder.finish(exit_code == 0) is .Err(msg) {
+    let clean_stop = exit_code == 0
+    if recorder.finish(clean_stop) is .Err(msg) {
         std.sys.Stdio.eprintln("[hydraulics] error: $msg")
         exit_code = 1
+    }
+    if terminated_by_sig is .Some(sig) && exit_code == 0 {
+        exit_code = (128 + sig.number()).to_u8()
     }
     let summary = telemetry.summarize()
     let dev_enc_p50_us: u64 = if dev_enc_count == 0 {
