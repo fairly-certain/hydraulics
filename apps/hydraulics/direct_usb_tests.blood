@@ -1003,6 +1003,7 @@ test "drain_clients_io_and_proto visits all 3 simultaneous clients without skipp
             assert false
         }
         defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, false)?
         let poller = std.sys.Poll.open()?
         defer {
             let _ = try std.sys.Poll.close(mut poller)
