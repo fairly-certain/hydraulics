@@ -182,8 +182,36 @@ verify_so() {
     echo "[build-android-server] Verified ${label}: JNI_OnLoad exported, no glibc NEEDED entries"
 }
 
+find_zipalign() {
+    local d8_dir
+    d8_dir="$(dirname "${D8}")"
+    if [ -x "${d8_dir}/zipalign" ]; then
+        echo "${d8_dir}/zipalign"
+        return 0
+    fi
+    if [ -x "${SDK_ROOT}/build-tools/35.0.0/zipalign" ]; then
+        echo "${SDK_ROOT}/build-tools/35.0.0/zipalign"
+        return 0
+    fi
+    local best=""
+    for candidate in "${SDK_ROOT}"/build-tools/*/zipalign; do
+        [ -x "${candidate}" ] && best="${candidate}"
+    done
+    if [ -n "${best}" ]; then
+        echo "${best}"
+        return 0
+    fi
+    if command -v zipalign >/dev/null 2>&1; then
+        command -v zipalign
+        return 0
+    fi
+    echo "zipalign not found under ${SDK_ROOT}/build-tools or PATH" >&2
+    exit 1
+}
+
 ANDROID_JAR="$(find_android_jar)"
 D8="$(find_d8)"
+ZIPALIGN="$(find_zipalign)"
 JAVAC="$(command -v javac || true)"
 ZIP="$(command -v zip || true)"
 [ -n "${JAVAC}" ] || { echo "javac not found in PATH" >&2; exit 1; }
@@ -347,11 +375,13 @@ normalize_mtime() {
     fi
 }
 
+JAR_TMP="${OUT_DIR}/hydraulics-server-unaligned.jar"
+rm -f "${JAR_TMP}"
 echo "[build-android-server] Packaging ${JAR_OUT}..."
 normalize_mtime "${DEX_DIR}/classes.dex"
 (
     cd "${DEX_DIR}"
-    TZ=UTC "${ZIP}" -q -X -9 "${JAR_OUT}" classes.dex
+    TZ=UTC "${ZIP}" -q -X -9 "${JAR_TMP}" classes.dex
 )
 
 if [ "${SKIP_NATIVE}" -eq 0 ]; then
@@ -369,10 +399,16 @@ if [ "${SKIP_NATIVE}" -eq 0 ]; then
     fi
     (
         cd "${STAGE_DIR}"
-        TZ=UTC "${ZIP}" -q -X -0 "${JAR_OUT}" "${SO_ENTRIES[@]}"
+        TZ=UTC "${ZIP}" -q -X -0 "${JAR_TMP}" "${SO_ENTRIES[@]}"
     )
     rm -rf "${STAGE_DIR}"
-    echo "[build-android-server] Packaged classes.dex + uncompressed ${SO_ENTRIES[*]} -> ${JAR_OUT}"
+    "${ZIPALIGN}" -P 16 -f 4 "${JAR_TMP}" "${JAR_OUT}"
+    rm -f "${JAR_TMP}"
+    "${ZIPALIGN}" -c -P 16 4 "${JAR_OUT}"
+    echo "[build-android-server] Packaged & 16 KB zipaligned classes.dex + uncompressed ${SO_ENTRIES[*]} -> ${JAR_OUT}"
 else
-    echo "[build-android-server] Packaged classes.dex (--skip-native; native .so omitted) -> ${JAR_OUT}"
+    "${ZIPALIGN}" -P 16 -f 4 "${JAR_TMP}" "${JAR_OUT}"
+    rm -f "${JAR_TMP}"
+    "${ZIPALIGN}" -c -P 16 4 "${JAR_OUT}"
+    echo "[build-android-server] Packaged & zipaligned classes.dex (--skip-native; native .so omitted) -> ${JAR_OUT}"
 fi

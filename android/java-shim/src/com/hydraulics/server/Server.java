@@ -67,6 +67,9 @@ public final class Server {
         int parseRc = NativeBridge.nativeParseAndValidate(args, p, s);
         if (parseRc != 0) { Log.e("Invalid server arguments (native code " + parseRc + ")"); return 1; }
         Log.setLevel((int) p[NativeBridge.P_LOG_LEVEL]);
+        String loadMsg = NativeBridge.lastLoadMessage();
+        if (!loadMsg.isEmpty()) { Log.d(loadMsg); }
+        boolean keepJar = p[NativeBridge.P_KEEP_JAR] != 0;
 
         Log.i("Device: [" + Build.MANUFACTURER + "] " + Build.BRAND + " " + Build.MODEL
                 + " (Android " + Build.VERSION.RELEASE + ")");
@@ -75,7 +78,7 @@ public final class Server {
         if (listFlags != 0) {
             try { runListQueries(listFlags); }
             finally {
-                if (p[NativeBridge.P_CLEANUP] != 0 && !SERVER_PATH.isEmpty()) {
+                if (p[NativeBridge.P_CLEANUP] != 0 && !keepJar && !SERVER_PATH.isEmpty()) {
                     File self = new File(SERVER_PATH);
                     if (self.exists() && !self.delete()) { Log.w("Could not unlink " + SERVER_PATH); }
                 }
@@ -144,7 +147,7 @@ public final class Server {
 
         long wdHandle = p[NativeBridge.P_CLEANUP] != 0
                 ? NativeBridge.nativeStartCleanupWatchdog(
-                        SERVER_PATH,
+                        keepJar ? "" : SERVER_PATH,
                         restoreStay,
                         restoreStay ? origStay : -1,
                         restoreTouches,

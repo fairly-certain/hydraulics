@@ -196,6 +196,37 @@ priv fn validate_no_nul(val: str, field: str) fails { AdbSmartError } {
     }
 }
 
+priv fn validate_sync_stat_path(remote_path: str) fails { AdbSmartError } {
+    if remote_path.is_empty() {
+        fail .Protocol("empty remote_path")
+    }
+    if remote_path.len() > ADB_SYNC_MAX_PATH {
+        fail .TooLarge
+    }
+    for i in 0..remote_path.len() {
+        let b = remote_path.byte(i)
+        if b == 0 {
+            fail .Protocol("embedded NUL in remote_path")
+        }
+        if b == '\n' || b == '\r' {
+            fail .Protocol("newline in remote_path")
+        }
+    }
+}
+
+/// File metadata returned by the ADB `sync:` `STAT` request (`lstat` on device).
+@derive(Copy, Eq, Show)
+pub struct RemoteStat {
+    pub mode: u32
+    pub size: u32
+    pub mtime: u32
+}
+
+/// Returns `true` when `mode` identifies a POSIX regular file (`S_IFREG`).
+pub fn RemoteStat.is_regular_file(s: RemoteStat) -> bool {
+    (s.mode & 0o170000u32) == 0o100000u32
+}
+
 priv fn bytes_eq4(raw: [u8], expected: [u8; 4]) -> bool {
     raw.len() == 4
         && raw[0] == expected[0]
@@ -1426,6 +1457,103 @@ pub fn smart_push_bytes_with_timeout(
     let quit_pkt = std.bytes.Bytes.with_capacity(8)
     encode_sync_quit(mut quit_pkt)
     send_all_bytes_deadline(fd, quit_pkt, mut poller, mut events, mut interest_write, deadline_ns, true)?
+}
+
+/// Queries `lstat` metadata for `remote_path` on `serial` via ADB `sync:` `STAT` within a
+/// bounded monotonic deadline (`timeout_ns`, defaulting to `DEFAULT_ADB_TIMEOUT_NS` when `0`).
+/// Returns `.None` when the remote path does not exist (`mode == 0 && size == 0 && mtime == 0`).
+pub fn smart_stat_remote_with_timeout(
+    endpoint: Endpoint,
+    serial: str,
+    remote_path: str,
+    timeout_ns: u64,
+) -> Option<RemoteStat> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AdbSmartError } {
+    validate_non_empty_no_nul(serial, "serial")?
+    validate_sync_stat_path(remote_path)?
+
+    let stat_pkt = std.bytes.Bytes.with_capacity(8 + remote_path.len())
+    stat_pkt.push_bytes(b"STAT")
+    stat_pkt.push_u32_le(remote_path.len().to_u32())
+    stat_pkt.push_str(remote_path)
+
+    let eff_timeout_ns = if timeout_ns == 0 { DEFAULT_ADB_TIMEOUT_NS } else { timeout_ns }
+    let deadline_ns = std.sys.Clock.now().saturating_add(eff_timeout_ns)
+    let fd = smart_connect_deadline(endpoint, deadline_ns, true)?
+    defer std.sys.Net.close_quiet(move fd)
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch {
+        e => fail .Io(e),
+    }
+
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        e => fail .Io(e),
+    }
+    defer {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            fd.borrow(),
+            std.sys.Token { raw: TOK_SYNC_WAIT },
+            std.sys.Interest.of(.Writable),
+        )?
+    } catch {
+        e => fail .Io(e),
+    }
+    let interest_write = true
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+
+    send_smart_cmd_deadline(fd, "host:transport:$serial", mut poller, mut events, mut interest_write, deadline_ns, true)?
+    read_smart_status_deadline(fd, mut poller, mut events, mut interest_write, deadline_ns, true)?
+    send_smart_cmd_deadline(fd, "sync:", mut poller, mut events, mut interest_write, deadline_ns, true)?
+    read_smart_status_deadline(fd, mut poller, mut events, mut interest_write, deadline_ns, true)?
+    send_all_bytes_deadline(fd, stat_pkt, mut poller, mut events, mut interest_write, deadline_ns, true)?
+
+    // Read the first 8 bytes first so a shorter sync FAIL frame does not block waiting for 16 bytes.
+    let hdr = std.bytes.Bytes.with_capacity(8)
+    recv_exact_deadline(fd, 8, mut hdr, mut poller, mut events, mut interest_write, deadline_ns, true)?
+    let tag: [u8] = hdr.view_of()[0..4]
+    if bytes_eq4(tag, b"FAIL") {
+        let msg_len = std.bytes.load_u32_le(hdr.view_of(), 4).to_u64()
+        if msg_len > SMART_PAYLOAD_MAX {
+            fail .TooLarge
+        }
+        let body = std.bytes.Bytes.with_capacity(msg_len)
+        recv_exact_deadline(fd, msg_len, mut body, mut poller, mut events, mut interest_write, deadline_ns, true)?
+        let msg = try {
+            body.to_str()?
+        } catch {
+            std.Malformed { .. } => fail .Protocol("invalid utf-8 in sync stat fail message"),
+        }
+        fail .ServerFail(msg)
+    }
+    if !bytes_eq4(tag, b"STAT") {
+        fail .Protocol("unexpected sync STAT response id")
+    }
+    let mode = std.bytes.load_u32_le(hdr.view_of(), 4)
+    let tail = std.bytes.Bytes.with_capacity(8)
+    recv_exact_deadline(fd, 8, mut tail, mut poller, mut events, mut interest_write, deadline_ns, true)?
+    let size = std.bytes.load_u32_le(tail.view_of(), 0)
+    let mtime = std.bytes.load_u32_le(tail.view_of(), 4)
+
+    if !std.tasks.scope_cancelled() && std.sys.Clock.now() < deadline_ns {
+        let quit_pkt = std.bytes.Bytes.with_capacity(8)
+        encode_sync_quit(mut quit_pkt)
+        match try send_all_bytes_deadline(fd, quit_pkt, mut poller, mut events, mut interest_write, deadline_ns, true) {
+            .Ok(()) => ()
+            .Err(_) => () // Best-effort QUIT before closing the sync socket; STAT reply is already complete.
+        }
+    }
+
+    if mode == 0 && size == 0 && mtime == 0 {
+        return .None
+    }
+    .Some(RemoteStat { mode, size, mtime })
 }
 
 /// Runs `shell:<shell_cmd>` on `serial` with a bounded monotonic deadline and returns the

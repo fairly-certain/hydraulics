@@ -17,7 +17,7 @@ check: typecheck lint test
 
 build:
 	mkdir -p build
-	"$(BLOOD)" build --release --opt 3 hydraulics.main -o build/hydraulics
+	"$(BLOOD)" build --release --opt 3 --lto thin hydraulics.main -o build/hydraulics
 
 install: build
 	mkdir -p "$(PREFIX)" "$(SHARE_DIR)"

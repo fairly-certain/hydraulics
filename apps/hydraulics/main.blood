@@ -100,7 +100,7 @@ pub fn is_pid_alive(pid: u32) -> bool needs { std.sys.Fs, std.sys.Process, std.s
     }
     match try std.sys.Process.kill(pid.to_u64(), 0) {
         .Ok(()) => true
-        .Err(errno) => errno.code == std.os.EPERM
+        .Err(_) => false
     }
 }
 

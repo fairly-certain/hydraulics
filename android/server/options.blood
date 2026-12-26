@@ -206,6 +206,7 @@ pub struct Options {
     pub send_stream_meta: bool = true
     pub raw_stream: bool = false
     pub cleanup: bool = true
+    pub keep_jar: bool = false
     pub power_off_on_close: bool = false
     pub stay_awake: bool = false
     pub show_touches: bool = false
@@ -775,6 +776,9 @@ pub fn parse_server_args(args: [str]) -> Result<Options, str> {
             }
             "cleanup" => {
                 match parse_bool_strict(key, val) { .Ok(v) => options.cleanup = v, .Err(e) => return .Err(e) }
+            }
+            "keep_jar" => {
+                match parse_bool_strict(key, val) { .Ok(v) => options.keep_jar = v, .Err(e) => return .Err(e) }
             }
             "power_off_on_close" => {
                 match parse_bool_strict(key, val) { .Ok(v) => options.power_off_on_close = v, .Err(e) => return .Err(e) }

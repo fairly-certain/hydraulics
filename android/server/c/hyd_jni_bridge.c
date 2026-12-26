@@ -219,6 +219,9 @@ static int hyd_jni_clear_exc(JNIEnv *env, const char *ctx) {
  * 1. nativeParseAndValidate([Ljava/lang/String;[J[Ljava/lang/String;)I
  * ========================================================================== */
 
+#define HYD_INT_PARAM_COUNT 47
+#define HYD_STR_PARAM_COUNT 11
+
 static jint jni_parse_and_validate(
     JNIEnv *env,
     jclass cls,
@@ -231,7 +234,7 @@ static jint jni_parse_and_validate(
     }
     jsize int_len = (*env)->GetArrayLength(env, out_ints);
     jsize str_len = (*env)->GetArrayLength(env, out_strs);
-    if (int_len < 46 || str_len < 11) {
+    if (int_len < HYD_INT_PARAM_COUNT || str_len < HYD_STR_PARAM_COUNT) {
         return -EINVAL;
     }
     jsize argc = (*env)->GetArrayLength(env, args);
@@ -278,22 +281,22 @@ static jint jni_parse_and_validate(
         free(bytes);
     }
 
-    int64_t ints_buf[46];
+    int64_t ints_buf[HYD_INT_PARAM_COUNT];
     memset(ints_buf, 0, sizeof(ints_buf));
     uint8_t strs_buf[8192];
     memset(strs_buf, 0, sizeof(strs_buf));
-    uint32_t str_offs[11];
-    uint32_t str_lens[11];
+    uint32_t str_offs[HYD_STR_PARAM_COUNT];
+    uint32_t str_lens[HYD_STR_PARAM_COUNT];
     memset(str_offs, 0, sizeof(str_offs));
     memset(str_lens, 0, sizeof(str_lens));
 
     (void)blood_thread_enter();
     int32_t rc = hyd_srv_parse_options_flat(
         packed, packed_len,
-        ints_buf, 46u,
+        ints_buf, (size_t)HYD_INT_PARAM_COUNT,
         strs_buf, sizeof(strs_buf),
-        str_offs, 11u,
-        str_lens, 11u);
+        str_offs, (size_t)HYD_STR_PARAM_COUNT,
+        str_lens, (size_t)HYD_STR_PARAM_COUNT);
     if (hyd_check_blood_trap("hyd_srv_parse_options_flat") != 0) {
         rc = -EFAULT;
     }
@@ -303,12 +306,12 @@ static jint jni_parse_and_validate(
         return rc;
     }
 
-    jlong jints[46];
-    for (int i = 0; i < 46; i++) {
+    jlong jints[HYD_INT_PARAM_COUNT];
+    for (int i = 0; i < HYD_INT_PARAM_COUNT; i++) {
         jints[i] = (jlong)ints_buf[i];
     }
-    (*env)->SetLongArrayRegion(env, out_ints, 0, 46, jints);
-    for (int i = 0; i < 11; i++) {
+    (*env)->SetLongArrayRegion(env, out_ints, 0, HYD_INT_PARAM_COUNT, jints);
+    for (int i = 0; i < HYD_STR_PARAM_COUNT; i++) {
         if ((size_t)str_offs[i] + (size_t)str_lens[i] > sizeof(strs_buf)) {
             return -EPROTO;
         }

@@ -16,7 +16,7 @@ import java.util.zip.*;
  */
 final class NativeBridge {
 
-    static final int INT_PARAM_COUNT = 46, STR_PARAM_COUNT = 11;
+    static final int INT_PARAM_COUNT = 47, STR_PARAM_COUNT = 11;
     static final int P_SCID = 0, P_TUNNEL_FORWARD = 1, P_VIDEO = 2, P_AUDIO = 3, P_CONTROL = 4;
     static final int P_VIDEO_CODEC_ID = 5, P_AUDIO_CODEC_ID = 6, P_MAX_SIZE = 7, P_VIDEO_BIT_RATE = 8;
     static final int P_AUDIO_BIT_RATE = 9, P_MAX_FPS_MILLI = 10, P_DISPLAY_ID = 11, P_SEND_DEVICE_META = 12;
@@ -31,7 +31,7 @@ final class NativeBridge {
     static final int P_CAMERA_FACING = 37, P_CAMERA_FPS = 38, P_CAMERA_HIGH_SPEED = 39;
     static final int P_CAMERA_TORCH = 40, P_CAMERA_ZOOM_MILLI = 41;
     static final int P_KEEP_ACTIVE = 42, P_IGNORE_VIDEO_ENCODER_CONSTRAINTS = 43;
-    static final int P_FLEX_DISPLAY = 44, P_LOG_LEVEL = 45;
+    static final int P_FLEX_DISPLAY = 44, P_LOG_LEVEL = 45, P_KEEP_JAR = 46;
 
     static final int VENC_STATUS_HEADER_SENT = 1, VENC_STATUS_FRAME_SENT = 2;
 
@@ -49,8 +49,13 @@ final class NativeBridge {
 
     private static final String DIRECT_LIB_PATH = "/data/local/tmp/libhydraulics_server.so";
     private static final String LIB_FILE_NAME = "libhydraulics_server.so";
+    private static volatile String lastLoadMessage = "";
 
     private NativeBridge() {}
+
+    static String lastLoadMessage() {
+        return lastLoadMessage;
+    }
 
     static void loadLibrary(String serverPath) {
         String[] abis = (Build.SUPPORTED_ABIS != null && Build.SUPPORTED_ABIS.length > 0)
@@ -72,6 +77,20 @@ final class NativeBridge {
                     }
                 }
                 if (entry != null) {
+                    if (entry.getMethod() == ZipEntry.STORED) {
+                        String absJarPath = new File(serverPath).getAbsolutePath();
+                        try {
+                            System.load(absJarPath + "!/" + matchedEntry);
+                            lastLoadMessage = "Direct zip mmap load succeeded for " + matchedEntry;
+                            return;
+                        } catch (UnsatisfiedLinkError directErr) {
+                            lastLoadMessage = "Direct zip mmap load unavailable (" + directErr.getMessage()
+                                    + "), extracted " + matchedEntry;
+                            Log.d(lastLoadMessage);
+                        }
+                    } else {
+                        lastLoadMessage = "Entry " + matchedEntry + " is compressed, extracted to temp";
+                    }
                     FileDescriptor fd = Os.open(tmp.getAbsolutePath(),
                             OsConstants.O_WRONLY | OsConstants.O_CREAT | OsConstants.O_EXCL | OsConstants.O_NOFOLLOW, 0700);
                     created = true;
@@ -100,6 +119,7 @@ final class NativeBridge {
         File direct = new File(DIRECT_LIB_PATH);
         if (direct.isFile() && direct.canRead()) {
             System.load(direct.getAbsolutePath());
+            lastLoadMessage = "Loaded " + DIRECT_LIB_PATH + " directly";
             return;
         }
         throw new UnsatisfiedLinkError("Missing lib/<abi>/" + LIB_FILE_NAME + " for ABIs "

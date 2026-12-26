@@ -2403,6 +2403,8 @@ priv fn run_mirror_on(
         return signal_exit_code(sig)
     }
 
+    let remote_jar_path = REMOTE_SERVER_PATH
+    let keep_jar = false
     let skip_push = std.sys.Env.var_non_empty("HYDRAULICS_SKIP_PUSH") == .Some("1")
     if !skip_push {
         let server_path = match check_native_server_candidate(endpoint, serial, options, server_path_arg) {
@@ -2479,6 +2481,7 @@ priv fn run_mirror_on(
                 return 1
             }
         }
+        let force_push = std.sys.Env.var_non_empty("HYDRAULICS_FORCE_PUSH") == .Some("1")
         let push_done = std.sync.Atomic.new<bool>(false)
         let push_waker_ch: std.sync.Channel<std.sys.Waker> = std.sync.Channel.new(1)
         defer std.sync.Channel.close_drain(move push_waker_ch, { move w => std.sys.Waker.release(move w) })
@@ -2490,7 +2493,7 @@ priv fn run_mirror_on(
             }
         }
         let push_sig: Option<std.sys.Signal> = .None
-        let push_res: Result<(), str> = scope {
+        let push_res: Result<PreparedServerJar, str> = scope {
             let push_task = fork {
                 defer {
                     push_done.store(true, .Release)
@@ -2499,18 +2502,13 @@ priv fn run_mirror_on(
                         std.sys.Waker.release(move w)
                     }
                 }
-                let res_push: Result<(), str> = match try hydraulics.adb.smart_push_bytes_with_timeout(
+                prepare_server_jar_on_device(
                     endpoint,
                     serial,
-                    REMOTE_SERVER_PATH,
-                    SERVER_PUSH_MODE,
                     jar_bytes,
+                    force_push,
                     SERVER_PUSH_TIMEOUT_NS,
-                ) {
-                    .Ok(()) => .Ok(())
-                    .Err(e) => .Err("adb push failed: ${e}")
-                }
-                res_push
+                )
             }
             if conn_waker_opt is .Some(_) {
                 push_sig = wait_done_or_signal(push_done, sig_watcher_opt, mut conn_wait_poller_opt)
@@ -2525,9 +2523,15 @@ priv fn run_mirror_on(
         if push_sig is .Some(sig) {
             return signal_exit_code(sig)
         }
-        if push_res is .Err(msg) {
-            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-            return 1
+        match push_res {
+            .Ok(prep) => {
+                remote_jar_path = prep.remote_path
+                keep_jar = prep.keep_jar
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                return 1
+            }
         }
     }
 
@@ -2551,8 +2555,8 @@ priv fn run_mirror_on(
             return 2
         }
     }
-    let shell_cmd_rev = format_shell_command(server_args_rev)
-    let shell_cmd_fwd = format_shell_command(server_args_fwd)
+    let shell_cmd_rev = format_shell_command_with_path(remote_jar_path, server_args_rev, keep_jar)
+    let shell_cmd_fwd = format_shell_command_with_path(remote_jar_path, server_args_fwd, keep_jar)
 
     let video_spec = hydraulics.adb.TunnelSpec {
         serial: serial.clone()

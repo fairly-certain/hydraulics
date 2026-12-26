@@ -2,6 +2,7 @@ namespace hydraulics
 
 pub const REMOTE_SERVER_PATH: str = "/data/local/tmp/scrcpy-server.jar"
 pub const SERVER_PUSH_MODE: u32 = 0o644
+pub const SERVER_STAT_TIMEOUT_NS: u64 = 2_000_000_000
 const CONNECT_TIMEOUT_NS: u64 = 10_000_000_000
 pub const HANDSHAKE_TIMEOUT_NS: u64 = 10_000_000_000
 const VIDEO_READ_CHUNK: u64 = 65_536
@@ -635,13 +636,106 @@ pub fn select_device_serial_deadline(
     select_serial_from_listing(listing, options)
 }
 
-pub fn format_shell_command(args: [str]) -> str {
-    let out = "CLASSPATH=$REMOTE_SERVER_PATH app_process / com.genymobile.scrcpy.Server"
+/// Returns a deterministic content-addressed remote path in `/data/local/tmp/`
+/// keyed by the first 128 bits (32 lowercase hex chars) of the JAR's SHA-256 digest.
+pub fn content_addressed_server_path(jar_bytes: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(jar_bytes)
+    let out = std.bytes.Bytes.with_capacity(70)
+    out.push_str("/data/local/tmp/hydraulics-server-")
+    for i in 0..16 {
+        let b = digest[i]
+        out.push_byte(std.enc.hex_digit_lower(((b >> 4) & 0x0fu8).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((b & 0x0fu8).to_u64()))
+    }
+    out.push_str(".jar")
+    out.into_str_lossy()
+}
+
+/// Detects our native `hydraulics-server.jar` directly from the ZIP Central Directory.
+/// Upstream `scrcpy-server` never contains `libhydraulics_server.so`, ensuring `keep_jar=true`
+/// is never passed to upstream Java server builds.
+pub fn is_native_server_jar(jar_bytes: [u8]) -> bool {
+    jar_contains_abi(jar_bytes, "arm64-v8a") || jar_contains_abi(jar_bytes, "x86_64")
+}
+
+/// Returns `true` when an ADB `sync:STAT` result matches a readable regular file of length `jar_len`.
+pub fn remote_stat_matches_jar(st: hydraulics.adb.RemoteStat, jar_len: u64) -> bool {
+    st.is_regular_file() && st.size.to_u64() == jar_len && (st.mode & 0o400u32) != 0
+}
+
+/// Result of preparing a server JAR on the target Android device.
+pub struct PreparedServerJar {
+    pub remote_path: str
+    pub keep_jar: bool
+    pub cache_hit: bool
+}
+
+/// Resolves the remote server JAR path and pushes `jar_bytes` only when missing, mismatched,
+/// non-native (upstream `scrcpy-server`), or `force_push` is true.
+pub fn prepare_server_jar_on_device(
+    endpoint: hydraulics.adb.Endpoint,
+    serial: str,
+    jar_bytes: [u8],
+    force_push: bool,
+    push_timeout_ns: u64,
+) -> Result<PreparedServerJar, str> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    let is_native = is_native_server_jar(jar_bytes)
+    let remote_path = if is_native {
+        content_addressed_server_path(jar_bytes)
+    } else {
+        REMOTE_SERVER_PATH
+    }
+    if is_native && !force_push {
+        match try hydraulics.adb.smart_stat_remote_with_timeout(
+            endpoint,
+            serial,
+            remote_path,
+            SERVER_STAT_TIMEOUT_NS,
+        ) {
+            .Ok(.Some(st)) => {
+                if remote_stat_matches_jar(st, jar_bytes.len()) {
+                    return .Ok(PreparedServerJar { remote_path, keep_jar: true, cache_hit: true })
+                }
+            }
+            .Ok(.None) => ()
+            .Err(_) => {
+                if std.tasks.scope_cancelled() {
+                    return .Err("adb stat cancelled")
+                }
+            }
+        }
+    }
+    match try hydraulics.adb.smart_push_bytes_with_timeout(
+        endpoint,
+        serial,
+        remote_path,
+        SERVER_PUSH_MODE,
+        jar_bytes,
+        push_timeout_ns,
+    ) {
+        .Ok(()) => .Ok(PreparedServerJar { remote_path, keep_jar: is_native, cache_hit: false })
+        .Err(e) => .Err("adb push failed: ${e}"),
+    }
+}
+
+pub fn format_shell_command_with_path(remote_jar_path: str, args: [str], keep_jar: bool) -> str {
+    let out = "CLASSPATH=$remote_jar_path app_process / com.genymobile.scrcpy.Server"
     for arg in args {
         out.push(" ")
         out.push(arg)
     }
+    if keep_jar {
+        out.push(" keep_jar=true")
+    }
     out
+}
+
+pub fn format_shell_command(args: [str]) -> str {
+    format_shell_command_with_path(REMOTE_SERVER_PATH, args, false)
 }
 
 pub fn new_scid() -> u32 needs { std.sys.Clock } {
@@ -1439,6 +1533,7 @@ pub fn run_device_query(
     server_path_arg: Option<str>,
 ) -> u8 needs {
     std.sys.Net,
+    std.sys.Poll,
     std.sys.Env,
     std.sys.Fs,
     std.sys.Clock,
@@ -1454,6 +1549,8 @@ pub fn run_device_query(
         }
     }
 
+    let remote_jar_path = REMOTE_SERVER_PATH
+    let keep_jar = false
     let skip_push = std.sys.Env.var_non_empty("HYDRAULICS_SKIP_PUSH") == .Some("1")
     if !skip_push {
         let server_path = match resolve_server_path(server_path_arg) {
@@ -1469,9 +1566,16 @@ pub fn run_device_query(
                 return 1
             }
         }
-        if (try hydraulics.adb.smart_push_bytes(endpoint, serial, REMOTE_SERVER_PATH, SERVER_PUSH_MODE, jar_bytes)) is .Err(e) {
-            std.sys.Stdio.eprintln("[hydraulics] error: adb push failed: ${e}")
-            return 1
+        let force_push = std.sys.Env.var_non_empty("HYDRAULICS_FORCE_PUSH") == .Some("1")
+        match prepare_server_jar_on_device(endpoint, serial, jar_bytes, force_push, SERVER_PUSH_TIMEOUT_NS) {
+            .Ok(prep) => {
+                remote_jar_path = prep.remote_path
+                keep_jar = prep.keep_jar
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                return 1
+            }
         }
     }
 
@@ -1483,7 +1587,7 @@ pub fn run_device_query(
             return 2
         }
     }
-    let shell_cmd = format_shell_command(server_args)
+    let shell_cmd = format_shell_command_with_path(remote_jar_path, server_args, keep_jar)
     let shell_fd = hydraulics.adb.smart_open_shell(endpoint, serial, shell_cmd) catch {
         e => {
             std.sys.Stdio.eprintln("[hydraulics] error: failed to launch scrcpy-server query: ${e}")
@@ -1644,6 +1748,8 @@ priv fn run_loopback_on(
         }
     }
 
+    let remote_jar_path = REMOTE_SERVER_PATH
+    let keep_jar = false
     let skip_push = std.sys.Env.var_non_empty("HYDRAULICS_SKIP_PUSH") == .Some("1")
     if !skip_push {
         let server_path = match select_server_jar_path(endpoint, serial, options, server_path_arg) {
@@ -1659,9 +1765,16 @@ priv fn run_loopback_on(
                 return 1
             }
         }
-        if (try hydraulics.adb.smart_push_bytes(endpoint, serial, REMOTE_SERVER_PATH, SERVER_PUSH_MODE, jar_bytes)) is .Err(e) {
-            std.sys.Stdio.eprintln("[hydraulics] error: adb push failed: ${e}")
-            return 1
+        let force_push = std.sys.Env.var_non_empty("HYDRAULICS_FORCE_PUSH") == .Some("1")
+        match prepare_server_jar_on_device(endpoint, serial, jar_bytes, force_push, SERVER_PUSH_TIMEOUT_NS) {
+            .Ok(prep) => {
+                remote_jar_path = prep.remote_path
+                keep_jar = prep.keep_jar
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                return 1
+            }
         }
     }
 
@@ -1673,7 +1786,7 @@ priv fn run_loopback_on(
             return 2
         }
     }
-    let shell_cmd = format_shell_command(server_args)
+    let shell_cmd = format_shell_command_with_path(remote_jar_path, server_args, keep_jar)
     let shell_fd = hydraulics.adb.smart_open_shell(endpoint, serial, shell_cmd) catch {
         e => {
             std.sys.Stdio.eprintln("[hydraulics] error: failed to launch scrcpy-server: ${e}")

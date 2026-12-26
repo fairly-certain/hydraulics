@@ -45,7 +45,7 @@ priv fn pack_options_into_buffers(
     mut out_str_offsets: [u32],
     mut out_str_lens: [u32],
 ) -> i32 {
-    if out_ints.len() < 46 || out_str_offsets.len() < 11 || out_str_lens.len() < 11 {
+    if out_ints.len() < 47 || out_str_offsets.len() < 11 || out_str_lens.len() < 11 {
         return -22
     }
     out_ints[0] = options.scid.to_i64()
@@ -121,6 +121,7 @@ priv fn pack_options_into_buffers(
         .Warn => 3
         .Error => 4
     }
+    out_ints[46] = if options.keep_jar { 1 } else { 0 }
 
     let cur: u64 = 0
     let .Some(c1) = write_packed_str(0, options.video_encoder, mut out_strs, mut out_str_offsets, mut out_str_lens, cur) else { return -12 }
@@ -138,7 +139,7 @@ priv fn pack_options_into_buffers(
 }
 
 /// Parses length-prefixed (`[u32_be len][utf8 bytes]...`) server args and fills the
-/// exact 46-int / 11-string JNI contract for `NativeBridge.nativeParseAndValidate`.
+/// exact 47-int / 11-string JNI contract for `NativeBridge.nativeParseAndValidate`.
 @export("hyd_srv_parse_options_flat")
 pub fn hyd_srv_parse_options_flat(
     args_packed: [u8],

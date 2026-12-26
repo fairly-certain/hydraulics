@@ -82,6 +82,7 @@ priv struct MockAdbRecord {
     pushed_spec: str = ""
     pushed_data: Vec<u8> = []
     data_chunks: Vec<u64> = []
+    stat_path: str = ""
     saw_quit: bool = false
     stream_rx: Vec<u8> = []
 }
@@ -1412,6 +1413,177 @@ test "smart_push_bytes_with_timeout times out against a hung loopback peer and c
             ok_quit = r.saw_quit
         }
         assert ok_spec && ok_data && ok_quit
+    }
+}
+
+priv fn mock_handle_sync_stat(
+    fd: std.os.Fd,
+    mode: u32,
+    size: u32,
+    mtime: u32,
+    rec_shared: std.sync.Shared<std.sync.Mutex<MockAdbRecord>>,
+) needs { std.sys.Net } fails { AdbSmartError } {
+    mock_send_okay(fd)?
+    let hdr = std.bytes.Bytes.with_capacity(8)
+    recv_exact(fd, 8, mut hdr)?
+    let id: [u8] = hdr.view_of()[0..4]
+    let len = std.bytes.load_u32_le(hdr.view_of(), 4).to_u64()
+    if id != b"STAT"[..] {
+        fail .Protocol("expected STAT")
+    }
+    let path_buf = std.bytes.Bytes.with_capacity(len)
+    recv_exact(fd, len, mut path_buf)?
+    let path_str = try {
+        path_buf.to_str()?
+    } catch {
+        std.Malformed { .. } => fail .Protocol("bad utf-8 stat path"),
+    }
+    std.sync.Shared.with_mutex<MockAdbRecord, ()>(rec_shared) { mut rec =>
+        rec.stat_path = path_str
+        rec.saw_quit = false
+    }
+    let rep = std.bytes.Bytes.with_capacity(16)
+    rep.push_bytes(b"STAT")
+    rep.push_u32_le(mode)
+    rep.push_u32_le(size)
+    rep.push_u32_le(mtime)
+    send_all_bytes(fd, rep)?
+
+    let qhdr = std.bytes.Bytes.with_capacity(8)
+    recv_exact(fd, 8, mut qhdr)?
+    if qhdr.view_of()[0..4] == b"QUIT"[..] {
+        std.sync.Shared.with_mutex<MockAdbRecord, ()>(rec_shared) { mut rec =>
+            rec.saw_quit = true
+        }
+    }
+}
+
+test "smart_stat_remote_with_timeout handles regular file, missing, symlink, validation, and timeout" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = std.sys.SocketAddr.localhost(0)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 4, reuse_addr: true })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let ep = Endpoint { host: "127.0.0.1", port }
+
+        // Local path validation rejects empty, NUL, newline, CR, and > 1024-byte paths.
+        assert (try smart_stat_remote_with_timeout(ep, "dev1", "", 1_000_000_000)) is .Err(.Protocol(_))
+        assert (try smart_stat_remote_with_timeout(ep, "dev1", "/data/a\nb", 1_000_000_000)) is .Err(.Protocol(_))
+        assert (try smart_stat_remote_with_timeout(ep, "dev1", "/data/a\rb", 1_000_000_000)) is .Err(.Protocol(_))
+        let nul_bytes = std.bytes.Bytes.with_capacity(8)
+        nul_bytes.push_str("/data/")
+        nul_bytes.push_byte(0u8)
+        nul_bytes.push_byte('x')
+        let nul_path = nul_bytes.into_str_lossy()
+        assert (try smart_stat_remote_with_timeout(ep, "dev1", nul_path, 1_000_000_000)) is .Err(.Protocol(_))
+        let long_path = std.text.from_utf8_lossy(Vec.filled<u8>(ADB_SYNC_MAX_PATH + 1, 'a'))
+        assert (try smart_stat_remote_with_timeout(ep, "dev1", long_path, 1_000_000_000)) is .Err(.TooLarge)
+
+        // 1) Existing regular file -> Some(st) with is_regular_file() == true.
+        let rec1 = std.sync.Shared.new_mutex<MockAdbRecord>(MockAdbRecord {})
+        defer std.sync.Shared.release_mutex<MockAdbRecord>(move rec1)
+        let (srv1, res1) = scope {
+            let srv = fork {
+                let rec_w = rec1.share()
+                defer std.sync.Shared.release_mutex<MockAdbRecord>(move rec_w)
+                let peer = std.sys.Net.accept(listener) catch { e => fail AdbSmartError.Io(e) }
+                defer std.sys.Net.close_quiet(move peer)
+                assert mock_read_cmd(peer)? == "host:transport:dev1"
+                mock_send_okay(peer)?
+                assert mock_read_cmd(peer)? == "sync:"
+                mock_handle_sync_stat(peer, 0o100644u32, 637_440u32, 1_700_000_123u32, rec_w)?
+            }
+            let r: Result<Option<RemoteStat>, AdbSmartError> = try {
+                .Ok(smart_stat_remote_with_timeout(ep, "dev1", "/data/local/tmp/hydraulics-server-abc.jar", 5_000_000_000)?)
+            } catch {
+                e => .Err(e),
+            }
+            (std.tasks.Task.join(move srv), r)
+        }
+        assert srv1 is .Ok(())
+        assert res1 is .Ok(.Some(st))
+            && st.mode == 0o100644u32
+            && st.size == 637_440u32
+            && st.mtime == 1_700_000_123u32
+            && st.is_regular_file()
+        let ok1 = false
+        std.sync.Shared.with_mutex<MockAdbRecord, ()>(rec1) { mut r =>
+            ok1 = r.stat_path == "/data/local/tmp/hydraulics-server-abc.jar" && r.saw_quit
+        }
+        assert ok1
+
+        // 2) Missing file (mode=0, size=0, mtime=0) -> None.
+        let rec2 = std.sync.Shared.new_mutex<MockAdbRecord>(MockAdbRecord {})
+        defer std.sync.Shared.release_mutex<MockAdbRecord>(move rec2)
+        let (srv2, res2) = scope {
+            let srv = fork {
+                let rec_w = rec2.share()
+                defer std.sync.Shared.release_mutex<MockAdbRecord>(move rec_w)
+                let peer = std.sys.Net.accept(listener) catch { e => fail AdbSmartError.Io(e) }
+                defer std.sys.Net.close_quiet(move peer)
+                assert mock_read_cmd(peer)? == "host:transport:dev1"
+                mock_send_okay(peer)?
+                assert mock_read_cmd(peer)? == "sync:"
+                mock_handle_sync_stat(peer, 0u32, 0u32, 0u32, rec_w)?
+            }
+            let r: Result<Option<RemoteStat>, AdbSmartError> = try {
+                .Ok(smart_stat_remote_with_timeout(ep, "dev1", "/data/local/tmp/missing.jar", 5_000_000_000)?)
+            } catch {
+                e => .Err(e),
+            }
+            (std.tasks.Task.join(move srv), r)
+        }
+        assert srv2 is .Ok(())
+        assert res2 is .Ok(.None)
+
+        // 3) Symlink (mode=0o120777) -> Some(st) with is_regular_file() == false.
+        let rec3 = std.sync.Shared.new_mutex<MockAdbRecord>(MockAdbRecord {})
+        defer std.sync.Shared.release_mutex<MockAdbRecord>(move rec3)
+        let (srv3, res3) = scope {
+            let srv = fork {
+                let rec_w = rec3.share()
+                defer std.sync.Shared.release_mutex<MockAdbRecord>(move rec_w)
+                let peer = std.sys.Net.accept(listener) catch { e => fail AdbSmartError.Io(e) }
+                defer std.sys.Net.close_quiet(move peer)
+                assert mock_read_cmd(peer)? == "host:transport:dev1"
+                mock_send_okay(peer)?
+                assert mock_read_cmd(peer)? == "sync:"
+                mock_handle_sync_stat(peer, 0o120777u32, 18u32, 1_700_000_456u32, rec_w)?
+            }
+            let r: Result<Option<RemoteStat>, AdbSmartError> = try {
+                .Ok(smart_stat_remote_with_timeout(ep, "dev1", "/data/local/tmp/link.jar", 5_000_000_000)?)
+            } catch {
+                e => .Err(e),
+            }
+            (std.tasks.Task.join(move srv), r)
+        }
+        assert srv3 is .Ok(())
+        assert res3 is .Ok(.Some(sym))
+            && sym.mode == 0o120777u32
+            && !sym.is_regular_file()
+
+        // 4) Hung server -> TimedOut cleanly within deadline.
+        let hung_done = std.sync.Channel.new<u8>(1)
+        defer std.sync.Channel.release(move hung_done)
+        let t0 = std.sys.Clock.now()
+        let timeout_res: Result<Option<RemoteStat>, AdbSmartError> = scope {
+            let srv = fork {
+                let peer = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move peer)
+                let _ = try hung_done.recv()
+            }
+            let r: Result<Option<RemoteStat>, AdbSmartError> = try {
+                .Ok(smart_stat_remote_with_timeout(ep, "dev1", "/data/local/tmp/hung.jar", 100_000_000)?)
+            } catch {
+                e => .Err(e),
+            }
+            std.sync.Channel.close(hung_done)
+            let _ = std.tasks.Task.join(move srv)
+            r
+        }
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000
+        assert timeout_res is .Err(.Io(std.sys.IoError { kind: .TimedOut, .. }))
+        assert elapsed_ms < 2_000
     }
 }
 

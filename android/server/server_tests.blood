@@ -23,7 +23,7 @@ test "options parse defaults and full v5.2 options" {
     assert def.audio_bit_rate == 128_000
     assert def.vd_name == "scrcpy"
     assert def.send_device_meta && def.send_frame_meta && def.send_dummy_byte && def.send_stream_meta
-    assert def.cleanup && def.clipboard_autosync && def.power_on && def.downsize_on_error
+    assert def.cleanup && !def.keep_jar && def.clipboard_autosync && def.power_on && def.downsize_on_error
     assert def.list_flags() == 0
 
     let .Ok(o) = parse_server_args([
@@ -132,7 +132,7 @@ priv fn packed_str_eq(buf: [u8], off: u32, len: u32, expected: str) -> bool {
     true
 }
 
-test "flat options export packs 46 ints and 11 strings" {
+test "flat options export packs 47 ints and 11 strings" {
     let packed = std.bytes.Bytes.new()
     pack_arg(mut packed, "5.2")
     pack_arg(mut packed, "scid=00000042")
@@ -167,8 +167,9 @@ test "flat options export packs 46 ints and 11 strings" {
     pack_arg(mut packed, "ignore_video_encoder_constraints=true")
     pack_arg(mut packed, "flex_display=true")
     pack_arg(mut packed, "log_level=warn")
+    pack_arg(mut packed, "keep_jar=true")
 
-    let ints: [i64; 46] = [0; 46]
+    let ints: [i64; 47] = [0; 47]
     let strs: [u8; 512] = [0; 512]
     let offs: [u32; 11] = [0; 11]
     let lens: [u32; 11] = [0; 11]
@@ -202,6 +203,7 @@ test "flat options export packs 46 ints and 11 strings" {
     assert ints[43] == 1
     assert ints[44] == 1
     assert ints[45] == 3
+    assert ints[46] == 1
     assert packed_str_eq(strs, offs[0], lens[0], "c2.av1")
     assert packed_str_eq(strs, offs[6], lens[6], "desk")
     assert packed_str_eq(strs, offs[7], lens[7], "mic")
@@ -210,17 +212,23 @@ test "flat options export packs 46 ints and 11 strings" {
     assert packed_str_eq(strs, offs[10], lens[10], "16:9")
 
     // Verify undersized buffers are rejected cleanly.
-    let small_ints: [i64; 45] = [0; 45]
+    let small_ints: [i64; 46] = [0; 46]
     let small_offs: [u32; 8] = [0; 8]
     let small_lens: [u32; 8] = [0; 8]
     assert hyd_srv_parse_options_flat(packed.view_of(), mut small_ints, mut strs, mut offs, mut lens) == -22
     assert hyd_srv_parse_options_flat(packed.view_of(), mut ints, mut strs, mut small_offs, mut lens) == -22
     assert hyd_srv_parse_options_flat(packed.view_of(), mut ints, mut strs, mut offs, mut small_lens) == -22
 
+    // Verify invalid keep_jar boolean is rejected cleanly.
+    let bad_keep = std.bytes.Bytes.new()
+    pack_arg(mut bad_keep, "5.2")
+    pack_arg(mut bad_keep, "keep_jar=bogus")
+    assert hyd_srv_parse_options_flat(bad_keep.view_of(), mut ints, mut strs, mut offs, mut lens) == -22
+
     // Verify defaults plus LockedInitial, unlocked Exact orientation, front/back facing, and local/hide IME.
     let def_packed = std.bytes.Bytes.new()
     pack_arg(mut def_packed, "5.2")
-    let def_ints: [i64; 46] = [0; 46]
+    let def_ints: [i64; 47] = [0; 47]
     let def_offs: [u32; 11] = [0; 11]
     let def_lens: [u32; 11] = [0; 11]
     assert hyd_srv_parse_options_flat(def_packed.view_of(), mut def_ints, mut strs, mut def_offs, mut def_lens) == 0
@@ -246,6 +254,7 @@ test "flat options export packs 46 ints and 11 strings" {
     assert def_ints[43] == 0
     assert def_ints[44] == 0
     assert def_ints[45] == 1
+    assert def_ints[46] == 0
     assert def_lens[8] == 0 && def_lens[9] == 0 && def_lens[10] == 0
 
     let init_packed = std.bytes.Bytes.new()
