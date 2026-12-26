@@ -4,7 +4,7 @@
 Checks:
   1. JNI parameter contract sync across exports.blood, hyd_jni_bridge.c, and NativeBridge.java.
   2. Clean Linux/macOS C11 header hygiene without vendored sysroot_inc/.
-  3. Tracked file privacy hygiene (no personal home paths or Tailscale 100.64.0.0/10 IPs).
+  3. Tracked file privacy hygiene (no personal home paths or RFC 6598 CGNAT/Tailscale IPs).
 """
 
 from __future__ import annotations
