@@ -3770,6 +3770,7 @@ priv fn run_mirror_on(
         std.tasks.Task.cancel(move drop_worker)
     }
     let video_backlog_pending = false
+    let shell_eof_pending = false
     if poll_pending_signal(sig_watcher_opt) is .Some(sig) {
         terminated_by_sig = .Some(sig)
         stop_loop = true
@@ -3918,8 +3919,13 @@ priv fn run_mirror_on(
                         std.sys.Stdio.eprintln("[hydraulics] error: hydraulics-server exited unexpectedly")
                         exit_code = 1
                     }
-                    stop_loop = true
-                    continue
+                    shell_eof_pending = true
+                    if video_stream.open || video_had_backlog {
+                        video_ready = true
+                    } else {
+                        stop_loop = true
+                        continue
+                    }
                 }
                 .Err(msg) => {
                     std.sys.Stdio.eprintln("[hydraulics] error: $msg")
@@ -4229,6 +4235,9 @@ priv fn run_mirror_on(
                     break
                 }
             }
+        }
+        if !stop_loop && shell_eof_pending && !video_backlog_pending {
+            stop_loop = true
         }
 
         let sdl_pumped_this_iter = false

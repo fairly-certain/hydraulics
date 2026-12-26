@@ -315,3 +315,151 @@ test "M3 bounded drain-first HYD1 processes 16 frames and preserves trailing ERR
         assert got_error_msg == "synthetic encoder failure"
     }
 }
+
+test "M3 direct mirror defers shell EOF termination until buffered 40-frame video backlog drains" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let video_payload = build_synthetic_legacy_video_stream(40)
+        let video_listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { reuse_addr: true, backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move video_listener)
+        let video_port = std.sys.Net.local_port(video_listener)?
+
+        let shell_listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { reuse_addr: true, backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move shell_listener)
+        let shell_port = std.sys.Net.local_port(shell_listener)?
+
+        let vfd = std.sys.Net.connect(std.sys.SocketAddr.localhost(video_port), .None)?
+        defer std.sys.Net.close_quiet(move vfd)
+        std.sys.Net.set_nonblocking(vfd, true)?
+
+        let sfd = std.sys.Net.connect(std.sys.SocketAddr.localhost(shell_port), .None)?
+        defer std.sys.Net.close_quiet(move sfd)
+        std.sys.Net.set_nonblocking(sfd, true)?
+
+        let poller = std.sys.Poll.open()?
+        defer {
+            let _ = try std.sys.Poll.deregister_fd(mut poller, vfd.borrow())
+            let _ = try std.sys.Poll.deregister_fd(mut poller, sfd.borrow())
+            let _ = try std.sys.Poll.close(mut poller)
+        }
+        std.sys.Poll.register_fd(mut poller, vfd.borrow(), std.sys.Token { raw: TOK_VIDEO }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register_fd(mut poller, sfd.borrow(), std.sys.Token { raw: TOK_SHELL }, std.sys.Interest.of(.Readable))?
+
+        let (processed, shell_closed_early, batches, vsres, ssres): (u32, bool, u32, Result<(), str>, Result<(), str>) = scope {
+            let v_srv = fork {
+                send_all_and_close(video_listener, video_payload)
+            }
+            let s_srv = fork {
+                // Close ADB shell immediately alongside buffered video stream.
+                let empty: Vec<u8> = []
+                send_all_and_close(shell_listener, empty)
+            }
+
+            let stream = NbStream.new_video()
+            let shell_buf = std.bytes.Bytes.with_capacity(256)
+            let shell_open = true
+            let shell_eof_pending = false
+            let shell_closed_before_done = false
+            let video_backlog_pending = false
+            let stop_loop = false
+            let frames: u32 = 0
+            let batch_iters: u32 = 0
+            let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+
+            while !stop_loop {
+                batch_iters += 1
+                let timeout_opt: Option<u64> = if video_backlog_pending { .Some(0) } else { .Some(500_000_000) }
+                events.clear()
+                let _ = try std.sys.Poll.wait(mut poller, mut events, timeout_opt)
+
+                let shell_ready = false
+                let video_ready = false
+                for ev in events {
+                    if ev.readable || ev.hangup || ev.error {
+                        if ev.token.raw == TOK_SHELL { shell_ready = true }
+                        if ev.token.raw == TOK_VIDEO { video_ready = true }
+                    }
+                }
+                let video_had_backlog = video_backlog_pending
+                if video_backlog_pending {
+                    video_ready = true
+                    video_backlog_pending = false
+                }
+                if shell_ready && shell_open {
+                    if drain_shell_output(sfd, mut shell_buf) is .Ok(false) {
+                        shell_open = false
+                        deregister_quiet(mut poller, sfd)
+                        shell_eof_pending = true
+                        if frames < 40 {
+                            shell_closed_before_done = true
+                        }
+                        if stream.open || video_had_backlog {
+                            video_ready = true
+                        } else {
+                            stop_loop = true
+                            continue
+                        }
+                    }
+                }
+                if video_ready && (stream.open || video_had_backlog) {
+                    let batch_frames: u32 = 0
+                    let batch_budget_hit = false
+                    loop {
+                        loop {
+                            let ev_opt = match stream.poll_event() {
+                                .Ok(o) => o
+                                .Err(_) => break
+                            }
+                            let .Some(ev) = ev_opt else { break }
+                            if ev is .Packet { .. } {
+                                frames += 1
+                                batch_frames += 1
+                                if video_batch_budget_exhausted(batch_frames, 0) {
+                                    batch_budget_hit = true
+                                    video_backlog_pending = true
+                                    break
+                                }
+                            }
+                        }
+                        if batch_budget_hit {
+                            video_backlog_pending = true
+                            break
+                        }
+                        if !stream.open {
+                            stop_loop = true
+                            break
+                        }
+                        let got = match stream.read_once(vfd) {
+                            .Ok(b) => b
+                            .Err(_) => false
+                        }
+                        if !stream.open {
+                            deregister_quiet(mut poller, vfd)
+                            stop_loop = true
+                            break
+                        }
+                        if !got {
+                            break
+                        }
+                    }
+                }
+                if !stop_loop && shell_eof_pending && !video_backlog_pending {
+                    stop_loop = true
+                }
+            }
+            let vr = std.tasks.Task.join_ok(move v_srv)
+            let sr = std.tasks.Task.join_ok(move s_srv)
+            (frames, shell_closed_before_done, batch_iters, vr, sr)
+        }
+        assert vsres is .Ok(())
+        assert ssres is .Ok(())
+        assert shell_closed_early
+        assert processed == 40
+        assert batches >= 10
+    }
+}
