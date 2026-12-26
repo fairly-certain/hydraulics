@@ -1,0 +1,457 @@
+namespace hydraulics
+
+const AUDIO_PCM_SCRATCH_SAMPLES: u64 = 32_768
+const AUDIO_ZERO_PAD_SAMPLES: u64 = 4_096
+
+/// Pure decision returned by `plan_audio_push` for one incoming decoded packet.
+@derive(Copy, Eq, Show)
+pub struct AudioPushDecision {
+    pub discontinuity: bool
+    pub silence_pad_frames: u64
+    pub skip_frames: u64
+    pub send_frames: u64
+    pub max_buffered: u64
+}
+
+/// Pure drift-controller pre-push transition shared by `AudioPipe` and unit tests.
+/// Computes pull/underrun updates, discontinuity silence padding, and proactive overflow trim
+/// against `max_buffered_samples()` so no burst frames are double-counted or dropped stale.
+pub fn plan_audio_push(
+    mut ctrl: hydraulics.core.AudioDriftController,
+    queued_before: u64,
+    d_played: u64,
+    d_underrun: u64,
+    pts_us: i64,
+    frames: u64,
+) -> AudioPushDecision {
+    let delta_pulled = d_played.saturating_add(d_underrun)
+    if delta_pulled > 0 {
+        // Only `d_played` frames were actually present in the ring before the pulls;
+        // passing `queued_before + d_played` preserves real underrun counts and prevents
+        // startup silence from flipping `played = true` with zero buffered audio.
+        let _ = ctrl.on_pull(queued_before.saturating_add(d_played), delta_pulled)
+    }
+    let plan = ctrl.on_before_push(pts_us, frames, queued_before)
+    let silence_pad_frames = if plan.discontinuity { plan.silence_pad_samples } else { 0 }
+    let max_buffered = ctrl.max_buffered_samples()
+    let projected = queued_before.saturating_add(silence_pad_frames).saturating_add(frames)
+    let skip_frames = if projected > max_buffered {
+        std.num.min(projected - max_buffered, frames)
+    } else {
+        0
+    }
+    AudioPushDecision {
+        discontinuity: plan.discontinuity
+        silence_pad_frames
+        skip_frames
+        send_frames: frames - skip_frames
+        max_buffered
+    }
+}
+
+/// Pure drift-controller post-push commit matching `plan_audio_push`.
+pub fn finish_audio_push(
+    mut ctrl: hydraulics.core.AudioDriftController,
+    decision: AudioPushDecision,
+    accepted_frames: u64,
+    queued_after: u64,
+) -> hydraulics.core.AudioRegulationAction {
+    let dropped_by_ring = if decision.send_frames > accepted_frames {
+        decision.send_frames - accepted_frames
+    } else {
+        0
+    }
+    let total_dropped = decision.skip_frames.saturating_add(dropped_by_ring)
+    let input_frames = decision.skip_frames.saturating_add(decision.send_frames)
+    // When we proactively trimmed incoming frames, clamp the reported post-push level to
+    // `max_buffered` so excess already sitting in the hardware ring is not double-counted
+    // by `on_after_push` while every trimmed or ring-rejected frame is counted once.
+    let eff_queued = if decision.skip_frames > 0 {
+        std.num.min(queued_after, decision.max_buffered)
+    } else {
+        queued_after
+    }
+    // Pass pre-drop `input_frames` as `written_samples` so `instant_comp` stays 0 (no
+    // resampler compensation active) and `total_dropped` is subtracted once, not twice.
+    ctrl.on_after_push(input_frames, total_dropped, eff_queued)
+}
+
+priv linear enum ActiveAudioDec {
+    None
+    Native(hydraulics.media.native.AudioDecoder)
+    Flac(hydraulics.media.FlacAudioDecoder)
+}
+
+priv fn ActiveAudioDec.close(move d: ActiveAudioDec) needs { hydraulics.media.native.AudioSys } {
+    match move d {
+        .None => ()
+        .Native(dec) => dec.close()
+        .Flac(_) => ()
+    }
+}
+
+priv linear enum ActiveAudioOut {
+    None
+    Open(hydraulics.media.native.AudioOutput)
+}
+
+priv fn ActiveAudioOut.close(move o: ActiveAudioOut) needs { hydraulics.media.native.AudioSys } {
+    match move o {
+        .None => ()
+        .Open(out) => out.close()
+    }
+}
+
+pub fn audio_backend_to_native(backend: hydraulics.core.AudioBackend) -> u32 {
+    match backend {
+        .Auto => hydraulics.media.native.AOUT_AUTO
+        .PipeWire => hydraulics.media.native.AOUT_PIPEWIRE
+        .Sdl3 => hydraulics.media.native.AOUT_SDL3
+        .Null => hydraulics.media.native.AOUT_NULL
+    }
+}
+
+pub fn audio_backend_label(tag: u32) -> str {
+    match tag {
+        hydraulics.media.native.AOUT_PIPEWIRE => "PipeWire"
+        hydraulics.media.native.AOUT_SDL3 => "SDL3"
+        hydraulics.media.native.AOUT_NULL => "Null"
+        _ => "Unknown"
+    }
+}
+
+pub fn target_audio_buffer_ms(options: hydraulics.core.Options, codec_id: u32) -> u32 {
+    if options.audio_buffer_ms >= 0 {
+        return std.num.min(options.audio_buffer_ms.to_u64(), 2_000).to_u32()
+    }
+    if codec_id == hydraulics.proto.AUDIO_CODEC_FLAC {
+        hydraulics.core.DEFAULT_FLAC_AUDIO_BUFFER_MS.to_u32()
+    } else {
+        hydraulics.core.DEFAULT_AUDIO_BUFFER_MS.to_u32()
+    }
+}
+
+/// Live audio decode + PipeWire/SDL3/Null output pipeline.
+/// Preallocates PCM scratch buffers on codec/config setup so steady-state decode
+/// and `push_pcm` perform zero Blood heap allocations.
+pub linear struct AudioPipe {
+    enabled: bool
+    codec_id: u32
+    req_backend: u32
+    active_backend: u32
+    target_samples: u64
+    sdl_prefilled: bool
+    dec: ActiveAudioDec
+    out: ActiveAudioOut
+    drift: Option<hydraulics.core.AudioDriftController>
+    native_pcm: Vec<i16>
+    flac_pcm: Vec<i16>
+    zero_pcm: Vec<i16>
+    prev_frames_played: u64
+    prev_underrun_frames: u64
+    pub discontinuities: u64
+    pub overflow_drops: u64
+    pub played_frames: u64
+}
+
+pub fn AudioPipe.new(options: hydraulics.core.Options) -> AudioPipe {
+    AudioPipe {
+        enabled: options.audio_playback_enabled()
+        codec_id: 0
+        req_backend: audio_backend_to_native(options.audio_backend)
+        active_backend: 0
+        target_samples: 0
+        sdl_prefilled: false
+        dec: .None
+        out: .None
+        drift: .None
+        native_pcm: []
+        flac_pcm: []
+        zero_pcm: []
+        prev_frames_played: 0
+        prev_underrun_frames: 0
+        discontinuities: 0
+        overflow_drops: 0
+        played_frames: 0
+    }
+}
+
+pub fn AudioPipe.is_enabled(p: AudioPipe) -> bool {
+    p.enabled
+}
+
+pub fn AudioPipe.is_ready(p: AudioPipe) -> bool {
+    !(p.dec is .None) && !(p.out is .None)
+}
+
+pub fn AudioPipe.on_codec_ready(
+    mut p: AudioPipe,
+    options: hydraulics.core.Options,
+    cid: u32,
+) -> Result<(), str> needs { std.sys.Stdio, hydraulics.media.native.AudioSys } {
+    if !p.enabled {
+        return .Ok(())
+    }
+    p.codec_id = cid
+    let target_ms = target_audio_buffer_ms(options, cid)
+    let out = hydraulics.media.native.AudioOutput.open("hydraulics", p.req_backend, target_ms) catch {
+        e => return .Err("failed opening audio output: ${e}"),
+    }
+    let active_tag = out.active_backend()
+    p.active_backend = active_tag
+    ActiveAudioOut.close(std.mem.replace(mut p.out, .Open(move out)))
+    write_line("INFO: Audio output: ${audio_backend_label(active_tag)}")
+
+    let target_samples = target_ms.to_u64() * (hydraulics.media.native.AUDIO_SAMPLE_RATE.to_u64() / 1_000)
+    p.target_samples = target_samples
+    p.sdl_prefilled = false
+    p.drift = .Some(hydraulics.core.AudioDriftController.new(
+        hydraulics.media.native.AUDIO_SAMPLE_RATE.to_u64(),
+        target_samples,
+    ))
+    p.zero_pcm = Vec.filled(AUDIO_ZERO_PAD_SAMPLES, 0)
+    p.prev_frames_played = 0
+    p.prev_underrun_frames = 0
+
+    if cid == hydraulics.proto.AUDIO_CODEC_FLAC {
+        ActiveAudioDec.close(std.mem.replace(mut p.dec, .None))
+        p.flac_pcm = Vec.with_capacity<i16>(AUDIO_PCM_SCRATCH_SAMPLES)
+        return .Ok(())
+    }
+    let dec = hydraulics.media.native.AudioDecoder.open(cid, []) catch {
+        e => return .Err("failed opening audio decoder for ${codec_label(cid)}: ${e}"),
+    }
+    p.native_pcm = Vec.filled(AUDIO_PCM_SCRATCH_SAMPLES, 0)
+    ActiveAudioDec.close(std.mem.replace(mut p.dec, .Native(move dec)))
+    .Ok(())
+}
+
+pub fn AudioPipe.on_config(
+    mut p: AudioPipe,
+    payload: [u8],
+) -> Result<(), str> needs { hydraulics.media.native.AudioSys } {
+    if !p.enabled || payload.is_empty() {
+        return .Ok(())
+    }
+    if p.codec_id == hydraulics.proto.AUDIO_CODEC_FLAC {
+        let flac_dec = hydraulics.media.FlacAudioDecoder.from_config(payload) catch {
+            e => return .Err("failed initializing FLAC decoder: ${e}"),
+        }
+        let need_samples = std.num.max(AUDIO_PCM_SCRATCH_SAMPLES, flac_dec.max_frame_bytes() / 2)
+        p.flac_pcm = Vec.with_capacity<i16>(need_samples)
+        ActiveAudioDec.close(std.mem.replace(mut p.dec, .Flac(move flac_dec)))
+        return .Ok(())
+    }
+    if p.codec_id == hydraulics.proto.AUDIO_CODEC_RAW {
+        return .Ok(())
+    }
+    match move std.mem.replace(mut p.dec, .None) {
+        .None => .Ok(())
+        .Flac(fd) => {
+            ActiveAudioDec.close(std.mem.replace(mut p.dec, .Flac(move fd)))
+            .Ok(())
+        }
+        .Native(dec) => {
+            let res = match try dec.set_extradata(payload) {
+                .Ok(()) => .Ok(())
+                .Err(e) => .Err("failed setting audio extradata: ${e}"),
+            }
+            ActiveAudioDec.close(std.mem.replace(mut p.dec, .Native(move dec)))
+            res
+        }
+    }
+}
+
+priv fn push_silence_frames(
+    out: hydraulics.media.native.AudioOutput,
+    zero_pcm: [i16],
+    ch: u64,
+    total_frames: u64,
+) -> Result<u64, str> needs { hydraulics.media.native.AudioSys } {
+    let remaining = total_frames
+    let written_total: u64 = 0
+    let max_chunk_frames = zero_pcm.len() / ch
+    while remaining > 0 && max_chunk_frames > 0 {
+        let chunk_frames = std.num.min(remaining, max_chunk_frames)
+        let chunk_samples = chunk_frames * ch
+        let acc = out.push_pcm(zero_pcm[0..chunk_samples]) catch {
+            e => return .Err("audio silence pad push_pcm failed: ${e}"),
+        }
+        let written = acc.to_u64()
+        written_total = written_total.saturating_add(written)
+        remaining = if remaining > written { remaining - written } else { 0 }
+        if written < chunk_frames {
+            break
+        }
+    }
+    .Ok(written_total)
+}
+
+priv fn push_pcm_and_track_drift(
+    mut p: AudioPipe,
+    pcm: [i16],
+    frames: u64,
+    pts_us: u64,
+) -> Result<(), str> needs { hydraulics.media.native.AudioSys } {
+    if frames == 0 || pcm.is_empty() {
+        return .Ok(())
+    }
+    let ch = hydraulics.media.native.AUDIO_CHANNELS.to_u64()
+    if frames * ch > pcm.len() {
+        return .Ok(())
+    }
+    let out_state = std.mem.replace(mut p.out, .None)
+    match move out_state {
+        .None => .Ok(())
+        .Open(out) => {
+            let stats = match try out.stats() {
+                .Ok(s) => s
+                .Err(e) => {
+                    ActiveAudioOut.close(std.mem.replace(mut p.out, .Open(move out)))
+                    return .Err("audio stats failed: ${e}")
+                }
+            }
+            let played_now = stats.frames_played
+            let underrun_now = stats.underrun_frames
+            let d_played = if played_now >= p.prev_frames_played { played_now - p.prev_frames_played } else { 0 }
+            let d_underrun = if underrun_now >= p.prev_underrun_frames { underrun_now - p.prev_underrun_frames } else { 0 }
+            p.prev_frames_played = played_now
+            p.prev_underrun_frames = underrun_now
+            let queued_before = stats.queued_frames.to_u64()
+
+            let decision = if p.drift is .Some(ctrl) {
+                let c = ctrl
+                let dec = plan_audio_push(mut c, queued_before, d_played, d_underrun, pts_us.to_i64(), frames)
+                p.drift = .Some(c)
+                dec
+            } else {
+                AudioPushDecision {
+                    discontinuity: false
+                    silence_pad_frames: 0
+                    skip_frames: 0
+                    send_frames: frames
+                    max_buffered: std.u64.MAX
+                }
+            }
+            if decision.discontinuity {
+                p.discontinuities += 1
+            }
+
+            // For SDL3, push first-packet silence prefill AFTER `stats()` + `plan_audio_push`
+            // so `prev_frames_played` stays 0 through Packet 1 and Packet 2+ unconditionally
+            // sees `queued_before + d_played >= target_samples`.
+            if p.active_backend == hydraulics.media.native.AOUT_SDL3 && !p.sdl_prefilled {
+                p.sdl_prefilled = true
+                let prefill = if p.target_samples > decision.send_frames {
+                    p.target_samples - decision.send_frames
+                } else {
+                    0
+                }
+                if prefill > 0 {
+                    if push_silence_frames(out, p.zero_pcm.view_of(), ch, prefill) is .Err(msg) {
+                        ActiveAudioOut.close(std.mem.replace(mut p.out, .Open(move out)))
+                        return .Err(msg)
+                    }
+                }
+            }
+
+            if decision.silence_pad_frames > 0 {
+                if push_silence_frames(out, p.zero_pcm.view_of(), ch, decision.silence_pad_frames) is .Err(msg) {
+                    ActiveAudioOut.close(std.mem.replace(mut p.out, .Open(move out)))
+                    return .Err(msg)
+                }
+            }
+
+            let push_res: Result<u32, hydraulics.media.native.AudioError> = if decision.send_frames > 0 {
+                let start_sample = decision.skip_frames * ch
+                let end_sample = frames * ch
+                try out.push_pcm(pcm[start_sample..end_sample])
+            } else {
+                .Ok(0)
+            }
+            let queued_after_res = try out.queued_frames()
+            ActiveAudioOut.close(std.mem.replace(mut p.out, .Open(move out)))
+            let queued_after = match queued_after_res {
+                .Ok(q) => q
+                .Err(e) => return .Err("audio queued_frames failed: ${e}"),
+            }
+            match push_res {
+                .Ok(accepted) => {
+                    if p.drift is .Some(ctrl) {
+                        let c = ctrl
+                        let _reg = finish_audio_push(mut c, decision, accepted.to_u64(), queued_after.to_u64())
+                        p.overflow_drops = c.overflow_dropped_total()
+                        p.drift = .Some(c)
+                    }
+                    p.played_frames = p.played_frames.saturating_add(accepted.to_u64())
+                    .Ok(())
+                }
+                .Err(e) => .Err("audio push_pcm failed: ${e}"),
+            }
+        }
+    }
+}
+
+pub fn AudioPipe.on_packet(
+    mut p: AudioPipe,
+    payload: [u8],
+    pts_us: u64,
+) -> Result<(), str> needs { hydraulics.media.native.AudioSys } {
+    if !p.enabled || payload.is_empty() {
+        return .Ok(())
+    }
+    let dec_state = std.mem.replace(mut p.dec, .None)
+    match move dec_state {
+        .None => .Ok(())
+        .Native(dec) => {
+            let dec_res = try dec.decode(payload, mut p.native_pcm)
+            ActiveAudioDec.close(std.mem.replace(mut p.dec, .Native(move dec)))
+            let frames = match dec_res {
+                .Ok(n) => n.to_u64()
+                .Err(e) => return .Err("audio decode failed: ${e}"),
+            }
+            let sample_count = frames * hydraulics.media.native.AUDIO_CHANNELS.to_u64()
+            if sample_count == 0 || sample_count > p.native_pcm.len() {
+                return .Ok(())
+            }
+            push_pcm_and_track_drift(mut p, p.native_pcm.view_of()[0..sample_count], frames, pts_us)
+        }
+        .Flac(flac_dec) => {
+            let dec_res = try flac_dec.decode_frame_i16_into(payload, mut p.flac_pcm)
+            ActiveAudioDec.close(std.mem.replace(mut p.dec, .Flac(move flac_dec)))
+            let frames = match dec_res {
+                .Ok(n) => n
+                .Err(e) => return .Err("FLAC decode failed: ${e}"),
+            }
+            let sample_count = frames * hydraulics.media.native.AUDIO_CHANNELS.to_u64()
+            if sample_count == 0 || sample_count > p.flac_pcm.len() {
+                return .Ok(())
+            }
+            push_pcm_and_track_drift(mut p, p.flac_pcm.view_of()[0..sample_count], frames, pts_us)
+        }
+    }
+}
+
+pub fn AudioPipe.close(move p: AudioPipe) needs { hydraulics.media.native.AudioSys } {
+    let AudioPipe {
+        enabled: _,
+        codec_id: _,
+        req_backend: _,
+        active_backend: _,
+        target_samples: _,
+        sdl_prefilled: _,
+        dec,
+        out,
+        drift: _,
+        native_pcm: _,
+        flac_pcm: _,
+        zero_pcm: _,
+        prev_frames_played: _,
+        prev_underrun_frames: _,
+        discontinuities: _,
+        overflow_drops: _,
+        played_frames: _,
+    } = p
+    ActiveAudioDec.close(move dec)
+    ActiveAudioOut.close(move out)
+}

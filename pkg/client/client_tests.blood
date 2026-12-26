@@ -1,0 +1,1001 @@
+namespace hydraulics.client
+
+priv fn close_quiet(move fd: std.os.Fd) needs { std.sys.Net } {
+    let _ = try std.sys.Net.close(move fd)
+}
+
+priv fn send_all_bytes(
+    fd: std.os.Fd,
+    data: std.bytes.Bytes,
+) needs { std.sys.Net } fails { std.sys.IoError } {
+    loop (off: u64 = 0, retries: u32 = 0) {
+        if off >= data.len() {
+            break
+        }
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(fd, data, off)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(n) => {
+                assert n > 0
+                continue(off + n, 0)
+            }
+            .Err(std.sys.IoError { kind, path }) => {
+                if kind is .WouldBlock && retries < 256 {
+                    continue(off, retries + 1)
+                }
+                fail std.sys.io(kind, path)
+            }
+        }
+    }
+}
+
+priv fn build_video_fixture(codec_id: u32, config_bytes: [u8], key_bytes: [u8], delta_bytes: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    hydraulics.proto.encode_device_meta("Pixel 9 Pro", mut out)
+    out.push_u32_be(codec_id)
+    hydraulics.proto.encode_packet_header(
+        .Session { client_resized: false, width: 1080, height: 2400 },
+        mut out,
+    )
+    hydraulics.proto.encode_packet_header(
+        .Media { config: true, key_frame: false, pts_us: 0, size: config_bytes.len().to_u32() },
+        mut out,
+    )
+    out.push_bytes(config_bytes)
+    hydraulics.proto.encode_packet_header(
+        .Media { config: false, key_frame: true, pts_us: 16_666, size: key_bytes.len().to_u32() },
+        mut out,
+    )
+    out.push_bytes(key_bytes)
+    hydraulics.proto.encode_packet_header(
+        .Media { config: false, key_frame: false, pts_us: 33_333, size: delta_bytes.len().to_u32() },
+        mut out,
+    )
+    out.push_bytes(delta_bytes)
+    hydraulics.proto.encode_packet_header(
+        .Session { client_resized: true, width: 1440, height: 3120 },
+        mut out,
+    )
+    out
+}
+
+priv fn build_opus_audio_fixture(opus_head: [u8], audio_frame: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(hydraulics.proto.AUDIO_CODEC_OPUS)
+    let wrapped_len: u64 = 16 + opus_head.len()
+    hydraulics.proto.encode_packet_header(
+        .Media { config: true, key_frame: false, pts_us: 0, size: wrapped_len.to_u32() },
+        mut out,
+    )
+    out.push_str("AOPUSHDR")
+    out.push_u64_le(opus_head.len())
+    out.push_bytes(opus_head)
+    hydraulics.proto.encode_packet_header(
+        .Media { config: false, key_frame: false, pts_us: 20_000, size: audio_frame.len().to_u32() },
+        mut out,
+    )
+    out.push_bytes(audio_frame)
+    out
+}
+
+priv fn build_flac_audio_fixture(streaminfo: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(hydraulics.proto.AUDIO_CODEC_FLAC)
+    let wrapped_len: u64 = 8 + streaminfo.len()
+    hydraulics.proto.encode_packet_header(
+        .Media { config: true, key_frame: false, pts_us: 0, size: wrapped_len.to_u32() },
+        mut out,
+    )
+    out.push_str("fLaC")
+    out.push_u32_be(streaminfo.len().to_u32())
+    out.push_bytes(streaminfo)
+    out
+}
+
+priv fn build_device_msg_fixture() -> std.bytes.Bytes fails { hydraulics.proto.WireError } {
+    let out = std.bytes.Bytes.new()
+    hydraulics.proto.serialize_device_msg(.AckClipboard { sequence: 7 }, mut out)?
+    hydraulics.proto.serialize_device_msg(.Clipboard { text: "hello from android" }, mut out)?
+    hydraulics.proto.serialize_device_msg(.UhidOutput { id: 3, data: [0x01, 0x02, 0x03] }, mut out)?
+    out
+}
+
+priv fn recv_all_control_msgs(
+    fd: std.os.Fd,
+    want_count: u64,
+) -> Vec<hydraulics.proto.ControlMessage> needs { std.sys.Net } fails { std.sys.IoError, hydraulics.proto.WireError } {
+    let buf = std.bytes.Bytes.new()
+    let head: u64 = 0
+    let out: Vec<hydraulics.proto.ControlMessage> = []
+    loop (retries: u32 = 0) {
+        if out.len() >= want_count {
+            break out
+        }
+        if head < buf.len() {
+            match hydraulics.proto.deserialize_control_msg(buf.view_range(head, buf.len()))? {
+                .Parsed { msg, consumed } => {
+                    out.push(move msg)
+                    head += consumed
+                    if head >= buf.len() {
+                        buf.clear()
+                        head = 0
+                    }
+                    continue(0)
+                }
+                .NeedMore => (),
+            }
+        }
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut buf, 4096)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(n) => {
+                assert n > 0
+                continue(0)
+            }
+            .Err(std.sys.IoError { kind, path }) => {
+                if kind is .WouldBlock && retries < 256 {
+                    std.tasks.fiber_yield()
+                    continue(retries + 1)
+                }
+                fail std.sys.io(kind, path)
+            }
+        }
+    }
+}
+
+priv struct SimTestError {
+    msg: str
+}
+
+priv fn run_mock_server(
+    video_srv: std.os.Fd,
+    audio_srv: std.os.Fd,
+    ctrl_srv: std.os.Fd,
+    video_stream: std.bytes.Bytes,
+    audio_stream: std.bytes.Bytes,
+    device_msgs: std.bytes.Bytes,
+) -> Vec<hydraulics.proto.ControlMessage> needs { std.sys.Net } fails { SimTestError } {
+    try {
+        send_all_bytes(video_srv, video_stream)?
+        std.sys.Net.shutdown_write(video_srv)?
+        send_all_bytes(audio_srv, audio_stream)?
+        std.sys.Net.shutdown_write(audio_srv)?
+        send_all_bytes(ctrl_srv, device_msgs)?
+        std.sys.Net.shutdown_write(ctrl_srv)?
+    } catch {
+        std.sys.IoError { kind, path } => fail SimTestError { msg: "server send io: ${kind.message()} (${path})" }
+    }
+    try {
+        recv_all_control_msgs(ctrl_srv, 4)?
+    } catch {
+        std.sys.IoError { kind, path } => fail SimTestError { msg: "server recv io: ${kind.message()} (${path})" }
+        _ => fail SimTestError { msg: "server recv wire error" }
+    }
+}
+
+priv fn run_mock_client(
+    video_cli: std.os.Fd,
+    audio_cli: std.os.Fd,
+    ctrl_cli: std.os.Fd,
+    pos: hydraulics.proto.Position,
+    h264_cfg: [u8],
+    h264_key: [u8],
+    h264_delta: [u8],
+    opus_head: [u8],
+    opus_pkt: [u8],
+) -> (str, Vec<DemuxedEvent>, u64) needs { std.sys.Net } fails { SimTestError } {
+    let q = ControlQueue.new()
+    assert q.push(.SetClipboard { sequence: 7, paste: true, text: "from host" })
+    assert q.resize_display(900, 1600)
+    assert q.resize_display(1080, 1920)
+    assert q.push(.UhidInput { id: 3, data: [0x10, 0x20] })
+    let sender = ControlSender.new()
+    try {
+        let sent_from_q = sender.drain_queue(ctrl_cli, mut q)?
+        assert sent_from_q == 3
+        let touch_bytes = sender.send_inject_touch_event(
+            ctrl_cli,
+            0,
+            hydraulics.proto.POINTER_ID_MOUSE,
+            pos,
+            1.0,
+            1,
+            1,
+        )?
+        assert touch_bytes == 32
+    } catch {
+        e => fail SimTestError { msg: "client ctrl: ${e}" }
+    }
+
+    let (meta, a_list): (str, Vec<DemuxedEvent>) = try {
+        let v_reader = BufferedSocketReader.new()
+        let meta = read_device_meta(mut v_reader, video_cli)?
+        let v_codec = read_codec_id(mut v_reader, video_cli)?
+        assert v_codec == .Codec(hydraulics.proto.VIDEO_CODEC_H264)
+        let v_demux = StreamDemuxer.new(hydraulics.proto.VIDEO_CODEC_H264)?
+        let v_payload = std.bytes.Bytes.with_capacity(64)
+
+        let init_sess = v_demux.read_initial_session(mut v_reader, video_cli)?
+        assert init_sess == .Session { client_resized: false, width: 1080, height: 2400 }
+
+        let ev1 = v_demux.read_next_event(mut v_reader, video_cli, mut v_payload)?
+        assert ev1 == .Some(.Packet { config: true, key_frame: false, pts_us: 0, payload_len: 6 })
+        assert v_payload.view_of().eq(h264_cfg)
+
+        let ev2 = v_demux.read_next_event(mut v_reader, video_cli, mut v_payload)?
+        assert ev2 == .Some(.Packet { config: false, key_frame: true, pts_us: 16_666, payload_len: 11 })
+        let expected_key = std.bytes.Bytes.new()
+        expected_key.push_bytes(h264_cfg)
+        expected_key.push_bytes(h264_key)
+        assert v_payload.view_of().eq(expected_key.view_of())
+
+        let ev3 = v_demux.read_next_event(mut v_reader, video_cli, mut v_payload)?
+        assert ev3 == .Some(.Packet { config: false, key_frame: false, pts_us: 33_333, payload_len: 5 })
+        assert v_payload.view_of().eq(h264_delta)
+
+        let ev4 = v_demux.read_next_event(mut v_reader, video_cli, mut v_payload)?
+        assert ev4 == .Some(.Session { client_resized: true, width: 1440, height: 3120 })
+        let ev5 = v_demux.read_next_event(mut v_reader, video_cli, mut v_payload)?
+        assert ev5 is .None
+
+        let a_reader = BufferedSocketReader.new()
+        let a_codec = read_codec_id(mut a_reader, audio_cli)?
+        assert a_codec == .Codec(hydraulics.proto.AUDIO_CODEC_OPUS)
+        let a_demux = StreamDemuxer.new(hydraulics.proto.AUDIO_CODEC_OPUS)?
+        let a_payload = std.bytes.Bytes.with_capacity(64)
+        let a1 = a_demux.read_next_event(mut a_reader, audio_cli, mut a_payload)?
+        assert a1 == .Some(.Packet { config: true, key_frame: false, pts_us: 0, payload_len: 8 })
+        assert a_payload.view_of().eq(opus_head)
+        let a2 = a_demux.read_next_event(mut a_reader, audio_cli, mut a_payload)?
+        assert a2 == .Some(.Packet { config: false, key_frame: false, pts_us: 20_000, payload_len: 4 })
+        assert a_payload.view_of().eq(opus_pkt)
+        let a3 = a_demux.read_next_event(mut a_reader, audio_cli, mut a_payload)?
+        assert a3 is .None
+
+        let a_list: Vec<DemuxedEvent> = []
+        if a1 is .Some(e) { a_list.push(e) }
+        if a2 is .Some(e) { a_list.push(e) }
+        (meta, a_list)
+    } catch {
+        e => fail SimTestError { msg: "client demux: ${e}" }
+    }
+
+    try {
+        let rcv = DeviceMsgReceiver.new()
+        let m1 = rcv.recv_msg(ctrl_cli)?
+        assert m1 == .Some(.AckClipboard { sequence: 7 })
+        let m2 = rcv.recv_msg(ctrl_cli)?
+        assert m2 == .Some(.Clipboard { text: "hello from android" })
+        let m3 = rcv.recv_msg(ctrl_cli)?
+        assert m3 == .Some(.UhidOutput { id: 3, data: [0x01, 0x02, 0x03] })
+        let m4 = rcv.recv_msg(ctrl_cli)?
+        assert m4 is .None
+    } catch {
+        e => fail SimTestError { msg: "client rx: ${e}" }
+    }
+
+    (meta, a_list, sender.sent_bytes())
+}
+
+priv fn run_bidirectional_sim_scenario(faults: std.sim.NetFaults, nonblocking: bool) needs { std.sys.Net, std.sim.NetCtrl, std.tasks.Tasks } fails { std.sys.IoError, hydraulics.proto.WireError, SimTestError } {
+    std.sim.Env.set_net_faults(faults)
+
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0),
+        std.sys.ListenOptions { backlog: 8 },
+    )?
+    defer close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+
+    let video_cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer close_quiet(move video_cli)
+    let video_srv = std.sys.Net.accept(listener)?
+    defer close_quiet(move video_srv)
+
+    let audio_cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer close_quiet(move audio_cli)
+    let audio_srv = std.sys.Net.accept(listener)?
+    defer close_quiet(move audio_srv)
+
+    let ctrl_cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer close_quiet(move ctrl_cli)
+    let ctrl_srv = std.sys.Net.accept(listener)?
+    defer close_quiet(move ctrl_srv)
+
+    if nonblocking {
+        std.sys.Net.set_nonblocking(video_cli, true)?
+        std.sys.Net.set_nonblocking(video_srv, true)?
+        std.sys.Net.set_nonblocking(audio_cli, true)?
+        std.sys.Net.set_nonblocking(audio_srv, true)?
+        std.sys.Net.set_nonblocking(ctrl_cli, true)?
+        std.sys.Net.set_nonblocking(ctrl_srv, true)?
+    }
+
+    let h264_cfg: [u8; 6] = [0x00, 0x00, 0x00, 0x01, 0x67, 0x42]
+    let h264_key: [u8; 5] = [0x00, 0x00, 0x00, 0x01, 0x65]
+    let h264_delta: [u8; 5] = [0x00, 0x00, 0x00, 0x01, 0x41]
+    let opus_head: [u8; 8] = b"OpusHead"
+    let opus_pkt: [u8; 4] = [0xaa, 0xbb, 0xcc, 0xdd]
+
+    let video_stream = build_video_fixture(hydraulics.proto.VIDEO_CODEC_H264, h264_cfg, h264_key, h264_delta)
+    let audio_stream = build_opus_audio_fixture(opus_head, opus_pkt)
+    let device_msgs = build_device_msg_fixture()?
+
+    let pos = hydraulics.proto.Position {
+        point: hydraulics.proto.Point { x: 400, y: 800 }
+        screen_size: hydraulics.proto.ScreenSize { width: 1080, height: 2400 }
+    }
+
+    let server_msgs: Vec<hydraulics.proto.ControlMessage> = []
+    let video_meta = ""
+    let audio_events: Vec<DemuxedEvent> = []
+    let rx_ack = AckSync.new()
+
+    scope {
+        let srv_task = fork {
+            run_mock_server(video_srv, audio_srv, ctrl_srv, video_stream, audio_stream, device_msgs)?
+        }
+        let cli_task = fork {
+            run_mock_client(video_cli, audio_cli, ctrl_cli, pos, h264_cfg, h264_key, h264_delta, opus_head, opus_pkt)?
+        }
+
+        let srv_res = std.tasks.Task.join(move srv_task)
+        let cli_res = std.tasks.Task.join(move cli_task)
+        match srv_res {
+            .Ok(msgs) => server_msgs = move msgs
+            .Err(SimTestError { msg }) => fail SimTestError { msg }
+        }
+        match cli_res {
+            .Ok((meta, a_list, sent_total)) => {
+                video_meta = meta
+                audio_events = move a_list
+                assert sent_total > 32
+            }
+            .Err(SimTestError { msg }) => fail SimTestError { msg }
+        }
+    }
+
+    assert video_meta == "Pixel 9 Pro"
+    assert audio_events.len() == 2
+    assert rx_ack.ack(7) is .Matched
+    assert rx_ack.check(7) is .Matched
+    // Coalesced resize preempted SetClipboard and UhidInput!
+    assert server_msgs.len() == 4
+    assert server_msgs[0] == .ResizeDisplay { width: 1080, height: 1920 }
+    assert server_msgs[1] == .SetClipboard { sequence: 7, paste: true, text: "from host" }
+    assert server_msgs[2] == .UhidInput { id: 3, data: [0x10, 0x20] }
+    assert server_msgs[3] is .InjectTouchEvent { .. }
+}
+
+test "client banner reports protocol 5.2" {
+    assert banner() == "hydraulics 0.1.0 (scrcpy protocol 5.2)"
+}
+
+test "SimNet bidirectional streaming under Tasks.Deterministic passes cleanly" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.tasks.Tasks.Deterministic } {
+        std.sim.Env.seed(42)
+        run_bidirectional_sim_scenario(std.sim.NetFaults.none(), false)?
+    }
+}
+
+test "SimNet bidirectional streaming survives short_io and eagain_one_in 3" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.tasks.Tasks.Deterministic } {
+        std.sim.Env.seed(1337)
+        run_bidirectional_sim_scenario(
+            std.sim.NetFaults { short_io: true, eagain_one_in: 3 },
+            true,
+        )?
+    }
+}
+
+test "demuxer batches reads, strips FLAC config, handles codec sentinels, and merges H.265" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        std.sim.Env.seed(9)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer close_quiet(move cli)
+        let srv = std.sys.Net.accept(listener)?
+        defer close_quiet(move srv)
+
+        // Burst of 20 small H.265 packets after meta + codec + session + config.
+        let burst = std.bytes.Bytes.new()
+        let vps_sps_pps: [u8; 4] = [0x00, 0x00, 0x00, 0x01]
+        burst.push_u32_be(hydraulics.proto.VIDEO_CODEC_H265)
+        hydraulics.proto.encode_packet_header(.Session { client_resized: false, width: 720, height: 1280 }, mut burst)
+        hydraulics.proto.encode_packet_header(.Media { config: true, key_frame: false, pts_us: 0, size: 4 }, mut burst)
+        burst.push_bytes(vps_sps_pps)
+        for i in 0..20 {
+            let kf = i == 0
+            hydraulics.proto.encode_packet_header(
+                .Media { config: false, key_frame: kf, pts_us: (i + 1) * 1000, size: 3 },
+                mut burst,
+            )
+            burst.push_bytes([0xde, 0xad, i.to_u8()])
+        }
+        send_all_bytes(srv, burst)?
+        std.sys.Net.shutdown_write(srv)?
+
+        let reader = BufferedSocketReader.new()
+        assert read_codec_id(mut reader, cli)? == .Codec(hydraulics.proto.VIDEO_CODEC_H265)
+        let demux = StreamDemuxer.new(hydraulics.proto.VIDEO_CODEC_H265)?
+        assert demux.read_initial_session(mut reader, cli)? == .Session { client_resized: false, width: 720, height: 1280 }
+        let payload = std.bytes.Bytes.with_capacity(64)
+        let cfg = demux.read_next_event(mut reader, cli, mut payload)?
+        assert cfg == .Some(.Packet { config: true, key_frame: false, pts_us: 0, payload_len: 4 })
+        for i in 0..20 {
+            let ev = demux.read_next_event(mut reader, cli, mut payload)?
+            let expected_len: u32 = if i == 0 { 7 } else { 3 }
+            assert ev == .Some(.Packet { config: false, key_frame: i == 0, pts_us: (i + 1) * 1000, payload_len: expected_len })
+        }
+        assert demux.read_next_event(mut reader, cli, mut payload)? is .None
+        // Batched reader should read the entire burst in far fewer calls than 2 * 21 = 42.
+        assert reader.recv_calls() <= 2
+
+        // FLAC config stripping + Disabled/ConfigError sentinels.
+        let cli2 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer close_quiet(move cli2)
+        let srv2 = std.sys.Net.accept(listener)?
+        defer close_quiet(move srv2)
+        let flac_buf = build_flac_audio_fixture(b"STREAMINFO34")
+        flac_buf.push_u32_be(hydraulics.proto.CODEC_ID_DISABLED)
+        flac_buf.push_u32_be(hydraulics.proto.CODEC_ID_CONFIG_ERROR)
+        send_all_bytes(srv2, flac_buf)?
+        std.sys.Net.shutdown_write(srv2)?
+
+        let r2 = BufferedSocketReader.new()
+        assert read_codec_id(mut r2, cli2)? == .Codec(hydraulics.proto.AUDIO_CODEC_FLAC)
+        let d2 = StreamDemuxer.new(hydraulics.proto.AUDIO_CODEC_FLAC)?
+        let p2 = std.bytes.Bytes.with_capacity(32)
+        let fev = d2.read_next_event(mut r2, cli2, mut p2)?
+        assert fev == .Some(.Packet { config: true, key_frame: false, pts_us: 0, payload_len: 12 })
+        assert p2.view_of().eq(b"STREAMINFO34")
+        assert read_codec_id(mut r2, cli2)? == .Disabled
+        assert read_codec_id(mut r2, cli2)? == .ConfigError
+    }
+}
+
+test "demuxer passes raw scrcpy-server v5.2 OpusHead and FLAC STREAMINFO straight through" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        std.sim.Env.seed(19)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        // Raw 19-byte OpusHead (matching scrcpy-server v5.2 after Streamer.java strips AOPUSHDR).
+        let raw_opus_head: [u8; 19] = [
+            'O', 'p', 'u', 's', 'H', 'e', 'a', 'd',
+            0x01, 0x02, 0x38, 0x01, 0x80, 0xbb, 0x00, 0x00,
+            0x00, 0x00, 0x00,
+        ]
+        let cli_o = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer close_quiet(move cli_o)
+        let srv_o = std.sys.Net.accept(listener)?
+        defer close_quiet(move srv_o)
+        let opus_wire = std.bytes.Bytes.new()
+        opus_wire.push_u32_be(hydraulics.proto.AUDIO_CODEC_OPUS)
+        hydraulics.proto.encode_packet_header(
+            .Media { config: true, key_frame: false, pts_us: 0, size: raw_opus_head.len().to_u32() },
+            mut opus_wire,
+        )
+        opus_wire.push_bytes(raw_opus_head)
+        send_all_bytes(srv_o, opus_wire)?
+        std.sys.Net.shutdown_write(srv_o)?
+
+        let ro = BufferedSocketReader.new()
+        assert read_codec_id(mut ro, cli_o)? == .Codec(hydraulics.proto.AUDIO_CODEC_OPUS)
+        let do_demux = StreamDemuxer.new(hydraulics.proto.AUDIO_CODEC_OPUS)?
+        let po = std.bytes.Bytes.with_capacity(32)
+        let ev_o = do_demux.read_next_event(mut ro, cli_o, mut po)?
+        assert ev_o == .Some(.Packet { config: true, key_frame: false, pts_us: 0, payload_len: 19 })
+        assert po.view_of().eq(raw_opus_head)
+
+        // Raw 34-byte FLAC STREAMINFO (matching scrcpy-server v5.2 after Streamer.java strips fLaC).
+        let raw_streaminfo: [u8; 34] = [
+            0x10, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x0b, 0xb8, 0x02, 0xf0, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ]
+        let cli_f = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer close_quiet(move cli_f)
+        let srv_f = std.sys.Net.accept(listener)?
+        defer close_quiet(move srv_f)
+        let flac_wire = std.bytes.Bytes.new()
+        flac_wire.push_u32_be(hydraulics.proto.AUDIO_CODEC_FLAC)
+        hydraulics.proto.encode_packet_header(
+            .Media { config: true, key_frame: false, pts_us: 0, size: raw_streaminfo.len().to_u32() },
+            mut flac_wire,
+        )
+        flac_wire.push_bytes(raw_streaminfo)
+        send_all_bytes(srv_f, flac_wire)?
+        std.sys.Net.shutdown_write(srv_f)?
+
+        let rf = BufferedSocketReader.new()
+        assert read_codec_id(mut rf, cli_f)? == .Codec(hydraulics.proto.AUDIO_CODEC_FLAC)
+        let df_demux = StreamDemuxer.new(hydraulics.proto.AUDIO_CODEC_FLAC)?
+        let pf = std.bytes.Bytes.with_capacity(64)
+        let ev_f = df_demux.read_next_event(mut rf, cli_f, mut pf)?
+        assert ev_f == .Some(.Packet { config: true, key_frame: false, pts_us: 0, payload_len: 34 })
+        assert pf.view_of().eq(raw_streaminfo)
+    }
+}
+
+test "receiver rejects oversized clipboard header immediately with zero deadlock" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        std.sim.Env.seed(7)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer close_quiet(move cli)
+        let srv = std.sys.Net.accept(listener)?
+        defer close_quiet(move srv)
+
+        // Only 5 bytes sent: type=CLIPBOARD, len=DEVICE_MSG_CLIPBOARD_MAX_LEN + 1.
+        let bad = std.bytes.Bytes.new()
+        bad.push_byte(hydraulics.proto.DEVICE_MSG_TYPE_CLIPBOARD)
+        bad.push_u32_be((hydraulics.proto.DEVICE_MSG_CLIPBOARD_MAX_LEN + 1).to_u32())
+        send_all_bytes(srv, bad)?
+
+        let rcv = DeviceMsgReceiver.new()
+        let res: Result<Option<hydraulics.proto.DeviceMessage>, ReceiverError> = try {
+            .Ok(rcv.recv_msg(cli)?)
+        } catch {
+            e => .Err(e),
+        }
+        assert res == .Err(.Wire(.MessageTooLarge))
+    }
+}
+
+test "receiver zero-alloc view path handles AckClipboard and oversized payloads under faults" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        std.sim.Env.seed(55)
+        std.sim.Env.set_net_faults(std.sim.NetFaults { short_io: true, eagain_one_in: 3 })
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer close_quiet(move cli)
+        let srv = std.sys.Net.accept(listener)?
+        defer close_quiet(move srv)
+        std.sys.Net.set_nonblocking(cli, true)?
+        std.sys.Net.set_nonblocking(srv, true)?
+
+        let msgs = std.bytes.Bytes.new()
+        hydraulics.proto.serialize_device_msg(.AckClipboard { sequence: 99 }, mut msgs)?
+        msgs.push_byte(hydraulics.proto.DEVICE_MSG_TYPE_CLIPBOARD)
+        msgs.push_u32_be((hydraulics.proto.DEVICE_MSG_CLIPBOARD_MAX_LEN + 10).to_u32())
+        send_all_bytes(srv, msgs)?
+
+        let rcv = DeviceMsgReceiver.new()
+        let v1 = rcv.recv_view(cli)?
+        assert v1 == .Some(.AckClipboard { sequence: 99 })
+        rcv.commit_view()
+
+        let res: Result<Option<hydraulics.proto.DeviceMessageView>, ReceiverError> = try {
+            .Ok(rcv.recv_view(cli)?)
+        } catch {
+            e => .Err(e),
+        }
+        assert res == .Err(.Wire(.MessageTooLarge))
+    }
+}
+
+// ---------- verify.Model + liveness proof for SessionLifecycle ----------
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum LifecyclePred {
+    ActiveOrStopping
+    CleanlyStopped
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum LifecycleLaw {
+    Shutdown
+    Cleanup
+}
+
+@derive(Copy)
+priv struct LifecycleModel {
+    pub power_policy: PowerOffPolicy
+    pub leak_tunnel_mutant: bool
+}
+
+impl verify.Named<SessionEvent> for LifecycleModel {
+    fn action_name(_m: Self, a: SessionEvent) -> str {
+        "${a}"
+    }
+}
+
+impl verify.Model<SessionState, SessionEvent> for LifecycleModel {
+    fn init(m: Self, mut out: Vec<SessionState>) {
+        out.push(SessionState.initial(m.power_policy))
+    }
+    fn actions(_m: Self, s: SessionState, mut out: Vec<SessionEvent>) {
+        match s.phase {
+            .Idle => {
+                out.push(.StartConnect)
+                out.push(.Stop)
+                out.push(.Disconnect)
+                out.push(.FatalError)
+            }
+            .Connecting => {
+                if !s.tunnel_active {
+                    out.push(.TunnelReady)
+                } else {
+                    out.push(.ServerStarted)
+                }
+                out.push(.ReconnectAttempt)
+                out.push(.BeginStop)
+                out.push(.Stop)
+                out.push(.Disconnect)
+                out.push(.FatalError)
+            }
+            .Handshaking => {
+                if !s.video_open { out.push(.VideoOpened) }
+                if !s.audio_open { out.push(.AudioOpened) }
+                if !s.control_open { out.push(.ControlOpened) }
+                if !s.display_power_off_applied { out.push(.ApplyDisplayPowerOff) }
+                out.push(.HandshakeOk)
+                out.push(.ReconnectAttempt)
+                out.push(.BeginStop)
+                out.push(.Stop)
+                out.push(.Disconnect)
+                out.push(.FatalError)
+            }
+            .Streaming => {
+                if !s.display_power_off_applied { out.push(.ApplyDisplayPowerOff) }
+                out.push(.ReconnectAttempt)
+                out.push(.BeginStop)
+                out.push(.Stop)
+                out.push(.Disconnect)
+                out.push(.FatalError)
+            }
+            .Reconnecting => {
+                out.push(.StartConnect)
+                out.push(.Stop)
+                out.push(.Disconnect)
+                out.push(.FatalError)
+            }
+            .Stopping => {
+                out.push(.CleanupStep)
+                out.push(.Stop)
+                out.push(.Disconnect)
+                out.push(.FatalError)
+            }
+            .Stopped => {
+                out.push(.Stop)
+            }
+        }
+    }
+    fn step(m: Self, s: SessionState, a: SessionEvent) -> Option<SessionState> {
+        let next = step_lifecycle(s, a)
+        if m.leak_tunnel_mutant && a is .Stop && s.tunnel_active {
+            return .Some(SessionState { tunnel_active: true, ..next })
+        }
+        .Some(next)
+    }
+    fn check(_m: Self, s: SessionState, mut broken: Vec<verify.FailureId>) {
+        if s.display_power_restored && !s.display_power_off_applied {
+            broken.push(verify.FailureId.invariant("power", .Custom("restored-without-apply")))
+        }
+        if s.phase is .Idle && s.has_open_resources() {
+            broken.push(verify.FailureId.invariant("idle", .Custom("open-resource-in-idle")))
+        }
+        if s.phase is .Reconnecting && s.has_open_resources() {
+            broken.push(verify.FailureId.invariant("reconnecting", .Custom("leaked-on-reconnect")))
+        }
+        if s.phase is .Stopped {
+            if s.has_open_resources() {
+                broken.push(verify.FailureId.invariant("stopped", .Custom("leaked-resource-in-stopped")))
+            }
+            if s.display_power_off_applied && s.restore_power_on_close && !s.display_power_restored {
+                broken.push(verify.FailureId.invariant("stopped", .Custom("power-not-restored")))
+            }
+        }
+    }
+}
+
+impl verify.Temporal<SessionState, SessionEvent, LifecyclePred, LifecycleLaw> for LifecycleModel {
+    fn law(_m: Self, a: SessionEvent) -> Option<LifecycleLaw> {
+        match a {
+            .Stop | .Disconnect | .FatalError => .Some(.Shutdown)
+            .CleanupStep => .Some(.Cleanup)
+            _ => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: LifecycleLaw) -> u8 {
+        match law {
+            .Shutdown => 0
+            .Cleanup => 1
+        }
+    }
+    fn holds(_m: Self, p: LifecyclePred, s: SessionState) -> bool {
+        match p {
+            .ActiveOrStopping => !(s.phase is .Stopped)
+            .CleanlyStopped => s.is_cleanly_stopped()
+        }
+    }
+    fn properties(
+        _m: Self,
+        mut props: Vec<verify.Property<LifecyclePred>>,
+        mut fair: Vec<verify.Fairness<LifecycleLaw>>,
+    ) {
+        props.push(.AlwaysEventually { pred: .CleanlyStopped })
+        props.push(.LeadsTo { trigger: .ActiveOrStopping, response: .CleanlyStopped })
+        fair.push(.Weak { law: .Shutdown })
+        fair.push(.Weak { law: .Cleanup })
+    }
+}
+
+test "verify.Model proves SessionLifecycle safety and liveness for both power policies" {
+    let restore_model = LifecycleModel { power_policy: .RestoreOnClose, leak_tunnel_mutant: false }
+    let restore_spec = verify.spec<LifecycleModel, SessionState, SessionEvent>(restore_model)
+    let restore_found = restore_spec.try_explore(.{ name: "lifecycle-restore" })
+    restore_found.verdict.assert_proved()
+    assert restore_found.space.states_len() > 10
+    restore_spec.liveness(restore_found.space.clone(), .{ name: "lifecycle-restore-live" })
+
+    let keep_model = LifecycleModel { power_policy: .LeaveAsIs, leak_tunnel_mutant: false }
+    let keep_spec = verify.spec<LifecycleModel, SessionState, SessionEvent>(keep_model)
+    let keep_found = keep_spec.try_explore(.{ name: "lifecycle-leave" })
+    keep_found.verdict.assert_proved()
+    keep_spec.liveness(keep_found.space.clone(), .{ name: "lifecycle-leave-live" })
+
+    // Mutation check: leaking tunnel_active on Stop must be caught by the model invariant.
+    let mutant_model = LifecycleModel { power_policy: .RestoreOnClose, leak_tunnel_mutant: true }
+    let mutant_spec = verify.spec<LifecycleModel, SessionState, SessionEvent>(mutant_model)
+    let mutant_found = mutant_spec.try_explore(.{ name: "lifecycle-mutant" })
+    verify.breaks(
+        "leak-tunnel-on-stop",
+        mutant_found.verdict,
+        .{ op: .Some("stopped"), kind: .Some(.Custom("leaked-resource-in-stopped")) },
+    ).assert_caught()
+}
+
+// ---------- MemFs session IPC registry tests ----------
+
+test "session_ipc register, list, find_by_serial, stale filter, prune, unregister on MemFs" {
+    provide { std.sys.MemFs } {
+        let dir = "/run/hydraulics"
+        assert list_sessions(dir)?.is_empty()
+
+        let r1 = SessionRecord {
+            serial: "emulator-5554"
+            pid: 101
+            window_title: "Pixel 8"
+            transport: "usb"
+            started_at_ms: 1000
+            backend: "vulkan"
+        }
+        let r2 = SessionRecord {
+            serial: "emulator-5554"
+            pid: 202
+            window_title: "Pixel 8 (new)"
+            transport: "usb"
+            started_at_ms: 2000
+            backend: "vulkan"
+        }
+        let r3 = SessionRecord {
+            serial: "192.168.1.10:5555"
+            pid: 303
+            window_title: "Galaxy S24"
+            transport: "tcpip"
+            started_at_ms: 1500
+            backend: "sdl3"
+        }
+
+        let p1 = register_session(dir, r1)?
+        let p2 = register_session(dir, r2)?
+        let p3 = register_session(dir, r3)?
+        assert p1 == "/run/hydraulics/session-emulator-5554-101.json"
+        assert p2 == "/run/hydraulics/session-emulator-5554-202.json"
+        assert p3 == "/run/hydraulics/session-192.168.1.10%3A5555-303.json"
+
+        // Verify JSON contract round-trip for cradle.
+        let encoded_json = encode_session_record(r1)
+        assert encoded_json.contains("\"serial\":\"emulator-5554\"")
+        assert encoded_json.contains("\"pid\":101")
+        assert encoded_json.contains("\"backend\":\"vulkan\"")
+        assert decode_session_record(encoded_json)? == r1
+
+        let all = list_sessions(dir)?
+        assert all.len() == 3
+        let list_json = encode_session_list(all)
+        assert decode_session_list(list_json)? == all
+
+        // Newest matching serial wins.
+        assert find_session_by_serial(dir, "emulator-5554")? == .Some(r2.clone())
+        assert find_session_by_serial(dir, "missing-device")? is .None
+
+        // Stale-session filtering (pretend PID 202 died).
+        let live = list_live_sessions(dir, { pid => pid != 202 })?
+        assert live.len() == 2
+        assert find_live_session_by_serial(dir, "emulator-5554", { pid => pid != 202 })? == .Some(r1.clone())
+
+        // Prune dead PIDs from MemFs.
+        assert prune_stale_sessions(dir, { pid => pid != 202 })? == 1
+        assert list_sessions(dir)?.len() == 2
+
+        assert unregister_session(dir, "emulator-5554", 101)?
+        assert !unregister_session(dir, "emulator-5554", 101)?
+        assert list_sessions(dir)?.len() == 1
+
+        // mDNS serial with spaces and parentheses percent-encodes cleanly while preserving JSON serial.
+        let mdns = SessionRecord {
+            serial: "adb-0123 (2)._adb-tls-connect._tcp"
+            pid: 404
+            window_title: "Pixel 9"
+            transport: "mdns"
+            started_at_ms: 3000
+            backend: "headless"
+        }
+        let p_mdns = register_session(dir, mdns)?
+        assert p_mdns == "/run/hydraulics/session-adb-0123%20%282%29._adb-tls-connect._tcp-404.json"
+        assert find_session_by_serial(dir, "adb-0123 (2)._adb-tls-connect._tcp")? == .Some(mdns.clone())
+
+        // Percent-encoding neutralizes slash traversal while empty/dot/NUL/control serials fail loudly.
+        let trav = session_record_path(dir, "../escape", 99)?
+        assert trav == "/run/hydraulics/session-..%2Fescape-99.json"
+        assert !trav.starts_with("../")
+        let bad_empty: Result<str, SessionIpcError> = try { .Ok(session_record_path(dir, "", 99)?) } catch { e => .Err(e) }
+        assert bad_empty == .Err(.InvalidSerial(""))
+        let bad_dotdot: Result<str, SessionIpcError> = try { .Ok(session_record_path(dir, "..", 99)?) } catch { e => .Err(e) }
+        assert bad_dotdot == .Err(.InvalidSerial(".."))
+        let bad_nul: Result<str, SessionIpcError> = try { .Ok(session_record_path(dir, "abc\0def", 99)?) } catch { e => .Err(e) }
+        assert bad_nul == .Err(.InvalidSerial("abc\0def"))
+        let bad_ctrl: Result<str, SessionIpcError> = try { .Ok(session_record_path(dir, "abc\ndef", 99)?) } catch { e => .Err(e) }
+        assert bad_ctrl == .Err(.InvalidSerial("abc\ndef"))
+
+        // Corrupt/truncated JSON files are skipped without aborting list_sessions.
+        std.sys.Fs.write_atomic(std.path.join(dir, "session-corrupt-505.json"), "{truncated")?
+        let after_corrupt = list_sessions(dir)?
+        assert after_corrupt.len() == 2
+
+        // Mismatched-body prune safety: delete strictly by scanned entry.name, never reconstructed JSON fields.
+        let victim = SessionRecord {
+            serial: "victim-serial"
+            pid: 999
+            window_title: "Alive"
+            transport: "usb"
+            started_at_ms: 4000
+            backend: "headless"
+        }
+        let victim_path = session_record_path(dir, victim.serial, 777)?
+        std.sys.Fs.write_atomic(victim_path, encode_session_record(victim))?
+        let decoy = SessionRecord {
+            serial: "victim-serial"
+            pid: 777
+            window_title: "Spoofed"
+            transport: "usb"
+            started_at_ms: 5000
+            backend: "headless"
+        }
+        let decoy_path = std.path.join(dir, "session-decoy-777.json")
+        std.sys.Fs.write_atomic(decoy_path, encode_session_record(decoy))?
+        assert prune_stale_sessions(dir, { pid => pid != 777 })? == 1
+        assert !std.sys.Fs.exists(decoy_path)?
+        assert std.sys.Fs.exists(victim_path)?
+
+        // Short socket path stays literal; long mDNS serial hashes deterministically under 100 bytes.
+        let short_sock = session_socket_path(dir, "emulator-5554", 1234)?
+        assert short_sock == "/run/hydraulics/emulator-5554.1234.sock"
+        let long_serial_a = "adb-very-long-mdns-service-instance-name-with-lots-of-characters-0123456789 (2)._adb-tls-connect._tcp"
+        let long_serial_b = "adb-very-long-mdns-service-instance-name-with-lots-of-characters-0123456789 (3)._adb-tls-connect._tcp"
+        let long_sock_a1 = session_socket_path(dir, long_serial_a, 4242)?
+        let long_sock_a2 = session_socket_path(dir, long_serial_a, 4242)?
+        let long_sock_b = session_socket_path(dir, long_serial_b, 4242)?
+        assert long_sock_a1 == long_sock_a2
+        assert long_sock_a1 != long_sock_b
+        assert long_sock_a1.len() <= 100
+        assert long_sock_a1.starts_with("/run/hydraulics/s_")
+        assert long_sock_a1.ends_with(".4242.sock")
+
+        // Orphaned .sock files for dead PIDs are pruned while live/unrelated files stay.
+        let sock_dir = "/run/hydraulics-sock"
+        let dead_sock = session_socket_path(sock_dir, "dead-serial", 8888)?
+        let live_sock = session_socket_path(sock_dir, "live-serial", 4242)?
+        let hashed_dead_sock = session_socket_path(sock_dir, long_serial_a, 4242)?
+        let keep_other = std.path.join(sock_dir, "notes.sock")
+        std.sys.Fs.make_dir_all(sock_dir)?
+        std.sys.Fs.write_atomic(dead_sock, "")?
+        std.sys.Fs.write_atomic(live_sock, "")?
+        std.sys.Fs.write_atomic(hashed_dead_sock, "")?
+        std.sys.Fs.write_atomic(keep_other, "")?
+        assert prune_stale_sessions(sock_dir, { pid => pid == 4242 })? == 1
+        assert !std.sys.Fs.exists(dead_sock)?
+        assert std.sys.Fs.exists(live_sock)?
+        assert std.sys.Fs.exists(hashed_dead_sock)?
+        assert std.sys.Fs.exists(keep_other)?
+        assert prune_stale_sessions(sock_dir, { pid => pid == 99999 })? == 2
+        assert !std.sys.Fs.exists(live_sock)?
+        assert !std.sys.Fs.exists(hashed_dead_sock)?
+        assert std.sys.Fs.exists(keep_other)?
+    }
+}
+
+// ---------- Zero-allocation hot-path budget tests ----------
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_control_fps_ack(mut q: ControlQueue, mut fps: FpsCounter, mut ack: AckSync) {
+    // Fill queue to droppable limit using SSO/Copy variants (zero heap allocs).
+    for i in 0..CONTROL_QUEUE_DROPPABLE_LIMIT {
+        assert q.push(.InjectKeycode { action: 0, keycode: i.to_u32(), repeat: 0, metastate: 0 })
+    }
+    assert q.queued_len() == CONTROL_QUEUE_DROPPABLE_LIMIT
+
+    // Droppable event is dropped at capacity.
+    assert !q.push(.InjectKeycode { action: 1, keycode: 99, repeat: 0, metastate: 0 })
+    assert q.dropped() == 1
+
+    // Non-droppable UHID_CREATE / UHID_DESTROY are retained beyond limit.
+    assert q.push(.UhidCreate { id: 1, vendor_id: 1, product_id: 2, name: "kb", report_desc: [] })
+    assert q.push(.UhidDestroy { id: 1 })
+    assert q.queued_len() == CONTROL_QUEUE_DROPPABLE_LIMIT + 2
+
+    // ResizeDisplay rejects 0 and coalesces multiple updates into a single preempting slot.
+    assert !q.resize_display(0, 1080)
+    assert q.resize_display(800, 600)
+    assert q.resize_display(1280, 720)
+    assert q.has_pending_resize()
+    assert q.pop_next() == .Some(.ResizeDisplay { width: 1280, height: 720 })
+    assert !q.has_pending_resize()
+
+    // Drain remaining 62 messages.
+    let popped: u64 = 0
+    while q.pop_next() is .Some(_) {
+        popped += 1
+    }
+    assert popped == CONTROL_QUEUE_DROPPABLE_LIMIT + 2
+    assert q.is_empty()
+
+    // FpsCounter exact 1-second window.
+    fps.start(100)
+    assert fps.add_rendered(500) is .None
+    assert fps.add_rendered(999) is .None
+    assert fps.add_skipped(1_000_000_000) is .None
+    assert fps.rendered() == 2
+    assert fps.skipped() == 1
+    let sample = fps.add_rendered(1_000_000_100)
+    assert sample == .Some(FpsSample { rendered_per_second: 2, skipped: 1, window_end_ns: 1_000_000_100 })
+    assert fps.rendered() == 1
+    assert fps.skipped() == 0
+    // Jumping multiple seconds emits the previous window and advances by multiples of 1s.
+    let jump = fps.advance(3_500_000_100)
+    assert jump == .Some(FpsSample { rendered_per_second: 1, skipped: 0, window_end_ns: 2_000_000_100 })
+    fps.stop()
+    assert fps.add_rendered(5_000_000_000) is .None
+
+    // AckSync monotonic matching.
+    let s1 = ack.alloc_seq()
+    let s2 = ack.alloc_seq()
+    assert s1 == 1 && s2 == 2
+    assert ack.check(s1) is .Pending
+    assert ack.ack(s2) is .Matched
+    assert ack.check(s1) is .Matched
+    assert ack.check(s2) is .Matched
+    assert ack.ack(s1) == .OutOfOrder { expected_min: 2, got: 1 }
+    assert ack.last_ack() == .Some(2)
+    ack.interrupt()
+    assert ack.check(s2) is .Interrupted
+    assert ack.ack(3) is .Interrupted
+}
+
+test "ControlQueue, FpsCounter, and AckSync allocate zero heap bytes" {
+    let q = ControlQueue.new()
+    let fps = FpsCounter.new()
+    let ack = AckSync.new()
+    check_zero_alloc_control_fps_ack(mut q, mut fps, mut ack)
+}

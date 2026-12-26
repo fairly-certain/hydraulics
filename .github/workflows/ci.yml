@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: v0.0.23
+  SDL3_VERSION: 3.4.2
+
+jobs:
+  linux:
+    name: Linux (check, lint, test, build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          mkdir -p "$HOME/.blood/toolchains/${BLOOD_VERSION}" "$HOME/.blood/bin"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}/blood-${BLOOD_VERSION#v}-linux-x86_64.tar.gz" \
+            | tar -xz -C "$HOME/.blood/toolchains/${BLOOD_VERSION}"
+          ln -sfn "toolchains/${BLOOD_VERSION}" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Install Linux dev headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libpipewire-0.3-dev \
+            libvulkan-dev \
+            libavcodec-dev \
+            libavformat-dev \
+            libavutil-dev \
+            libopus-dev \
+            libusb-1.0-0-dev
+          # Ubuntu 24.04 does not package libsdl3-dev; stage official SDL3 headers only.
+          curl -fsSL "https://github.com/libsdl-org/SDL/releases/download/release-${SDL3_VERSION}/SDL3-${SDL3_VERSION}.tar.gz" \
+            | sudo tar -xz --strip-components=2 -C /usr/local/include "SDL3-${SDL3_VERSION}/include/SDL3"
+
+      - name: Fetch locked packages
+        run: blood pkg fetch
+
+      - name: Check, lint, test, and build
+        run: |
+          make check
+          make build
+          ./build/hydraulics --version
+
+  macos:
+    name: macOS (check, lint, test, build)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          mkdir -p "$HOME/.blood/toolchains/${BLOOD_VERSION}" "$HOME/.blood/bin"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}/blood-${BLOOD_VERSION#v}-macos-arm64.tar.gz" \
+            | tar -xz -C "$HOME/.blood/toolchains/${BLOOD_VERSION}"
+          ln -sfn "toolchains/${BLOOD_VERSION}" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Install macOS dependencies
+        run: brew install sdl3 ffmpeg opus libusb
+
+      - name: Fetch locked packages
+        run: blood pkg fetch
+
+      - name: Check, lint, test, and build
+        run: |
+          make check
+          make build
+          ./build/hydraulics --version

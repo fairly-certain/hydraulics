@@ -1,0 +1,451 @@
+namespace hydraulics.client
+
+const SESSION_FILE_PREFIX: str = "session-"
+const SESSION_FILE_SUFFIX: str = ".json"
+
+/// JSON-serialized metadata for one running hydraulics session, eliminating `ps` scraping in `cradle`.
+@derive(Eq, Show, std.Json)
+pub struct SessionRecord {
+    pub serial: str
+    pub pid: u32
+    pub window_title: str
+    pub transport: str
+    pub started_at_ms: u64
+    pub backend: str
+}
+
+/// Errors produced when validating, encoding, decoding, or accessing session registry files.
+@derive(Eq)
+pub enum SessionIpcError {
+    Io { kind: std.sys.IoKind, path: str }
+    BadJson(str)
+    InvalidSerial(str)
+}
+
+impl std.Show for SessionIpcError {
+    fn show(e: SessionIpcError, mut out: str) {
+        match e {
+            .Io { kind, path } => {
+                out.push("io error: ")
+                out.push(kind.message())
+                if !path.is_empty() {
+                    out.push(" (")
+                    out.push(path)
+                    out.push(")")
+                }
+            }
+            .BadJson(msg) => {
+                out.push("bad session json: ")
+                out.push(msg)
+            }
+            .InvalidSerial(serial) => {
+                out.push("invalid session serial: ")
+                out.push(serial)
+            }
+        }
+    }
+}
+
+priv fn is_unreserved_filename_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '.'
+        || b == '_'
+        || b == '-'
+}
+
+priv fn hex_upper_nibble(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'A' + (n - 10) }
+}
+
+priv fn hex_lower_nibble(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'a' + (n - 10) }
+}
+
+priv fn fnv1a_64_hex(s: str) -> str {
+    let raw: [u8] = s
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    let prime: u64 = 0x0000_0100_0000_01b3
+    for i in 0..raw.len() {
+        h = (h ^ raw[i].to_u64()).wrapping_mul(prime)
+    }
+    let out = std.bytes.Bytes.with_capacity(16)
+    for k in 0..16 {
+        let shift = (15 - k) * 4
+        let nib = ((h >> shift) & 0x0f).to_u8()
+        out.push_byte(hex_lower_nibble(nib))
+    }
+    out.into_str_lossy()
+}
+
+priv fn validate_serial(serial: str) fails { SessionIpcError } {
+    if serial.is_empty() || serial == "." || serial == ".." {
+        fail .InvalidSerial(serial.clone())
+    }
+    let raw: [u8] = serial
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b < 0x20 || b == 0x7F {
+            fail .InvalidSerial(serial.clone())
+        }
+    }
+}
+
+priv fn encode_serial_for_filename(serial: str) -> str {
+    let raw: [u8] = serial
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if is_unreserved_filename_byte(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper_nibble((b >> 4) & 0x0f))
+            out.push_byte(hex_upper_nibble(b & 0x0f))
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Computes the deterministic registry file path for `(serial, pid)` inside `dir`.
+/// Non-unreserved bytes in `serial` (such as spaces, parentheses in mDNS serials,
+/// `:`, `/`, and `%`) are percent-encoded so filenames stay portable and traversal-free
+/// while the exact `serial` is preserved inside the JSON payload.
+pub fn session_record_path(dir: str, serial: str, pid: u32) -> str fails { SessionIpcError } {
+    validate_serial(serial)?
+    let encoded = encode_serial_for_filename(serial)
+    std.path.join(dir, "${SESSION_FILE_PREFIX}${encoded}-${pid}${SESSION_FILE_SUFFIX}")
+}
+
+/// Computes the deterministic local Unix socket path `<dir>/<encoded_serial>.<pid>.sock`
+/// for session control IPC (such as `--focus-serial`). Falls back to a deterministic
+/// 16-hex-char FNV-1a digest (`s_<hex16>.<pid>.sock`) when the full path exceeds 100 bytes
+/// so long mDNS serials stay within Linux's 108-byte `sun_path` limit.
+pub fn session_socket_path(dir: str, serial: str, pid: u32) -> str fails { SessionIpcError } {
+    validate_serial(serial)?
+    let encoded = encode_serial_for_filename(serial)
+    let full = std.path.join(dir, "${encoded}.${pid}.sock")
+    if full.len() > 100 {
+        let digest = fnv1a_64_hex(serial)
+        std.path.join(dir, "s_${digest}.${pid}.sock")
+    } else {
+        full
+    }
+}
+
+/// Serializes one `SessionRecord` as compact JSON.
+pub fn encode_session_record(rec: SessionRecord) -> str {
+    std.json.encode(rec)
+}
+
+/// Decodes one `SessionRecord` from JSON text.
+pub fn decode_session_record(raw: str) -> SessionRecord fails { SessionIpcError } {
+    std.json.decode<SessionRecord>(raw) catch {
+        e => fail .BadJson("${e}"),
+    }
+}
+
+/// Serializes a list of `SessionRecord` values as a JSON array for `cradle` consumption.
+pub fn encode_session_list(records: Vec<SessionRecord>) -> str {
+    std.json.encode(records)
+}
+
+/// Decodes a JSON array of `SessionRecord` values.
+pub fn decode_session_list(raw: str) -> Vec<SessionRecord> fails { SessionIpcError } {
+    std.json.decode<Vec<SessionRecord>>(raw) catch {
+        e => fail .BadJson("${e}"),
+    }
+}
+
+/// Creates `dir` if needed and atomically writes `rec` to its registry entry file.
+pub fn register_session(
+    dir: str,
+    rec: SessionRecord,
+) -> str needs { std.sys.Fs } fails { SessionIpcError } {
+    let path = session_record_path(dir, rec.serial, rec.pid)?
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { kind, path: ep } => fail .Io { kind, path: ep },
+    }
+    let json = encode_session_record(rec)
+    std.sys.Fs.write_atomic(path, json) catch {
+        std.sys.IoError { kind, path: ep } => fail .Io { kind, path: ep },
+    }
+    path
+}
+
+/// Removes the registry entry for `(serial, pid)`.
+/// Returns `true` if the file existed and was removed, `false` if it was already absent.
+pub fn unregister_session(
+    dir: str,
+    serial: str,
+    pid: u32,
+) -> bool needs { std.sys.Fs } fails { SessionIpcError } {
+    let path = session_record_path(dir, serial, pid)?
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind is .NotFound {
+                false
+            } else {
+                fail .Io { kind, path: ep }
+            }
+        }
+    }
+}
+
+priv fn is_session_filename(name: str) -> bool {
+    name.starts_with(SESSION_FILE_PREFIX)
+        && name.ends_with(SESSION_FILE_SUFFIX)
+        && !name.contains("/")
+        && !name.contains("\\")
+}
+
+priv struct ScannedSessionEntry {
+    name: str
+    record: SessionRecord
+}
+
+priv fn compare_records(a: SessionRecord, b: SessionRecord) -> Ordering {
+    let by_serial = a.serial.cmp(b.serial)
+    if by_serial is .Equal {
+        a.pid.cmp(b.pid)
+    } else {
+        by_serial
+    }
+}
+
+priv fn scan_session_entries(dir: str) -> Vec<ScannedSessionEntry> needs { std.sys.Fs } fails { SessionIpcError } {
+    let exists = std.sys.Fs.exists(dir) catch {
+        std.sys.IoError { kind, path } => fail .Io { kind, path },
+    }
+    if !exists {
+        return []
+    }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { kind, path } => fail .Io { kind, path },
+    }
+    let out: Vec<ScannedSessionEntry> = []
+    for entry in entries {
+        if !(entry.kind is .File) || !is_session_filename(entry.name) {
+            continue
+        }
+        let path = std.path.join(dir, entry.name)
+        let text_res: Result<Option<str>, SessionIpcError> = try {
+            .Ok(.Some(std.sys.Fs.read_text(path)?))
+        } catch {
+            std.sys.IoError { kind, path: ep } => {
+                if kind is .NotFound {
+                    .Ok(.None)
+                } else {
+                    .Err(.Io { kind, path: ep })
+                }
+            }
+            std.Malformed { .. } => .Ok(.None),
+        }
+        match text_res {
+            .Ok(.Some(raw)) => {
+                let rec_res = try decode_session_record(raw)
+                if rec_res is .Ok(record) {
+                    out.push(ScannedSessionEntry { name: entry.name.clone(), record })
+                }
+            }
+            .Ok(.None) => (),
+            .Err(e) => fail e,
+        }
+    }
+    out
+}
+
+/// Lists all valid registered `SessionRecord` entries in `dir`, sorted deterministically by
+/// `(serial, pid)`. Corrupt or truncated JSON files are skipped so one bad file cannot abort
+/// the entire listing. Returns an empty list if `dir` does not exist yet.
+pub fn list_sessions(dir: str) -> Vec<SessionRecord> needs { std.sys.Fs } fails { SessionIpcError } {
+    let entries = scan_session_entries(dir)?
+    let out: Vec<SessionRecord> = []
+    for entry in move entries {
+        out.push(move entry.record)
+    }
+    out.sort_by { a, b => compare_records(a, b) }
+    out
+}
+
+/// Purely filters `records` down to sessions whose PID satisfies `is_alive`.
+pub fn filter_live_sessions(
+    move records: Vec<SessionRecord>,
+    is_alive: u32 -> bool,
+) -> Vec<SessionRecord> {
+    let live: Vec<SessionRecord> = []
+    for rec in move records {
+        if is_alive(rec.pid) {
+            live.push(move rec)
+        }
+    }
+    live
+}
+
+/// Lists only live sessions in `dir`, excluding stale records where `is_alive(rec.pid)` is false.
+pub fn list_live_sessions(
+    dir: str,
+    is_alive: u32 -> bool,
+) -> Vec<SessionRecord> needs { std.sys.Fs } fails { SessionIpcError } {
+    filter_live_sessions(list_sessions(dir)?, is_alive)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn parse_socket_pid(name: str) -> Option<u32> {
+    if !name.ends_with(".sock") || name.contains("/") || name.contains("\\") {
+        return .None
+    }
+    let stem = name[0..(name.len() - 5)]
+    if stem.is_empty() {
+        return .None
+    }
+    let raw: [u8] = stem
+    let last_dot: Option<u64> = .None
+    for i in 0..raw.len() {
+        if raw[i] == '.' {
+            last_dot = .Some(i)
+        }
+    }
+    let .Some(dot) = last_dot else {
+        return .None
+    }
+    if dot == 0 || dot + 1 >= raw.len() {
+        return .None
+    }
+    for j in (dot + 1)..raw.len() {
+        if !is_ascii_digit(raw[j]) {
+            return .None
+        }
+    }
+    let pid_str = stem[(dot + 1)..stem.len()]
+    let pid_u64 = std.num.parse_u64(pid_str) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if pid_u64 > std.u32.MAX.to_u64() {
+        return .None
+    }
+    .Some(pid_u64.to_u32())
+}
+
+/// Removes stale session files (`session-*.json`) and orphaned control sockets
+/// (`<encoded_serial>.<pid>.sock` / `s_<hex16>.<pid>.sock`) in `dir` where
+/// `is_alive(pid)` is false, returning how many entries were removed. Deletes
+/// strictly by the scanned directory entry name (`std.path.join(dir, name)`),
+/// never by a filename reconstructed from untrusted JSON fields.
+pub fn prune_stale_sessions(
+    dir: str,
+    is_alive: u32 -> bool,
+) -> u64 needs { std.sys.Fs } fails { SessionIpcError } {
+    let exists = std.sys.Fs.exists(dir) catch {
+        std.sys.IoError { kind, path } => fail .Io { kind, path },
+    }
+    if !exists {
+        return 0
+    }
+    let dir_entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { kind, path } => fail .Io { kind, path },
+    }
+    let removed: u64 = 0
+    for entry in dir_entries {
+        let should_remove = if entry.kind is .File && is_session_filename(entry.name) {
+            let path = std.path.join(dir, entry.name)
+            let text_res: Result<Option<str>, SessionIpcError> = try {
+                .Ok(.Some(std.sys.Fs.read_text(path)?))
+            } catch {
+                std.sys.IoError { kind, path: ep } => {
+                    if kind is .NotFound {
+                        .Ok(.None)
+                    } else {
+                        .Err(.Io { kind, path: ep })
+                    }
+                }
+                std.Malformed { .. } => .Ok(.None),
+            }
+            match text_res {
+                .Ok(.Some(raw)) => {
+                    let rec_res = try decode_session_record(raw)
+                    match rec_res {
+                        .Ok(record) => !is_alive(record.pid)
+                        .Err(_) => false
+                    }
+                }
+                .Ok(.None) => false
+                .Err(e) => fail e,
+            }
+        } else if !(entry.kind is .Dir) && !(entry.kind is .Symlink) {
+            match parse_socket_pid(entry.name) {
+                .Some(pid) => !is_alive(pid)
+                .None => false
+            }
+        } else {
+            false
+        }
+        if !should_remove {
+            continue
+        }
+        let path = std.path.join(dir, entry.name)
+        let did_remove = try {
+            std.sys.Fs.remove(path)?
+            true
+        } catch {
+            std.sys.IoError { kind, path: ep } => {
+                if kind is .NotFound {
+                    false
+                } else {
+                    fail .Io { kind, path: ep }
+                }
+            }
+        }
+        if did_remove {
+            removed += 1
+        }
+    }
+    removed
+}
+
+priv fn pick_newest_matching(move records: Vec<SessionRecord>, serial: str) -> Option<SessionRecord> {
+    let best: Option<SessionRecord> = .None
+    for rec in move records {
+        if rec.serial != serial {
+            continue
+        }
+        let replace = match best {
+            .None => true
+            .Some(cur) => {
+                rec.started_at_ms > cur.started_at_ms
+                    || (rec.started_at_ms == cur.started_at_ms && rec.pid > cur.pid)
+            }
+        }
+        if replace {
+            best = .Some(move rec)
+        }
+    }
+    best
+}
+
+/// Finds the newest registered session for `serial` in `dir`.
+pub fn find_session_by_serial(
+    dir: str,
+    serial: str,
+) -> Option<SessionRecord> needs { std.sys.Fs } fails { SessionIpcError } {
+    validate_serial(serial)?
+    pick_newest_matching(list_sessions(dir)?, serial)
+}
+
+/// Finds the newest live session for `serial` in `dir`, ignoring stale PIDs.
+pub fn find_live_session_by_serial(
+    dir: str,
+    serial: str,
+    is_alive: u32 -> bool,
+) -> Option<SessionRecord> needs { std.sys.Fs } fails { SessionIpcError } {
+    validate_serial(serial)?
+    pick_newest_matching(list_live_sessions(dir, is_alive)?, serial)
+}

@@ -1,0 +1,221 @@
+namespace hydraulics.media.native
+
+/// Minimal valid 128x128 H.264 Baseline Annex-B SPS + PPS + IDR frame (no SEI).
+priv fn sample_h264_idr_128x128() -> Vec<u8> {
+    [
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x0b, 0xdc, 0x20, 0x46, 0xc0,
+        0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xf0, 0x3c,
+        0x50, 0xae, 0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x0f, 0x2c, 0x80, 0x00,
+        0x00, 0x01, 0x65, 0x88, 0x84, 0x04, 0xbc, 0x46, 0x28, 0x00, 0x09, 0x0b,
+        0xc7, 0x00, 0x01, 0x2d, 0x68, 0xe0, 0x00, 0x26, 0x67, 0x27, 0x27, 0x27,
+        0x27, 0x27, 0x27, 0x27, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75,
+        0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75,
+        0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75,
+        0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x80,
+    ]
+}
+
+test "simd yuv to bgra matches scalar across formats matrices and odd widths" {
+    provide { VkWlSys } {
+        let max_diff = VkWlSys.vdec_self_test_simd()
+        dbg(max_diff)
+        assert max_diff >= 0
+        assert max_diff <= 1
+    }
+}
+
+test "vk probe reports live Vulkan Video decode capabilities" {
+    provide { VkWlSys } {
+        let caps = probe_vk_caps()?
+        dbg(caps)
+        if !(std.os.target() is .Linux) {
+            assert caps.available == 0
+            return ()
+        }
+        if caps.has_video_decode_queue == 1 {
+            assert caps.available == 1
+            assert caps.has_h264_decode == 1
+            assert caps.has_h265_decode == 1
+            assert caps.has_av1_decode == 1
+            assert caps.has_vp9_decode == 1
+        }
+        provide { std.sys.Host } {
+            if std.sys.Env.var_non_empty("WAYLAND_DISPLAY").is_some() {
+                assert caps.has_wayland_surface == 1
+            }
+        }
+    }
+}
+
+test "h264 decoder decodes Annex-B IDR frame and converts BGRA" {
+    provide { VkWlSys } {
+        let dec = VideoDecoder.open(hydraulics.proto.VIDEO_CODEC_H264, 0)?
+        defer dec.close()
+        let open_backend = dec.active_backend()
+        dbg(open_backend)
+        assert open_backend == DEC_VULKAN_VIDEO || open_backend == DEC_VAAPI || open_backend == DEC_VIDEOTOOLBOX || open_backend == DEC_SOFTWARE
+
+        let pkt = sample_h264_idr_128x128()
+        let got = dec.decode_packet(pkt.view_of(), 0, false)?
+        assert got.is_some()
+        let .Some(metrics) = got else {
+            fail VkWlError.DecodeFailed
+        }
+        dbg(metrics)
+        assert metrics.width == 128
+        assert metrics.height == 128
+        assert metrics.frame_index == 1
+        assert metrics.dec_backend == DEC_VULKAN_VIDEO || metrics.dec_backend == DEC_VAAPI || metrics.dec_backend == DEC_VIDEOTOOLBOX || metrics.dec_backend == DEC_SOFTWARE
+
+        let bgra = dec.get_bgra()?
+        dbg(bgra)
+        assert bgra.addr != 0
+        assert bgra.width == 128
+        assert bgra.height == 128
+        assert bgra.stride == 512
+        assert dec.raw_handle() != 0
+        dec.reset()?
+        let got_after_reset = dec.decode_packet(pkt.view_of(), 0, false)?
+        assert got_after_reset.is_some()
+    }
+}
+
+test "h265 av1 vp8 vp9 decoders open and close cleanly" {
+    provide { VkWlSys } {
+        let codecs = [
+            hydraulics.proto.VIDEO_CODEC_H265,
+            hydraulics.proto.VIDEO_CODEC_AV1,
+            hydraulics.proto.VIDEO_CODEC_VP8,
+            hydraulics.proto.VIDEO_CODEC_VP9,
+        ]
+        for codec in codecs {
+            let dec = VideoDecoder.open(codec, 0)?
+            let backend = dec.active_backend()
+            dbg(codec)
+            dbg(backend)
+            assert backend != DEC_NONE
+            dec.close()
+        }
+    }
+}
+
+test "wayland window opens Vulkan swapchain and presents decoded H264 frame" {
+    if !(std.os.target() is .Linux) {
+        return ()
+    }
+    provide { std.sys.Host } {
+        if std.sys.Env.var("WAYLAND_DISPLAY").is_none() {
+            return ()
+        }
+        provide { VkWlSys } {
+            let dec = VideoDecoder.open(hydraulics.proto.VIDEO_CODEC_H264, 0)?
+            defer dec.close()
+            let pkt = sample_h264_idr_128x128()
+            let got = dec.decode_packet(pkt.view_of(), 0, false)?
+            assert got.is_some()
+
+            let win = WaylandWindow.open("hydraulics-smoke", 320, 240)?
+            defer win.close()
+            let pb = win.present_backend()
+            dbg(pb)
+            assert pb == PRESENT_VULKAN_WAYLAND || pb == PRESENT_WAYLAND_SHM
+            assert win.fd() >= 0
+
+            win.set_title("hydraulics-smoke-updated")?
+            let evs: Vec<InputEvent> = []
+            for _ in 0..16 {
+                evs.push(empty_input_event())
+            }
+            let n = win.poll_events(mut evs.items.slice_mut(0, 16))?
+            dbg(n)
+
+            for _ in 0..4 {
+                let pmetrics = win.present_decoder_frame(dec)?
+                dbg(pmetrics)
+                assert pmetrics.width == 128
+                assert pmetrics.height == 128
+                assert pmetrics.present_backend == pb
+            }
+        }
+    }
+}
+
+test "shared vulkan device survives closing decoder before window" {
+    if !(std.os.target() is .Linux) {
+        return ()
+    }
+    provide { std.sys.Host } {
+        if std.sys.Env.var("WAYLAND_DISPLAY").is_none() {
+            return ()
+        }
+        provide { VkWlSys } {
+            let dec = VideoDecoder.open(hydraulics.proto.VIDEO_CODEC_H264, 0)?
+            let pkt = sample_h264_idr_128x128()
+            let got = try dec.decode_packet(pkt.view_of(), 0, false)
+            let ok_pkt = match got {
+                .Ok(.Some(_)) => true
+                .Ok(.None) => false
+                .Err(_) => false
+            }
+            if !ok_pkt {
+                dec.close()
+                fail VkWlError.DecodeFailed
+            }
+
+            let win_res = try WaylandWindow.open("hydraulics-lifetime", 256, 256)
+            let win = match move win_res {
+                .Ok(w) => move w
+                .Err(e) => {
+                    dec.close()
+                    fail e
+                }
+            }
+            let pres_res = try win.present_decoder_frame(dec)
+            // Close decoder while window still holds in-flight frame & shared VkDevice.
+            dec.close()
+            let pm = match pres_res {
+                .Ok(m) => m
+                .Err(e) => {
+                    win.close()
+                    fail e
+                }
+            }
+            let evs: Vec<InputEvent> = []
+            for _ in 0..8 {
+                evs.push(empty_input_event())
+            }
+            let poll_res = try win.poll_events(mut evs.items.slice_mut(0, 8))
+            win.close()
+            let _ = poll_res?
+            assert pm.width == 128
+            assert pm.height == 128
+        }
+    }
+}
+
+test "shared vulkan device supports opening window before decoder" {
+    if !(std.os.target() is .Linux) {
+        return ()
+    }
+    provide { std.sys.Host } {
+        if std.sys.Env.var("WAYLAND_DISPLAY").is_none() {
+            return ()
+        }
+        provide { VkWlSys } {
+            let win = WaylandWindow.open("hydraulics-order", 256, 256)?
+            defer win.close()
+            let dec = VideoDecoder.open(hydraulics.proto.VIDEO_CODEC_H264, 0)?
+            defer dec.close()
+            let pkt = sample_h264_idr_128x128()
+            let got = dec.decode_packet(pkt.view_of(), 0, false)?
+            assert got.is_some()
+
+            let pm = win.present_decoder_frame(dec)?
+            assert pm.width == 128
+            assert pm.height == 128
+            let bgra = dec.get_bgra()?
+            assert bgra.width == 128
+            assert bgra.height == 128
+        }
+    }
+}

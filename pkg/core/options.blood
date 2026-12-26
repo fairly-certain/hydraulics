@@ -1,0 +1,507 @@
+namespace hydraulics.core
+
+/// Default local TCP port range start matching `DEFAULT_LOCAL_PORT_RANGE_FIRST`.
+pub const DEFAULT_LOCAL_PORT_RANGE_FIRST: u16 = 27183
+
+/// Default local TCP port range end matching `DEFAULT_LOCAL_PORT_RANGE_LAST`.
+pub const DEFAULT_LOCAL_PORT_RANGE_LAST: u16 = 27199
+
+/// Sentinel value indicating automatic window position (`SC_WINDOW_POSITION_UNDEFINED`).
+pub const WINDOW_POSITION_UNDEFINED: i16 = -32768
+
+/// Default background color (`#222222`).
+pub const DEFAULT_BACKGROUND_COLOR: u32 = 0x222222
+
+/// Default audio output buffer delay in milliseconds.
+pub const DEFAULT_AUDIO_OUTPUT_BUFFER_MS: u64 = 10
+
+/// Default audio buffering delay in milliseconds for non-FLAC codecs.
+pub const DEFAULT_AUDIO_BUFFER_MS: i64 = 50
+
+/// Default audio buffering delay in milliseconds for FLAC.
+pub const DEFAULT_FLAC_AUDIO_BUFFER_MS: i64 = 120
+
+/// Shortcut modifier bitmask constants matching `enum sc_shortcut_mod`.
+pub const SHORTCUT_MOD_LCTRL: u8 = 1
+pub const SHORTCUT_MOD_RCTRL: u8 = 2
+pub const SHORTCUT_MOD_LALT: u8 = 4
+pub const SHORTCUT_MOD_RALT: u8 = 8
+pub const SHORTCUT_MOD_LSUPER: u8 = 16
+pub const SHORTCUT_MOD_RSUPER: u8 = 32
+pub const DEFAULT_SHORTCUT_MODS: u8 = SHORTCUT_MOD_LALT | SHORTCUT_MOD_LSUPER
+
+/// Device query list bit flags matching `SC_OPTION_LIST_*`.
+pub const OPTION_LIST_ENCODERS: u8 = 0x01
+pub const OPTION_LIST_DISPLAYS: u8 = 0x02
+pub const OPTION_LIST_CAMERAS: u8 = 0x04
+pub const OPTION_LIST_CAMERA_SIZES: u8 = 0x08
+pub const OPTION_LIST_APPS: u8 = 0x10
+
+/// Log verbosity matching `enum sc_log_level`.
+@derive(Copy, Eq, Show)
+pub enum LogLevel {
+    Verbose
+    Debug
+    Info
+    Warn
+    Error
+}
+
+/// Returns the canonical server/CLI name for `level`.
+pub fn LogLevel.to_name(level: LogLevel) -> str {
+    match level {
+        .Verbose => "verbose"
+        .Debug => "debug"
+        .Info => "info"
+        .Warn => "warn"
+        .Error => "error"
+    }
+}
+
+/// Output recording container format matching `enum sc_record_format`.
+@derive(Copy, Eq, Show)
+pub enum RecordFormat {
+    Auto
+    Mp4
+    Mkv
+    M4a
+    Mka
+    Opus
+    Aac
+    Flac
+    Wav
+}
+
+/// Reports whether `fmt` is an audio-only recording container.
+pub fn RecordFormat.is_audio_only(fmt: RecordFormat) -> bool {
+    match fmt {
+        .M4a | .Mka | .Opus | .Aac | .Flac | .Wav => true
+        .Auto | .Mp4 | .Mkv => false
+    }
+}
+
+/// Video codec selection matching `scrcpy` v5.2.
+@derive(Copy, Eq, Show)
+pub enum VideoCodec {
+    H264
+    H265
+    Av1
+    Vp8
+    Vp9
+}
+
+/// Returns the canonical server/CLI name for `codec`.
+pub fn VideoCodec.to_name(codec: VideoCodec) -> str {
+    match codec {
+        .H264 => "h264"
+        .H265 => "h265"
+        .Av1 => "av1"
+        .Vp8 => "vp8"
+        .Vp9 => "vp9"
+    }
+}
+
+/// Audio codec selection matching `scrcpy` v5.2.
+@derive(Copy, Eq, Show)
+pub enum AudioCodec {
+    Opus
+    Aac
+    Flac
+    Raw
+}
+
+/// Returns the canonical server/CLI name for `codec`.
+pub fn AudioCodec.to_name(codec: AudioCodec) -> str {
+    match codec {
+        .Opus => "opus"
+        .Aac => "aac"
+        .Flac => "flac"
+        .Raw => "raw"
+    }
+}
+
+/// Video capture source matching `enum sc_video_source`.
+@derive(Copy, Eq, Show)
+pub enum VideoSource {
+    Display
+    Camera
+}
+
+/// Audio capture source matching `enum sc_audio_source`.
+@derive(Copy, Eq, Show)
+pub enum AudioSource {
+    Auto
+    Output
+    Mic
+    Playback
+    MicUnprocessed
+    MicCamcorder
+    MicVoiceRecognition
+    MicVoiceCommunication
+    VoiceCall
+    VoiceCallUplink
+    VoiceCallDownlink
+    VoicePerformance
+}
+
+/// Returns the canonical server/CLI name for `source`.
+pub fn AudioSource.to_name(source: AudioSource) -> str {
+    match source {
+        .Auto => "auto"
+        .Output => "output"
+        .Mic => "mic"
+        .Playback => "playback"
+        .MicUnprocessed => "mic-unprocessed"
+        .MicCamcorder => "mic-camcorder"
+        .MicVoiceRecognition => "mic-voice-recognition"
+        .MicVoiceCommunication => "mic-voice-communication"
+        .VoiceCall => "voice-call"
+        .VoiceCallUplink => "voice-call-uplink"
+        .VoiceCallDownlink => "voice-call-downlink"
+        .VoicePerformance => "voice-performance"
+    }
+}
+
+/// Hardware video decoding mode (`scrcpy` v5.2 plus hydraulics `VulkanVideo`).
+@derive(Copy, Eq, Show)
+pub enum HwdecMode {
+    Auto
+    Disabled
+    VulkanVideo
+    Vaapi
+    D3d11va
+    VideoToolbox
+}
+
+/// Returns the canonical CLI name for `mode`.
+pub fn HwdecMode.to_name(mode: HwdecMode) -> str {
+    match mode {
+        .Auto => "auto"
+        .Disabled => "disabled"
+        .VulkanVideo => "vulkan-video"
+        .Vaapi => "vaapi"
+        .D3d11va => "d3d11va"
+        .VideoToolbox => "videotoolbox"
+    }
+}
+
+/// Camera facing filter matching `enum sc_camera_facing`.
+@derive(Copy, Eq, Show)
+pub enum CameraFacing {
+    Any
+    Front
+    Back
+    External
+}
+
+/// Returns the canonical server/CLI name for `facing`.
+pub fn CameraFacing.to_name(facing: CameraFacing) -> str {
+    match facing {
+        .Any => "any"
+        .Front => "front"
+        .Back => "back"
+        .External => "external"
+    }
+}
+
+/// Secondary display IME placement policy matching `enum sc_display_ime_policy`.
+@derive(Copy, Eq, Show)
+pub enum DisplayImePolicy {
+    Undefined
+    Local
+    Fallback
+    Hide
+}
+
+/// Returns the canonical server/CLI name for `policy`.
+pub fn DisplayImePolicy.to_name(policy: DisplayImePolicy) -> str {
+    match policy {
+        .Undefined => "undefined"
+        .Local => "local"
+        .Fallback => "fallback"
+        .Hide => "hide"
+    }
+}
+
+/// Keyboard input backend mode matching `enum sc_keyboard_input_mode`.
+@derive(Copy, Eq, Show)
+pub enum KeyboardInputMode {
+    Auto
+    UhidOrAoa
+    Disabled
+    Sdk
+    Uhid
+    Aoa
+}
+
+/// Mouse input backend mode matching `enum sc_mouse_input_mode`.
+@derive(Copy, Eq, Show)
+pub enum MouseInputMode {
+    Auto
+    UhidOrAoa
+    Disabled
+    Sdk
+    Uhid
+    Aoa
+}
+
+/// Gamepad input backend mode matching `enum sc_gamepad_input_mode`.
+@derive(Copy, Eq, Show)
+pub enum GamepadInputMode {
+    Disabled
+    UhidOrAoa
+    Uhid
+    Aoa
+}
+
+/// Secondary mouse button binding action matching `enum sc_mouse_binding`.
+@derive(Copy, Eq, Show)
+pub enum MouseBinding {
+    Auto
+    Disabled
+    Click
+    Back
+    Home
+    AppSwitch
+    ExpandNotificationPanel
+}
+
+/// Primary or shift-modified bindings for secondary mouse buttons.
+@derive(Copy, Eq, Show)
+pub struct MouseBindingSet {
+    pub right_click: MouseBinding = .Auto
+    pub middle_click: MouseBinding = .Auto
+    pub click4: MouseBinding = .Auto
+    pub click5: MouseBinding = .Auto
+}
+
+/// Combined primary and secondary mouse button binding sets.
+@derive(Copy, Eq, Show)
+pub struct MouseBindings {
+    pub pri: MouseBindingSet = MouseBindingSet {}
+    pub sec: MouseBindingSet = MouseBindingSet {}
+}
+
+/// SDK keyboard injection mode matching `enum sc_key_inject_mode`.
+@derive(Copy, Eq, Show)
+pub enum KeyInjectMode {
+    Mixed
+    Text
+    Raw
+}
+
+/// Window content fit mode matching `enum sc_render_fit`.
+@derive(Copy, Eq, Show)
+pub enum RenderFit {
+    Auto
+    Letterbox
+    Stretched
+    Unscaled
+}
+
+/// Pause-on-exit behavior matching `enum sc_pause_on_exit`.
+@derive(Copy, Eq, Show)
+pub enum PauseOnExit {
+    Undefined
+    True
+    False
+    IfError
+}
+
+/// Local TCP port range for adb tunneling.
+@derive(Copy, Eq, Show)
+pub struct PortRange {
+    pub first: u16 = DEFAULT_LOCAL_PORT_RANGE_FIRST
+    pub last: u16 = DEFAULT_LOCAL_PORT_RANGE_LAST
+}
+
+/// Hydraulics video presentation/decode backend selector.
+@derive(Copy, Eq, Show)
+pub enum VideoBackend {
+    Auto
+    Vulkan
+    Sdl3
+}
+
+/// Hydraulics audio output backend selector.
+@derive(Copy, Eq, Show)
+pub enum AudioBackend {
+    Auto
+    PipeWire
+    Sdl3
+    Null
+}
+
+/// Complete scrcpy v5.2 client + server options plus hydraulics-specific flags.
+@derive(Eq, Show)
+pub struct Options {
+    // Device selection and adb tunnel
+    pub serial: Option<str> = .None
+    pub select_usb: bool = false
+    pub select_tcpip: bool = false
+    pub tcpip: bool = false
+    pub tcpip_dst: Option<str> = .None
+    pub port_range: PortRange = PortRange {}
+    pub tunnel_host: Option<str> = .None
+    pub tunnel_port: u16 = 0
+    pub force_adb_forward: bool = false
+    pub kill_adb_on_close: bool = false
+
+    // Stream selection and codecs
+    pub video_codec: VideoCodec = .H264
+    pub audio_codec: AudioCodec = .Opus
+    pub video_source: VideoSource = .Display
+    pub audio_source: AudioSource = .Auto
+    pub video_bit_rate: u32 = 0
+    pub audio_bit_rate: u32 = 0
+    pub video_codec_options: Option<str> = .None
+    pub audio_codec_options: Option<str> = .None
+    pub video_encoder: Option<str> = .None
+    pub audio_encoder: Option<str> = .None
+    pub max_size: u16 = 0
+    pub min_size_alignment: u8 = 1
+    pub max_fps: Option<str> = .None
+    pub crop: Option<str> = .None
+    pub angle: Option<str> = .None
+    pub audio_dup: bool = false
+    pub require_audio: bool = false
+    pub downsize_on_error: bool = true
+    pub ignore_video_encoder_constraints: bool = false
+
+    // Orientation and display
+    pub capture_orientation: CaptureOrientation = .None
+    pub display_orientation: Orientation = .Orient0
+    pub record_orientation: Orientation = .Orient0
+    pub display_id: u32 = 0
+    pub new_display: Option<str> = .None
+    pub vd_name: Option<str> = .None
+    pub vd_destroy_content: bool = true
+    pub vd_system_decorations: bool = true
+    pub vd_desktop_mode: bool = false
+    pub flex_display: bool = false
+    pub display_ime_policy: DisplayImePolicy = .Undefined
+
+    // Camera options
+    pub camera_id: Option<str> = .None
+    pub camera_size: Option<str> = .None
+    pub camera_facing: CameraFacing = .Any
+    pub camera_ar: Option<str> = .None
+    pub camera_zoom: Option<str> = .None
+    pub camera_fps: u16 = 0
+    pub camera_high_speed: bool = false
+    pub camera_torch: bool = false
+
+    // Window, decoding, and rendering
+    pub hwdec: HwdecMode = .Auto
+    pub render_fit: RenderFit = .Auto
+    pub render_driver: Option<str> = .None
+    pub background_color: u32 = DEFAULT_BACKGROUND_COLOR
+    pub mipmaps: bool = true
+    pub window_title: Option<str> = .None
+    pub window_x: i16 = WINDOW_POSITION_UNDEFINED
+    pub window_y: i16 = WINDOW_POSITION_UNDEFINED
+    pub window_w: u16 = 0
+    pub window_h: u16 = 0
+    pub window_borderless: bool = false
+    pub window_aspect_ratio_lock: bool = true
+    pub fullscreen: bool = false
+    pub always_on_top: bool = false
+    pub disable_screensaver: bool = false
+    pub update_terminal_title: bool = true
+    pub print_fps: bool = false
+
+    // Input and shortcuts
+    pub shortcut_mods: u8 = DEFAULT_SHORTCUT_MODS
+    pub keyboard_mode: KeyboardInputMode = .Auto
+    pub mouse_mode: MouseInputMode = .Auto
+    pub gamepad_mode: GamepadInputMode = .Disabled
+    pub mouse_bindings: MouseBindings = MouseBindings {}
+    pub key_inject_mode: KeyInjectMode = .Mixed
+    pub forward_key_repeat: bool = true
+    pub mouse_hover: bool = true
+    pub legacy_paste: bool = false
+
+    // Device control and lifecycle
+    pub stay_awake: bool = false
+    pub turn_screen_off: bool = false
+    pub power_off_on_close: bool = false
+    pub power_on: bool = true
+    pub keep_active: bool = false
+    pub show_touches: bool = false
+    pub screen_off_timeout_ms: i64 = -1
+    pub clipboard_autosync: bool = true
+    pub cleanup: bool = true
+    pub start_app: Option<str> = .None
+    pub push_target: Option<str> = .None
+
+    // Enable/disable switches
+    pub no_window: bool = false
+    pub no_playback: bool = false
+    pub no_video_playback: bool = false
+    pub no_audio_playback: bool = false
+    pub no_video: bool = false
+    pub no_audio: bool = false
+    pub no_control: bool = false
+
+    // Recording, V4L2, OTG, timing, and buffering
+    pub record_filename: Option<str> = .None
+    pub record_format: RecordFormat = .Auto
+    pub v4l2_sink: Option<str> = .None
+    pub v4l2_buffer_ms: u64 = 0
+    pub otg: bool = false
+    pub time_limit_ms: u64 = 0
+    pub video_buffer_ms: u64 = 0
+    pub audio_buffer_ms: i64 = -1
+    pub audio_output_buffer_ms: u64 = DEFAULT_AUDIO_OUTPUT_BUFFER_MS
+
+    // Logging and device query flags
+    pub log_level: LogLevel = .Info
+    pub list_encoders: bool = false
+    pub list_displays: bool = false
+    pub list_cameras: bool = false
+    pub list_camera_sizes: bool = false
+    pub list_apps: bool = false
+
+    // Server v5.2 framing flags (raw stream disables all metadata and dummy byte)
+    pub send_device_meta: bool = true
+    pub send_frame_meta: bool = true
+    pub send_dummy_byte: bool = true
+    pub send_stream_meta: bool = true
+    pub raw_stream: bool = false
+
+    // Hydraulics-specific extensions
+    pub list_sessions: bool = false
+    pub focus_serial: Option<str> = .None
+    pub json_output: bool = false
+    pub video_backend: VideoBackend = .Auto
+    pub audio_backend: AudioBackend = .Auto
+    pub direct_usb: bool = false
+    pub telemetry: bool = false
+    pub headless_probe: bool = false
+}
+
+/// Returns default scrcpy v5.2 + hydraulics options.
+pub fn Options.default() -> Options {
+    Options {}
+}
+
+/// Returns the combined `SC_OPTION_LIST_*` bitmask.
+pub fn Options.list_flags(options: Options) -> u8 {
+    let flags: u8 = 0
+    if options.list_encoders { flags |= OPTION_LIST_ENCODERS }
+    if options.list_displays { flags |= OPTION_LIST_DISPLAYS }
+    if options.list_cameras { flags |= OPTION_LIST_CAMERAS }
+    if options.list_camera_sizes { flags |= OPTION_LIST_CAMERA_SIZES }
+    if options.list_apps { flags |= OPTION_LIST_APPS }
+    flags
+}
+
+/// Reports whether video playback to the desktop window is enabled.
+pub fn Options.video_playback_enabled(options: Options) -> bool {
+    !options.no_video && !options.no_window && !options.no_playback && !options.no_video_playback
+}
+
+/// Reports whether audio playback on the host is enabled.
+pub fn Options.audio_playback_enabled(options: Options) -> bool {
+    !options.no_audio && !options.no_playback && !options.no_audio_playback
+}

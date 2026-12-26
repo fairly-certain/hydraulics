@@ -1,0 +1,140 @@
+namespace hydraulics.proto
+
+/// Device-to-client message type IDs (scrcpy v5.2, `0..=2`).
+pub const DEVICE_MSG_TYPE_CLIPBOARD: u8 = 0
+pub const DEVICE_MSG_TYPE_ACK_CLIPBOARD: u8 = 1
+pub const DEVICE_MSG_TYPE_UHID_OUTPUT: u8 = 2
+
+/// Maximum UTF-8 byte length of a device clipboard message (`MSG_MAX_SIZE - 5`).
+pub const DEVICE_MSG_CLIPBOARD_MAX_LEN: u64 = 262_139
+
+const MAX_U16_DATA_LEN: u64 = 65_535
+
+/// Decoded scrcpy v5.2 server-to-client device message.
+@derive(Eq, Show)
+pub enum DeviceMessage {
+    Clipboard { text: str }
+    AckClipboard { sequence: u64 }
+    UhidOutput { id: u16, data: Vec<u8> }
+}
+
+/// Result of attempting to parse one owned device message from a stream buffer.
+@derive(Eq, Show)
+pub enum DeviceDecodeResult {
+    Parsed { msg: DeviceMessage, consumed: u64 }
+    NeedMore
+}
+
+/// Zero-allocation slice view over one framed device message inside a caller buffer.
+@derive(Copy, Eq, Show)
+pub enum DeviceMessageView {
+    Clipboard { raw_start: u64, raw_len: u64 }
+    AckClipboard { sequence: u64 }
+    UhidOutput { id: u16, raw_start: u64, raw_len: u64 }
+}
+
+/// Serializes a device message into `out`, truncating clipboard text on a UTF-8
+/// boundary to `DEVICE_MSG_CLIPBOARD_MAX_LEN` (matching `DeviceMessageWriter.java`)
+/// and failing with `WireError.MessageTooLarge` if `UhidOutput.data` exceeds `65_535` bytes.
+pub fn serialize_device_msg(msg: DeviceMessage, mut out: std.bytes.Bytes) fails { WireError } {
+    match msg {
+        .Clipboard { text } => {
+            out.push_byte(DEVICE_MSG_TYPE_CLIPBOARD)
+            let n = utf8_truncation_index(text, DEVICE_MSG_CLIPBOARD_MAX_LEN)
+            out.push_u32_be(n.to_u32())
+            if n > 0 {
+                out.push_str_range(text, 0, n)
+            }
+        }
+        .AckClipboard { sequence } => {
+            out.push_byte(DEVICE_MSG_TYPE_ACK_CLIPBOARD)
+            out.push_u64_be(sequence)
+        }
+        .UhidOutput { id, data } => {
+            if data.len() > MAX_U16_DATA_LEN {
+                fail .MessageTooLarge
+            }
+            out.push_byte(DEVICE_MSG_TYPE_UHID_OUTPUT)
+            out.push_u16_be(id)
+            out.push_u16_be(data.len().to_u16())
+            if !data.is_empty() {
+                out.push_bytes(data)
+            }
+        }
+    }
+}
+
+/// Parses one device message header and payload offsets from `raw` with zero heap
+/// allocations. Returns `.None` when more bytes are needed.
+@inline(always)
+pub fn parse_device_msg_slices(raw: [u8]) -> Option<(DeviceMessageView, u64)> fails { WireError } {
+    if raw.is_empty() {
+        return .None
+    }
+    match raw[0] {
+        0 => {
+            if raw.len() < 5 {
+                return .None
+            }
+            let text_len = std.bytes.load_u32_be(raw, 1).to_u64()
+            if text_len > DEVICE_MSG_CLIPBOARD_MAX_LEN {
+                fail .MessageTooLarge
+            }
+            if text_len > raw.len() - 5 {
+                return .None
+            }
+            .Some((.Clipboard { raw_start: 5, raw_len: text_len }, 5 + text_len))
+        }
+        1 => {
+            if raw.len() < 9 {
+                return .None
+            }
+            let sequence = std.bytes.load_u64_be(raw, 1)
+            .Some((.AckClipboard { sequence }, 9))
+        }
+        2 => {
+            if raw.len() < 5 {
+                return .None
+            }
+            let id = std.bytes.load_u16_be(raw, 1)
+            let size = std.bytes.load_u16_be(raw, 3).to_u64()
+            if size > raw.len() - 5 {
+                return .None
+            }
+            .Some((.UhidOutput { id, raw_start: 5, raw_len: size }, 5 + size))
+        }
+        _ => fail .UnknownMessageType
+    }
+}
+
+/// Parses one owned device message from `raw`, matching `sc_device_msg_deserialize`
+/// framing and rejecting unknown types or clipboard payloads exceeding `DEVICE_MSG_CLIPBOARD_MAX_LEN`.
+pub fn deserialize_device_msg(raw: [u8]) -> DeviceDecodeResult fails { WireError } {
+    match parse_device_msg_slices(raw)? {
+        .None => .NeedMore
+        .Some((view, consumed)) => {
+            let msg = match view {
+                .Clipboard { raw_start, raw_len } => {
+                    let text = if raw_len == 0 {
+                        ""
+                    } else {
+                        std.text.from_utf8_slice(raw[raw_start..(raw_start + raw_len)]) catch {
+                            std.Malformed { .. } => fail .InvalidUtf8,
+                        }
+                    }
+                    DeviceMessage.Clipboard { text }
+                }
+                .AckClipboard { sequence } => DeviceMessage.AckClipboard { sequence }
+                .UhidOutput { id, raw_start, raw_len } => {
+                    let data = if raw_len == 0 {
+                        []
+                    } else {
+                        std.slice.to_vec(raw[raw_start..(raw_start + raw_len)])
+                    }
+                    DeviceMessage.UhidOutput { id, data }
+                }
+            }
+            .Parsed { msg, consumed }
+        }
+    }
+}

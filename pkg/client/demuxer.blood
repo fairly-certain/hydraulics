@@ -1,0 +1,497 @@
+namespace hydraulics.client
+
+/// Default batched read size for `BufferedSocketReader` (64 KiB).
+pub const DEFAULT_READ_BUF_CAP: u64 = 65_536
+
+/// Bounded retry budget for transient `IoKind.WouldBlock` responses during blocking-style reads.
+pub const DEFAULT_RECV_EAGAIN_RETRIES: u32 = 256
+
+const CODEC_ID_LEN: u64 = 4
+const OPUS_HEADER_MAGIC_BE: u64 = 0x414f_5055_5348_4452
+const FLAC_HEADER_MAGIC_BE: u32 = 0x664c_6143
+
+/// Decoded 4-byte stream codec tag from the start of a video or audio socket.
+@derive(Copy, Eq, Show)
+pub enum StreamCodecStatus {
+    Disabled
+    ConfigError
+    Codec(u32)
+}
+
+/// Errors produced while reading or framing a scrcpy v5.2 video or audio stream.
+@derive(Eq)
+pub enum DemuxError {
+    UnexpectedEof
+    Wire(hydraulics.proto.WireError)
+    Io { kind: std.sys.IoKind, path: str }
+    InvalidSessionSize { width: u32, height: u32 }
+    UnsupportedCodec(u32)
+    UnexpectedPacket
+}
+
+impl std.Show for DemuxError {
+    fn show(e: DemuxError, mut out: str) {
+        match e {
+            .UnexpectedEof => out.push("unexpected EOF"),
+            .Wire(w) => {
+                out.push("wire error: ")
+                std.Show.show(w, mut out)
+            }
+            .Io { kind, path } => {
+                out.push("io error: ")
+                out.push(kind.message())
+                if !path.is_empty() {
+                    out.push(" (")
+                    out.push(path)
+                    out.push(")")
+                }
+            }
+            .InvalidSessionSize { width, height } => {
+                out.push("invalid session size: ${width}x${height}")
+            }
+            .UnsupportedCodec(id) => {
+                out.push("unsupported codec id: ${id}")
+            }
+            .UnexpectedPacket => out.push("unexpected packet before session header"),
+        }
+    }
+}
+
+/// Header metadata for one demuxed stream event. Media payload bytes are written
+/// directly into the caller-owned reusable `std.bytes.Bytes` buffer.
+@derive(Copy, Eq, Show)
+pub enum DemuxedEvent {
+    Session { client_resized: bool, width: u32, height: u32 }
+    Packet { config: bool, key_frame: bool, pts_us: u64, payload_len: u32 }
+}
+
+/// Reusable batched socket reader that reads large chunks with `std.sys.Net.recv_upto`
+/// instead of issuing two `recv(MSG_WAITALL)` syscalls per scrcpy packet.
+pub struct BufferedSocketReader {
+    priv buf: std.bytes.Bytes
+    priv read_pos: u64
+    priv write_pos: u64
+    priv read_chunk: u64
+    priv max_eagain_retries: u32
+    priv recv_calls: u64
+}
+
+/// Constructs a reader with the default 64 KiB read batch capacity.
+pub fn BufferedSocketReader.new() -> BufferedSocketReader {
+    BufferedSocketReader.with_capacity(DEFAULT_READ_BUF_CAP)
+}
+
+/// Constructs a reader with an explicit read batch capacity (minimum 128 bytes).
+pub fn BufferedSocketReader.with_capacity(cap: u64) -> BufferedSocketReader {
+    let chunk = if cap < 128 { 128 } else { cap }
+    BufferedSocketReader {
+        buf: std.bytes.Bytes.with_capacity(chunk)
+        read_pos: 0
+        write_pos: 0
+        read_chunk: chunk
+        max_eagain_retries: DEFAULT_RECV_EAGAIN_RETRIES
+        recv_calls: 0
+    }
+}
+
+/// Constructs a reader with custom batch capacity and transient `WouldBlock` retry budget.
+pub fn BufferedSocketReader.with_options(cap: u64, max_eagain_retries: u32) -> BufferedSocketReader {
+    let chunk = if cap < 128 { 128 } else { cap }
+    BufferedSocketReader {
+        buf: std.bytes.Bytes.with_capacity(chunk)
+        read_pos: 0
+        write_pos: 0
+        read_chunk: chunk
+        max_eagain_retries
+        recv_calls: 0
+    }
+}
+
+/// Returns how many unread bytes are currently staged in the reader buffer.
+pub fn BufferedSocketReader.buffered_len(r: BufferedSocketReader) -> u64 {
+    r.write_pos - r.read_pos
+}
+
+/// Returns the number of underlying `Net.recv_upto` calls issued by this reader.
+pub fn BufferedSocketReader.recv_calls(r: BufferedSocketReader) -> u64 {
+    r.recv_calls
+}
+
+/// Compacts unread bytes back to offset `0` only when there is consumed prefix to discard.
+pub fn BufferedSocketReader.compact(mut r: BufferedSocketReader) {
+    if r.read_pos == 0 {
+        return
+    }
+    if r.read_pos >= r.write_pos {
+        r.buf.clear()
+        r.read_pos = 0
+        r.write_pos = 0
+        return
+    }
+    r.buf.consume(r.read_pos)
+    r.read_pos = 0
+    r.write_pos = r.buf.len()
+}
+
+/// Performs one `Net.recv_upto` batch read into the reader buffer, compacting only when needed.
+pub fn BufferedSocketReader.fill_once(
+    mut r: BufferedSocketReader,
+    fd: std.os.Fd,
+) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    if r.read_pos >= r.write_pos {
+        r.buf.clear()
+        r.read_pos = 0
+        r.write_pos = 0
+    } else if r.read_pos >= (r.read_chunk >> 1) {
+        r.compact()
+    }
+    r.recv_calls += 1
+    let n = std.sys.Net.recv_upto(fd, mut r.buf, r.read_chunk)?
+    r.write_pos = r.buf.len()
+    n
+}
+
+priv fn recv_upto_retrying(
+    fd: std.os.Fd,
+    mut dst: std.bytes.Bytes,
+    max_bytes: u64,
+    max_retries: u32,
+    mut recv_calls: u64,
+) -> u64 needs { std.sys.Net } fails { DemuxError } {
+    loop (retries: u32 = 0) {
+        recv_calls += 1
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut dst, max_bytes)?)
+        } catch {
+            e => .Err(e),
+        }
+        match res {
+            .Ok(n) => break n
+            .Err(std.sys.IoError { kind, path }) => {
+                if kind is .WouldBlock && retries < max_retries {
+                    continue(retries + 1)
+                }
+                fail .Io { kind, path }
+            }
+        }
+    }
+}
+
+priv fn maybe_compact_for_need(mut r: BufferedSocketReader, need: u64) {
+    let avail = r.write_pos - r.read_pos
+    if avail == 0 {
+        r.buf.clear()
+        r.read_pos = 0
+        r.write_pos = 0
+        return
+    }
+    let missing = if need > avail { need - avail } else { 0 }
+    let spare = if r.buf.cap() > r.write_pos { r.buf.cap() - r.write_pos } else { 0 }
+    if r.read_pos > 0 && (r.read_pos >= (r.read_chunk >> 1) || spare < missing) {
+        r.compact()
+    }
+}
+
+/// Ensures at least `need` contiguous bytes are staged in `r.buf`.
+/// Returns `false` only on clean EOF with zero buffered bytes; fails `UnexpectedEof` if EOF
+/// arrives mid-record.
+priv fn ensure_buffered(
+    mut r: BufferedSocketReader,
+    fd: std.os.Fd,
+    need: u64,
+    allow_clean_eof: bool,
+) -> bool needs { std.sys.Net } fails { DemuxError } {
+    while (r.write_pos - r.read_pos) < need {
+        maybe_compact_for_need(mut r, need)
+        let avail = r.write_pos - r.read_pos
+        let missing = need - avail
+        let want = if missing > r.read_chunk { missing } else { r.read_chunk }
+        let n = recv_upto_retrying(fd, mut r.buf, want, r.max_eagain_retries, mut r.recv_calls)?
+        r.write_pos = r.buf.len()
+        if n == 0 {
+            if allow_clean_eof && r.write_pos == r.read_pos {
+                return false
+            }
+            fail .UnexpectedEof
+        }
+    }
+    true
+}
+
+priv fn reset_if_drained(mut r: BufferedSocketReader) {
+    if r.read_pos >= r.write_pos {
+        r.buf.clear()
+        r.read_pos = 0
+        r.write_pos = 0
+    }
+}
+
+/// Appends exactly `count` bytes from the stream into `out`.
+/// Serves from staged bytes first, reads large tails directly into `out` (zero double-copy),
+/// and batches small tails through `r.buf`.
+pub fn BufferedSocketReader.read_exact_into(
+    mut r: BufferedSocketReader,
+    fd: std.os.Fd,
+    count: u64,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Net } fails { DemuxError } {
+    if count == 0 {
+        return
+    }
+    let avail = r.write_pos - r.read_pos
+    if avail >= count {
+        out.push_bytes(r.buf.view_range(r.read_pos, r.read_pos + count))
+        r.read_pos += count
+        reset_if_drained(mut r)
+        return
+    }
+    if avail > 0 {
+        out.push_bytes(r.buf.view_range(r.read_pos, r.write_pos))
+    }
+    r.buf.clear()
+    r.read_pos = 0
+    r.write_pos = 0
+
+    loop (remaining: u64 = count - avail) {
+        if remaining == 0 {
+            break
+        }
+        if remaining >= r.read_chunk {
+            let n = recv_upto_retrying(fd, mut out, remaining, r.max_eagain_retries, mut r.recv_calls)?
+            if n == 0 {
+                fail .UnexpectedEof
+            }
+            continue(remaining - n)
+        }
+        let n = recv_upto_retrying(fd, mut r.buf, r.read_chunk, r.max_eagain_retries, mut r.recv_calls)?
+        r.write_pos = r.buf.len()
+        if n == 0 {
+            fail .UnexpectedEof
+        }
+        let take = if n < remaining { n } else { remaining }
+        out.push_bytes(r.buf.view_range(0, take))
+        r.read_pos = take
+        reset_if_drained(mut r)
+        continue(remaining - take)
+    }
+}
+
+/// Reads and decodes the 64-byte scrcpy device metadata field.
+pub fn read_device_meta(
+    mut r: BufferedSocketReader,
+    fd: std.os.Fd,
+) -> str needs { std.sys.Net } fails { DemuxError } {
+    let _ = ensure_buffered(mut r, fd, hydraulics.proto.DEVICE_NAME_LEN, false)?
+    let start = r.read_pos
+    let end = start + hydraulics.proto.DEVICE_NAME_LEN
+    let name = hydraulics.proto.decode_device_meta(r.buf.view_range(start, end)) catch {
+        e => fail .Wire(e),
+    }
+    r.read_pos = end
+    reset_if_drained(mut r)
+    name
+}
+
+/// Reads the 4-byte big-endian codec identifier sent at the start of a stream socket.
+pub fn read_codec_id(
+    mut r: BufferedSocketReader,
+    fd: std.os.Fd,
+) -> StreamCodecStatus needs { std.sys.Net } fails { DemuxError } {
+    let _ = ensure_buffered(mut r, fd, CODEC_ID_LEN, false)?
+    let start = r.read_pos
+    let end = start + CODEC_ID_LEN
+    let raw = std.bytes.load_u32_be(r.buf.view_range(start, end), 0)
+    r.read_pos = end
+    reset_if_drained(mut r)
+    if raw == hydraulics.proto.CODEC_ID_DISABLED {
+        .Disabled
+    } else if raw == hydraulics.proto.CODEC_ID_CONFIG_ERROR {
+        .ConfigError
+    } else {
+        .Codec(raw)
+    }
+}
+
+/// Reports whether `codec_id` identifies a supported scrcpy v5.2 video codec.
+pub fn is_video_codec(codec_id: u32) -> bool {
+    codec_id == hydraulics.proto.VIDEO_CODEC_H264
+        || codec_id == hydraulics.proto.VIDEO_CODEC_H265
+        || codec_id == hydraulics.proto.VIDEO_CODEC_AV1
+        || codec_id == hydraulics.proto.VIDEO_CODEC_VP8
+        || codec_id == hydraulics.proto.VIDEO_CODEC_VP9
+}
+
+/// Reports whether `codec_id` identifies a supported scrcpy v5.2 audio codec.
+pub fn is_audio_codec(codec_id: u32) -> bool {
+    codec_id == hydraulics.proto.AUDIO_CODEC_OPUS
+        || codec_id == hydraulics.proto.AUDIO_CODEC_AAC
+        || codec_id == hydraulics.proto.AUDIO_CODEC_FLAC
+        || codec_id == hydraulics.proto.AUDIO_CODEC_RAW
+}
+
+/// Reports whether `codec_id` requires prepending the last config packet to key frames.
+pub fn codec_needs_config_merge(codec_id: u32) -> bool {
+    codec_id == hydraulics.proto.VIDEO_CODEC_H264
+        || codec_id == hydraulics.proto.VIDEO_CODEC_H265
+}
+
+/// Per-stream scrcpy v5.2 demuxer owning a `PacketMerger` and reusable config staging buffer.
+pub struct StreamDemuxer {
+    pub codec_id: u32
+    priv merger: hydraulics.core.PacketMerger
+    priv config_scratch: std.bytes.Bytes
+}
+
+/// Constructs a `StreamDemuxer` for a validated video or audio codec ID.
+pub fn StreamDemuxer.new(codec_id: u32) -> StreamDemuxer fails { DemuxError } {
+    if !is_video_codec(codec_id) && !is_audio_codec(codec_id) {
+        fail .UnsupportedCodec(codec_id)
+    }
+    StreamDemuxer {
+        codec_id
+        merger: hydraulics.core.PacketMerger.new()
+        config_scratch: std.bytes.Bytes.new()
+    }
+}
+
+/// Returns a borrowed zero-copy view of the cached H.264/H.265 config bytes.
+pub fn StreamDemuxer.pending_config_view(d: StreamDemuxer) -> [u8] {
+    d.merger.pending_config_view()
+}
+
+/// Clears any cached codec configuration bytes while retaining capacity.
+pub fn StreamDemuxer.clear_config(mut d: StreamDemuxer) {
+    d.merger.clear()
+}
+
+/// Reads and validates the mandatory initial video session header following the codec ID.
+pub fn StreamDemuxer.read_initial_session(
+    _d: StreamDemuxer,
+    mut r: BufferedSocketReader,
+    fd: std.os.Fd,
+) -> DemuxedEvent needs { std.sys.Net } fails { DemuxError } {
+    let _ = ensure_buffered(mut r, fd, hydraulics.proto.PACKET_HEADER_LEN, false)?
+    let start = r.read_pos
+    let end = start + hydraulics.proto.PACKET_HEADER_LEN
+    let header = hydraulics.proto.decode_packet_header(r.buf.view_range(start, end)) catch {
+        e => fail .Wire(e),
+    }
+    r.read_pos = end
+    reset_if_drained(mut r)
+    match header {
+        .Session { client_resized, width, height } => {
+            if width == 0 || height == 0 {
+                fail .InvalidSessionSize { width, height }
+            }
+            .Session { client_resized, width, height }
+        }
+        .Media { .. } => fail .UnexpectedPacket,
+    }
+}
+
+/// Reads the next session header or media packet, writing payload bytes directly into
+/// `payload_out` (cleared on entry) for zero steady-state heap allocations.
+///
+/// - For H.264/H.265 config packets, caches bytes in `PacketMerger` and mirrors them to `payload_out`.
+/// - For H.264/H.265 key frames, prepends cached config bytes with zero `memmove`.
+/// - For Opus/FLAC config packets, strips the `AOPUSHDR`/`fLaC` envelope only when that magic
+///   header is present; raw `OpusHead`/`STREAMINFO` payloads (as emitted by `scrcpy-server` v5.2)
+///   are passed straight through into `payload_out`.
+///
+/// Returns `.None` on clean EOF at a header boundary.
+pub fn StreamDemuxer.read_next_event(
+    mut d: StreamDemuxer,
+    mut r: BufferedSocketReader,
+    fd: std.os.Fd,
+    mut payload_out: std.bytes.Bytes,
+) -> Option<DemuxedEvent> needs { std.sys.Net } fails { DemuxError } {
+    let has_header = ensure_buffered(mut r, fd, hydraulics.proto.PACKET_HEADER_LEN, true)?
+    if !has_header {
+        return .None
+    }
+    let start = r.read_pos
+    let end = start + hydraulics.proto.PACKET_HEADER_LEN
+    let header = hydraulics.proto.decode_packet_header(r.buf.view_range(start, end)) catch {
+        e => fail .Wire(e),
+    }
+    r.read_pos = end
+    reset_if_drained(mut r)
+
+    match header {
+        .Session { client_resized, width, height } => {
+            if width == 0 || height == 0 {
+                fail .InvalidSessionSize { width, height }
+            }
+            .Some(.Session { client_resized, width, height })
+        }
+        .Media { config, key_frame, pts_us, size } => {
+            payload_out.clear()
+            let pkt_len = size.to_u64()
+            if config {
+                read_config_payload(mut d, mut r, fd, pkt_len, mut payload_out)?
+            } else if key_frame && codec_needs_config_merge(d.codec_id) {
+                let avail = r.write_pos - r.read_pos
+                if avail >= pkt_len {
+                    let s = r.read_pos
+                    d.merger.merge_media_into(true, r.buf.view_range(s, s + pkt_len), mut payload_out)
+                    r.read_pos = s + pkt_len
+                    reset_if_drained(mut r)
+                } else {
+                    d.merger.merge_media_into(true, [], mut payload_out)
+                    r.read_exact_into(fd, pkt_len, mut payload_out)?
+                }
+            } else {
+                r.read_exact_into(fd, pkt_len, mut payload_out)?
+            }
+            if payload_out.len() > std.u32.MAX.to_u64() {
+                fail .Wire(.PacketTooLarge)
+            }
+            .Some(.Packet { config, key_frame, pts_us, payload_len: payload_out.len().to_u32() })
+        }
+    }
+}
+
+priv fn read_config_payload(
+    mut d: StreamDemuxer,
+    mut r: BufferedSocketReader,
+    fd: std.os.Fd,
+    pkt_len: u64,
+    mut payload_out: std.bytes.Bytes,
+) needs { std.sys.Net } fails { DemuxError } {
+    if codec_needs_config_merge(d.codec_id) {
+        d.config_scratch.clear()
+        r.read_exact_into(fd, pkt_len, mut d.config_scratch)?
+        d.merger.on_config(d.config_scratch.view_of())
+        payload_out.push_bytes(d.config_scratch.view_of())
+        return
+    }
+    if d.codec_id == hydraulics.proto.AUDIO_CODEC_OPUS {
+        d.config_scratch.clear()
+        r.read_exact_into(fd, pkt_len, mut d.config_scratch)?
+        let raw = d.config_scratch.view_of()
+        if raw.len() >= 8 && std.bytes.load_u64_be(raw, 0) == OPUS_HEADER_MAGIC_BE {
+            let stripped = hydraulics.proto.strip_opus_config_header(raw) catch {
+                e => fail .Wire(e),
+            }
+            payload_out.push_bytes(stripped)
+        } else {
+            payload_out.push_bytes(raw)
+        }
+        return
+    }
+    if d.codec_id == hydraulics.proto.AUDIO_CODEC_FLAC {
+        d.config_scratch.clear()
+        r.read_exact_into(fd, pkt_len, mut d.config_scratch)?
+        let raw = d.config_scratch.view_of()
+        if raw.len() >= 4 && std.bytes.load_u32_be(raw, 0) == FLAC_HEADER_MAGIC_BE {
+            let stripped = hydraulics.proto.strip_flac_config_header(raw) catch {
+                e => fail .Wire(e),
+            }
+            payload_out.push_bytes(stripped)
+        } else {
+            payload_out.push_bytes(raw)
+        }
+        return
+    }
+    r.read_exact_into(fd, pkt_len, mut payload_out)?
+}

@@ -1,0 +1,253 @@
+namespace hydraulics.media.native
+
+/// Fixed output sample rate for decoded PCM and audio output streams (Hz).
+pub const AUDIO_SAMPLE_RATE: u32 = 48_000
+
+/// Fixed output channel count (stereo interleaved S16LE).
+pub const AUDIO_CHANNELS: u32 = 2
+
+/// Byte size of one stereo S16LE frame (`2 * sizeof(i16)`).
+pub const AUDIO_FRAME_BYTES: u32 = 4
+
+/// Maximum duration of one Opus packet in samples per channel (120 ms at 48 kHz).
+pub const AUDIO_OPUS_MAX_FRAME_SAMPLES: u32 = 5_760
+
+/// Audio codec IDs re-exported from `hydraulics.proto` for convenience.
+pub const AUDIO_CODEC_OPUS: u32 = hydraulics.proto.AUDIO_CODEC_OPUS
+pub const AUDIO_CODEC_AAC: u32 = hydraulics.proto.AUDIO_CODEC_AAC
+pub const AUDIO_CODEC_FLAC: u32 = hydraulics.proto.AUDIO_CODEC_FLAC
+pub const AUDIO_CODEC_RAW: u32 = hydraulics.proto.AUDIO_CODEC_RAW
+
+/// Audio output backend tags mirroring `HydAudioOutBackend` in `c/hydraulics_audio.h`.
+pub const AOUT_AUTO: u32 = 0
+pub const AOUT_PIPEWIRE: u32 = 1
+pub const AOUT_SDL3: u32 = 2
+pub const AOUT_NULL: u32 = 3
+
+/// Errors returned by `AudioDecoder` and `AudioOutput` operations.
+@derive(Copy, Eq, Show)
+pub enum AudioError {
+    Unavailable
+    InvalidArg
+    InvalidHandle
+    BufferTooSmall
+    InteriorNul
+    Failed { code: i32 }
+}
+
+/// C-ABI audio output statistics mirroring `struct HydAudioStats`.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct AudioStats {
+    pub frames_pushed: u64
+    pub frames_played: u64
+    pub frames_dropped: u64
+    pub underrun_events: u64
+    pub underrun_frames: u64
+    pub ring_capacity_frames: u32
+    pub queued_frames: u32
+}
+
+/// Foreign C shim backed by PipeWire, `libopus.so.0`, SDL3 audio, and FFmpeg fallback.
+pub extern service AudioSys {
+    fn adec_open(codec_id: u32, extradata: [u8]) -> u64 = "hyd_adec_open"
+    fn adec_set_extradata(handle: u64, extradata: [u8]) -> i32 = "hyd_adec_set_extradata"
+    fn adec_decode(handle: u64, data: [u8], @ptr mut pcm_out: [i16], max_frames: u32) -> i32 = "hyd_adec_decode"
+    fn adec_close(handle: u64) = "hyd_adec_close"
+
+    fn aout_probe_pipewire() -> i32 = "hyd_aout_probe_pipewire"
+    fn aout_open(app_name: std.ffi.CStr, requested_backend: u32, target_buffer_ms: u32, @ptr mut out_active_backend: [u32]) -> u64 = "hyd_aout_open"
+    fn aout_push_pcm(handle: u64, @ptr pcm: [i16], frames: u32) -> i32 = "hyd_aout_push_pcm"
+    fn aout_queued_frames(handle: u64) -> i32 = "hyd_aout_queued_frames"
+    fn aout_get_stats(handle: u64, mut out_stats: AudioStats) -> i32 = "hyd_aout_get_stats"
+    fn aout_close(handle: u64) = "hyd_aout_close"
+}
+
+/// Returns a zero-initialized `AudioStats` record.
+pub fn empty_audio_stats() -> AudioStats {
+    AudioStats {
+        frames_pushed: 0
+        frames_played: 0
+        frames_dropped: 0
+        underrun_events: 0
+        underrun_frames: 0
+        ring_capacity_frames: 0
+        queued_frames: 0
+    }
+}
+
+priv fn check_audio_rc(rc: i32) fails { AudioError } {
+    if rc >= 0 {
+        return
+    }
+    if rc == -1 {
+        fail .InvalidHandle
+    }
+    if rc == -2 {
+        fail .InvalidArg
+    }
+    if rc == -3 {
+        fail .Unavailable
+    }
+    if rc == -5 {
+        fail .BufferTooSmall
+    }
+    fail .Failed { code: rc }
+}
+
+/// Probes whether the PipeWire daemon socket is currently reachable.
+pub fn probe_pipewire() -> bool needs { AudioSys } {
+    AudioSys.aout_probe_pipewire() == 1
+}
+
+/// Linear handle wrapping a native audio decoder outputting 48 kHz stereo S16LE PCM.
+pub linear struct AudioDecoder {
+    priv handle: u64
+    priv codec_id: u32
+}
+
+/// Opens an audio decoder for `codec_id` (`AUDIO_CODEC_OPUS`, `AAC`, `FLAC`, or `RAW`).
+pub fn AudioDecoder.open(codec_id: u32, extradata: [u8]) -> AudioDecoder needs { AudioSys } fails { AudioError } {
+    if codec_id != AUDIO_CODEC_OPUS && codec_id != AUDIO_CODEC_AAC && codec_id != AUDIO_CODEC_FLAC && codec_id != AUDIO_CODEC_RAW {
+        fail .InvalidArg
+    }
+    let handle = AudioSys.adec_open(codec_id, extradata)
+    if handle == 0 {
+        fail .Unavailable
+    }
+    AudioDecoder {
+        handle
+        codec_id
+    }
+}
+
+/// Returns whether this decoder still owns an open native handle.
+pub fn AudioDecoder.is_open(d: AudioDecoder) -> bool {
+    d.handle != 0
+}
+
+/// Returns the wire codec ID configured for this decoder.
+pub fn AudioDecoder.codec_id(d: AudioDecoder) -> u32 {
+    d.codec_id
+}
+
+/// Updates codec extradata and re-opens the underlying FFmpeg context for AAC/FLAC.
+pub fn AudioDecoder.set_extradata(d: AudioDecoder, extradata: [u8]) needs { AudioSys } fails { AudioError } {
+    if d.handle == 0 {
+        fail .InvalidHandle
+    }
+    let rc = AudioSys.adec_set_extradata(d.handle, extradata)
+    check_audio_rc(rc)?
+}
+
+/// Decodes `data` into interleaved stereo S16LE samples in `pcm_out`, returning decoded frames.
+pub fn AudioDecoder.decode(d: AudioDecoder, data: [u8], mut pcm_out: [i16]) -> u32 needs { AudioSys } fails { AudioError } {
+    if d.handle == 0 {
+        fail .InvalidHandle
+    }
+    let max_frames_u64 = pcm_out.len() / 2
+    if max_frames_u64 == 0 {
+        fail .BufferTooSmall
+    }
+    let capped = std.num.min(max_frames_u64, 0x3FFF_FFFF)
+    let rc = AudioSys.adec_decode(d.handle, data, mut pcm_out, capped.to_u32())
+    if rc < 0 {
+        check_audio_rc(rc)?
+    }
+    rc.to_u32()
+}
+
+/// Explicitly closes the audio decoder and frees native resources.
+pub fn AudioDecoder.close(move d: AudioDecoder) needs { AudioSys } {
+    let AudioDecoder { handle, codec_id: _ } = d
+    if handle != 0 {
+        AudioSys.adec_close(handle)
+    }
+}
+
+/// Linear handle wrapping a low-latency 48 kHz stereo S16LE audio output stream.
+pub linear struct AudioOutput {
+    priv handle: u64
+    priv active_backend: u32
+}
+
+/// Opens a low-latency audio output stream (`AOUT_AUTO`, `AOUT_PIPEWIRE`, `AOUT_SDL3`, or `AOUT_NULL`).
+pub fn AudioOutput.open(app_name: str, requested_backend: u32, target_buffer_ms: u32) -> AudioOutput needs { AudioSys } fails { AudioError } {
+    if requested_backend > AOUT_NULL {
+        fail .InvalidArg
+    }
+    let backend: Vec<u32> = [0]
+    let handle = provide { std.mem.Arena } {
+        let c_name = std.ffi.CStr.from_str(app_name) catch {
+            std.Malformed { .. } => fail .InteriorNul
+        }
+        AudioSys.aout_open(c_name, requested_backend, target_buffer_ms, mut backend)
+    }
+    if handle == 0 {
+        fail .Unavailable
+    }
+    AudioOutput {
+        handle
+        active_backend: backend[0]
+    }
+}
+
+/// Returns whether this output stream still owns an open native handle.
+pub fn AudioOutput.is_open(o: AudioOutput) -> bool {
+    o.handle != 0
+}
+
+/// Returns the active `AOUT_*` backend selected when the stream opened.
+pub fn AudioOutput.active_backend(o: AudioOutput) -> u32 {
+    o.active_backend
+}
+
+/// Pushes interleaved stereo S16LE samples (`pcm.len() % 2 == 0`), returning frames accepted.
+pub fn AudioOutput.push_pcm(o: AudioOutput, pcm: [i16]) -> u32 needs { AudioSys } fails { AudioError } {
+    if o.handle == 0 {
+        fail .InvalidHandle
+    }
+    if pcm.len() % 2 != 0 {
+        fail .InvalidArg
+    }
+    let frames_u64 = pcm.len() / 2
+    if frames_u64 > 0x1FFF_FFFF {
+        fail .InvalidArg
+    }
+    let rc = AudioSys.aout_push_pcm(o.handle, pcm, frames_u64.to_u32())
+    if rc < 0 {
+        check_audio_rc(rc)?
+    }
+    rc.to_u32()
+}
+
+/// Returns the number of stereo frames currently queued in the output stream or ring.
+pub fn AudioOutput.queued_frames(o: AudioOutput) -> u32 needs { AudioSys } fails { AudioError } {
+    if o.handle == 0 {
+        fail .InvalidHandle
+    }
+    let rc = AudioSys.aout_queued_frames(o.handle)
+    if rc < 0 {
+        check_audio_rc(rc)?
+    }
+    rc.to_u32()
+}
+
+/// Reads current pushed/played/dropped/underrun statistics from the output stream.
+pub fn AudioOutput.stats(o: AudioOutput) -> AudioStats needs { AudioSys } fails { AudioError } {
+    if o.handle == 0 {
+        fail .InvalidHandle
+    }
+    let out = empty_audio_stats()
+    let rc = AudioSys.aout_get_stats(o.handle, mut out)
+    check_audio_rc(rc)?
+    out
+}
+
+/// Explicitly closes the audio output stream and stops any PipeWire RT thread loop.
+pub fn AudioOutput.close(move o: AudioOutput) needs { AudioSys } {
+    let AudioOutput { handle, active_backend: _ } = o
+    if handle != 0 {
+        AudioSys.aout_close(handle)
+    }
+}

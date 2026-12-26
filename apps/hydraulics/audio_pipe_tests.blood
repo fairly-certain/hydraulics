@@ -1,0 +1,85 @@
+namespace hydraulics
+
+test "audio drift push plan handles startup, underrun, burst overflow, and post-burst recovery" {
+    let rate: u64 = 48_000
+    let target: u64 = 2_400 // 50 ms at 48 kHz
+    let ctrl = hydraulics.core.AudioDriftController.new(rate, target)
+
+    // 1. Startup silence before any audio arrives must NOT flip `played = true`
+    //    and must NOT count as post-start underflow.
+    let d0 = plan_audio_push(mut ctrl, 0, 0, 4_800, 0, 960)
+    assert !ctrl.has_played()
+    assert ctrl.underflow_total() == 0
+    assert d0.skip_frames == 0
+    assert d0.send_frames == 960
+    let _ = finish_audio_push(mut ctrl, d0, 960, 960)
+    assert ctrl.overflow_dropped_total() == 0
+
+    // 2. Build up to target_buffering (2400) before playback pulls.
+    let d1 = plan_audio_push(mut ctrl, 960, 0, 0, 20_000, 960)
+    assert d1.skip_frames == 0
+    let _ = finish_audio_push(mut ctrl, d1, 960, 1_920)
+
+    let d2 = plan_audio_push(mut ctrl, 1_920, 0, 0, 40_000, 960)
+    assert d2.skip_frames == 0
+    let _ = finish_audio_push(mut ctrl, d2, 960, 2_880)
+
+    // 3. First real playout pull (960 frames played out of 2880 buffered) flips `played = true`.
+    let d3 = plan_audio_push(mut ctrl, 1_920, 960, 0, 60_000, 960)
+    assert ctrl.has_played()
+    assert ctrl.underflow_total() == 0
+    assert d3.skip_frames == 0
+    assert d3.send_frames == 960
+    let _ = finish_audio_push(mut ctrl, d3, 960, 2_880)
+    assert ctrl.avg_buffering() is .Some(_)
+
+    // 4. Genuine underrun (ring drained to 0 after playing 480 frames and emitting 480 silence).
+    let d4 = plan_audio_push(mut ctrl, 0, 480, 480, 80_000, 960)
+    assert ctrl.underflow_total() == 480
+    assert d4.skip_frames == 0
+    let _ = finish_audio_push(mut ctrl, d4, 960, 960)
+
+    // 5. Burst overflow: steady-state max_buffered = 2400*11/10 + 2880 = 5520.
+    //    With 5100 frames already queued, a 960-frame packet trims exactly 540 frames (counted once)
+    //    and `avg_buffering` rises toward the high fill instead of collapsing below target.
+    assert ctrl.max_buffered_samples() == 5_520
+    let d5 = plan_audio_push(mut ctrl, 5_100, 0, 0, 100_000, 960)
+    assert d5.skip_frames == 540
+    assert d5.send_frames == 420
+    let reg5 = finish_audio_push(mut ctrl, d5, 420, 5_520)
+    assert reg5.drop_samples == 0
+    assert ctrl.overflow_dropped_total() == 540
+    let .Some(avg5) = ctrl.avg_buffering() else { assert false }
+    assert avg5 >= target.to_f64()
+
+    // 6. Second burst packet while already at ceiling trims all 960 frames cleanly (no double count
+    //    and `avg_buffering` stays above target rather than collapsing).
+    let d6 = plan_audio_push(mut ctrl, 5_520, 0, 0, 120_000, 960)
+    assert d6.skip_frames == 960
+    assert d6.send_frames == 0
+    let reg6 = finish_audio_push(mut ctrl, d6, 0, 5_520)
+    assert reg6.drop_samples == 0
+    assert ctrl.overflow_dropped_total() == 1_500
+    let .Some(avg6) = ctrl.avg_buffering() else { assert false }
+    assert avg6 >= target.to_f64()
+
+    // 7. Post-burst recovery: once output drains back to 2400, next packet sends in full with 0 stale drops.
+    let d7 = plan_audio_push(mut ctrl, 2_400, 3_120, 0, 140_000, 960)
+    assert d7.skip_frames == 0
+    assert d7.send_frames == 960
+    let _ = finish_audio_push(mut ctrl, d7, 960, 3_360)
+    assert ctrl.overflow_dropped_total() == 1_500
+
+    // 8. PTS discontinuity (>100ms jump) requests silence pad up to target_buffering.
+    let d8 = plan_audio_push(mut ctrl, 400, 960, 0, 500_000, 960)
+    assert d8.discontinuity
+    assert d8.silence_pad_frames == 1_040
+    assert d8.skip_frames == 0
+    assert d8.send_frames == 960
+
+    // 9. Target buffer ms matches C clamp bounds: preserves 0 and clamps >2000 to 2000.
+    let opts_zero = hydraulics.core.Options { audio_buffer_ms: 0 }
+    assert target_audio_buffer_ms(opts_zero, hydraulics.proto.AUDIO_CODEC_OPUS) == 0
+    let opts_huge = hydraulics.core.Options { audio_buffer_ms: 5_000 }
+    assert target_audio_buffer_ms(opts_huge, hydraulics.proto.AUDIO_CODEC_OPUS) == 2_000
+}

@@ -1,0 +1,243 @@
+namespace hydraulics.media
+
+/// Minimal valid 2x1 RGBA8 PNG: pixels (10, 20, 30, 40) and (200, 150, 100, 255).
+priv fn tiny_png_2x1() -> [u8; 74] {
+    [
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+        0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0xf4, 0x22, 0x7f, 0x8a, 0x00, 0x00, 0x00,
+        0x11, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0xe0, 0x12, 0x91, 0xd3,
+        0x38, 0x31, 0x2d, 0xe5, 0x3f, 0x00, 0x09, 0x0a, 0x03, 0x26, 0x77, 0x60,
+        0x9d, 0xfb, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42,
+        0x60, 0x82,
+    ]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn record_batch_zero_alloc(mut tracker: TelemetryTracker) {
+    for i in 0..24u64 {
+        let base = (i + 1) * 10
+        tracker.record(TelemetrySample {
+            recv_to_decode_us: base
+            decode_us: base * 2
+            present_us: base * 3
+            total_host_us: base * 6
+        })
+    }
+    tracker.record_drop()
+    tracker.record_drop()
+}
+
+test "backend and pixel format enums support equality and display" {
+    assert HwDecMode.VulkanVideo != HwDecMode.Software
+    assert VideoBackend.VulkanWayland != VideoBackend.Sdl3Fallback
+    assert AudioBackend.PipeWire != AudioBackend.Null
+    assert PixelFormat.Nv12 != PixelFormat.VulkanExternal
+    assert std.text.show(HwDecMode.VulkanVideo) == "HwDecMode.VulkanVideo"
+    assert std.text.show(VideoBackend.Headless) == "VideoBackend.Headless"
+    assert std.text.show(AudioBackend.PipeWire) == "AudioBackend.PipeWire"
+    assert std.text.show(PixelFormat.Rgba8) == "PixelFormat.Rgba8"
+}
+
+test "telemetry tracker empty and single sample summaries" {
+    let empty = TelemetryTracker.new(DEFAULT_TELEMETRY_CAPACITY)
+    assert empty.capacity() == 512
+    assert empty.len() == 0
+    empty.record_drop()
+    empty.record_drop()
+    let s0 = empty.summarize()
+    assert s0.frames == 0
+    assert s0.dropped == 2
+    assert s0.decode_p50_us == 0
+    assert s0.decode_p95_us == 0
+    assert s0.decode_p99_us == 0
+    assert s0.present_p50_us == 0
+    assert s0.present_p95_us == 0
+    assert s0.total_p50_us == 0
+    assert s0.total_p95_us == 0
+    assert s0.total_p99_us == 0
+
+    let one = TelemetryTracker.new(8)
+    one.record(TelemetrySample {
+        recv_to_decode_us: 15
+        decode_us: 42
+        present_us: 18
+        total_host_us: 75
+    })
+    assert one.len() == 1
+    let s1 = one.summarize()
+    assert s1.frames == 1
+    assert s1.dropped == 0
+    assert s1.decode_p50_us == 42
+    assert s1.decode_p95_us == 42
+    assert s1.decode_p99_us == 42
+    assert s1.present_p50_us == 18
+    assert s1.present_p95_us == 18
+    assert s1.total_p50_us == 75
+    assert s1.total_p95_us == 75
+    assert s1.total_p99_us == 75
+}
+
+test "telemetry tracker computes exact nearest-rank percentiles" {
+    let tracker = TelemetryTracker.new(100)
+    // Insert values 1..=100 in a permuted order so sorting is genuinely exercised.
+    for i in 0..100u64 {
+        let v = ((i * 37) % 100) + 1
+        tracker.record(TelemetrySample {
+            recv_to_decode_us: v
+            decode_us: v
+            present_us: v * 2
+            total_host_us: v * 3
+        })
+    }
+    let s = tracker.summarize()
+    assert s.frames == 100
+    assert s.dropped == 0
+    assert s.decode_p50_us == 50
+    assert s.decode_p95_us == 95
+    assert s.decode_p99_us == 99
+    assert s.present_p50_us == 100
+    assert s.present_p95_us == 190
+    assert s.total_p50_us == 150
+    assert s.total_p95_us == 285
+    assert s.total_p99_us == 297
+}
+
+test "telemetry tracker wraparound evicts old samples while keeping frame total" {
+    let tracker = TelemetryTracker.new(10)
+    for _ in 0..5u64 {
+        tracker.record(TelemetrySample {
+            recv_to_decode_us: 99999
+            decode_us: 99999
+            present_us: 99999
+            total_host_us: 99999
+        })
+    }
+    for i in 1..=10u64 {
+        tracker.record(TelemetrySample {
+            recv_to_decode_us: i
+            decode_us: i * 10
+            present_us: i * 20
+            total_host_us: i * 30
+        })
+    }
+    tracker.record_drop()
+    assert tracker.len() == 10
+    let s = tracker.summarize()
+    assert s.frames == 15
+    assert s.dropped == 1
+    assert s.decode_p50_us == 50
+    assert s.decode_p95_us == 100
+    assert s.decode_p99_us == 100
+    assert s.present_p50_us == 100
+    assert s.present_p95_us == 200
+    assert s.total_p50_us == 150
+    assert s.total_p95_us == 300
+    assert s.total_p99_us == 300
+}
+
+test "telemetry record and record_drop allocate zero heap bytes across wraparound" {
+    let tracker = TelemetryTracker.new(8)
+    record_batch_zero_alloc(mut tracker)
+    assert tracker.len() == 8
+    let s = tracker.summarize()
+    assert s.frames == 24
+    assert s.dropped == 2
+    assert s.decode_p50_us == 400
+    assert s.decode_p95_us == 480
+    assert s.decode_p99_us == 480
+}
+
+test "format_summary_json emits valid escaped JSON with every field" {
+    let summary = TelemetrySummary {
+        frames: 120
+        dropped: 3
+        decode_p50_us: 410
+        decode_p95_us: 820
+        decode_p99_us: 1250
+        present_p50_us: 190
+        present_p95_us: 430
+        total_p50_us: 640
+        total_p95_us: 1290
+        total_p99_us: 1710
+    }
+    let json = format_summary_json(summary, "vulkan\"wayland\\v1", 0)
+    let c = std.json.Cursor.new(std.bytes.of_str(json))
+    assert c.field("backend")?.as_str()? == "vulkan\"wayland\\v1"
+    assert c.field("frames")?.as_u64()? == 120
+    assert c.field("dropped")?.as_u64()? == 3
+    assert c.field("steady_allocs")?.as_u64()? == 0
+    assert c.field("decode_p50_us")?.as_u64()? == 410
+    assert c.field("decode_p95_us")?.as_u64()? == 820
+    assert c.field("decode_p99_us")?.as_u64()? == 1250
+    assert c.field("present_p50_us")?.as_u64()? == 190
+    assert c.field("present_p95_us")?.as_u64()? == 430
+    assert c.field("total_p50_us")?.as_u64()? == 640
+    assert c.field("total_p95_us")?.as_u64()? == 1290
+    assert c.field("total_p99_us")?.as_u64()? == 1710
+}
+
+test "telemetry percentiles are monotonic across random sequences" (seed: u64) {
+    verify.property(verify.TrialOptions { name: "telemetry_monotonic", seed, trials: 256 }) { mut t =>
+        let cap = t.uint_span(1, 32)
+        let n = t.uint_span(0, 64)
+        let drops = t.uint_span(0, 10)
+        let tracker = TelemetryTracker.new(cap)
+        for _ in 0..n {
+            let r2d = t.uint_span(0, 50_000)
+            let dec = t.uint_span(0, 50_000)
+            let pres = t.uint_span(0, 50_000)
+            tracker.record(TelemetrySample {
+                recv_to_decode_us: r2d
+                decode_us: dec
+                present_us: pres
+                total_host_us: r2d + dec + pres
+            })
+        }
+        for _ in 0..drops {
+            tracker.record_drop()
+        }
+        let s = tracker.summarize()
+        let expected_len = if n < cap { n } else { cap }
+        tracker.len() == expected_len
+            && s.frames == n
+            && s.dropped == drops
+            && s.decode_p50_us <= s.decode_p95_us
+            && s.decode_p95_us <= s.decode_p99_us
+            && s.present_p50_us <= s.present_p95_us
+            && s.total_p50_us <= s.total_p95_us
+            && s.total_p95_us <= s.total_p99_us
+    }
+}
+
+test "decode_png_icon decodes minimal embedded PNG and rejects garbage" {
+    let raw = tiny_png_2x1()
+    let icon = decode_png_icon(raw)?
+    assert icon.width == 2
+    assert icon.height == 1
+    assert icon.rgba.len() == 8
+    assert icon.rgba.view_of().eq([10u8, 20, 30, 40, 200, 150, 100, 255])
+
+    let bad: Result<DecodedIcon, IconError> = try {
+        .Ok(decode_png_icon(b"not a png")?)
+    } catch { err => .Err(err) }
+    assert bad is .Err(.DecodeFailed(_))
+}
+
+test "decode_png_icon decodes upstream scrcpy PNG icons when present" {
+    let paths: [str; 2] = [
+        "upstream/prebuilt/scrcpy-linux-x86_64-v5.2/scrcpy.png",
+        "upstream/prebuilt/scrcpy-linux-x86_64-v5.2/disconnected.png",
+    ]
+    provide { std.sys.SystemFs } {
+        for path in paths {
+            if std.sys.Fs.exists(path)? {
+                let bytes = std.sys.Fs.read(path)?
+                let icon = decode_png_icon(bytes)?
+                assert icon.width > 0
+                assert icon.height > 0
+                assert icon.rgba.len() == icon.width.to_u64() * icon.height.to_u64() * 4
+            }
+        }
+    }
+}

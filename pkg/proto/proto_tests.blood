@@ -1,0 +1,336 @@
+namespace hydraulics.proto
+
+@budget(max_heap_allocs: 0)
+priv fn decode_zero_alloc(raw: [u8]) -> PacketHeader fails { WireError } {
+    decode_packet_header(raw)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn encode_zero_alloc(hdr: PacketHeader, mut out: std.bytes.Bytes) {
+    encode_packet_header(hdr, mut out)
+}
+
+test "encode and decode session header match scrcpy v5.2 wire bytes" {
+    let want_bytes: [u8; 12] = [0x80, 0x00, 0x00, 0x01, 0x00, 0x00, 0x04, 0x38, 0x00, 0x00, 0x09, 0x60]
+    let hdr = PacketHeader.Session { client_resized: true, width: 1080, height: 2400 }
+    let buf = std.bytes.Bytes.with_capacity(PACKET_HEADER_LEN)
+    encode_zero_alloc(hdr, mut buf)
+    assert buf.view_of().eq(want_bytes)
+    assert decode_zero_alloc(want_bytes)? == hdr
+}
+
+test "encode and decode media keyframe header match scrcpy v5.2 wire bytes" {
+    let want_bytes: [u8; 12] = [0x20, 0x00, 0x00, 0x00, 0x00, 0x01, 0x86, 0xa0, 0x00, 0x00, 0x10, 0x00]
+    let hdr = PacketHeader.Media { config: false, key_frame: true, pts_us: 100_000, size: 4096 }
+    let buf = std.bytes.Bytes.with_capacity(PACKET_HEADER_LEN)
+    encode_zero_alloc(hdr, mut buf)
+    assert buf.view_of().eq(want_bytes)
+    assert decode_zero_alloc(want_bytes)? == hdr
+}
+
+test "decode rejects empty and oversized media packets" {
+    let empty_raw: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]
+    let got_empty = try decode_packet_header(empty_raw)
+    assert got_empty is .Err(.EmptyPacket)
+
+    let huge_raw: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 1, 0x04, 0x00, 0x00, 0x01]
+    let got_huge = try decode_packet_header(huge_raw)
+    assert got_huge is .Err(.PacketTooLarge)
+}
+
+@derive(Copy)
+priv enum HeaderMutant {
+    Clean
+    FlippedClientResized
+    SwappedSessionWH
+    DroppedSessionBit
+    SwappedSizeEndian
+    SwappedPtsEndian
+    DroppedPtsMask
+    DroppedKeyframe
+    MissingEmptyPacket
+    MissingPacketTooLarge
+    MissingInvalidConfigFlags
+}
+
+/// Applies one deliberate bug to packet-header decoding, or delegates to the real decoder.
+priv fn decode_packet_header_mutant(raw: [u8], mutant: HeaderMutant) -> PacketHeader fails { WireError } {
+    if mutant is .Clean {
+        return decode_packet_header(raw)?
+    }
+    if raw.len() < PACKET_HEADER_LEN {
+        fail .Truncated
+    }
+    let is_session = if mutant is .DroppedSessionBit { false } else { (raw[0] & 0x80) != 0 }
+    if is_session {
+        let flags = std.bytes.load_u32_be(raw, 0)
+        let width = std.bytes.load_u32_be(raw, 4)
+        let height = std.bytes.load_u32_be(raw, 8)
+        let resized = if mutant is .FlippedClientResized {
+            (flags & SESSION_FLAG_CLIENT_RESIZED) == 0
+        } else {
+            (flags & SESSION_FLAG_CLIENT_RESIZED) != 0
+        }
+        if mutant is .SwappedSessionWH {
+            return .Session { client_resized: resized, width: height, height: width }
+        }
+        return .Session { client_resized: resized, width, height }
+    }
+    let pts_and_flags = if mutant is .SwappedPtsEndian {
+        std.bytes.load_u64_le(raw, 0)
+    } else {
+        std.bytes.load_u64_be(raw, 0)
+    }
+    let size = if mutant is .SwappedSizeEndian {
+        std.bytes.load_u32_le(raw, 8)
+    } else {
+        std.bytes.load_u32_be(raw, 8)
+    }
+    if !(mutant is .MissingEmptyPacket) && size == 0 {
+        fail .EmptyPacket
+    }
+    if !(mutant is .MissingPacketTooLarge) && size > PACKET_MAX_SIZE {
+        fail .PacketTooLarge
+    }
+    let config = (pts_and_flags & PACKET_FLAG_CONFIG) != 0
+    if !(mutant is .MissingInvalidConfigFlags) && config && pts_and_flags != PACKET_FLAG_CONFIG {
+        fail .InvalidConfigFlags
+    }
+    let key_frame = if mutant is .DroppedKeyframe {
+        false
+    } else {
+        !config && (pts_and_flags & PACKET_FLAG_KEY_FRAME) != 0
+    }
+    let pts_us = if config {
+        0
+    } else if mutant is .DroppedPtsMask {
+        pts_and_flags
+    } else {
+        pts_and_flags & PACKET_PTS_MASK
+    }
+    .Media { config, key_frame, pts_us, size }
+}
+
+priv fn header_result_eq(got: Result<PacketHeader, WireError>, want: Result<PacketHeader, WireError>) -> bool {
+    match got {
+        .Ok(a) => match want { .Ok(b) => a == b, .Err(_) => false },
+        .Err(a) => match want { .Ok(_) => false, .Err(b) => a == b },
+    }
+}
+
+/// Checks all 19 frozen `harness/fixtures/packet_headers_v52.tsv` vectors against `mutant`.
+priv fn check_frozen_packet_headers(mutant: HeaderMutant) -> bool {
+    if !header_result_eq(
+        try decode_packet_header_mutant([0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x38, 0x00, 0x00, 0x07, 0x80], mutant),
+        .Ok(.Session { client_resized: false, width: 1080, height: 1920 }),
+    ) { return false }
+    if !header_result_eq(
+        try decode_packet_header_mutant([0x80, 0x00, 0x00, 0x01, 0x00, 0x00, 0x04, 0x38, 0x00, 0x00, 0x09, 0x60], mutant),
+        .Ok(.Session { client_resized: true, width: 1080, height: 2400 }),
+    ) { return false }
+    if !header_result_eq(
+        try decode_packet_header_mutant([0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x80, 0x00, 0x00, 0x04, 0x38], mutant),
+        .Ok(.Session { client_resized: false, width: 1920, height: 1080 }),
+    ) { return false }
+    if !header_result_eq(
+        try decode_packet_header_mutant([0x80, 0x00, 0x00, 0x01, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x08, 0x70], mutant),
+        .Ok(.Session { client_resized: true, width: 3840, height: 2160 }),
+    ) { return false }
+
+    if !header_result_eq(
+        try decode_packet_header_mutant([0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1c], mutant),
+        .Ok(.Media { config: true, key_frame: false, pts_us: 0, size: 28 }),
+    ) { return false }
+    if !header_result_eq(
+        try decode_packet_header_mutant([0x20, 0x00, 0x00, 0x00, 0x00, 0x01, 0x86, 0xa0, 0x00, 0x00, 0x10, 0x00], mutant),
+        .Ok(.Media { config: false, key_frame: true, pts_us: 100_000, size: 4096 }),
+    ) { return false }
+    if !header_result_eq(
+        try decode_packet_header_mutant([0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x86, 0xa0, 0x00, 0x00, 0x02, 0x00], mutant),
+        .Ok(.Media { config: false, key_frame: false, pts_us: 100_000, size: 512 }),
+    ) { return false }
+    if !header_result_eq(
+        try decode_packet_header_mutant([0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01], mutant),
+        .Ok(.Media { config: false, key_frame: false, pts_us: 0, size: 1 }),
+    ) { return false }
+    if !header_result_eq(
+        try decode_packet_header_mutant([0x1f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x04], mutant),
+        .Ok(.Media { config: false, key_frame: false, pts_us: PACKET_PTS_MASK, size: 4 }),
+    ) { return false }
+    if !header_result_eq(
+        try decode_packet_header_mutant([0x3f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x04], mutant),
+        .Ok(.Media { config: false, key_frame: true, pts_us: PACKET_PTS_MASK, size: 4 }),
+    ) { return false }
+    if !header_result_eq(
+        try decode_packet_header_mutant([0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x04, 0x00, 0x00, 0x00], mutant),
+        .Ok(.Media { config: false, key_frame: false, pts_us: 1, size: PACKET_MAX_SIZE }),
+    ) { return false }
+
+    if !header_result_eq(try decode_packet_header_mutant([], mutant), .Err(.Truncated)) { return false }
+    if !header_result_eq(
+        try decode_packet_header_mutant([0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00], mutant),
+        .Err(.Truncated),
+    ) { return false }
+    if !header_result_eq(
+        try decode_packet_header_mutant([0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00], mutant),
+        .Err(.EmptyPacket),
+    ) { return false }
+    if !header_result_eq(
+        try decode_packet_header_mutant([0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x04, 0x00, 0x00, 0x01], mutant),
+        .Err(.PacketTooLarge),
+    ) { return false }
+    if !header_result_eq(
+        try decode_packet_header_mutant([0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0xff, 0xff, 0xff, 0xff], mutant),
+        .Err(.PacketTooLarge),
+    ) { return false }
+    if !header_result_eq(
+        try decode_packet_header_mutant([0x60, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10], mutant),
+        .Err(.InvalidConfigFlags),
+    ) { return false }
+    if !header_result_eq(
+        try decode_packet_header_mutant([0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10], mutant),
+        .Err(.InvalidConfigFlags),
+    ) { return false }
+    if !header_result_eq(
+        try decode_packet_header_mutant([0x60, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10], mutant),
+        .Err(.InvalidConfigFlags),
+    ) { return false }
+    true
+}
+
+priv fn run_frozen_oracle(move suite: str, mutant: HeaderMutant) -> verify.Proof<()> {
+    verify.check(verify.TrialOptions { name: move suite, seed: 52, trials: 1 }) { mut _t =>
+        check_frozen_packet_headers(mutant)
+    }
+}
+
+priv fn run_property_oracle(move suite: str, mutant: HeaderMutant) -> verify.Proof<()> {
+    verify.check(verify.TrialOptions { name: move suite, seed: 52, trials: 128 }) { mut t =>
+        let buf = std.bytes.Bytes.with_capacity(PACKET_HEADER_LEN)
+        let is_session = t.pick(2) == 0
+        if is_session {
+            let want = PacketHeader.Session {
+                client_resized: t.pick(2) == 1
+                width: t.uint_span(1, 7680).to_u32()
+                height: t.uint_span(1, 4320).to_u32()
+            }
+            encode_packet_header(want, mut buf)
+            header_result_eq(try decode_packet_header_mutant(buf, mutant), .Ok(want))
+        } else {
+            let config = t.pick(4) == 0
+            let key_frame = if config { false } else { t.pick(2) == 1 }
+            let pts_us = if config { 0 } else { t.draw<u64>() & PACKET_PTS_MASK }
+            let size = t.uint_span(1, PACKET_MAX_SIZE.to_u64()).to_u32()
+            let want = PacketHeader.Media { config, key_frame, pts_us, size }
+            encode_packet_header(want, mut buf)
+            header_result_eq(try decode_packet_header_mutant(buf, mutant), .Ok(want))
+        }
+    }
+}
+
+test "frozen packet header oracle passes clean decoder and catches all 10 mutants" {
+    run_frozen_oracle("frozen_clean", .Clean).assert_ok()
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("flipped_client_resized", run_frozen_oracle("f_resized", .FlippedClientResized), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("swapped_session_wh", run_frozen_oracle("f_wh", .SwappedSessionWH), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("dropped_session_bit", run_frozen_oracle("f_sbit", .DroppedSessionBit), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("swapped_size_endian", run_frozen_oracle("f_size", .SwappedSizeEndian), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("swapped_pts_endian", run_frozen_oracle("f_pts", .SwappedPtsEndian), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("dropped_pts_mask", run_frozen_oracle("f_mask", .DroppedPtsMask), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("dropped_keyframe", run_frozen_oracle("f_key", .DroppedKeyframe), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("missing_empty_packet", run_frozen_oracle("f_empty", .MissingEmptyPacket), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("missing_packet_too_large", run_frozen_oracle("f_large", .MissingPacketTooLarge), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("missing_invalid_config_flags", run_frozen_oracle("f_cfg", .MissingInvalidConfigFlags), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+    ]
+    verify.assert_all_break(checks)
+}
+
+test "property packet header oracle independently catches round-trip mutants" {
+    run_property_oracle("prop_clean", .Clean).assert_ok()
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("prop_flipped_client_resized", run_property_oracle("p_resized", .FlippedClientResized), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("prop_swapped_session_wh", run_property_oracle("p_wh", .SwappedSessionWH), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("prop_dropped_session_bit", run_property_oracle("p_sbit", .DroppedSessionBit), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("prop_swapped_size_endian", run_property_oracle("p_size", .SwappedSizeEndian), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("prop_swapped_pts_endian", run_property_oracle("p_pts", .SwappedPtsEndian), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("prop_dropped_pts_mask", run_property_oracle("p_mask", .DroppedPtsMask), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("prop_dropped_keyframe", run_property_oracle("p_key", .DroppedKeyframe), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+    ]
+    verify.assert_all_break(checks)
+}
+
+@overflow(wrap)
+priv fn fnv1a_u64(h: u64, v: u64) -> u64 {
+    (h ^ v) * 0x100000001b3
+}
+
+priv fn packet_header_step(i: u64, mut buf: std.bytes.Bytes, h: u64) -> u64 {
+    buf.clear()
+    let kind = i & 3
+    let hdr = if kind == 0 {
+        let delta = ((i & 0x3c) << 2).to_u32()
+        PacketHeader.Session {
+            client_resized: ((i >> 2) & 1) != 0
+            width: 1080 + delta
+            height: 2400 - delta
+        }
+    } else if kind == 1 {
+        PacketHeader.Media { config: true, key_frame: false, pts_us: 0, size: 32 + (i & 0xff).to_u32() }
+    } else if kind == 2 {
+        PacketHeader.Media {
+            config: false
+            key_frame: true
+            pts_us: (i.wrapping_mul(16667)) & PACKET_PTS_MASK
+            size: 4096 + (i.wrapping_mul(131) & 0xffff).to_u32()
+        }
+    } else {
+        PacketHeader.Media {
+            config: false
+            key_frame: false
+            pts_us: (i.wrapping_mul(16667)) & PACKET_PTS_MASK
+            size: 512 + (i.wrapping_mul(97) & 0x3fff).to_u32()
+        }
+    }
+    encode_packet_header(hdr, mut buf)
+    // Prevent LLVM from forwarding encoded fields across `buf` straight into the decoder.
+    std.sync.fence(.AcqRel)
+    let encoded_len = std.u64.black_box(buf.len())
+    match try decode_packet_header(buf.view_of()[0..encoded_len]) {
+        .Ok(.Session { client_resized, width, height }) => {
+            let r: u64 = if client_resized { 1 } else { 0 }
+            fnv1a_u64(h, (r << 63) | (width.to_u64() << 32) | height.to_u64())
+        }
+        .Ok(.Media { config, key_frame, pts_us, size }) => {
+            let c: u64 = if config { 1 } else { 0 }
+            let k: u64 = if key_frame { 1 } else { 0 }
+            let h1 = fnv1a_u64(h, (c << 62) | (k << 61) | pts_us)
+            fnv1a_u64(h1, size.to_u64())
+        }
+        .Err(_) => fnv1a_u64(h, 0),
+    }
+}
+
+priv fn packet_header_checksum(iters: u64) -> u64 {
+    let buf = std.bytes.Bytes.with_capacity(PACKET_HEADER_LEN)
+    loop (i: u64 = 0, h: u64 = 0xcbf29ce484222325) {
+        if i >= iters {
+            break h
+        }
+        continue(i.wrapping_add(1), packet_header_step(i, mut buf, h))
+    }
+}
+
+pub fn bench_packet_header_roundtrip(mut b: std.perf.Bencher) -> u64 {
+    let buf = std.bytes.Bytes.with_capacity(PACKET_HEADER_LEN)
+    let h: u64 = 0xcbf29ce484222325
+    let i: u64 = 0
+    while b.step() {
+        h = packet_header_step(i, mut buf, h)
+        i = i.wrapping_add(1)
+    }
+    h
+}
+
+test "FNV-1a packet header checksum matches C oracle at 1M iterations" {
+    assert packet_header_checksum(1_000_000) == 5171814478923914677
+}

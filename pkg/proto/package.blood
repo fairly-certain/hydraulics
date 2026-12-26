@@ -1,0 +1,8 @@
+/// Pure-Blood scrcpy v5.2 wire protocol types and zero-allocation codecs.
+/// Shared by both the desktop client and the Android `android-arm64` native server.
+Package {
+    name: "hydraulics.proto"
+    src: "."
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

@@ -1,0 +1,738 @@
+namespace hydraulics.adb
+
+// ---------------------------------------------------------------------------
+// ADB USB wire constants (AOSP adb_protocol / transport.cpp)
+// ---------------------------------------------------------------------------
+
+pub const ADB_A_SYNC: u32 = 0x434e_5953
+pub const ADB_A_CNXN: u32 = 0x4e58_4e43
+pub const ADB_A_AUTH: u32 = 0x4854_5541
+pub const ADB_A_OPEN: u32 = 0x4e45_504f
+pub const ADB_A_OKAY: u32 = 0x5941_4b4f
+pub const ADB_A_CLSE: u32 = 0x4553_4c43
+pub const ADB_A_WRTE: u32 = 0x4554_5257
+
+pub const ADB_VERSION_MIN: u32 = 0x0100_0000
+pub const ADB_VERSION_SKIP_CHECKSUM: u32 = 0x0100_0001
+pub const ADB_VERSION: u32 = ADB_VERSION_SKIP_CHECKSUM
+pub const ADB_MAX_PAYLOAD: u32 = 1_048_576
+pub const ADB_HEADER_LEN: u64 = 24
+
+pub const ADB_AUTH_TOKEN: u32 = 1
+pub const ADB_AUTH_SIGNATURE: u32 = 2
+pub const ADB_AUTH_RSAPUBLICKEY: u32 = 3
+
+// ---------------------------------------------------------------------------
+// ADB Sync protocol constants (AOSP file_sync_service.h)
+// ---------------------------------------------------------------------------
+
+pub const ADB_SYNC_ID_SEND: u32 = 0x444e_4553
+pub const ADB_SYNC_ID_DATA: u32 = 0x4154_4144
+pub const ADB_SYNC_ID_DONE: u32 = 0x454e_4f44
+pub const ADB_SYNC_ID_QUIT: u32 = 0x5449_5551
+pub const ADB_SYNC_ID_OKAY: u32 = 0x5941_4b4f
+pub const ADB_SYNC_ID_FAIL: u32 = 0x4c49_4146
+pub const ADB_SYNC_MAX_DATA: u64 = 65_536
+pub const ADB_SYNC_MAX_PATH: u64 = 1_024
+
+/// Errors raised by pure ADB USB, Smart-Socket, and Sync framing helpers.
+@derive(Copy, Eq, Show)
+pub enum AdbWireError {
+    Truncated
+    InvalidMagic
+    PayloadTooLarge
+    ChecksumMismatch
+    UnsupportedVersion
+    InvalidHeader
+    InvalidState
+    InvalidService
+    InvalidHexLength
+    InvalidStatus
+    SyncDataTooLarge
+    StreamLimitReached
+    StreamNotFound
+}
+
+// ---------------------------------------------------------------------------
+// ADB USB Apacket framing
+// ---------------------------------------------------------------------------
+
+/// 24-byte little-endian ADB USB packet header (`amessage`).
+@derive(Copy, Eq, Show)
+pub struct UsbHeader {
+    pub command: u32
+    pub arg0: u32
+    pub arg1: u32
+    pub data_length: u32
+    pub data_crc32: u32
+    pub magic: u32
+}
+
+/// Computes the 32-bit unsigned wrapping byte sum used in ADB USB `data_crc32`.
+@overflow(wrap)
+pub fn adb_payload_checksum(data: [u8]) -> u32 {
+    let sum: u32 = 0
+    for i in 0..data.len() {
+        sum += data[i].to_u32()
+    }
+    sum
+}
+
+/// Builds a validated `UsbHeader` for `payload`, computing `data_crc32` and `magic`.
+pub fn UsbHeader.from_payload(
+    command: u32,
+    arg0: u32,
+    arg1: u32,
+    payload: [u8],
+) -> UsbHeader fails { AdbWireError } {
+    if payload.len() > ADB_MAX_PAYLOAD.to_u64() {
+        fail .PayloadTooLarge
+    }
+    UsbHeader {
+        command
+        arg0
+        arg1
+        data_length: payload.len().to_u32()
+        data_crc32: adb_payload_checksum(payload)
+        magic: command ^ 0xffff_ffff
+    }
+}
+
+/// Encodes a 24-byte little-endian `UsbHeader` into `out`.
+pub fn encode_usb_header(hdr: UsbHeader, mut out: std.bytes.Bytes) {
+    out.push_u32_le(hdr.command)
+    out.push_u32_le(hdr.arg0)
+    out.push_u32_le(hdr.arg1)
+    out.push_u32_le(hdr.data_length)
+    out.push_u32_le(hdr.data_crc32)
+    out.push_u32_le(hdr.magic)
+}
+
+/// Decodes and validates a 24-byte little-endian `UsbHeader` from `raw`.
+pub fn decode_usb_header(raw: [u8]) -> UsbHeader fails { AdbWireError } {
+    if raw.len() < ADB_HEADER_LEN {
+        fail .Truncated
+    }
+    let command = std.bytes.load_u32_le(raw, 0)
+    let arg0 = std.bytes.load_u32_le(raw, 4)
+    let arg1 = std.bytes.load_u32_le(raw, 8)
+    let data_length = std.bytes.load_u32_le(raw, 12)
+    let data_crc32 = std.bytes.load_u32_le(raw, 16)
+    let magic = std.bytes.load_u32_le(raw, 20)
+    if magic != (command ^ 0xffff_ffff) {
+        fail .InvalidMagic
+    }
+    if data_length > ADB_MAX_PAYLOAD {
+        fail .PayloadTooLarge
+    }
+    UsbHeader { command, arg0, arg1, data_length, data_crc32, magic }
+}
+
+/// Encodes a complete ADB USB packet (24-byte header + payload bytes) into `out`.
+pub fn encode_usb_packet(
+    command: u32,
+    arg0: u32,
+    arg1: u32,
+    payload: [u8],
+    mut out: std.bytes.Bytes,
+) fails { AdbWireError } {
+    let hdr = UsbHeader.from_payload(command, arg0, arg1, payload)?
+    encode_usb_header(hdr, mut out)
+    if !payload.is_empty() {
+        out.push_bytes(payload)
+    }
+}
+
+/// Asymmetric USB bulk ZLP rule: host-to-device transfers require a trailing
+/// zero-length packet iff the transfer length is a non-zero exact multiple of
+/// the endpoint `wMaxPacketSize`.
+pub fn needs_host_zlp(payload_len: u64, max_packet_size: u16) -> bool {
+    payload_len > 0 && max_packet_size > 0 && payload_len % max_packet_size.to_u64() == 0
+}
+
+// ---------------------------------------------------------------------------
+// Pure ADB USB multiplexing state machine
+// ---------------------------------------------------------------------------
+
+/// Host-side ADB USB connection lifecycle state.
+@derive(Copy, Eq, Show)
+pub enum UsbState {
+    Disconnected
+    CnxnSent
+    AuthChallenge
+    Ready
+}
+
+/// Per-stream lifecycle state inside an `UsbSession`.
+@derive(Copy, Eq, Show)
+pub enum StreamState {
+    Opening
+    Open
+    Closed
+}
+
+/// Tracked multiplexed stream entry.
+@derive(Copy, Eq, Show)
+pub struct UsbStream {
+    pub local_id: u32
+    pub remote_id: u32
+    pub state: StreamState
+    pub awaiting_okay: bool
+}
+
+/// Outgoing USB frame paired with exact host-to-device ZLP emission flags.
+@derive(Eq, Show)
+pub struct UsbTxFrame {
+    pub header: UsbHeader
+    pub payload: Vec<u8>
+    pub header_zlp: bool
+    pub payload_zlp: bool
+}
+
+/// Serializes the header and payload of `frame` into `out` (caller handles ZLP transfers).
+pub fn UsbTxFrame.write_to(frame: UsbTxFrame, mut out: std.bytes.Bytes) {
+    encode_usb_header(frame.header, mut out)
+    if !frame.payload.is_empty() {
+        out.push_bytes(frame.payload)
+    }
+}
+
+/// Event yielded when `UsbSession.on_packet` processes an inbound USB packet.
+@derive(Eq, Show)
+pub enum UsbEvent {
+    AuthToken { token: Vec<u8> }
+    Connected { max_payload: u32, banner: str }
+    StreamOpened { local_id: u32, remote_id: u32 }
+    StreamReady { local_id: u32, remote_id: u32 }
+    StreamData { local_id: u32, remote_id: u32, data: Vec<u8> }
+    StreamClosed { local_id: u32, remote_id: u32, needs_reply: bool }
+    Ignored
+}
+
+/// Pure, sans-I/O ADB USB session state machine tracking handshake, auth,
+/// negotiated `protocol_version` and `max_payload`, stream multiplexing,
+/// backpressure, and ZLP flags.
+pub struct UsbSession {
+    pub protocol_version: u32
+    state: UsbState
+    max_payload: u32
+    max_packet_size: u16
+    next_local_id: u32
+    streams: Vec<UsbStream>
+}
+
+priv fn copy_bytes_to_vec(src: [u8]) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(src.len())
+    if !src.is_empty() {
+        buf.push_bytes(src)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn make_tx_frame(
+    command: u32,
+    arg0: u32,
+    arg1: u32,
+    move payload: Vec<u8>,
+    max_packet_size: u16,
+) -> UsbTxFrame fails { AdbWireError } {
+    let header = UsbHeader.from_payload(command, arg0, arg1, payload)?
+    let payload_zlp = needs_host_zlp(payload.len(), max_packet_size)
+    let header_zlp = needs_host_zlp(ADB_HEADER_LEN, max_packet_size)
+    UsbTxFrame { header, payload, header_zlp, payload_zlp }
+}
+
+priv fn find_stream_index(streams: [UsbStream], local_id: u32) -> Option<u64> {
+    for i in 0..streams.len() {
+        if streams[i].local_id == local_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Creates a new disconnected USB session configured with `max_payload` (clamped to `ADB_MAX_PAYLOAD`)
+/// and bulk endpoint `max_packet_size` (e.g. `512` for USB 2.0 HS or `1024` for USB 3.0 SS).
+pub fn UsbSession.new(max_payload: u32, max_packet_size: u16) -> UsbSession {
+    let clamped = if max_payload == 0 || max_payload > ADB_MAX_PAYLOAD {
+        ADB_MAX_PAYLOAD
+    } else {
+        max_payload
+    }
+    UsbSession {
+        protocol_version: ADB_VERSION
+        state: .Disconnected
+        max_payload: clamped
+        max_packet_size
+        next_local_id: 1
+        streams: []
+    }
+}
+
+pub fn UsbSession.state(s: UsbSession) -> UsbState { s.state }
+pub fn UsbSession.max_payload(s: UsbSession) -> u32 { s.max_payload }
+pub fn UsbSession.max_packet_size(s: UsbSession) -> u16 { s.max_packet_size }
+pub fn UsbSession.stream_count(s: UsbSession) -> u64 { s.streams.len() }
+
+pub fn UsbSession.stream_view(s: UsbSession, local_id: u32) -> Option<view UsbStream> {
+    let idx = find_stream_index(s.streams, local_id)?
+    s.streams.get_view(idx)
+}
+
+/// Resets the session back to `.Disconnected` and drops all tracked streams.
+pub fn UsbSession.disconnect(mut s: UsbSession) {
+    s.protocol_version = ADB_VERSION
+    s.state = .Disconnected
+    s.next_local_id = 1
+    s.streams.clear()
+}
+
+/// Transitions `.Disconnected` -> `.CnxnSent` and returns the outbound `CNXN` frame.
+pub fn UsbSession.start_connect(
+    mut s: UsbSession,
+    banner: str,
+) -> UsbTxFrame fails { AdbWireError } {
+    if !(s.state is .Disconnected) {
+        fail .InvalidState
+    }
+    let payload = copy_bytes_to_vec(banner)
+    let frame = make_tx_frame(ADB_A_CNXN, ADB_VERSION, s.max_payload, move payload, s.max_packet_size)?
+    s.state = .CnxnSent
+    frame
+}
+
+/// Builds an `AUTH(SIGNATURE)` response frame while in `.AuthChallenge`.
+pub fn UsbSession.auth_signature_frame(
+    s: UsbSession,
+    signature: [u8],
+) -> UsbTxFrame fails { AdbWireError } {
+    if !(s.state is .AuthChallenge) {
+        fail .InvalidState
+    }
+    make_tx_frame(
+        ADB_A_AUTH,
+        ADB_AUTH_SIGNATURE,
+        0,
+        copy_bytes_to_vec(signature),
+        s.max_packet_size,
+    )?
+}
+
+/// Builds an `AUTH(RSAPUBLICKEY)` response frame while in `.AuthChallenge`.
+pub fn UsbSession.auth_pubkey_frame(
+    s: UsbSession,
+    pubkey: [u8],
+) -> UsbTxFrame fails { AdbWireError } {
+    if !(s.state is .AuthChallenge) {
+        fail .InvalidState
+    }
+    make_tx_frame(
+        ADB_A_AUTH,
+        ADB_AUTH_RSAPUBLICKEY,
+        0,
+        copy_bytes_to_vec(pubkey),
+        s.max_packet_size,
+    )?
+}
+
+/// Opens a new stream to `destination` (NUL-terminated on the wire if not already).
+/// Returns `(local_id, tx_frame)`.
+pub fn UsbSession.open_stream(
+    mut s: UsbSession,
+    destination: str,
+) -> (u32, UsbTxFrame) fails { AdbWireError } {
+    if !(s.state is .Ready) {
+        fail .InvalidState
+    }
+    if destination.is_empty() {
+        fail .InvalidService
+    }
+    if s.next_local_id == std.u32.MAX {
+        fail .StreamLimitReached
+    }
+    let needs_nul = destination.byte(destination.len() - 1) != 0
+    let wire_len = destination.len() + if needs_nul { 1 } else { 0 }
+    if wire_len > s.max_payload.to_u64() {
+        fail .PayloadTooLarge
+    }
+    let buf = std.bytes.Bytes.with_capacity(wire_len)
+    buf.push_str(destination)
+    if needs_nul {
+        buf.push_byte(0)
+    }
+    let payload = std.bytes.Bytes.into_vec(move buf)
+    let local_id = s.next_local_id
+    let frame = make_tx_frame(ADB_A_OPEN, local_id, 0, move payload, s.max_packet_size)?
+    s.next_local_id += 1
+    s.streams.push(UsbStream {
+        local_id
+        remote_id: 0
+        state: .Opening
+        awaiting_okay: true
+    })
+    (local_id, frame)
+}
+
+/// Builds a `WRTE` frame for an open stream that is not awaiting peer `OKAY`.
+pub fn UsbSession.write_stream(
+    mut s: UsbSession,
+    local_id: u32,
+    data: [u8],
+) -> UsbTxFrame fails { AdbWireError } {
+    if !(s.state is .Ready) {
+        fail .InvalidState
+    }
+    if data.len() > s.max_payload.to_u64() {
+        fail .PayloadTooLarge
+    }
+    let .Some(idx) = find_stream_index(s.streams, local_id) else {
+        fail .StreamNotFound
+    }
+    let st = s.streams[idx]
+    if !(st.state is .Open) || st.awaiting_okay {
+        fail .InvalidState
+    }
+    let frame = make_tx_frame(
+        ADB_A_WRTE,
+        local_id,
+        st.remote_id,
+        copy_bytes_to_vec(data),
+        s.max_packet_size,
+    )?
+    s.streams[idx] = UsbStream { awaiting_okay: true, ..st }
+    frame
+}
+
+/// Builds an `OKAY` acknowledgement frame after consuming inbound `StreamData`.
+pub fn UsbSession.ack_stream_frame(
+    s: UsbSession,
+    local_id: u32,
+) -> UsbTxFrame fails { AdbWireError } {
+    if !(s.state is .Ready) {
+        fail .InvalidState
+    }
+    let .Some(idx) = find_stream_index(s.streams, local_id) else {
+        fail .StreamNotFound
+    }
+    let st = s.streams[idx]
+    if !(st.state is .Open) {
+        fail .InvalidState
+    }
+    make_tx_frame(ADB_A_OKAY, local_id, st.remote_id, [], s.max_packet_size)?
+}
+
+/// Marks a tracked stream `.Closed` and returns its outbound `CLSE` frame.
+pub fn UsbSession.close_stream(
+    mut s: UsbSession,
+    local_id: u32,
+) -> UsbTxFrame fails { AdbWireError } {
+    if !(s.state is .Ready) {
+        fail .InvalidState
+    }
+    let .Some(idx) = find_stream_index(s.streams, local_id) else {
+        fail .StreamNotFound
+    }
+    let st = s.streams[idx]
+    let frame = make_tx_frame(ADB_A_CLSE, local_id, st.remote_id, [], s.max_packet_size)?
+    s.streams[idx] = UsbStream { state: .Closed, awaiting_okay: false, ..st }
+    frame
+}
+
+/// Builds a reciprocal `CLSE` frame acknowledging a peer-initiated `A_CLSE`
+/// (after `UsbEvent.StreamClosed { local_id, remote_id, needs_reply: true }`).
+pub fn UsbSession.close_reply_frame(
+    s: UsbSession,
+    local_id: u32,
+    remote_id: u32,
+) -> UsbTxFrame fails { AdbWireError } {
+    if !(s.state is .Ready) {
+        fail .InvalidState
+    }
+    if local_id == 0 || remote_id == 0 {
+        fail .InvalidHeader
+    }
+    make_tx_frame(ADB_A_CLSE, local_id, remote_id, [], s.max_packet_size)?
+}
+
+/// Removes any `.Closed` stream entries whose peer `A_CLSE` never arrived,
+/// returning the number of stale entries removed.
+pub fn UsbSession.prune_closed_streams(mut s: UsbSession) -> u64 {
+    let removed: u64 = 0
+    let i: u64 = 0
+    while i < s.streams.len() {
+        if s.streams[i].state is .Closed {
+            let _ = s.streams.swap_remove(i) catch {
+                NotFound {} => break,
+            }
+            removed += 1
+        } else {
+            i += 1
+        }
+    }
+    removed
+}
+
+/// Validates an inbound ADB USB packet and advances the session state machine.
+pub fn UsbSession.on_packet(
+    mut s: UsbSession,
+    hdr: UsbHeader,
+    payload: [u8],
+) -> UsbEvent fails { AdbWireError } {
+    if hdr.magic != (hdr.command ^ 0xffff_ffff) {
+        fail .InvalidMagic
+    }
+    if hdr.data_length > ADB_MAX_PAYLOAD {
+        fail .PayloadTooLarge
+    }
+    if payload.len() != hdr.data_length.to_u64() {
+        fail .Truncated
+    }
+    if hdr.command == ADB_A_CNXN && (s.state is .CnxnSent | .AuthChallenge) && hdr.arg0 < ADB_VERSION_MIN {
+        fail .UnsupportedVersion
+    }
+    let effective_version = if hdr.command == ADB_A_CNXN && hdr.arg0 < s.protocol_version {
+        hdr.arg0
+    } else {
+        s.protocol_version
+    }
+    let skip_checksum = effective_version >= ADB_VERSION_SKIP_CHECKSUM && hdr.data_crc32 == 0
+    if !skip_checksum && adb_payload_checksum(payload) != hdr.data_crc32 {
+        fail .ChecksumMismatch
+    }
+
+    match hdr.command {
+        ADB_A_AUTH => {
+            if !(s.state is .CnxnSent | .AuthChallenge) {
+                fail .InvalidState
+            }
+            if hdr.arg0 != ADB_AUTH_TOKEN {
+                fail .InvalidHeader
+            }
+            s.state = .AuthChallenge
+            .AuthToken { token: copy_bytes_to_vec(payload) }
+        }
+        ADB_A_CNXN => {
+            if !(s.state is .CnxnSent | .AuthChallenge) {
+                fail .InvalidState
+            }
+            if hdr.arg0 < ADB_VERSION_MIN {
+                fail .UnsupportedVersion
+            }
+            if hdr.arg1 == 0 {
+                fail .InvalidHeader
+            }
+            let negotiated_ver = if hdr.arg0 < ADB_VERSION { hdr.arg0 } else { ADB_VERSION }
+            let negotiated = if hdr.arg1 < s.max_payload { hdr.arg1 } else { s.max_payload }
+            s.protocol_version = negotiated_ver
+            s.max_payload = negotiated
+            s.state = .Ready
+            .Connected { max_payload: negotiated, banner: std.text.from_utf8_lossy(payload) }
+        }
+        ADB_A_OKAY => {
+            if !(s.state is .Ready) {
+                fail .InvalidState
+            }
+            let .Some(idx) = find_stream_index(s.streams, hdr.arg1) else {
+                fail .StreamNotFound
+            }
+            let st = s.streams[idx]
+            match st.state {
+                .Opening => {
+                    if hdr.arg0 == 0 {
+                        fail .InvalidHeader
+                    }
+                    s.streams[idx] = UsbStream {
+                        local_id: st.local_id
+                        remote_id: hdr.arg0
+                        state: .Open
+                        awaiting_okay: false
+                    }
+                    .StreamOpened { local_id: st.local_id, remote_id: hdr.arg0 }
+                }
+                .Open => {
+                    if st.remote_id != hdr.arg0 {
+                        fail .InvalidHeader
+                    }
+                    s.streams[idx] = UsbStream { awaiting_okay: false, ..st }
+                    .StreamReady { local_id: st.local_id, remote_id: st.remote_id }
+                }
+                .Closed => .Ignored,
+            }
+        }
+        ADB_A_WRTE => {
+            if !(s.state is .Ready) {
+                fail .InvalidState
+            }
+            if hdr.data_length > s.max_payload {
+                fail .PayloadTooLarge
+            }
+            let .Some(idx) = find_stream_index(s.streams, hdr.arg1) else {
+                fail .StreamNotFound
+            }
+            let st = s.streams[idx]
+            match st.state {
+                .Open => {
+                    if st.remote_id != hdr.arg0 {
+                        fail .InvalidHeader
+                    }
+                    .StreamData {
+                        local_id: st.local_id
+                        remote_id: st.remote_id
+                        data: copy_bytes_to_vec(payload)
+                    }
+                }
+                .Closed => .Ignored,
+                .Opening => fail .InvalidState,
+            }
+        }
+        ADB_A_CLSE => {
+            if !(s.state is .Ready) {
+                fail .InvalidState
+            }
+            let .Some(idx) = find_stream_index(s.streams, hdr.arg1) else {
+                return .Ignored
+            }
+            let st = s.streams[idx]
+            if st.state is .Open && hdr.arg0 != 0 && st.remote_id != hdr.arg0 {
+                fail .InvalidHeader
+            }
+            let needs_reply = !(st.state is .Closed) && hdr.arg0 != 0
+            let _removed = s.streams.swap_remove(idx) catch {
+                NotFound {} => return .Ignored,
+            }
+            .StreamClosed { local_id: st.local_id, remote_id: hdr.arg0, needs_reply }
+        }
+        _ => .Ignored,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ADB Smart-Socket and Sync framing helpers
+// ---------------------------------------------------------------------------
+
+/// Decoded ADB smart-socket status prefix (`OKAY` or `FAIL<4-hex><message>`).
+@derive(Eq, Show)
+pub enum SmartStatus {
+    Okay { consumed: u64 }
+    Fail { message: str, consumed: u64 }
+    NeedMore
+}
+
+/// Encodes an ADB smart-socket request as a 4-lowercase-hex-digit byte length followed by `service`.
+pub fn encode_smart_request(service: str, mut out: std.bytes.Bytes) fails { AdbWireError } {
+    if service.is_empty() {
+        fail .InvalidService
+    }
+    let n = service.len()
+    if n > 0xffff {
+        fail .PayloadTooLarge
+    }
+    out.push_byte(std.enc.hex_digit_lower((n >> 12) & 0xf))
+    out.push_byte(std.enc.hex_digit_lower((n >> 8) & 0xf))
+    out.push_byte(std.enc.hex_digit_lower((n >> 4) & 0xf))
+    out.push_byte(std.enc.hex_digit_lower(n & 0xf))
+    out.push_str(service)
+}
+
+priv fn parse_hex4(raw: [u8], at: u64) -> u64 fails { AdbWireError } {
+    let acc: u64 = 0
+    for i in 0..4 {
+        let .Some(nib) = std.enc.hex_nibble(raw[at + i]) else {
+            fail .InvalidHexLength
+        }
+        acc = (acc << 4) | nib.to_u64()
+    }
+    acc
+}
+
+priv fn is_prefix_of(raw: [u8], target: [u8]) -> bool {
+    for i in 0..raw.len() {
+        if raw[i] != target[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Decodes a smart-socket status (`OKAY` or `FAIL<4-hex><msg>`) from `raw`.
+pub fn decode_smart_status(raw: [u8]) -> SmartStatus fails { AdbWireError } {
+    let n = raw.len()
+    if n < 4 {
+        if is_prefix_of(raw, b"OKAY") || is_prefix_of(raw, b"FAIL") {
+            return .NeedMore
+        }
+        fail .InvalidStatus
+    }
+    if raw[0] == 'O' && raw[1] == 'K' && raw[2] == 'A' && raw[3] == 'Y' {
+        return .Okay { consumed: 4 }
+    }
+    if raw[0] == 'F' && raw[1] == 'A' && raw[2] == 'I' && raw[3] == 'L' {
+        if n < 8 {
+            return .NeedMore
+        }
+        let msg_len = parse_hex4(raw, 4)?
+        if n - 8 < msg_len {
+            return .NeedMore
+        }
+        let message = if msg_len == 0 {
+            ""
+        } else {
+            std.text.from_utf8_lossy(raw[8..(8 + msg_len)])
+        }
+        return .Fail { message, consumed: 8 + msg_len }
+    }
+    fail .InvalidStatus
+}
+
+priv fn decimal_len_u32(v: u32) -> u64 {
+    loop (n: u32 = v, digits: u64 = 1) {
+        if n < 10 {
+            break digits
+        }
+        continue(n / 10, digits + 1)
+    }
+}
+
+/// Encodes an ADB Sync `SEND` header (`"SEND"` + u32 LE spec len + `"<remote_path>,<mode>"`).
+pub fn encode_sync_send_header(
+    remote_path: str,
+    mode: u32,
+    mut out: std.bytes.Bytes,
+) fails { AdbWireError } {
+    if remote_path.is_empty() {
+        fail .InvalidService
+    }
+    let spec_len = remote_path.len() + 1 + decimal_len_u32(mode)
+    if spec_len > ADB_SYNC_MAX_PATH {
+        fail .PayloadTooLarge
+    }
+    out.push_u32_le(ADB_SYNC_ID_SEND)
+    out.push_u32_le(spec_len.to_u32())
+    out.push_str(remote_path)
+    out.push_byte(',')
+    out.push_u64(mode.to_u64())
+}
+
+/// Encodes an ADB Sync `DATA` chunk (`"DATA"` + u32 LE chunk len + chunk bytes).
+pub fn encode_sync_data_chunk(chunk: [u8], mut out: std.bytes.Bytes) fails { AdbWireError } {
+    if chunk.len() > ADB_SYNC_MAX_DATA {
+        fail .SyncDataTooLarge
+    }
+    out.push_u32_le(ADB_SYNC_ID_DATA)
+    out.push_u32_le(chunk.len().to_u32())
+    if !chunk.is_empty() {
+        out.push_bytes(chunk)
+    }
+}
+
+/// Encodes an ADB Sync `DONE` trailer (`"DONE"` + u32 LE mtime).
+pub fn encode_sync_done(mtime: u32, mut out: std.bytes.Bytes) {
+    out.push_u32_le(ADB_SYNC_ID_DONE)
+    out.push_u32_le(mtime)
+}
+
+/// Encodes an ADB Sync `QUIT` trailer (`"QUIT"` + u32 LE `0`).
+pub fn encode_sync_quit(mut out: std.bytes.Bytes) {
+    out.push_u32_le(ADB_SYNC_ID_QUIT)
+    out.push_u32_le(0)
+}

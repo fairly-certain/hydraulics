@@ -1,0 +1,154 @@
+#ifndef HYDRAULICS_IO_H
+#define HYDRAULICS_IO_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include "hydraulics_abi.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Unified error codes returned by hyd_rec_*, hyd_v4l2_*, and hyd_usb_*. */
+#define HYD_IO_ERR_INVALID_HANDLE (-1)
+#define HYD_IO_ERR_INVALID_ARG    (-2)
+#define HYD_IO_ERR_UNAVAILABLE    (-3)
+#define HYD_IO_ERR_TIMEOUT        (-4)
+#define HYD_IO_ERR_DISCONNECTED   (-5)
+#define HYD_IO_ERR_FAILED         (-6)
+
+/* Audio codec IDs matching scrcpy v5.2 wire protocol and pkg/proto. */
+#define HYD_CODEC_OPUS 0x6f707573u
+#define HYD_CODEC_AAC  0x00616163u
+#define HYD_CODEC_FLAC 0x666c6163u
+#define HYD_CODEC_RAW  0x00726177u
+
+/* Recording container formats. */
+#define HYD_REC_FMT_MKV  1u
+#define HYD_REC_FMT_MP4  2u
+#define HYD_REC_FMT_OPUS 3u
+#define HYD_REC_FMT_FLAC 4u
+#define HYD_REC_FMT_WAV  5u
+
+/* --- Container Recorder / Muxer (dlopen libavformat/libavcodec/libavutil) --- */
+
+/* Opens a muxer context writing to `path` using `format` (HYD_REC_FMT_*).
+ * Pass 0 for `video_codec_id` or `audio_codec_id` to omit that stream; at
+ * least one stream must be enabled. Returns a non-zero opaque handle or 0 on
+ * failure. */
+uint64_t hyd_rec_open(const char *path, uint32_t format,
+                      uint32_t video_codec_id, uint32_t width, uint32_t height,
+                      uint32_t audio_codec_id);
+
+/* Copies video codec extradata (e.g. H.264 Annex-B SPS+PPS) into the video
+ * stream. Writes the container header lazily once all expected stream configs
+ * are present (or on the first media packet). Returns 0 or HYD_IO_ERR_*. */
+int32_t hyd_rec_set_video_config(uint64_t handle, const uint8_t *extradata,
+                                 size_t len);
+
+/* Copies audio codec extradata (e.g. 19-byte OpusHead) into the audio stream.
+ * Writes the container header lazily once all expected stream configs are
+ * present (or on the first media packet). Returns 0 or HYD_IO_ERR_*. */
+int32_t hyd_rec_set_audio_config(uint64_t handle, const uint8_t *extradata,
+                                 size_t len);
+
+/* Sets the explicit microsecond PTS origin used to rebase packet timestamps.
+ * Call before writing the first media packet so earlier packets from either
+ * stream are not clamped to 0. Returns 0 or HYD_IO_ERR_*. */
+int32_t hyd_rec_set_pts_origin(uint64_t handle, int64_t origin_us);
+
+/* Writes one encoded video (`is_audio == 0`) or audio (`is_audio != 0`) packet
+ * with microsecond timestamp `pts_us`. Rebases timestamps from the first media
+ * packet, rescales to the stream time_base, enforces monotonic PTS per stream,
+ * and calls av_interleaved_write_frame. Returns 0 or HYD_IO_ERR_*. */
+int32_t hyd_rec_write_packet(uint64_t handle, int32_t is_audio,
+                             const uint8_t *data, size_t len, int64_t pts_us,
+                             int32_t is_keyframe);
+
+/* Finalizes the container (writes trailer if header was written), closes the
+ * output file, and frees all FFmpeg resources. Returns 0 or HYD_IO_ERR_*. */
+int32_t hyd_rec_close(uint64_t handle);
+
+/* --- Linux V4L2 Loopback Sink (direct <linux/videodev2.h> ioctl/write) --- */
+
+/* Opens a V4L2 output device (e.g. /dev/videoN), verifies
+ * V4L2_CAP_VIDEO_OUTPUT via VIDIOC_QUERYCAP, and configures BGR32 or YUV420
+ * format (validating 1 <= width, height <= 16384). Returns non-zero handle or
+ * 0 on failure / non-Linux platforms. */
+uint64_t hyd_v4l2_open(const char *dev_path, uint32_t width, uint32_t height);
+
+/* Writes one raw frame (must be at least the configured frame size in bytes)
+ * to the V4L2 output device. Returns 0 or HYD_IO_ERR_*. */
+int32_t hyd_v4l2_write_frame(uint64_t handle, const uint8_t *data, size_t len);
+
+/* Fetches the latest decoded BGRA8 frame directly from a hydraulics video
+ * decoder handle (vdec_handle) and writes it to the V4L2 output device without
+ * copying through Blood. Returns 0 or HYD_IO_ERR_*. */
+int32_t hyd_v4l2_write_decoder_frame(uint64_t v4l2_handle, uint64_t vdec_handle);
+
+/* Closes the V4L2 device handle. Safe on 0 or invalid/closed handles. */
+void hyd_v4l2_close(uint64_t handle);
+
+/* --- Direct USB / ADB Bulk Transport & AOA2 HID (dlopen libusb-1.0.so.0) --- */
+
+/* Dynamically loads libusb-1.0.so.0 and returns `major*10000 + minor*100 +
+ * micro`, or 0 if libusb is unavailable. */
+int32_t hyd_usb_probe_version(void);
+
+/* Enumerates USB devices exposing an ADB interface (class 0xFF, subclass 0x42,
+ * protocol 0x01) and returns the count (>= 0), or HYD_IO_ERR_* on failure. */
+int32_t hyd_usb_count_adb_devices(void);
+
+/* Opens the matching Android ADB USB device (any ADB device when
+ * `serial_or_null` is NULL or empty), claims the ADB bulk interface, and
+ * writes wMaxPacketSize (512 HS / 1024 SS) to `out_max_packet_size` when
+ * non-NULL. Returns non-zero handle or 0 on failure. */
+uint64_t hyd_usb_open_adb(const char *serial_or_null,
+                          uint16_t *out_max_packet_size);
+
+/* Opens an attached non-hub USB device with a readable serial descriptor for
+ * AOA2 HID control transfers without requiring an ADB interface or claiming
+ * any interface. When `serial_or_null` is NULL or empty, fails if more than
+ * one candidate USB device is attached. Returns non-zero handle or 0. */
+uint64_t hyd_usb_open_aoa(const char *serial_or_null);
+
+/* Writes `len` bytes to the ADB bulk OUT endpoint and appends a zero-length
+ * packet when `send_zlp != 0`. Returns bytes written (>= 0) or HYD_IO_ERR_*. */
+int32_t hyd_usb_bulk_write(uint64_t handle, const uint8_t *data, uint32_t len,
+                           int32_t send_zlp, uint32_t timeout_ms);
+
+/* Reads up to `cap` bytes from the ADB bulk IN endpoint. Returns bytes read
+ * (>= 0) or HYD_IO_ERR_*. */
+int32_t hyd_usb_bulk_read(uint64_t handle, uint8_t *out_buf, uint32_t cap,
+                          uint32_t timeout_ms);
+
+/* AOA2 HID control transfers (Android Open Accessory v2, vendor OUT reqs 54-57).
+ * Each returns 0 on success or HYD_IO_ERR_* on failure. */
+int32_t hyd_usb_aoa_register_hid(uint64_t handle, uint16_t accessory_id,
+                                 uint16_t desc_len);
+int32_t hyd_usb_aoa_set_hid_report_desc(uint64_t handle, uint16_t accessory_id,
+                                        const uint8_t *desc, uint16_t desc_len);
+int32_t hyd_usb_aoa_send_hid_event(uint64_t handle, uint16_t accessory_id,
+                                   const uint8_t *report, uint16_t report_len);
+int32_t hyd_usb_aoa_unregister_hid(uint64_t handle, uint16_t accessory_id);
+
+/* Releases the claimed ADB interface, closes the USB handle, and exits the
+ * libusb context. Safe on 0 or invalid/closed handles. Callers should ensure
+ * concurrent bulk transfers have stopped or timed out before closing. */
+void hyd_usb_close(uint64_t handle);
+
+/* --- POSIX IPC Directory & Socket Permission Hardening --- */
+
+/* Verifies via lstat that `path` is a non-symlink directory owned by geteuid(),
+ * then sets its permissions to 0700. Returns 0 or HYD_IO_ERR_*. */
+int32_t hyd_ipc_harden_dir(const char *path);
+
+/* Verifies via lstat that `path` is not a symlink and is owned by geteuid(),
+ * then sets its permissions to 0600. Returns 0 or HYD_IO_ERR_*. */
+int32_t hyd_ipc_chmod_0600(const char *path);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

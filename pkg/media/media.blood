@@ -1,0 +1,203 @@
+namespace hydraulics.media
+
+/// Default ring capacity for `TelemetryTracker`.
+pub const DEFAULT_TELEMETRY_CAPACITY: u64 = 512
+
+/// Hardware acceleration backend selection (matches scrcpy v5.2 `--hwdec` plus Vulkan Video).
+@derive(Copy, Eq, Show)
+pub enum HwDecMode {
+    Auto
+    VulkanVideo
+    VaApi
+    VideoToolbox
+    D3d11Va
+    Software
+}
+
+/// Video presentation backend selection.
+@derive(Copy, Eq, Show)
+pub enum VideoBackend {
+    Auto
+    VulkanWayland
+    Sdl3Fallback
+    Headless
+}
+
+/// Audio output backend selection.
+@derive(Copy, Eq, Show)
+pub enum AudioBackend {
+    Auto
+    PipeWire
+    Sdl3Fallback
+    Null
+}
+
+/// Decoded video frame pixel layout.
+@derive(Copy, Eq, Show)
+pub enum PixelFormat {
+    Nv12
+    Yuv420p
+    Bgra8
+    Rgba8
+    VulkanExternal
+}
+
+/// Per-frame host latency measurements in microseconds.
+@derive(Copy, Eq, Show)
+pub struct TelemetrySample {
+    pub recv_to_decode_us: u64
+    pub decode_us: u64
+    pub present_us: u64
+    pub total_host_us: u64
+}
+
+/// Exact nearest-rank percentile summary over the tracker's active sample window.
+/// Non-`Copy` at 80 bytes (above the 64-byte `large_copy_struct` lint limit); parameters borrow by default.
+@derive(Eq, Show)
+pub struct TelemetrySummary {
+    pub frames: u64
+    pub dropped: u64
+    pub decode_p50_us: u64
+    pub decode_p95_us: u64
+    pub decode_p99_us: u64
+    pub present_p50_us: u64
+    pub present_p95_us: u64
+    pub total_p50_us: u64
+    pub total_p95_us: u64
+    pub total_p99_us: u64
+}
+
+/// Fixed-capacity ring buffer recording frame latency samples without heap allocation.
+pub struct TelemetryTracker {
+    priv samples: Vec<TelemetrySample>
+    priv head: u64
+    priv count: u64
+    priv capacity: u64
+    priv frames: u64
+    priv dropped: u64
+}
+
+/// Allocates a telemetry ring holding up to `capacity` recent samples.
+pub fn TelemetryTracker.new(capacity: u64) -> TelemetryTracker
+    requires capacity > 0
+{
+    let zero = TelemetrySample {
+        recv_to_decode_us: 0
+        decode_us: 0
+        present_us: 0
+        total_host_us: 0
+    }
+    TelemetryTracker {
+        samples: Vec.filled<TelemetrySample>(capacity, zero)
+        head: 0
+        count: 0
+        capacity
+        frames: 0
+        dropped: 0
+    }
+}
+
+/// Returns the fixed sample capacity of the ring.
+pub fn TelemetryTracker.capacity(t: TelemetryTracker) -> u64 {
+    t.capacity
+}
+
+/// Returns the number of samples currently retained in the ring.
+pub fn TelemetryTracker.len(t: TelemetryTracker) -> u64 {
+    t.count
+}
+
+/// Records one frame sample, overwriting the oldest slot once full.
+@budget(max_heap_allocs: 0)
+pub fn TelemetryTracker.record(mut t: TelemetryTracker, sample: TelemetrySample) {
+    t.samples[t.head] = sample
+    let next_head = t.head + 1
+    t.head = if next_head >= t.capacity { 0 } else { next_head }
+    if t.count < t.capacity {
+        t.count += 1
+    }
+    t.frames += 1
+}
+
+/// Increments the dropped-frame counter without allocating.
+@budget(max_heap_allocs: 0)
+pub fn TelemetryTracker.record_drop(mut t: TelemetryTracker) {
+    t.dropped += 1
+}
+
+/// Returns the nearest-rank percentile `pct` (1..=100) from a non-empty ascending slice.
+priv fn percentile_nearest_rank(sorted: [u64], pct: u64) -> u64
+    requires sorted.len() > 0 && pct >= 1 && pct <= 100
+{
+    let n = sorted.len()
+    let q = n / 100
+    let r = n % 100
+    let rank = q * pct + (r * pct + 99) / 100
+    let idx = if rank == 0 { 0 } else { rank - 1 }
+    if idx >= n { sorted[n - 1] } else { sorted[idx] }
+}
+
+/// Computes exact sorted percentiles across the active ring window.
+///
+/// `frames` and `dropped` report cumulative totals since construction.
+pub fn TelemetryTracker.summarize(t: TelemetryTracker) -> TelemetrySummary {
+    let n = t.count
+    if n == 0 {
+        return TelemetrySummary {
+            frames: t.frames
+            dropped: t.dropped
+            decode_p50_us: 0
+            decode_p95_us: 0
+            decode_p99_us: 0
+            present_p50_us: 0
+            present_p95_us: 0
+            total_p50_us: 0
+            total_p95_us: 0
+            total_p99_us: 0
+        }
+    }
+    let decode_vals: Vec<u64> = Vec.with_capacity(n)
+    let present_vals: Vec<u64> = Vec.with_capacity(n)
+    let total_vals: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let s = t.samples[i]
+        decode_vals.push(s.decode_us)
+        present_vals.push(s.present_us)
+        total_vals.push(s.total_host_us)
+    }
+    decode_vals.sort()
+    present_vals.sort()
+    total_vals.sort()
+    TelemetrySummary {
+        frames: t.frames
+        dropped: t.dropped
+        decode_p50_us: percentile_nearest_rank(decode_vals, 50)
+        decode_p95_us: percentile_nearest_rank(decode_vals, 95)
+        decode_p99_us: percentile_nearest_rank(decode_vals, 99)
+        present_p50_us: percentile_nearest_rank(present_vals, 50)
+        present_p95_us: percentile_nearest_rank(present_vals, 95)
+        total_p50_us: percentile_nearest_rank(total_vals, 50)
+        total_p95_us: percentile_nearest_rank(total_vals, 95)
+        total_p99_us: percentile_nearest_rank(total_vals, 99)
+    }
+}
+
+/// Formats a telemetry summary as a single JSON object string.
+pub fn format_summary_json(s: TelemetrySummary, backend: str, steady_allocs: u64) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("backend", backend)
+    w.field_u64("frames", s.frames)
+    w.field_u64("dropped", s.dropped)
+    w.field_u64("steady_allocs", steady_allocs)
+    w.field_u64("decode_p50_us", s.decode_p50_us)
+    w.field_u64("decode_p95_us", s.decode_p95_us)
+    w.field_u64("decode_p99_us", s.decode_p99_us)
+    w.field_u64("present_p50_us", s.present_p50_us)
+    w.field_u64("present_p95_us", s.present_p95_us)
+    w.field_u64("total_p50_us", s.total_p50_us)
+    w.field_u64("total_p95_us", s.total_p95_us)
+    w.field_u64("total_p99_us", s.total_p99_us)
+    w.end_object()
+    w.finish()
+}

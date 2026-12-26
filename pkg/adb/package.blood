@@ -1,0 +1,12 @@
+/// ADB transport: pure parser, direct USB/ADB wire framing (with ZLP handling),
+/// and `adb` subprocess/tunnel orchestration.
+Package {
+    name: "hydraulics.adb"
+    src: "."
+    caps: [.Net, .Process, .Env, .Fs, .Clock]
+    deps: [
+        Dep { name: "hydraulics.proto" },
+        Dep { name: "hydraulics.core" },
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

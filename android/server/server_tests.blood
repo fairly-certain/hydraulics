@@ -1,0 +1,412 @@
+namespace hydraulics.server
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    let ad = if d < 0.0 { -d } else { d }
+    ad <= eps
+}
+
+priv fn pack_arg(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_be(s.len().to_u32())
+    if !s.is_empty() {
+        out.push_str_range(s, 0, s.len())
+    }
+}
+
+test "options parse defaults and full v5.2 options" {
+    let .Ok(def) = parse_server_args(["5.2"]) else { assert false; return }
+    assert def.scid == -1
+    assert def.video && def.audio && def.control
+    assert def.video_codec == .H264
+    assert def.audio_codec == .Opus
+    assert def.video_bit_rate == 8_000_000
+    assert def.audio_bit_rate == 128_000
+    assert def.vd_name == "scrcpy"
+    assert def.send_device_meta && def.send_frame_meta && def.send_dummy_byte && def.send_stream_meta
+    assert def.cleanup && def.clipboard_autosync && def.power_on && def.downsize_on_error
+    assert def.list_flags() == 0
+
+    let .Ok(o) = parse_server_args([
+        "5.3",
+        "scid=12ab34cd",
+        "log_level=info",
+        "video_codec=h265",
+        "audio_codec=flac",
+        "audio_source=playback",
+        "audio_dup=true",
+        "max_size=1280",
+        "min_size_alignment=8",
+        "video_bit_rate=4000000",
+        "audio_bit_rate=96000",
+        "max_fps=60.5",
+        "crop=720:1280:10:20",
+        "angle=15.0",
+        "capture_orientation=@90",
+        "new_display=1920x1080/240",
+        "vd_name=hydraulics",
+        "vd_desktop_mode=true",
+        "flex_display=true",
+        "display_ime_policy=hide",
+        "tunnel_forward=true",
+        "stay_awake=true",
+        "show_touches=true",
+        "power_off_on_close=true",
+        "screen_off_timeout=30000",
+        "video_encoder=c2.android.hevc.encoder",
+        "video_codec_options=profile:int=8,label:string=a\\,b,bitrate-mode=2,ratio:float=1.5,stamp:long=42",
+        "list_encoders=true",
+        "list_apps=true",
+    ]) else { assert false; return }
+
+    assert o.scid == 0x12ab34cd
+    assert o.log_level == .Info
+    assert o.video_codec == .H265
+    assert o.audio_codec == .Flac
+    assert o.audio_source == .Playback
+    assert o.audio_dup
+    assert o.max_size == 1280
+    assert o.min_size_alignment == 8
+    assert o.video_bit_rate == 4_000_000
+    assert o.audio_bit_rate == 96_000
+    assert approx_eq(o.max_fps, 60.5, 0.001)
+    assert o.crop == .Some(CropSpec { width: 720, height: 1280, x: 10, y: 20 })
+    assert o.display_id == DISPLAY_ID_NONE
+    assert o.new_display == .Some(NewDisplaySpec { width: 1920, height: 1080, dpi: 240 })
+    assert o.vd_name == "hydraulics"
+    assert o.vd_desktop_mode && o.flex_display
+    assert o.display_ime_policy == .Hide
+    assert o.tunnel_forward && o.stay_awake && o.show_touches && o.power_off_on_close
+    assert o.screen_off_timeout == 30_000
+    assert o.video_encoder == "c2.android.hevc.encoder"
+    assert o.video_codec_options.len() == 5
+    assert o.list_flags() == (LIST_FLAG_ENCODERS | LIST_FLAG_APPS)
+}
+
+test "options raw_stream and rejection guards" {
+    let .Ok(raw) = parse_server_args(["5.2", "raw_stream=true"]) else { assert false; return }
+    assert raw.raw_stream
+    assert !raw.send_device_meta && !raw.send_frame_meta && !raw.send_dummy_byte && !raw.send_stream_meta
+
+    assert parse_server_args([]).is_err()
+    assert parse_server_args(["3.3.4"]).is_err()
+    assert parse_server_args(["5.x"]).is_err()
+    assert parse_server_args(["5.2", "badarg"]).is_err()
+    assert parse_server_args(["5.2", "scid=-2"]).is_err()
+    assert parse_server_args(["5.2", "scid=80000000"]).is_err()
+    assert parse_server_args(["5.2", "display_id=2", "new_display=800x600"]).is_err()
+    assert parse_server_args(["5.2", "crop=0:100:0:0"]).is_err()
+    assert parse_server_args(["5.2", "min_size_alignment=3"]).is_err()
+    assert parse_server_args(["5.2", "vd_name="]).is_err()
+    assert parse_server_args(["5.2", "display_ime_policy=bogus"]).is_err()
+    assert parse_server_args(["5.2", "max_fps=1e40"]).is_err()
+}
+
+test "parse_codec_options preserves non-ASCII UTF-8 strings" {
+    let .Ok(opts) = parse_codec_options("label:string=café,i-frame-interval=5") else {
+        assert false
+        return
+    }
+    assert opts.len() == 2
+    assert opts[0].key == "label"
+    match opts[0].value {
+        .Str(v) => assert v == "café"
+        _ => assert false
+    }
+    assert opts[1].key == "i-frame-interval"
+    match opts[1].value {
+        .Int(v) => assert v == 5
+        _ => assert false
+    }
+}
+
+test "flat options export packs 24 ints and 8 strings" {
+    let packed = std.bytes.Bytes.new()
+    pack_arg(mut packed, "5.2")
+    pack_arg(mut packed, "scid=00000042")
+    pack_arg(mut packed, "tunnel_forward=true")
+    pack_arg(mut packed, "video_codec=av1")
+    pack_arg(mut packed, "audio_codec=aac")
+    pack_arg(mut packed, "max_fps=29.97")
+    pack_arg(mut packed, "video_encoder=c2.av1")
+    pack_arg(mut packed, "audio_source=mic")
+    pack_arg(mut packed, "vd_name=desk")
+    pack_arg(mut packed, "list_displays=true")
+
+    let ints: [i64; 24] = [0; 24]
+    let strs: [u8; 512] = [0; 512]
+    let offs: [u32; 8] = [0; 8]
+    let lens: [u32; 8] = [0; 8]
+    let rc = hyd_srv_parse_options_flat(packed.view_of(), mut ints, mut strs, mut offs, mut lens)
+    assert rc == 0
+    assert ints[0] == 0x42
+    assert ints[1] == 1
+    assert ints[5] == hydraulics.proto.VIDEO_CODEC_AV1.to_i64()
+    assert ints[6] == hydraulics.proto.AUDIO_CODEC_AAC.to_i64()
+    assert ints[10] == 29_970
+    assert ints[23] == LIST_FLAG_DISPLAYS
+    assert lens[0] == 6
+    assert lens[6] == 4
+    assert lens[7] == 3
+}
+
+test "abstract socket names and live loopback handshake + writev framing" {
+    assert format_abstract_socket_name(-1) == .Ok("scrcpy")
+    assert format_abstract_socket_name(0x00ab12cd) == .Ok("scrcpy_00ab12cd")
+    assert format_abstract_socket_name(-2).is_err()
+
+    if !(std.os.target() is .Linux) {
+        return
+    }
+
+    provide { Sys } {
+        let scid: i32 = 0x5a3b19c7
+        let listen_fd = Sys.abstract_listen(scid)
+        assert listen_fd >= 0
+        let cli_fd = Sys.abstract_connect(scid)
+        assert cli_fd >= 0
+        let srv_fd = Sys.abstract_accept(listen_fd)
+        assert srv_fd >= 0
+        let _ = Sys.fd_close(listen_fd)
+
+        // Send dummy byte + 64-byte device meta + codec header + session header + Opus CSD + keyframe.
+        let dummy: [u8; 1] = [0]
+        assert Sys.fd_write_all(srv_fd, dummy, 1) == 1
+        let meta = std.bytes.Bytes.with_capacity(64)
+        encode_server_device_meta("Pixel 9 Pro", mut meta)
+        assert Sys.fd_write_all(srv_fd, meta.view_of(), meta.len()) == 64
+        write_codec_header_fd(srv_fd, hydraulics.proto.VIDEO_CODEC_H264) catch { _ => assert false }
+        write_session_header_fd(srv_fd, true, 1080, 2400) catch { _ => assert false }
+
+        // Opus CSD envelope: "AOPUSHDR" + u64 LE len(8) + "OpusHead" + trailing junk.
+        let opus_csd = std.bytes.Bytes.new()
+        opus_csd.push_str("AOPUSHDR")
+        opus_csd.push_u64_le(8)
+        opus_csd.push_str("OpusHead")
+        opus_csd.push_str("AOPUSDLY")
+        write_media_packet_fd(
+            srv_fd,
+            hydraulics.proto.AUDIO_CODEC_OPUS,
+            opus_csd.view_of(),
+            PacketMeta { pts_us: 0, config: true, key_frame: false, send_frame_meta: true },
+        ) catch { _ => assert false }
+
+        // Video keyframe via writev.
+        let frame: [u8; 5] = [0x00, 0x00, 0x00, 0x01, 0x65]
+        write_media_packet_fd(
+            srv_fd,
+            hydraulics.proto.VIDEO_CODEC_H264,
+            frame,
+            PacketMeta { pts_us: 123_456, config: false, key_frame: true, send_frame_meta: true },
+        ) catch { _ => assert false }
+
+        // Read and verify every byte from client end.
+        let rx: [u8; 128] = [0; 128]
+        // 1 dummy + 64 meta + 4 codec + 12 session + (12+8) opus + (12+5) frame = 118 bytes.
+        let got: u64 = 0
+        while got < 118 {
+            let n = Sys.fd_read(cli_fd, mut rx[got..128], 118 - got)
+            assert n > 0
+            got += n.to_u64()
+        }
+        assert rx[0] == 0
+        let dec_meta = hydraulics.proto.decode_device_meta(rx[1..65]) catch { _ => { assert false; "" } }
+        assert dec_meta == "Pixel 9 Pro"
+        assert std.bytes.load_u32_be(rx, 65) == hydraulics.proto.VIDEO_CODEC_H264
+        let sess = hydraulics.proto.decode_packet_header(rx[69..81]) catch { _ => { assert false; .Session { client_resized: false, width: 0, height: 0 } } }
+        assert sess == .Session { client_resized: true, width: 1080, height: 2400 }
+
+        let opus_hdr = hydraulics.proto.decode_packet_header(rx[81..93]) catch { _ => { assert false; .Session { client_resized: false, width: 0, height: 0 } } }
+        assert opus_hdr == .Media { config: true, key_frame: false, pts_us: 0, size: 8 }
+        assert rx[93] == 'O' && rx[100] == 'd'
+
+        let v_hdr = hydraulics.proto.decode_packet_header(rx[101..113]) catch { _ => { assert false; .Session { client_resized: false, width: 0, height: 0 } } }
+        assert v_hdr == .Media { config: false, key_frame: true, pts_us: 123_456, size: 5 }
+        assert rx[113] == 0x00 && rx[117] == 0x65
+
+        let _ = Sys.fd_close(srv_fd)
+        let _ = Sys.fd_close(cli_fd)
+    }
+}
+
+test "flac CSD stripping helper" {
+    let flac = std.bytes.Bytes.new()
+    flac.push_str("fLaC")
+    flac.push_u32_be(4)
+    flac.push_bytes([0x10, 0x00, 0x10, 0x00])
+    flac.push_bytes([0x84, 0x00])
+    let stripped = prepare_wire_config_payload(hydraulics.proto.AUDIO_CODEC_FLAC, flac.view_of()) catch { _ => { assert false; return } }
+    assert stripped.len() == 4
+    assert stripped[0] == 0x10 && stripped[3] == 0x00
+}
+
+test "control decode, device message encode, and zero-alloc hot proofs" {
+    let cbuf = std.bytes.Bytes.new()
+    hydraulics.proto.serialize_inject_keycode(0, 66, 0, 0, mut cbuf)
+    let probe_partial = hyd_srv_probe_control_msg(cbuf.view_of()[0..5])
+    assert probe_partial == 0
+    let probe_full = hyd_srv_probe_control_msg(cbuf.view_of())
+    assert probe_full == 14
+    let parsed = decode_control_message(cbuf.view_of()) catch { _ => { assert false; .NeedMore } }
+    assert parsed == .Parsed {
+        msg: .InjectKeycode { action: 0, keycode: 66, repeat: 0, metastate: 0 }
+        consumed: 14
+    }
+
+    // Reject unknown message type and oversized INJECT_TEXT without allocating.
+    assert hyd_srv_probe_control_msg([0xff]) < 0
+    let bad_text: [u8; 5] = [1, 0x00, 0x01, 0x00, 0x00]
+    assert hyd_srv_probe_control_msg(bad_text) == -90
+
+    // Zero-alloc device message framing.
+    let clip_hdr: [u8; 5] = [0; 5]
+    assert encode_device_clipboard_header(12, mut clip_hdr)
+    assert clip_hdr[0] == 0 && clip_hdr[4] == 12
+    let ack: [u8; 9] = [0; 9]
+    assert encode_ack_clipboard_frame(0x0102030405060708, mut ack)
+    assert ack[0] == 1 && ack[1] == 1 && ack[8] == 8
+    let uhid_hdr: [u8; 5] = [0; 5]
+    assert encode_uhid_output_header(7, 3, mut uhid_hdr)
+    assert uhid_hdr[0] == 2 && uhid_hdr[2] == 7 && uhid_hdr[4] == 3
+
+    // Full DeviceMessage roundtrip via shared proto codec.
+    let dm_buf = std.bytes.Bytes.new()
+    encode_device_message(.AckClipboard { sequence: 99 }, mut dm_buf) catch { _ => assert false }
+    let dm = hydraulics.proto.deserialize_device_msg(dm_buf.view_of()) catch { _ => { assert false; .NeedMore } }
+    assert dm == .Parsed { msg: .AckClipboard { sequence: 99 }, consumed: 9 }
+
+    // ControlState integrates PointersState + ResizeDebouncer + KeyComposition.
+    let st = ControlState.new(
+        hydraulics.core.Size { width: 540, height: 1200 },
+        hydraulics.core.Size { width: 1080, height: 2400 },
+    )
+    let p_idx = st.pointers.get_pointer_index(42)
+    assert p_idx == .Some(0)
+    assert st.pointers.set_pointer(0, 100.0, 200.0, 1.0, false)
+    let mapped = st.map_position(hydraulics.proto.Position {
+        point: hydraulics.proto.Point { x: 270, y: 600 }
+        screen_size: hydraulics.proto.ScreenSize { width: 540, height: 1200 }
+    })
+    assert mapped == .Some(hydraulics.core.PointI32 { x: 540, y: 1200 })
+    assert ControlState.decompose_char(0x00E9) == .Some(hydraulics.core.DecomposedKey {
+        dead_key: hydraulics.core.KEY_DEAD_ACUTE
+        base_char: 0x0065
+    })
+}
+
+test "affine GL matrix vectors and invalid crop rejection" {
+    let mat: [f32; 16] = [0.0; 16]
+    assert hyd_srv_compute_affine_matrix(1080, 2400, 0, false, 0.0, 0, 0, 0, 0, mut mat) == 0
+    assert approx_eq(mat[0], 1.0, 0.0001) && approx_eq(mat[5], 1.0, 0.0001)
+    assert approx_eq(mat[10], 1.0, 0.0001) && approx_eq(mat[15], 1.0, 0.0001)
+
+    // 90° clockwise orientation (orient_ord = 1): direct is rotateOrtho(3) (90° CW),
+    // inverse is rotateOrtho(1) (90° CCW): [a=0, b=1, c=-1, d=0, e=1, f=0].
+    assert hyd_srv_compute_affine_matrix(1000, 2000, 1, false, 0.0, 0, 0, 0, 0, mut mat) == 0
+    assert approx_eq(mat[0], 0.0, 0.0001) && approx_eq(mat[1], 1.0, 0.0001)
+    assert approx_eq(mat[4], -1.0, 0.0001) && approx_eq(mat[5], 0.0, 0.0001)
+    assert approx_eq(mat[12], 1.0, 0.0001) && approx_eq(mat[13], 0.0, 0.0001)
+
+    // Flip0 (orient_ord = 4): horizontal flip is an involution (a=-1, d=1, e=1, f=0).
+    assert hyd_srv_compute_affine_matrix(1000, 2000, 4, false, 0.0, 0, 0, 0, 0, mut mat) == 0
+    assert approx_eq(mat[0], -1.0, 0.0001) && approx_eq(mat[5], 1.0, 0.0001)
+    assert approx_eq(mat[12], 1.0, 0.0001) && approx_eq(mat[13], 0.0, 0.0001)
+
+    // flip = true XORs bit 2 so (orient_ord = 0, flip = true) matches (orient_ord = 4, flip = false).
+    let mat_flip: [f32; 16] = [0.0; 16]
+    assert hyd_srv_compute_affine_matrix(1000, 2000, 0, true, 0.0, 0, 0, 0, 0, mut mat_flip) == 0
+    for i in 0..16 {
+        assert approx_eq(mat_flip[i], mat[i], 0.0001)
+    }
+    // (orient_ord = 4, flip = true) cancels back to identity.
+    assert hyd_srv_compute_affine_matrix(1000, 2000, 4, true, 0.0, 0, 0, 0, 0, mut mat_flip) == 0
+    assert approx_eq(mat_flip[0], 1.0, 0.0001) && approx_eq(mat_flip[5], 1.0, 0.0001)
+    assert approx_eq(mat_flip[12], 0.0, 0.0001) && approx_eq(mat_flip[13], 0.0, 0.0001)
+
+    // Out-of-bounds crop with i32 max width rejects cleanly without overflow.
+    assert hyd_srv_compute_affine_matrix(1000, 1000, 0, false, 0.0, 1, 0, 2_147_483_647, 100, mut mat_flip) < 0
+
+    // Arbitrary 90° CW angle around center of a square matches orthogonal 90° CCW inverse.
+    assert hyd_srv_compute_affine_matrix(1000, 1000, 0, false, 90.0, 0, 0, 0, 0, mut mat) == 0
+    assert approx_eq(mat[0], 0.0, 0.0001) && approx_eq(mat[1], 1.0, 0.0001)
+    assert approx_eq(mat[4], -1.0, 0.0001) && approx_eq(mat[5], 0.0, 0.0001)
+
+    // Crop half-width left side: inverse scales x by 0.5.
+    assert hyd_srv_compute_affine_matrix(1000, 1000, 0, false, 0.0, 0, 0, 500, 1000, mut mat) == 0
+    assert approx_eq(mat[0], 0.5, 0.0001) && approx_eq(mat[5], 1.0, 0.0001)
+
+    // Out-of-bounds crop fails cleanly.
+    assert hyd_srv_compute_affine_matrix(1000, 1000, 0, false, 0.0, 900, 0, 200, 100, mut mat) < 0
+    assert hyd_srv_compute_affine_matrix(0, 1000, 0, false, 0.0, 0, 0, 0, 0, mut mat) < 0
+}
+
+test "uhid builders and invalid fd guards" {
+    if !(std.os.target() is .Linux) {
+        return
+    }
+    let out: [u8; 4380] = [0; 4380]
+    let out_len: [u64; 1] = [0]
+    let desc: [u8; 4] = [0x05, 0x01, 0x09, 0x02]
+    provide { Sys } {
+        assert Sys.uhid_build_create2(0x1234, 0x5678, "kbd", 3, "scrcpy:1", 8, desc, 4, mut out, 4380, mut out_len) == 0
+        assert out_len[0] == 284
+        assert out[0] == 11 // UHID_CREATE2
+
+        let rep: [u8; 3] = [1, 2, 3]
+        assert Sys.uhid_build_input2(rep, 3, mut out, 4380, mut out_len) == 0
+        assert out_len[0] == 9
+        assert out[0] == 12 // UHID_INPUT2
+
+        // Invalid fd and oversized descriptor guards.
+        assert Sys.uhid_input(-1, rep, 3) < 0
+        assert Sys.uhid_destroy(-1) < 0
+        assert Sys.uhid_build_input2([], 0, mut out, 4380, mut out_len) < 0
+        assert Sys.uhid_create(0, 0, "x", 1, "", 0, desc, 5000) < 0
+    }
+}
+
+test "posix cleanup watchdog unlinks server jar immediately on start without exit race" {
+    provide { std.sys.Host } {
+        provide { Sys } {
+            let tmp = std.r#test.TempDir.with_prefix("hyd_srv_wd_")?
+            let res: Result<(), std.sys.IoError> = try {
+                // Fast no-fork path (no settings to restore): unlinks JAR immediately on start.
+                let target1 = tmp.join("dummy_server_1.jar")?
+                std.sys.write_text(target1, "hydraulics-watchdog-test")?
+                assert Sys.file_exists(target1, target1.len()) == 1
+
+                let wd1 = Sys.watchdog_start(target1, target1.len(), false, -1, false, -1, false)
+                assert wd1 != 0
+                assert Sys.file_exists(target1, target1.len()) == 0
+                assert Sys.watchdog_stop(wd1, true) == 0
+
+                // Forked restore watchdog path: unlinks JAR immediately and exits cleanly on stop.
+                let target2 = tmp.join("dummy_server_2.jar")?
+                std.sys.write_text(target2, "hydraulics-watchdog-restore")?
+                assert Sys.file_exists(target2, target2.len()) == 1
+
+                let wd2 = Sys.watchdog_start(target2, target2.len(), true, 0, false, -1, false)
+                assert wd2 != 0
+                assert Sys.file_exists(target2, target2.len()) == 0
+                assert Sys.watchdog_stop(wd2, true) == 0
+            }
+            std.r#test.TempDir.close_quiet(move tmp)
+            res?
+        }
+    }
+}
+
+test "zero-alloc budget proofs for exported framing helpers" {
+    let meta: [u8; 64] = [0; 64]
+    assert hyd_srv_encode_device_meta("Pixel", mut meta) == 0
+    assert meta[0] == 'P' && meta[5] == 0
+
+    let mhdr: [u8; 12] = [0; 12]
+    assert hyd_srv_encode_media_header(MEDIA_HDR_FLAG_KEY_FRAME, 500, 1024, mut mhdr) == 0
+    assert mhdr[0] == 0x20 && std.bytes.load_u32_be(mhdr, 8) == 1024
+
+    let shdr: [u8; 12] = [0; 12]
+    assert hyd_srv_encode_session_header(true, 1280, 720, mut shdr) == 0
+    assert shdr[0] == 0x80 && shdr[3] == 1
+    assert std.bytes.load_u32_be(shdr, 4) == 1280
+    assert std.bytes.load_u32_be(shdr, 8) == 720
+}

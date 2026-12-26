@@ -1,0 +1,465 @@
+namespace hydraulics
+
+pub const TOK_IPC: u64 = 6
+pub const TOK_IPC_CLIENT: u64 = 7
+const IPC_BACKLOG: i32 = 8
+const IPC_MAX_CMD_BYTES: u64 = 64
+const FOCUS_TIMEOUT_NS: u64 = 1_500_000_000
+const TOK_FOCUS: u64 = 1
+
+/// Creates `sessions_dir` with mode `0700` when absent and validates/hardens ownership,
+/// symlink status, and permissions via `hydraulics.media.native.ipc_harden_dir`.
+pub fn ensure_private_sessions_dir(
+    sessions_dir: str,
+) -> Result<(), str> needs { std.sys.Fs, hydraulics.media.native.IoSinkSys } {
+    if sessions_dir.is_empty() {
+        return .Err("empty sessions dir")
+    }
+    let exists = std.sys.Fs.exists(sessions_dir) catch {
+        e => return .Err("failed checking sessions dir '$sessions_dir': ${e}"),
+    }
+    if !exists {
+        if (try std.path.parent(sessions_dir)) is .Ok(parent) {
+            if !parent.is_empty() && parent != sessions_dir {
+                std.sys.Fs.make_dir_all(parent) catch {
+                    e => return .Err("failed creating parent sessions dir '$parent': ${e}"),
+                }
+            }
+        }
+        if (try std.sys.Fs.create_dir_mode(sessions_dir, 0o700)) is .Err(std.sys.IoError { kind, path }) {
+            if !(kind is .Exists) {
+                return .Err("failed creating private sessions dir '$path': ${kind.message()}")
+            }
+        }
+    }
+    if (try hydraulics.media.native.ipc_harden_dir(sessions_dir)) is .Err(e) {
+        return .Err("failed hardening sessions dir '$sessions_dir': ${e}")
+    }
+    .Ok(())
+}
+
+priv fn remove_file_quiet(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if path.is_empty() {
+        return
+    }
+    if (try std.sys.Fs.remove(path)) is .Err(std.sys.IoError { kind, path: ep }) {
+        if !(kind is .NotFound) {
+            std.sys.Stdio.eprintln("[hydraulics] warn: failed removing socket '$ep': ${kind.message()}")
+        }
+    }
+}
+
+pub linear struct SessionIpcServer {
+    path: str
+    listener: Option<std.os.Fd>
+    client: Option<std.os.Fd>
+    cmd_buf: std.bytes.Bytes
+}
+
+pub fn SessionIpcServer.none() -> SessionIpcServer {
+    SessionIpcServer {
+        path: ""
+        listener: .None
+        client: .None
+        cmd_buf: std.bytes.Bytes.new()
+    }
+}
+
+pub fn SessionIpcServer.bind(
+    sessions_dir: str,
+    serial: str,
+    pid: u32,
+    mut poller: std.sys.Poller,
+) -> Result<SessionIpcServer, str> needs {
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+} {
+    ensure_private_sessions_dir(sessions_dir)?
+    let sock_path = hydraulics.client.session_socket_path(sessions_dir, serial, pid) catch {
+        e => return .Err("failed computing session socket path: ${e}"),
+    }
+    remove_file_quiet(sock_path)
+    let fd = std.sys.Unix.listen(sock_path, IPC_BACKLOG) catch {
+        e => return .Err("failed binding session IPC socket '$sock_path': ${e}"),
+    }
+    if (try hydraulics.media.native.ipc_chmod_0600(sock_path)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        remove_file_quiet(sock_path)
+        return .Err("failed hardening session IPC socket '$sock_path': ${e}")
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        remove_file_quiet(sock_path)
+        return .Err("failed setting IPC socket non-blocking: ${e}")
+    }
+    let interest = std.sys.Interest.of(.Readable)
+    if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: TOK_IPC }, interest)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        remove_file_quiet(sock_path)
+        return .Err("failed registering IPC socket: ${e}")
+    }
+    .Ok(SessionIpcServer {
+        path: sock_path
+        listener: .Some(move fd)
+        client: .None
+        cmd_buf: std.bytes.Bytes.with_capacity(IPC_MAX_CMD_BYTES)
+    })
+}
+
+pub fn SessionIpcServer.close_client(
+    mut s: SessionIpcServer,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    if move std.mem.replace(mut s.client, .None) is .Some(cfd) {
+        deregister_quiet(mut poller, cfd)
+        std.sys.Net.close_quiet(move cfd)
+    }
+    s.cmd_buf.clear()
+}
+
+pub fn SessionIpcServer.accept_ready(
+    mut s: SessionIpcServer,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let listener_opt = std.mem.replace(mut s.listener, .None)
+    match move listener_opt {
+        .None => (),
+        .Some(listener) => {
+            loop {
+                let step: Result<std.os.Fd, std.sys.IoError> = try {
+                    .Ok(std.sys.Unix.accept(listener)?)
+                } catch {
+                    e => .Err(e),
+                }
+                match move step {
+                    .Ok(cfd) => {
+                        if (try std.sys.Net.set_nonblocking(cfd, true)) is .Err(e) {
+                            std.sys.Stdio.eprintln("[hydraulics] warn: failed setting IPC client non-blocking: ${e}")
+                            std.sys.Net.close_quiet(move cfd)
+                            continue
+                        }
+                        let interest = std.sys.Interest.of(.Readable)
+                        if (try std.sys.Poll.register_fd(mut poller, cfd.borrow(), std.sys.Token { raw: TOK_IPC_CLIENT }, interest)) is .Err(e) {
+                            std.sys.Stdio.eprintln("[hydraulics] warn: failed registering IPC client: ${e}")
+                            std.sys.Net.close_quiet(move cfd)
+                            continue
+                        }
+                        s.cmd_buf.clear()
+                        if move std.mem.replace(mut s.client, .Some(move cfd)) is .Some(old) {
+                            deregister_quiet(mut poller, old)
+                            std.sys.Net.close_quiet(move old)
+                        }
+                    }
+                    .Err(std.sys.IoError { kind, path }) => {
+                        if !(kind is .WouldBlock) {
+                            std.sys.Stdio.eprintln("[hydraulics] warn: IPC accept failed: ${kind.message()} ($path)")
+                        }
+                        break
+                    }
+                }
+            }
+            if move std.mem.replace(mut s.listener, .Some(move listener)) is .Some(old_l) {
+                std.sys.Net.close_quiet(move old_l)
+            }
+        }
+    }
+}
+
+priv fn trim_cmd_line(buf: [u8]) -> Result<str, std.Malformed> {
+    let end = loop (i: u64 = 0) {
+        if i >= buf.len() || buf[i] == '\n' || buf[i] == '\r' {
+            break i
+        }
+        continue(i + 1)
+    }
+    if end == 0 {
+        return .Ok("")
+    }
+    try std.text.from_utf8_slice(buf[0..end])
+}
+
+/// Reads bytes from the active IPC client and returns `.Some("focus")` / `.Some("ping")`
+/// once a newline or EOF completes the command, or `.None` while waiting for more bytes.
+pub fn SessionIpcServer.poll_client_command(
+    mut s: SessionIpcServer,
+    mut poller: std.sys.Poller,
+) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let client_opt = std.mem.replace(mut s.client, .None)
+    let .Some(cfd) = move client_opt else {
+        return .None
+    }
+    let rem = if s.cmd_buf.len() < IPC_MAX_CMD_BYTES {
+        IPC_MAX_CMD_BYTES - s.cmd_buf.len()
+    } else {
+        0
+    }
+    if rem == 0 {
+        deregister_quiet(mut poller, cfd)
+        std.sys.Net.close_quiet(move cfd)
+        s.cmd_buf.clear()
+        return .None
+    }
+    let step: Result<u64, std.sys.IoError> = try {
+        .Ok(std.sys.Net.recv_upto(cfd, mut s.cmd_buf, rem)?)
+    } catch {
+        e => .Err(e),
+    }
+    let keep_open = true
+    let out: Option<str> = match step {
+        .Ok(0) => {
+            match trim_cmd_line(s.cmd_buf.view_of()) {
+                .Ok(cmd) => {
+                    if cmd.is_empty() {
+                        keep_open = false
+                        .None
+                    } else {
+                        .Some(cmd)
+                    }
+                }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: invalid UTF-8 IPC command: ${e}")
+                    keep_open = false
+                    .None
+                }
+            }
+        }
+        .Ok(_) => {
+            let raw = s.cmd_buf.view_of()
+            let has_nl = loop (i: u64 = 0) {
+                if i >= raw.len() {
+                    break false
+                }
+                if raw[i] == '\n' {
+                    break true
+                }
+                continue(i + 1)
+            }
+            if has_nl || raw.len() >= IPC_MAX_CMD_BYTES {
+                match trim_cmd_line(raw) {
+                    .Ok(cmd) => .Some(cmd)
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("[hydraulics] warn: invalid UTF-8 IPC command: ${e}")
+                        keep_open = false
+                        .None
+                    }
+                }
+            } else {
+                .None
+            }
+        }
+        .Err(std.sys.IoError { kind, path }) => {
+            if kind is .WouldBlock {
+                .None
+            } else {
+                std.sys.Stdio.eprintln("[hydraulics] warn: IPC client read failed: ${kind.message()} ($path)")
+                keep_open = false
+                .None
+            }
+        }
+    }
+    if keep_open {
+        if move std.mem.replace(mut s.client, .Some(move cfd)) is .Some(old_c) {
+            deregister_quiet(mut poller, old_c)
+            std.sys.Net.close_quiet(move old_c)
+        }
+    } else {
+        deregister_quiet(mut poller, cfd)
+        std.sys.Net.close_quiet(move cfd)
+        s.cmd_buf.clear()
+    }
+    out
+}
+
+pub fn SessionIpcServer.reply_and_close(
+    mut s: SessionIpcServer,
+    mut poller: std.sys.Poller,
+    reply: [u8],
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    if s.client is .Some(cfd) {
+        if (try std.sys.Net.send(cfd, reply)) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] warn: IPC reply failed: ${e}")
+        }
+    }
+    s.close_client(mut poller)
+}
+
+pub fn SessionIpcServer.close(
+    move s: SessionIpcServer,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let SessionIpcServer { path, listener, client, cmd_buf: _ } = s
+    if move client is .Some(cfd) {
+        deregister_quiet(mut poller, cfd)
+        std.sys.Net.close_quiet(move cfd)
+    }
+    if move listener is .Some(lfd) {
+        deregister_quiet(mut poller, lfd)
+        std.sys.Net.close_quiet(move lfd)
+    }
+    remove_file_quiet(path)
+}
+
+/// CLI handler for `--focus-serial <serial>`: locates the live session, connects to its
+/// local Unix socket, sends `"focus\n"`, and verifies an `"ok\n"` acknowledgement using
+/// non-blocking I/O and a strict 1.5 s total deadline.
+pub fn focus_serial_cmd(serial: str) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    let sessions_dir = resolve_sessions_dir()
+    let found = hydraulics.client.find_live_session_by_serial(
+        sessions_dir,
+        serial,
+        { pid => is_pid_alive(pid) },
+    ) catch {
+        e => {
+            std.sys.Stdio.eprintln("[hydraulics] error: failed searching sessions for '$serial': ${e}")
+            return 1
+        }
+    }
+    let .Some(rec) = found else {
+        std.sys.Stdio.eprintln("[hydraulics] error: no live hydraulics session found for serial '$serial'")
+        return 1
+    }
+    let sock_path = hydraulics.client.session_socket_path(sessions_dir, rec.serial, rec.pid) catch {
+        e => {
+            std.sys.Stdio.eprintln("[hydraulics] error: invalid session socket path: ${e}")
+            return 1
+        }
+    }
+    let fd = std.sys.Unix.connect(sock_path) catch {
+        e => {
+            std.sys.Stdio.eprintln("[hydraulics] error: failed connecting to session IPC '$sock_path': ${e}")
+            return 1
+        }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        std.sys.Stdio.eprintln("[hydraulics] error: failed setting focus socket non-blocking: ${e}")
+        return 1
+    }
+    let poller = std.sys.Poll.open() catch {
+        e => {
+            std.sys.Stdio.eprintln("[hydraulics] error: failed opening poller for focus request: ${e}")
+            return 1
+        }
+    }
+    defer {
+        deregister_quiet(mut poller, fd)
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    let write_interest = std.sys.Interest.of(.Writable)
+    if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: TOK_FOCUS }, write_interest)) is .Err(e) {
+        std.sys.Stdio.eprintln("[hydraulics] error: failed registering focus socket: ${e}")
+        return 1
+    }
+
+    let deadline_ns = std.sys.Clock.now().saturating_add(FOCUS_TIMEOUT_NS)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let req = std.bytes.Bytes.from_vec(std.bytes.of_str("focus\n"))
+    let sent: u64 = 0
+    while sent < req.len() {
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(fd, req, sent)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0) => {
+                std.sys.Stdio.eprintln("[hydraulics] error: focus socket closed while sending request")
+                return 1
+            }
+            .Ok(n) => sent += n
+            .Err(std.sys.IoError { kind, path }) => {
+                if kind is .WouldBlock {
+                    let now_ns = std.sys.Clock.now()
+                    if now_ns >= deadline_ns {
+                        std.sys.Stdio.eprintln("[hydraulics] error: timed out sending focus request for '$serial'")
+                        return 1
+                    }
+                    events.clear()
+                    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(remaining_ns(deadline_ns, now_ns))) catch {
+                        e => {
+                            std.sys.Stdio.eprintln("[hydraulics] error: focus poll wait failed during send: ${e}")
+                            return 1
+                        }
+                    }
+                } else {
+                    std.sys.Stdio.eprintln("[hydraulics] error: failed sending focus request: ${kind.message()} ($path)")
+                    return 1
+                }
+            }
+        }
+    }
+
+    let read_interest = std.sys.Interest.of(.Readable)
+    if (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: TOK_FOCUS }, read_interest)) is .Err(e) {
+        std.sys.Stdio.eprintln("[hydraulics] error: failed switching focus socket to read poll: ${e}")
+        return 1
+    }
+
+    let reply = std.bytes.Bytes.with_capacity(64)
+    loop {
+        if reply.len() >= 64 {
+            break
+        }
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut reply, 64 - reply.len())?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0) => break
+            .Ok(_) => {
+                let raw = reply.view_of()
+                let done = loop (i: u64 = 0) {
+                    if i >= raw.len() { break false }
+                    if raw[i] == '\n' { break true }
+                    continue(i + 1)
+                }
+                if done { break }
+            }
+            .Err(std.sys.IoError { kind, path }) => {
+                if kind is .WouldBlock {
+                    let now_ns = std.sys.Clock.now()
+                    if now_ns >= deadline_ns {
+                        std.sys.Stdio.eprintln("[hydraulics] error: timed out waiting for focus reply for '$serial'")
+                        return 1
+                    }
+                    events.clear()
+                    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(remaining_ns(deadline_ns, now_ns))) catch {
+                        e => {
+                            std.sys.Stdio.eprintln("[hydraulics] error: focus poll wait failed during read: ${e}")
+                            return 1
+                        }
+                    }
+                } else {
+                    std.sys.Stdio.eprintln("[hydraulics] error: failed reading focus reply: ${kind.message()} ($path)")
+                    return 1
+                }
+            }
+        }
+    }
+    let text = match trim_cmd_line(reply.view_of()) {
+        .Ok(t) => t
+        .Err(e) => {
+            std.sys.Stdio.eprintln("[hydraulics] error: invalid UTF-8 focus reply for '$serial': ${e}")
+            return 1
+        }
+    }
+    if text != "ok" {
+        std.sys.Stdio.eprintln("[hydraulics] error: focus request rejected for '$serial': '$text'")
+        return 1
+    }
+    0
+}

@@ -1,0 +1,124 @@
+<p align="center"><img src="docs/assets/icon.svg" alt="Hydraulics icon" width="84" height="84"></p>
+
+<h1 align="center">Hydraulics</h1>
+
+<p align="center">
+  Native <a href="https://github.com/anomalyco/blood">Blood</a> (<code>v0.0.23</code>) rewrite of <a href="https://github.com/Genymobile/scrcpy"><code>genymobile/scrcpy</code></a> (<code>v5.2</code>) for low-latency Android screen mirroring, audio, input, recording, and session IPC, designed to work standalone or as the mirroring backend for <a href="https://github.com/fairly-certain/cradle">Cradle</a>.
+</p>
+
+<p align="center">
+  <a href="https://github.com/fairly-certain/hydraulics/actions/workflows/ci.yml"><img src="https://github.com/fairly-certain/hydraulics/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2B2E33.svg" alt="License: Apache-2.0"></a>
+  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-2B2E33.svg" alt="Platform: Linux | macOS">
+  <img src="https://img.shields.io/badge/blood-0.0.23-2B2E33.svg" alt="Blood 0.0.23">
+</p>
+
+## Architecture
+
+Hydraulics keeps wire framing, input state machines, ADB orchestration, and media contracts in Blood, with thin `dlopen`-backed C shims for platform GPU, audio, USB, and muxer APIs.
+
+- **Primary Linux backend:** Vulkan Video (`VK_KHR_video_decode_*` with a shared `VkDevice` and zero-copy GPU NV12-to-RGB shader) presented directly on Wayland (`xdg_shell`, `wp_viewporter`, `wp_fractional_scale`, relative pointer, pointer constraints), with PipeWire audio.
+- **Cross-platform fallback:** SDL3 + FFmpeg (`VideoToolbox` on macOS, `VA-API` or software decode on Linux) + `libopus` + `libusb` (OTG/AOA2 HID) behind the same `pkg/media` Blood service contracts.
+- **Pure-Blood core:** `pkg/proto`, `pkg/core`, `pkg/adb`, `pkg/client`, and `pkg/media` provide zero-allocation wire codecs for all 23 `ControlMessage` and 3 `DeviceMessage` types, pure-Blood FLAC/WAV/PNG handling, a zero-subprocess ADB Smart-Socket client, `AdaptiveJitter` buffering, and Unix session IPC (`--list-sessions --json`, `--focus-serial <serial>`).
+- **Hybrid native Android server:** `android/server/` compiles to an `android-arm64` Blood `cdylib` (`libhydraulics_server.so`, ~270 KB) sharing `pkg/proto` and `pkg/core`, paired with a minimal hidden-API Java/DEX shim in `android/java-shim/` (2,386 Java LOC vs 12,274 upstream, `-80.6%`).
+
+## Benchmarks
+
+All figures are recorded in [harness/benchmarks/history.tsv](harness/benchmarks/history.tsv) and [harness/benchmarks/cradle-history.tsv](harness/benchmarks/cradle-history.tsv).
+
+### Standalone vs `scrcpy` (`Pixel_5_API_35`, `1080x2340`, 1w+3r, 3s PTY, `--no-audio`)
+
+| Metric | `scrcpy v3.3.4` | `scrcpy v5.2` | `hydraulics` (`p6-vk-wl` / `p6-record`) | vs `v5.2` |
+| :--- | ---: | ---: | ---: | ---: |
+| Binary size | 24,511,992 B | 34,577,656 B | 1,743,728 B | -95.0% |
+| Windowed device ready | 380.90 ms | 329.21 ms | 183.80 ms | -44.2% |
+| Windowed renderer ready | 711.63 ms | 497.00 ms | 291.50 ms | -41.3% |
+| Windowed first texture | 716.50 ms | 801.46 ms | 414.01 ms | -48.3% |
+| Windowed CPU (3s) | 229.85 ms | 459.85 ms | 71.15 ms | -84.5% |
+| Windowed peak RSS | 108.32 MiB | 131.95 MiB | 91.37 MiB | -30.8% |
+| Headless record device ready | 391.79 ms | 614.34 ms | 176.59 ms | -71.3% |
+| Headless record started | 456.25 ms | 694.49 ms | 405.79 ms | -41.6% |
+| Headless record CPU (3s) | 152.32 ms | 302.68 ms | 25.80 ms | -91.5% |
+
+Notes:
+- On Radeon 780M with shared `VkDevice` zero-copy `AVVkFrame`, host decode p50 is `202 us` and present p50 is `162 us` (`391 us` total vs `8,881 us` prior to zero-copy, `-95.6%`).
+- With the SDL3 fallback backend on Linux, windowed first texture is `704.33 ms` (`-12.1%` vs `v5.2`) and CPU is `419.65 ms` (`-8.7%` vs `v5.2`).
+- On a physical ARM64 Android 14 USB phone (`576x1280`), the hybrid Blood `android-arm64` server measured `333.67 ms` device ready (`-11.3%` vs `376.32 ms` Java `scrcpy-server-v5.2`) and `712.02 ms` first texture (`-2.9%` median vs `733.60 ms`, `-23.2%` max: `727.9 ms` vs `947.4 ms`).
+- Under `std.sim.NetEnv`, `AdaptiveJitter` reduced `HomeWifi` drops from `462` to `9` per 500 frames (`-98.1%`, mean playout `21.6 ms`) and `CongestedBurstRecovery` drops from `81` to `1` per 500 frames (`-98.8%`).
+
+### Paired C-oracle micro-benchmarks (`--release --opt 3`, 7/7 faster)
+
+| Kernel | Paired C (`-O3 -march=native`) | `hydraulics` | Speedup | Delta |
+| :--- | ---: | ---: | ---: | ---: |
+| `packet_header` | 6.86 ns/iter | 3.57 ns/iter | 1.92x | -48.0% |
+| `control_msg` | 41.74 ns/iter | 40.60 ns/iter | 1.03x | -2.7% |
+| `device_msg` | 20.52 ns/iter | 16.55 ns/iter | 1.24x | -19.3% |
+| `orientation` | 1.16 ns/iter | 0.81 ns/iter | 1.43x | -30.2% |
+| `adb_parse` | 877.69 ns/iter | 531.10 ns/iter | 1.65x | -39.5% |
+| `utf8_trunc` | 3.99 ns/iter | 1.79 ns/iter | 2.23x | -55.1% |
+| `audiobuf` | 17.42 ns/iter | 12.46 ns/iter | 1.40x | -28.5% |
+
+### Cradle integration (`cradle-history.tsv`)
+
+| Benchmark / Metric | `cradle + scrcpy v3.3.4` | `cradle + scrcpy v5.2` | `cradle + hydraulics (hc2)` |
+| :--- | ---: | ---: | ---: |
+| `mirror_local_clean` first frame | 286.71 ms | 389.26 ms | 403.84 ms |
+| `mirror_local_clean` dispatch | 41.15 ms | 40.54 ms | 3.25 ms |
+| `mirror_local_clean` client CPU (3s) | 100.00 ms | 240.00 ms | 50.00 ms |
+| `mirror_local_clean` client RSS | 106.07 MiB | 133.93 MiB | 91.85 MiB |
+| `mirror_local_fullcfg` first frame | 957.89 ms | 1,052.27 ms | 424.09 ms |
+| `mirror_local_fullcfg` dispatch | 725.52 ms | 684.84 ms | 3.68 ms |
+| `focus_single_instance` clean median | 41.89 ms | 42.21 ms | 5.01 ms |
+| `focus_single_instance` fullcfg median | 714.17 ms | 719.83 ms | 4.25 ms |
+| `mirror_ssh_peer` first frame | FAILED | FAILED | 1,062.23 ms |
+| `gui_session_refresh` p50 | 27.5112 ms | 27.6892 ms | 0.0435 ms |
+| `gui_headless_check` p50 | 43.28 ms | 42.91 ms | 15.83 ms |
+| `multi_device_2x` total CPU | 170.00 ms | 500.00 ms | 110.00 ms |
+| `multi_device_2x` total RSS | 203.73 MiB | 264.70 MiB | 180.17 MiB |
+
+## Requirements
+
+- [Blood](https://github.com/anomalyco/blood) `v0.0.23` (`~/.blood/bin/blood`)
+- `adb` (Android Platform Tools) on `PATH`
+- **Linux dev headers:** `libwayland-dev`, `libxkbcommon-dev`, `libpipewire-0.3-dev`, `libvulkan-dev`, `libavcodec-dev`, `libavformat-dev`, `libavutil-dev`, `libopus-dev`, `libusb-1.0-0-dev`, and SDL3 headers (for Debian/Ubuntu releases without `libsdl3-dev`, use `scripts/fetch-linux-headers.sh` on 25.04+ or stage `SDL3-3.4.2/include/SDL3` into `/usr/local/include/SDL3`).
+- **macOS dependencies:** `brew install sdl3 ffmpeg opus libusb`
+
+## Quick Start
+
+```sh
+git clone https://github.com/fairly-certain/hydraulics.git
+cd hydraulics
+blood pkg fetch
+make check    # blood check --all-errors, blood lint, blood test
+make install  # installs ~/.local/bin/hydraulics (and server assets/desktop icon)
+```
+
+Hydraulics looks for `scrcpy-server` in `$SCRCPY_SERVER_PATH`, `~/.local/share/hydraulics/scrcpy-server`, `~/.local/share/scrcpy/scrcpy-server`, `upstream/prebuilt/scrcpy-server-v5.2`, `/usr/local/share/scrcpy/scrcpy-server`, and `/usr/share/scrcpy/scrcpy-server`. Place the `scrcpy-server` `v5.2` jar at:
+
+```sh
+mkdir -p ~/.local/share/hydraulics
+cp /path/to/scrcpy-server-v5.2 ~/.local/share/hydraulics/scrcpy-server
+```
+
+Run `./hydraulics --help` or `hydraulics --version` to verify the installation. Common flags include `--list-sessions --json`, `--focus-serial <serial>`, `--video-backend=auto|vulkan|vulkan-wayland|sdl3`, `--audio-backend=auto|pipewire|sdl3|null`, `--record=<file>`, `--v4l2-sink=<path>`, and `--telemetry`.
+
+## Workspace Layout
+
+| Path | Role |
+| :--- | :--- |
+| `pkg/proto/` | Pure Blood (`caps: []`) `scrcpy v5.2` wire protocol types and zero-alloc big-endian codecs |
+| `pkg/core/` | Pure Blood (`caps: []`) CLI/options parser, geometry, orientation algebra, clock estimator, packet merger, regulators, HID descriptors, and input state machines |
+| `pkg/adb/` | ADB output parsers, Smart-Socket client, direct USB/ADB framing (`A_CNXN`/`A_AUTH`/ZLP), and tunnel orchestration |
+| `pkg/media/` | Typed Blood service contracts, pure-Blood FLAC/WAV/PNG helpers, and `AdaptiveJitter` simulation tests |
+| `pkg/media_native/` | Thin `dlopen`-backed C FFI backends (Vulkan Video + Wayland + PipeWire on Linux; SDL3 + FFmpeg + `libopus` + `libusb` fallback) |
+| `pkg/client/` | Streaming pipeline orchestration (demuxer, controller, receiver, lifecycle, Unix session IPC) |
+| `apps/hydraulics/` | Desktop CLI binary (`hydraulics.main`) |
+| `android/server/` | Native Blood `android-arm64` `cdylib` server data plane sharing `pkg/proto` and `pkg/core` |
+| `android/java-shim/` | Minimal hidden-API Java/DEX shim for `app_process` |
+| `harness/` | Frozen golden fixtures, C-oracle benchmarks, `parity-matrix.tsv`, and benchmark histories |
+
+See [hydraulics-plan.md](hydraulics-plan.md) for the architecture decisions, phase plan, and hill-climbing methodology, and [harness/parity-matrix.tsv](harness/parity-matrix.tsv) for feature coverage.
+
+## Licence
+
+Licensed under the [Apache License, Version 2.0](LICENSE).

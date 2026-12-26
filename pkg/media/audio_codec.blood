@@ -1,0 +1,335 @@
+namespace hydraulics.media
+
+/// Standard scrcpy audio sample rate in Hz.
+pub const SCRCPY_AUDIO_SAMPLE_RATE: u32 = 48_000
+
+/// Standard scrcpy audio channel count (stereo).
+pub const SCRCPY_AUDIO_CHANNELS: u8 = 2
+
+/// Standard scrcpy PCM output bit depth (signed 16-bit little-endian).
+pub const SCRCPY_AUDIO_BITS_PER_SAMPLE: u8 = 16
+
+/// Bytes per stereo S16LE sample frame (`2 channels * 2 bytes`).
+pub const SCRCPY_AUDIO_FRAME_BYTES: u64 = 4
+
+/// Exact byte length of a standard canonical RIFF/WAVE PCM header.
+pub const WAV_HEADER_LEN: u64 = 44
+
+/// Byte length of the raw FLAC `STREAMINFO` metadata block payload (RFC 9639 §8.2).
+pub const FLAC_STREAMINFO_LEN: u64 = 34
+
+/// Big-endian `fLaC` magic prefix.
+priv const FLAC_MAGIC_BE: u32 = 0x664c_6143
+
+/// RIFF WAVE PCM format code (`WAVE_FORMAT_PCM`).
+priv const WAVE_FORMAT_PCM: u16 = 1
+
+/// Canonical `fmt ` subchunk length for uncompressed PCM.
+priv const WAV_FMT_CHUNK_SIZE: u32 = 16
+
+/// Fixed RIFF size overhead excluding the 8-byte `"RIFF"` + size preamble (`44 - 8`).
+priv const WAV_RIFF_OVERHEAD: u32 = 36
+
+/// Maximum PCM payload size that fits in a 32-bit RIFF WAVE chunk (`u32.MAX - 36`).
+pub const WAV_MAX_DATA_BYTES: u32 = std.u32.MAX - WAV_RIFF_OVERHEAD
+
+/// Errors returned by the pure-Blood FLAC decoder and RIFF/WAVE PCM writer.
+@derive(Eq, Show)
+pub enum AudioCodecError {
+    InvalidConfig(str)
+    UnsupportedFormat(str)
+    DecodeFailed(flac.Error)
+    InvalidWavParams(str)
+    InvalidWavHeader(str)
+    UnalignedPcm(u64)
+    PayloadTooLarge(u64)
+}
+
+/// Pure-Blood FLAC decoder for `scrcpy` v5.2 audio streams (48 kHz, stereo, S16LE).
+///
+/// Wraps Blood's `pkg/flac` with zero C/FFmpeg dependencies and reuses internal scratch
+/// buffers across packets to avoid steady-state heap allocations.
+pub struct FlacAudioDecoder {
+    priv inner: flac.Decoder
+    priv scratch_bytes: Vec<u8>
+}
+
+priv fn validate_scrcpy_format(format: flac.Format) fails { AudioCodecError } {
+    if format.sample_rate != SCRCPY_AUDIO_SAMPLE_RATE {
+        fail .UnsupportedFormat("expected 48000 Hz")
+    }
+    if format.channels != SCRCPY_AUDIO_CHANNELS {
+        fail .UnsupportedFormat("expected stereo")
+    }
+    if format.bits_per_sample != SCRCPY_AUDIO_BITS_PER_SAMPLE {
+        fail .UnsupportedFormat("expected 16-bit PCM")
+    }
+}
+
+priv fn wrap_decoder(move inner: flac.Decoder) -> FlacAudioDecoder fails { AudioCodecError } {
+    validate_scrcpy_format(inner.info().format)?
+    let cap = inner.max_frame_bytes()
+    FlacAudioDecoder {
+        inner: move inner
+        scratch_bytes: Vec.with_capacity<u8>(cap)
+    }
+}
+
+/// Configures a decoder from a raw 34-byte FLAC `STREAMINFO` payload as emitted by
+/// `scrcpy-server` v5.2 after `Streamer.java` strips the `fLaC` envelope.
+pub fn FlacAudioDecoder.from_streaminfo(streaminfo: [u8]) -> FlacAudioDecoder fails { AudioCodecError } {
+    if streaminfo.len() != FLAC_STREAMINFO_LEN {
+        fail .InvalidConfig("need 34B STREAMINFO")
+    }
+    let inner = flac.Decoder.from_streaminfo(streaminfo) catch { err => fail .DecodeFailed(err) }
+    wrap_decoder(move inner)?
+}
+
+/// Configures a decoder from any supported FLAC config packet:
+/// - raw 34-byte `STREAMINFO` (`scrcpy-server` v5.2),
+/// - `fLaC` + big-endian length envelope (`Streamer.java` wire format), or
+/// - native `fLaC` metadata stream header (`flac.Encoder.stream_header()`).
+pub fn FlacAudioDecoder.from_config(config: [u8]) -> FlacAudioDecoder fails { AudioCodecError } {
+    if config.len() == FLAC_STREAMINFO_LEN {
+        return FlacAudioDecoder.from_streaminfo(config)?
+    }
+    if config.len() < 8 || std.bytes.load_u32_be(config, 0) != FLAC_MAGIC_BE {
+        fail .InvalidConfig("invalid FLAC config")
+    }
+    // Bit 7 set on byte 4 means a native single-block `fLaC` metadata header (0x80).
+    let inner = if (config[4] & 0x80u8) != 0u8 {
+        flac.Decoder.from_stream_header(config) catch { err => fail .DecodeFailed(err) }
+    } else {
+        let stripped = hydraulics.proto.strip_flac_config_header(config) catch { _ =>
+            fail .InvalidConfig("bad fLaC envelope")
+        }
+        if stripped.len() != FLAC_STREAMINFO_LEN {
+            fail .InvalidConfig("need 34B STREAMINFO")
+        }
+        flac.Decoder.from_streaminfo(stripped) catch { err => fail .DecodeFailed(err) }
+    }
+    wrap_decoder(move inner)?
+}
+
+/// Returns the stream metadata declared by `STREAMINFO`.
+pub fn FlacAudioDecoder.info(d: FlacAudioDecoder) -> flac.Info {
+    d.inner.info()
+}
+
+/// Returns the maximum interleaved S16LE byte count a single frame can produce.
+pub fn FlacAudioDecoder.max_frame_bytes(d: FlacAudioDecoder) -> u64 {
+    d.inner.max_frame_bytes()
+}
+
+/// Decodes one standalone FLAC frame into `out_pcm` as interleaved stereo `i16` LE bytes.
+///
+/// Clears `out_pcm` on entry and on failure. Returns the decoded sample count per channel.
+pub fn FlacAudioDecoder.decode_frame_into(
+    mut d: FlacAudioDecoder
+    packet: [u8]
+    mut out_pcm: Vec<u8>
+) -> u64 fails { AudioCodecError } {
+    let info = d.inner.decode_frame_into(packet, mut out_pcm) catch { err =>
+        fail .DecodeFailed(err)
+    }
+    info.samples_per_channel
+}
+
+/// Decodes one standalone FLAC frame into a new interleaved stereo `i16` LE byte vector.
+pub fn FlacAudioDecoder.decode_frame(
+    mut d: FlacAudioDecoder
+    packet: [u8]
+) -> Vec<u8> fails { AudioCodecError } {
+    let out = Vec.with_capacity<u8>(d.max_frame_bytes())
+    let _ = d.decode_frame_into(packet, mut out)?
+    out
+}
+
+/// Unpacks interleaved signed 16-bit little-endian PCM bytes into `out_samples`.
+pub fn pcm_le_to_i16_into(pcm_le: [u8], mut out_samples: Vec<i16>) fails { AudioCodecError } {
+    out_samples.clear()
+    errdefer { out_samples.clear() }
+    if (pcm_le.len() & 1u64) != 0u64 {
+        fail .UnalignedPcm(pcm_le.len())
+    }
+    let count = pcm_le.len() / 2
+    for i in 0..count {
+        out_samples.push(std.bytes.load_i16_le(pcm_le, i * 2))
+    }
+}
+
+/// Decodes one standalone FLAC frame into `out_samples` as interleaved stereo `i16` samples.
+///
+/// Reuses internal byte scratch storage; allocates zero heap bytes once `out_samples` holds
+/// at least `max_frame_bytes() / 2` samples. Returns decoded samples per channel.
+pub fn FlacAudioDecoder.decode_frame_i16_into(
+    mut d: FlacAudioDecoder
+    packet: [u8]
+    mut out_samples: Vec<i16>
+) -> u64 fails { AudioCodecError } {
+    out_samples.clear()
+    errdefer { out_samples.clear() }
+    let info = d.inner.decode_frame_into(packet, mut d.scratch_bytes) catch { err =>
+        fail .DecodeFailed(err)
+    }
+    pcm_le_to_i16_into(d.scratch_bytes, mut out_samples)?
+    info.samples_per_channel
+}
+
+/// Decodes one standalone FLAC frame into a new interleaved stereo `i16` sample vector.
+pub fn FlacAudioDecoder.decode_frame_i16(
+    mut d: FlacAudioDecoder
+    packet: [u8]
+) -> Vec<i16> fails { AudioCodecError } {
+    let out = Vec.with_capacity<i16>(d.max_frame_bytes() / 2)
+    let _ = d.decode_frame_i16_into(packet, mut out)?
+    out
+}
+
+/// Decodes a complete native `fLaC` stream into `out_pcm` (48 kHz, stereo, S16LE).
+///
+/// Enforces `max_bytes` on output size and rejects non-48 kHz / non-stereo / non-16-bit streams.
+/// Returns total decoded samples per channel.
+pub fn decode_flac_stream_into(
+    data: [u8]
+    max_bytes: u64
+    mut out_pcm: Vec<u8>
+) -> u64 fails { AudioCodecError } {
+    out_pcm.clear()
+    errdefer { out_pcm.clear() }
+    let format = flac.decode_into(data, max_bytes, mut out_pcm) catch { err =>
+        fail .DecodeFailed(err)
+    }
+    validate_scrcpy_format(format)?
+    out_pcm.len() / SCRCPY_AUDIO_FRAME_BYTES
+}
+
+priv fn has_magic_at(bytes: [u8], at: u64, expected: [u8; 4]) -> bool {
+    if bytes.len() < at + 4 {
+        return false
+    }
+    bytes[at] == expected[0]
+        && bytes[at + 1] == expected[1]
+        && bytes[at + 2] == expected[2]
+        && bytes[at + 3] == expected[3]
+}
+
+/// Encodes a canonical 44-byte RIFF/WAVE header for signed 16-bit little-endian PCM.
+///
+/// Zero heap allocations. Rejects zero sample rate/channels, non-16-bit depths, unaligned
+/// `data_len`, overflowing byte rates, or payloads exceeding `WAV_MAX_DATA_BYTES`.
+@budget(max_heap_allocs: 0)
+pub fn encode_wav_header(
+    sample_rate: u32
+    channels: u16
+    bits_per_sample: u16
+    data_len: u32
+) -> [u8; 44] fails { AudioCodecError } {
+    if sample_rate == 0u32 {
+        fail .InvalidWavParams("zero sample rate")
+    }
+    if channels == 0u16 {
+        fail .InvalidWavParams("zero channels")
+    }
+    if bits_per_sample != 16u16 {
+        fail .InvalidWavParams("only 16-bit PCM")
+    }
+    let block_align_u64 = channels.to_u64() * 2
+    if block_align_u64 > std.u16.MAX.to_u64() {
+        fail .InvalidWavParams("block align overflow")
+    }
+    let byte_rate_u64 = sample_rate.to_u64() * block_align_u64
+    if byte_rate_u64 > std.u32.MAX.to_u64() {
+        fail .InvalidWavParams("byte rate overflow")
+    }
+    if data_len > WAV_MAX_DATA_BYTES {
+        fail .PayloadTooLarge(data_len.to_u64())
+    }
+    if data_len.to_u64() % block_align_u64 != 0u64 {
+        fail .UnalignedPcm(data_len.to_u64())
+    }
+
+    let hdr: [u8; 44] = [0u8; 44]
+    // "RIFF" + chunk size (36 + data_len) + "WAVE"
+    hdr[0] = 0x52u8
+    hdr[1] = 0x49u8
+    hdr[2] = 0x46u8
+    hdr[3] = 0x46u8
+    std.bytes.store_u32_le_slice(mut hdr, 4, WAV_RIFF_OVERHEAD + data_len)
+    hdr[8] = 0x57u8
+    hdr[9] = 0x41u8
+    hdr[10] = 0x56u8
+    hdr[11] = 0x45u8
+
+    // "fmt " + PCM subchunk (16 bytes)
+    hdr[12] = 0x66u8
+    hdr[13] = 0x6du8
+    hdr[14] = 0x74u8
+    hdr[15] = 0x20u8
+    std.bytes.store_u32_le_slice(mut hdr, 16, WAV_FMT_CHUNK_SIZE)
+    std.bytes.store_u16_le_slice(mut hdr, 20, WAVE_FORMAT_PCM)
+    std.bytes.store_u16_le_slice(mut hdr, 22, channels)
+    std.bytes.store_u32_le_slice(mut hdr, 24, sample_rate)
+    std.bytes.store_u32_le_slice(mut hdr, 28, byte_rate_u64.to_u32())
+    std.bytes.store_u16_le_slice(mut hdr, 32, block_align_u64.to_u16())
+    std.bytes.store_u16_le_slice(mut hdr, 34, bits_per_sample)
+
+    // "data" + PCM byte length
+    hdr[36] = 0x64u8
+    hdr[37] = 0x61u8
+    hdr[38] = 0x74u8
+    hdr[39] = 0x61u8
+    std.bytes.store_u32_le_slice(mut hdr, 40, data_len)
+    hdr
+}
+
+/// Patches the RIFF and `data` chunk sizes in an existing canonical 44-byte WAV header.
+///
+/// Validates RIFF/WAVE/fmt/data signatures, block alignment, and the 32-bit RIFF size cap.
+@budget(max_heap_allocs: 0)
+pub fn patch_wav_header_sizes(mut header: [u8], data_len: u64) fails { AudioCodecError } {
+    if header.len() < WAV_HEADER_LEN {
+        fail .InvalidWavHeader("header too short")
+    }
+    if !has_magic_at(header, 0, [0x52u8, 0x49, 0x46, 0x46])
+        || !has_magic_at(header, 8, [0x57u8, 0x41, 0x56, 0x45])
+        || !has_magic_at(header, 12, [0x66u8, 0x6d, 0x74, 0x20])
+        || !has_magic_at(header, 36, [0x64u8, 0x61, 0x74, 0x61])
+    {
+        fail .InvalidWavHeader("bad RIFF header")
+    }
+    let block_align = std.bytes.load_u16_le(header, 32).to_u64()
+    if block_align == 0u64 {
+        fail .InvalidWavHeader("bad block align")
+    }
+    if data_len > WAV_MAX_DATA_BYTES.to_u64() {
+        fail .PayloadTooLarge(data_len)
+    }
+    if data_len % block_align != 0u64 {
+        fail .UnalignedPcm(data_len)
+    }
+    let data_u32 = data_len.to_u32()
+    std.bytes.store_u32_le_slice(mut header, 4, WAV_RIFF_OVERHEAD + data_u32)
+    std.bytes.store_u32_le_slice(mut header, 40, data_u32)
+}
+
+/// Encodes a complete signed 16-bit little-endian RIFF/WAVE file in memory.
+pub fn write_wav_bytes(
+    sample_rate: u32
+    channels: u16
+    pcm_le: [u8]
+) -> Vec<u8> fails { AudioCodecError } {
+    if pcm_le.len() > WAV_MAX_DATA_BYTES.to_u64() {
+        fail .PayloadTooLarge(pcm_le.len())
+    }
+    let data_len = pcm_le.len().to_u32()
+    let hdr = encode_wav_header(sample_rate, channels, 16u16, data_len)?
+    let out = Vec.with_capacity<u8>(WAV_HEADER_LEN + pcm_le.len())
+    for i in 0..WAV_HEADER_LEN {
+        out.push(hdr[i])
+    }
+    for i in 0..pcm_le.len() {
+        out.push(pcm_le[i])
+    }
+    out
+}

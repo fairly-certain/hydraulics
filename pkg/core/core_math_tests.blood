@@ -1,0 +1,438 @@
+namespace hydraulics.core
+
+@budget(max_heap_allocs: 0)
+priv fn apply_orientation_zero_alloc(src: Orientation, transform: Orientation) -> Orientation {
+    Orientation.apply(src, transform)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clock_to_system_zero_alloc(c: Clock, stream_pts_us: i64) -> i64
+    requires c.range() > 0
+{
+    c.to_system_time(stream_pts_us)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn map_point_zero_alloc(
+    px: i32,
+    py: i32,
+    content_rect: Rect,
+    video_size: Size,
+    orientation: Orientation,
+) -> Option<PointI32> {
+    map_client_point_to_device(px, py, content_rect, video_size, orientation)
+}
+
+@derive(Copy)
+priv enum OrientMutant {
+    Clean
+    MissingSwapCompensation
+    DroppedHflipXor
+    ReversedRotation
+}
+
+priv fn orientation_apply_mutant(src: Orientation, transform: Orientation, mutant: OrientMutant) -> Orientation {
+    if mutant is .Clean {
+        return Orientation.apply(src, transform)
+    }
+    let src_bits = src.to_u8()
+    let tr_bits = transform.to_u8()
+    let tr_hflip = tr_bits & 4
+    let tr_rot = tr_bits & 3
+    let src_hflip = src_bits & 4
+    let src_rot = src_bits & 3
+    let adj_rot = if !(mutant is .MissingSwapCompensation) && (src_bits & 1) != 0 && tr_hflip != 0 {
+        src_rot + 2
+    } else {
+        src_rot
+    }
+    let res_hflip = if mutant is .DroppedHflipXor {
+        src_hflip | tr_hflip
+    } else {
+        src_hflip ^ tr_hflip
+    }
+    let res_rot = if mutant is .ReversedRotation {
+        (adj_rot + (4 - tr_rot)) & 3
+    } else {
+        (tr_rot + adj_rot) & 3
+    }
+    Orientation.from_u8(res_hflip | res_rot) ?? .Orient0
+}
+
+/// Checks all 64 frozen vectors from `harness/fixtures/orientation_v52.tsv`.
+priv fn check_all_64_orientation_vectors(mutant: OrientMutant) -> bool {
+    let table: [u8; 64] = [
+        // src = 0
+        0, 1, 2, 3, 4, 5, 6, 7,
+        // src = 90
+        1, 2, 3, 0, 7, 4, 5, 6,
+        // src = 180
+        2, 3, 0, 1, 6, 7, 4, 5,
+        // src = 270
+        3, 0, 1, 2, 5, 6, 7, 4,
+        // src = FLIP_0
+        4, 5, 6, 7, 0, 1, 2, 3,
+        // src = FLIP_90
+        5, 6, 7, 4, 3, 0, 1, 2,
+        // src = FLIP_180
+        6, 7, 4, 5, 2, 3, 0, 1,
+        // src = FLIP_270
+        7, 4, 5, 6, 1, 2, 3, 0,
+    ]
+    for s in 0..8 {
+        let .Some(src) = Orientation.from_u8(s.to_u8()) else { return false }
+        for t in 0..8 {
+            let .Some(tr) = Orientation.from_u8(t.to_u8()) else { return false }
+            let .Some(want) = Orientation.from_u8(table[s * 8 + t]) else { return false }
+            if orientation_apply_mutant(src, tr, mutant) != want {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn run_d4_axioms(move suite: str, mutant: OrientMutant) -> verify.Proof<()> {
+    verify.check(verify.TrialOptions { name: move suite, seed: 52, trials: 256 }) { mut t =>
+        let .Some(a) = Orientation.from_u8(t.pick(8).to_u8()) else { return false }
+        let .Some(b) = Orientation.from_u8(t.pick(8).to_u8()) else { return false }
+        let .Some(c) = Orientation.from_u8(t.pick(8).to_u8()) else { return false }
+        // Identity
+        if orientation_apply_mutant(a, .Orient0, mutant) != a { return false }
+        if orientation_apply_mutant(.Orient0, a, mutant) != a { return false }
+        // Associativity
+        let lhs = orientation_apply_mutant(orientation_apply_mutant(a, b, mutant), c, mutant)
+        let rhs = orientation_apply_mutant(a, orientation_apply_mutant(b, c, mutant), mutant)
+        if lhs != rhs { return false }
+        // Inverse
+        let inv = a.invert()
+        if orientation_apply_mutant(a, inv, mutant) != .Orient0 { return false }
+        if orientation_apply_mutant(inv, a, mutant) != .Orient0 { return false }
+        // Involution of flips
+        if a.is_mirror() && orientation_apply_mutant(a, a, mutant) != .Orient0 {
+            return false
+        }
+        true
+    }
+}
+
+priv fn run_orientation_table_oracle(move suite: str, mutant: OrientMutant) -> verify.Proof<()> {
+    verify.check(verify.TrialOptions { name: move suite, seed: 52, trials: 1 }) { mut _t =>
+        check_all_64_orientation_vectors(mutant)
+    }
+}
+
+test "orientation matches all 64 frozen v5.2 vectors and catches mutants" {
+    run_orientation_table_oracle("orient_table_clean", .Clean).assert_ok()
+    run_d4_axioms("orient_d4_clean", .Clean).assert_ok()
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("table_missing_swap_comp", run_orientation_table_oracle("t_swap", .MissingSwapCompensation), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("table_dropped_hflip_xor", run_orientation_table_oracle("t_xor", .DroppedHflipXor), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("table_reversed_rotation", run_orientation_table_oracle("t_rev", .ReversedRotation), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("d4_missing_swap_comp", run_d4_axioms("d4_swap", .MissingSwapCompensation), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("d4_dropped_hflip_xor", run_d4_axioms("d4_xor", .DroppedHflipXor), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("d4_reversed_rotation", run_d4_axioms("d4_rev", .ReversedRotation), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+    ]
+    verify.assert_all_break(checks)
+}
+
+test "orientation parse and capture orientation helpers" {
+    assert Orientation.parse("0") == .Some(.Orient0)
+    assert Orientation.parse("90") == .Some(.Orient90)
+    assert Orientation.parse("180") == .Some(.Orient180)
+    assert Orientation.parse("270") == .Some(.Orient270)
+    assert Orientation.parse("-90") == .Some(.Orient270)
+    assert Orientation.parse("-180") == .Some(.Orient180)
+    assert Orientation.parse("-270") == .Some(.Orient90)
+    assert Orientation.parse("flip0") == .Some(.Flip0)
+    assert Orientation.parse("flip90") == .Some(.Flip90)
+    assert Orientation.parse("flip180") == .Some(.Flip180)
+    assert Orientation.parse("flip270") == .Some(.Flip270)
+    assert Orientation.parse("flip-90") == .Some(.Flip270)
+    assert Orientation.parse("45") == .None
+    assert Orientation.parse("") == .None
+    assert Orientation.parse_strict("-90") == .None
+
+    assert CaptureOrientation.parse("") == .None
+    assert CaptureOrientation.parse("@") == .Some(.LockedInitial)
+    assert CaptureOrientation.parse("@90") == .Some(.Exact { orientation: .Orient90, locked: true })
+    assert CaptureOrientation.parse("flip180") == .Some(.Exact { orientation: .Flip180, locked: false })
+    assert CaptureOrientation.parse("@bad") == .None
+    assert CaptureOrientation.LockedInitial.to_server_value() == .Some("@")
+    assert CaptureOrientation.Exact { orientation: .Orient90, locked: true }.to_server_value() == .Some("@90")
+    assert CaptureOrientation.Exact { orientation: .Orient0, locked: false }.to_server_value() == .None
+    assert Orientation.Orient90.is_swap()
+    assert !Orientation.Orient90.is_mirror()
+    assert Orientation.Flip180.is_mirror()
+    assert !Orientation.Flip180.is_swap()
+    assert apply_orientation_zero_alloc(.Orient90, .Flip0) == .Flip270
+}
+
+@overflow(wrap)
+priv fn fnv1a_byte(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * 0x100000001b3
+}
+
+priv fn orientation_checksum(iters: u64) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for i in 0..iters {
+        let .Some(src) = Orientation.from_u8((i & 7).to_u8()) else { break }
+        let .Some(tr) = Orientation.from_u8(((i >> 3) & 7).to_u8()) else { break }
+        let res = Orientation.apply(src, tr)
+        h = fnv1a_byte(h, res.to_u8())
+    }
+    h
+}
+
+/// Benchmark matching `bench_scrcpy_c orientation`.
+pub fn bench_orientation(mut b: std.perf.Bencher) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    let i: u64 = 0
+    while b.step() {
+        let src = Orientation.from_u8((i & 7).to_u8()) ?? .Orient0
+        let tr = Orientation.from_u8(((i >> 3) & 7).to_u8()) ?? .Orient0
+        let res = Orientation.apply(src, tr)
+        h = fnv1a_byte(h, res.to_u8())
+        i = i.wrapping_add(1)
+    }
+    h
+}
+
+test "orientation checksum matches bench_scrcpy_c oracle" {
+    assert orientation_checksum(1_000_000) == 11639757814129330549
+}
+
+priv fn approx(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) < 0.000001
+}
+
+test "affine matrix transforms, inversion, cropping, and gl mat4" {
+    let id = AffineMatrix.identity()
+    let p = id.transform_point(PointF64 { x: 3.0, y: 4.0 })
+    assert approx(p.x, 3.0) && approx(p.y, 4.0)
+
+    let tr = AffineMatrix.translate(10.0, -5.0).multiply(AffineMatrix.scale(2.0, 3.0))
+    let q = tr.transform_point(PointF64 { x: 4.0, y: 2.0 })
+    assert approx(q.x, 18.0) && approx(q.y, 1.0)
+
+    let .Some(inv) = tr.invert() else { fail NotFound {} }
+    let back = inv.transform_point(q)
+    assert approx(back.x, 4.0) && approx(back.y, 2.0)
+
+    let singular = AffineMatrix.scale(0.0, 1.0)
+    assert singular.invert() is .None
+
+    assert AffineMatrix.crop(0.0, 0.0, 0.0, 1.0) is .None
+    let .Some(crop) = AffineMatrix.crop(0.25, 0.25, 0.5, 0.5) else { fail NotFound {} }
+    let c0 = crop.transform_point(PointF64 { x: 0.25, y: 0.25 })
+    let c1 = crop.transform_point(PointF64 { x: 0.75, y: 0.75 })
+    assert approx(c0.x, 0.0) && approx(c0.y, 0.0)
+    assert approx(c1.x, 1.0) && approx(c1.y, 1.0)
+
+    let rot90 = AffineMatrix.rotate(90.0)
+    let r = rot90.transform_point(PointF64 { x: 1.0, y: 0.0 })
+    assert approx(r.x, 0.0) && approx(r.y, 1.0)
+
+    let gl = tr.to_gl_mat4()
+    assert approx(gl[0].to_f64(), 2.0)
+    assert approx(gl[5].to_f64(), 3.0)
+    assert approx(gl[10].to_f64(), 1.0)
+    assert approx(gl[12].to_f64(), 10.0)
+    assert approx(gl[13].to_f64(), -5.0)
+    assert approx(gl[15].to_f64(), 1.0)
+    assert tr.apply_i32(PointI32 { x: 4, y: 2 }) == PointI32 { x: 18, y: 1 }
+
+    let sz = Size { width: 1080, height: 2400 }
+    let px = AffineMatrix.ndc_to_pixels(sz).multiply(AffineMatrix.ndc_from_pixels(sz))
+    let pt = px.apply_i32(PointI32 { x: 540, y: 1200 })
+    assert pt == PointI32 { x: 540, y: 1200 }
+
+    // Non-finite inputs rejected by crop and invert
+    assert AffineMatrix.crop(std.f64.NAN, 0.0, 1.0, 1.0) is .None
+    assert AffineMatrix.crop(0.0, 0.0, std.f64.INFINITY, 1.0) is .None
+    assert AffineMatrix.crop(0.0, 0.0, 1.0e-320, 1.0) is .None
+    assert AffineMatrix.new(std.f64.NAN, 0.0, 0.0, 1.0, 0.0, 0.0).invert() is .None
+    assert AffineMatrix.new(1.0e-200, 0.0, 0.0, 1.0e-200, 0.0, 0.0).invert() is .None
+}
+
+test "affine matrix helpers orientation center aspect scale_size flip and to_mat3" {
+    let m3 = AffineMatrix.new(1.0, 4.0, 2.0, 5.0, 3.0, 6.0).to_mat3()
+    assert approx(m3[0], 1.0) && approx(m3[1], 2.0) && approx(m3[2], 3.0)
+    assert approx(m3[3], 4.0) && approx(m3[4], 5.0) && approx(m3[5], 6.0)
+    assert approx(m3[6], 0.0) && approx(m3[7], 0.0) && approx(m3[8], 1.0)
+
+    let ss = AffineMatrix.scale_size(Size { width: 100, height: 200 }, Size { width: 300, height: 100 })
+    let sp = ss.transform_point(PointF64 { x: 100.0, y: 200.0 })
+    assert approx(sp.x, 300.0) && approx(sp.y, 100.0)
+
+    let fp_none = AffineMatrix.flip(.None).transform_point(PointF64 { x: 0.25, y: 0.75 })
+    assert approx(fp_none.x, 0.25) && approx(fp_none.y, 0.75)
+    let fp_h = AffineMatrix.flip(.Horizontal).transform_point(PointF64 { x: 0.25, y: 0.75 })
+    assert approx(fp_h.x, 0.75) && approx(fp_h.y, 0.75)
+    let fp_v = AffineMatrix.flip(.Vertical).transform_point(PointF64 { x: 0.25, y: 0.75 })
+    assert approx(fp_v.x, 0.25) && approx(fp_v.y, 0.25)
+    let fp_b = AffineMatrix.flip(.Both).transform_point(PointF64 { x: 0.25, y: 0.75 })
+    assert approx(fp_b.x, 0.75) && approx(fp_b.y, 0.25)
+
+    // from_center preserves unit-square center (0.5, 0.5)
+    let centered = AffineMatrix.scale(2.0, 2.0).from_center()
+    let cp = centered.transform_point(PointF64 { x: 0.5, y: 0.5 })
+    assert approx(cp.x, 0.5) && approx(cp.y, 0.5)
+    let cp0 = centered.transform_point(PointF64 { x: 0.0, y: 0.0 })
+    assert approx(cp0.x, -0.5) && approx(cp0.y, -0.5)
+
+    // with_aspect_ratio preserves unit rotation geometry on aspect-stretched quad
+    let ar_rot = AffineMatrix.rotate(90.0).with_aspect_ratio(2.0)
+    let arp = ar_rot.transform_point(PointF64 { x: 0.5, y: 0.0 })
+    assert approx(arp.x, 0.0) && approx(arp.y, 1.0)
+
+    // from_orientation matches hflip-then-CW-rotation over [0, 1]^2
+    let p_in = PointF64 { x: 0.25, y: 0.1 }
+    let o0 = AffineMatrix.from_orientation(.Orient0).transform_point(p_in)
+    assert approx(o0.x, 0.25) && approx(o0.y, 0.1)
+    let o90 = AffineMatrix.from_orientation(.Orient90).transform_point(p_in)
+    assert approx(o90.x, 0.1) && approx(o90.y, 0.75)
+    let f0 = AffineMatrix.from_orientation(.Flip0).transform_point(p_in)
+    assert approx(f0.x, 0.75) && approx(f0.y, 0.1)
+    let f180 = AffineMatrix.from_orientation(.Flip180).transform_point(p_in)
+    assert approx(f180.x, 0.25) && approx(f180.y, 0.9)
+}
+
+test "size alignment and scale_max_size match scrcpy v5.2" {
+    assert Size { width: 1081, height: 2407 }.align_down(8) == Size { width: 1080, height: 2400 }
+    assert Size { width: 1080, height: 2400 }.align_down(16) == Size { width: 1072, height: 2400 }
+    assert Size { width: 1080, height: 2400 }.align_down(1) == Size { width: 1080, height: 2400 }
+    assert scale_max_size(Size { width: 1080, height: 2400 }, 1200, 8) == Size { width: 536, height: 1200 }
+    assert scale_max_size(Size { width: 2400, height: 1080 }, 1200, 8) == Size { width: 1200, height: 536 }
+    assert scale_max_size(Size { width: 800, height: 600 }, 1200, 16) == Size { width: 800, height: 592 }
+    assert scale_max_size(Size { width: 4, height: 4 }, 0, 16) == Size { width: 16, height: 16 }
+}
+
+test "map_client_point_to_device handles letterbox, zero dims, and all 8 orientations" {
+    let rect = Rect { x: 100, y: 50, width: 1080, height: 2400 }
+    let vid = Size { width: 1080, height: 2400 }
+
+    // Outside letterbox rect returns None
+    assert map_point_zero_alloc(99, 100, rect, vid, .Orient0) == .None
+    assert map_point_zero_alloc(100, 49, rect, vid, .Orient0) == .None
+    assert map_point_zero_alloc(1180, 100, rect, vid, .Orient0) == .None
+    assert map_point_zero_alloc(100, 2450, rect, vid, .Orient0) == .None
+    assert map_point_zero_alloc(0, 0, Rect { x: 0, y: 0, width: 0, height: 10 }, vid, .Orient0) == .None
+
+    // Exact corner mapping for Orient0
+    assert map_point_zero_alloc(100, 50, rect, vid, .Orient0) == .Some(PointI32 { x: 0, y: 0 })
+    assert map_point_zero_alloc(1179, 2449, rect, vid, .Orient0) == .Some(PointI32 { x: 1079, y: 2399 })
+
+    // Rotated 90° CW: displayed rect is 2400x1080
+    let rot_rect = Rect { x: 0, y: 0, width: 2400, height: 1080 }
+    assert map_point_zero_alloc(0, 0, rot_rect, vid, .Orient90) == .Some(PointI32 { x: 0, y: 2399 })
+    assert map_point_zero_alloc(2399, 0, rot_rect, vid, .Orient90) == .Some(PointI32 { x: 0, y: 0 })
+    assert map_point_zero_alloc(0, 1079, rot_rect, vid, .Orient90) == .Some(PointI32 { x: 1079, y: 2399 })
+    // Flip90: hflip then 90° CW
+    assert map_point_zero_alloc(0, 0, rot_rect, vid, .Flip90) == .Some(PointI32 { x: 1079, y: 2399 })
+    assert map_point_zero_alloc(2399, 0, rot_rect, vid, .Flip90) == .Some(PointI32 { x: 1079, y: 0 })
+    // Flip180: hflip then 180° = vflip
+    assert map_point_zero_alloc(100, 50, rect, vid, .Flip180) == .Some(PointI32 { x: 0, y: 2399 })
+    // Orient270: top-left display maps to (1079, 0)
+    assert map_point_zero_alloc(0, 0, rot_rect, vid, .Orient270) == .Some(PointI32 { x: 1079, y: 0 })
+
+    // Negative content_rect origins (including spans exceeding i32.MAX) do not overflow
+    let neg_rect = Rect { x: -50, y: -20, width: 1080, height: 2400 }
+    assert map_point_zero_alloc(-50, -20, neg_rect, vid, .Orient0) == .Some(PointI32 { x: 0, y: 0 })
+    assert map_point_zero_alloc(1029, 2379, neg_rect, vid, .Orient0) == .Some(PointI32 { x: 1079, y: 2399 })
+    assert map_point_zero_alloc(-51, 0, neg_rect, vid, .Orient0) == .None
+
+    let wide_neg = Rect { x: -2_000_000_000, y: -2_000_000_000, width: 3_000_000_000, height: 3_000_000_000 }
+    assert map_point_zero_alloc(999_999_999, 999_999_999, wide_neg, vid, .Orient0) == .Some(PointI32 { x: 1079, y: 2399 })
+}
+
+test "clock estimates rolling offset matching upstream clock.c" {
+    let clk = Clock.new()
+    // First update sets offset = sample_offset exactly (clock_weight = 0, value_weight = 32)
+    clk.update(1_500_000, 500_000)
+    assert clk.range() == 1
+    assert clk.offset() == 1_000_000
+    assert clock_to_system_zero_alloc(clk, 750_000) == 1_750_000
+
+    // Second update: (1_000_000 * 1 + 2_000_000 * 31) / 32 = 1_968_750
+    clk.update(2_500_000, 500_000)
+    assert clk.range() == 2
+    assert clk.offset() == 1_968_750
+
+    // Saturates range at CLOCK_RANGE (32)
+    for _ in 0..40 {
+        clk.update(10_000_000, 8_000_000)
+    }
+    assert clk.range() == CLOCK_RANGE
+    assert clk.offset() > 1_990_000 && clk.offset() <= 2_000_000
+
+    // Extreme 61-bit wire PTS and i64.MAX / 2 inputs stay overflow-free and truncate toward zero
+    let max_pts = hydraulics.proto.PACKET_PTS_MASK.to_i64()
+    let ext = Clock.new()
+    ext.update(max_pts, 0)
+    assert ext.offset() == max_pts
+    assert ext.to_system_time(0) == max_pts
+    ext.update(max_pts, max_pts)
+    assert ext.offset() == max_pts / 32
+
+    let half = std.i64.MAX / 2
+    let hc = Clock.new()
+    hc.update(half, 0)
+    assert hc.offset() == half
+    hc.update(-1, 0)
+    assert hc.offset() == (half - 31) / 32
+    hc.update(std.i64.MAX, std.i64.MIN)
+    hc.update(std.i64.MIN, std.i64.MAX)
+    assert hc.range() == 4
+    let _ = hc.to_system_time(max_pts)
+
+    // Mixed-sign rounding truncates toward zero
+    let neg = Clock.new()
+    neg.update(-100, 0)
+    neg.update(1, 0)
+    assert neg.offset() == -2
+    let pos = Clock.new()
+    pos.update(100, 0)
+    pos.update(-1, 0)
+    assert pos.offset() == 2
+}
+
+test "packet merger caches config and merges without memmove" {
+    let merger = PacketMerger.new()
+    assert !merger.has_pending_config()
+    assert merger.pending_config_view().len() == 0
+
+    let out = std.bytes.Bytes.new()
+    let frame: [u8; 4] = [0x00, 0x00, 0x00, 0x01]
+    merger.merge_into(frame, mut out)
+    assert out.view_of().eq(frame)
+
+    let cfg: [u8; 5] = [0x00, 0x00, 0x00, 0x01, 0x67]
+    merger.on_config(cfg)
+    assert merger.has_pending_config()
+    assert merger.pending_config_view().eq(cfg)
+
+    let idr: [u8; 3] = [0x65, 0x88, 0x84]
+    out.clear()
+    merger.merge_into(idr, mut out)
+    let want: [u8; 8] = [0x00, 0x00, 0x00, 0x01, 0x67, 0x65, 0x88, 0x84]
+    assert out.view_of().eq(want)
+
+    // Non-keyframe omits cached config
+    out.clear()
+    merger.merge_media_into(false, idr, mut out)
+    assert out.view_of().eq(idr)
+
+    // Keyframe includes cached config
+    out.clear()
+    merger.merge_media_into(true, idr, mut out)
+    assert out.view_of().eq(want)
+
+    // Replacing config updates view cleanly
+    let cfg2: [u8; 2] = [0xaa, 0xbb]
+    merger.on_config(cfg2)
+    assert merger.pending_config_view().eq(cfg2)
+
+    merger.clear()
+    assert !merger.has_pending_config()
+}

@@ -1,0 +1,508 @@
+namespace hydraulics.media.native
+
+/// Recording container format tags mirroring `HYD_REC_FMT_*` in `c/hydraulics_io.h`.
+pub const REC_FMT_MKV: u32 = 1
+pub const REC_FMT_MP4: u32 = 2
+pub const REC_FMT_OPUS: u32 = 3
+pub const REC_FMT_FLAC: u32 = 4
+pub const REC_FMT_WAV: u32 = 5
+
+/// Negative status codes mirroring `HYD_IO_ERR_*` in `c/hydraulics_io.h`.
+pub const IO_ERR_INVALID_HANDLE: i32 = -1
+pub const IO_ERR_INVALID_ARG: i32 = -2
+pub const IO_ERR_UNAVAILABLE: i32 = -3
+pub const IO_ERR_TIMEOUT: i32 = -4
+pub const IO_ERR_DISCONNECTED: i32 = -5
+pub const IO_ERR_FAILED: i32 = -6
+
+/// Target stream and keyframe metadata for `Recorder.write_packet`.
+@derive(Copy, Eq, Show)
+pub enum PacketKind {
+    Video { keyframe: bool }
+    Audio
+}
+
+/// Errors returned by `Recorder`, `V4l2Sink`, and `UsbDevice`.
+@derive(Copy, Eq, Show)
+pub enum IoSinkError {
+    Unavailable
+    InvalidArg
+    InvalidHandle
+    InteriorNul
+    Timeout
+    Disconnected
+    Failed { code: i32 }
+}
+
+/// Foreign C shim for FFmpeg muxing, Linux V4L2 output, and libusb ADB/AOA2 HID.
+pub extern service IoSinkSys {
+    fn rec_open(
+        path: std.ffi.CStr,
+        format: u32,
+        video_codec_id: u32,
+        width: u32,
+        height: u32,
+        audio_codec_id: u32
+    ) -> u64 = "hyd_rec_open"
+
+    fn rec_set_video_config(handle: u64, @ptr extradata: [u8], len: u64) -> i32 = "hyd_rec_set_video_config"
+    fn rec_set_audio_config(handle: u64, @ptr extradata: [u8], len: u64) -> i32 = "hyd_rec_set_audio_config"
+    fn rec_set_pts_origin(handle: u64, origin_us: i64) -> i32 = "hyd_rec_set_pts_origin"
+    fn rec_write_packet(
+        handle: u64,
+        is_audio: i32,
+        @ptr data: [u8],
+        len: u64,
+        pts_us: i64,
+        is_keyframe: i32
+    ) -> i32 = "hyd_rec_write_packet"
+    fn rec_close(handle: u64) -> i32 = "hyd_rec_close"
+
+    fn v4l2_open(dev_path: std.ffi.CStr, width: u32, height: u32) -> u64 = "hyd_v4l2_open"
+    fn v4l2_write_frame(handle: u64, @ptr data: [u8], len: u64) -> i32 = "hyd_v4l2_write_frame"
+    fn v4l2_write_decoder_frame(handle: u64, vdec_handle: u64) -> i32 = "hyd_v4l2_write_decoder_frame"
+    fn v4l2_close(handle: u64) = "hyd_v4l2_close"
+
+    fn usb_probe_version() -> i32 = "hyd_usb_probe_version"
+    fn usb_count_adb_devices() -> i32 = "hyd_usb_count_adb_devices"
+    fn usb_open_adb(serial_or_null: std.ffi.CStr, @ptr mut out_max_packet_size: [u16]) -> u64 = "hyd_usb_open_adb"
+    fn usb_open_aoa(serial_or_null: std.ffi.CStr) -> u64 = "hyd_usb_open_aoa"
+    fn usb_bulk_write(handle: u64, @ptr data: [u8], len: u32, send_zlp: i32, timeout_ms: u32) -> i32 = "hyd_usb_bulk_write"
+    fn usb_bulk_read(handle: u64, @ptr mut out_buf: [u8], cap: u32, timeout_ms: u32) -> i32 = "hyd_usb_bulk_read"
+    fn usb_aoa_register_hid(handle: u64, accessory_id: u16, desc_len: u16) -> i32 = "hyd_usb_aoa_register_hid"
+    fn usb_aoa_set_hid_report_desc(handle: u64, accessory_id: u16, @ptr desc: [u8], desc_len: u16) -> i32 = "hyd_usb_aoa_set_hid_report_desc"
+    fn usb_aoa_send_hid_event(handle: u64, accessory_id: u16, @ptr report: [u8], report_len: u16) -> i32 = "hyd_usb_aoa_send_hid_event"
+    fn usb_aoa_unregister_hid(handle: u64, accessory_id: u16) -> i32 = "hyd_usb_aoa_unregister_hid"
+    fn usb_close(handle: u64) = "hyd_usb_close"
+
+    fn ipc_harden_dir(path: std.ffi.CStr) -> i32 = "hyd_ipc_harden_dir"
+    fn ipc_chmod_0600(path: std.ffi.CStr) -> i32 = "hyd_ipc_chmod_0600"
+}
+
+priv fn check_io_status(rc: i32) fails { IoSinkError } {
+    if rc == 0 {
+        return
+    }
+    if rc == IO_ERR_INVALID_HANDLE {
+        fail .InvalidHandle
+    }
+    if rc == IO_ERR_INVALID_ARG {
+        fail .InvalidArg
+    }
+    if rc == IO_ERR_UNAVAILABLE {
+        fail .Unavailable
+    }
+    if rc == IO_ERR_TIMEOUT {
+        fail .Timeout
+    }
+    if rc == IO_ERR_DISCONNECTED {
+        fail .Disconnected
+    }
+    fail .Failed { code: rc }
+}
+
+priv fn valid_io_dim(width: u32, height: u32) -> bool {
+    width > 0 && height > 0 && width <= 16384 && height <= 16384
+}
+
+/// Linear container recorder handle backed by dynamically loaded FFmpeg muxers.
+pub linear struct Recorder {
+    priv handle: u64
+    priv format: u32
+}
+
+/// Opens a container recorder writing to `path` with optional video and audio streams.
+pub fn Recorder.open(
+    path: str,
+    format: u32,
+    video_codec_id: u32,
+    width: u32,
+    height: u32,
+    audio_codec_id: u32
+) -> Recorder needs { IoSinkSys } fails { IoSinkError } {
+    if path.is_empty() || format < REC_FMT_MKV || format > REC_FMT_WAV {
+        fail .InvalidArg
+    }
+    if video_codec_id == 0 && audio_codec_id == 0 {
+        fail .InvalidArg
+    }
+    if video_codec_id != 0 && !valid_io_dim(width, height) {
+        fail .InvalidArg
+    }
+    let handle = provide { std.mem.Arena } {
+        let c_path = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => fail .InteriorNul
+        }
+        IoSinkSys.rec_open(c_path, format, video_codec_id, width, height, audio_codec_id)
+    }
+    if handle == 0 {
+        fail .Unavailable
+    }
+    Recorder { handle: handle, format: format }
+}
+
+/// Returns whether this recorder still owns an open native handle.
+pub fn Recorder.is_open(r: Recorder) -> bool {
+    r.handle != 0
+}
+
+/// Returns the underlying opaque native recorder handle (`0` once closed).
+pub fn Recorder.handle(r: Recorder) -> u64 {
+    r.handle
+}
+
+/// Returns the `REC_FMT_*` container format tag configured for this recorder.
+pub fn Recorder.format(r: Recorder) -> u32 {
+    r.format
+}
+
+/// Provides video codec extradata (e.g. H.264 Annex-B SPS+PPS).
+pub fn Recorder.set_video_config(r: Recorder, extradata: [u8]) needs { IoSinkSys } fails { IoSinkError } {
+    if r.handle == 0 {
+        fail .InvalidHandle
+    }
+    if extradata.is_empty() || extradata.len() > 0x7FFF_FFBF {
+        fail .InvalidArg
+    }
+    let rc = IoSinkSys.rec_set_video_config(r.handle, extradata, extradata.len())
+    check_io_status(rc)?
+}
+
+/// Provides audio codec extradata (e.g. 19-byte `OpusHead`).
+pub fn Recorder.set_audio_config(r: Recorder, extradata: [u8]) needs { IoSinkSys } fails { IoSinkError } {
+    if r.handle == 0 {
+        fail .InvalidHandle
+    }
+    if extradata.is_empty() || extradata.len() > 0x7FFF_FFBF {
+        fail .InvalidArg
+    }
+    let rc = IoSinkSys.rec_set_audio_config(r.handle, extradata, extradata.len())
+    check_io_status(rc)?
+}
+
+/// Sets the explicit microsecond PTS origin used to rebase packet timestamps.
+pub fn Recorder.set_pts_origin(r: Recorder, origin_us: i64) needs { IoSinkSys } fails { IoSinkError } {
+    if r.handle == 0 {
+        fail .InvalidHandle
+    }
+    let rc = IoSinkSys.rec_set_pts_origin(r.handle, origin_us)
+    check_io_status(rc)?
+}
+
+/// Writes one encoded video or audio packet with microsecond timestamp `pts_us`.
+pub fn Recorder.write_packet(
+    r: Recorder,
+    kind: PacketKind,
+    data: [u8],
+    pts_us: i64
+) needs { IoSinkSys } fails { IoSinkError } {
+    if r.handle == 0 {
+        fail .InvalidHandle
+    }
+    if data.is_empty() || data.len() > 0x7FFF_FFBF {
+        fail .InvalidArg
+    }
+    let audio_flag: i32 = match kind {
+        .Video { keyframe: _ } => 0
+        .Audio => 1
+    }
+    let key_flag: i32 = match kind {
+        .Video { keyframe } => if keyframe { 1 } else { 0 }
+        .Audio => 0
+    }
+    let rc = IoSinkSys.rec_write_packet(r.handle, audio_flag, data, data.len(), pts_us, key_flag)
+    check_io_status(rc)?
+}
+
+/// Finalizes the recording (writing trailer if started) and releases native resources.
+pub fn Recorder.close(move r: Recorder) needs { IoSinkSys } fails { IoSinkError } {
+    let Recorder { handle, format: _ } = r
+    if handle != 0 {
+        let rc = IoSinkSys.rec_close(handle)
+        check_io_status(rc)?
+    }
+}
+
+/// Linear Linux V4L2 loopback output sink handle.
+pub linear struct V4l2Sink {
+    priv handle: u64
+    priv width: u32
+    priv height: u32
+}
+
+/// Opens a Linux V4L2 output device configured for BGR32 or YUV420 frames.
+pub fn V4l2Sink.open(dev_path: str, width: u32, height: u32) -> V4l2Sink needs { IoSinkSys } fails { IoSinkError } {
+    if dev_path.is_empty() || !valid_io_dim(width, height) {
+        fail .InvalidArg
+    }
+    let handle = provide { std.mem.Arena } {
+        let c_dev = std.ffi.CStr.from_str(dev_path) catch {
+            std.Malformed { .. } => fail .InteriorNul
+        }
+        IoSinkSys.v4l2_open(c_dev, width, height)
+    }
+    if handle == 0 {
+        fail .Unavailable
+    }
+    V4l2Sink { handle: handle, width: width, height: height }
+}
+
+/// Returns whether this sink still owns an open V4L2 file descriptor.
+pub fn V4l2Sink.is_open(s: V4l2Sink) -> bool {
+    s.handle != 0
+}
+
+/// Returns the underlying opaque native handle (`0` once closed).
+pub fn V4l2Sink.handle(s: V4l2Sink) -> u64 {
+    s.handle
+}
+
+/// Returns the configured frame width in pixels.
+pub fn V4l2Sink.width(s: V4l2Sink) -> u32 {
+    s.width
+}
+
+/// Returns the configured frame height in pixels.
+pub fn V4l2Sink.height(s: V4l2Sink) -> u32 {
+    s.height
+}
+
+/// Writes one raw frame to the V4L2 output device.
+pub fn V4l2Sink.write_frame(s: V4l2Sink, data: [u8]) needs { IoSinkSys } fails { IoSinkError } {
+    if s.handle == 0 {
+        fail .InvalidHandle
+    }
+    if data.is_empty() {
+        fail .InvalidArg
+    }
+    let rc = IoSinkSys.v4l2_write_frame(s.handle, data, data.len())
+    check_io_status(rc)?
+}
+
+/// Writes the latest decoded frame directly from a `VideoDecoder` via C without copying into Blood.
+pub fn V4l2Sink.write_decoder_frame(s: V4l2Sink, dec: VideoDecoder) needs { IoSinkSys } fails { IoSinkError } {
+    if s.handle == 0 {
+        fail .InvalidHandle
+    }
+    let vh = dec.raw_handle()
+    if vh == 0 {
+        fail .InvalidArg
+    }
+    let rc = IoSinkSys.v4l2_write_decoder_frame(s.handle, vh)
+    check_io_status(rc)?
+}
+
+/// Explicitly closes the V4L2 output device.
+pub fn V4l2Sink.close(move s: V4l2Sink) needs { IoSinkSys } {
+    let V4l2Sink { handle, width: _, height: _ } = s
+    if handle != 0 {
+        IoSinkSys.v4l2_close(handle)
+    }
+}
+
+/// Probes dynamically loaded `libusb-1.0.so.0` returning `major*10000 + minor*100 + micro`, or `0`.
+pub fn probe_usb_version() -> i32 needs { IoSinkSys } {
+    IoSinkSys.usb_probe_version()
+}
+
+/// Counts attached USB devices exposing an ADB bulk interface (`0xFF/0x42/0x01`).
+pub fn count_adb_devices() -> i32 needs { IoSinkSys } fails { IoSinkError } {
+    let rc = IoSinkSys.usb_count_adb_devices()
+    if rc < 0 {
+        check_io_status(rc)?
+    }
+    rc
+}
+
+/// Linear direct USB handle for an attached Android ADB device and AOA2 HID control transfers.
+pub linear struct UsbDevice {
+    priv handle: u64
+    priv max_packet_size: u16
+}
+
+/// Opens the matching Android ADB USB device (or the first available when `serial` is `.None`).
+pub fn UsbDevice.open_adb(serial: Option<str>) -> UsbDevice needs { IoSinkSys } fails { IoSinkError } {
+    let max_pkt: Vec<u16> = [0]
+    let handle = match serial {
+        .None => IoSinkSys.usb_open_adb(c"", mut max_pkt)
+        .Some(s) => {
+            provide { std.mem.Arena } {
+                let c_serial = std.ffi.CStr.from_str(s) catch {
+                    std.Malformed { .. } => fail .InteriorNul
+                }
+                IoSinkSys.usb_open_adb(c_serial, mut max_pkt)
+            }
+        }
+    }
+    if handle == 0 {
+        fail .Unavailable
+    }
+    UsbDevice { handle: handle, max_packet_size: max_pkt[0] }
+}
+
+/// Opens an attached USB device for AOA2 HID control transfers without requiring or claiming an ADB interface.
+pub fn UsbDevice.open_aoa(serial: Option<str>) -> UsbDevice needs { IoSinkSys } fails { IoSinkError } {
+    let handle = match serial {
+        .None => IoSinkSys.usb_open_aoa(c"")
+        .Some(s) => {
+            provide { std.mem.Arena } {
+                let c_serial = std.ffi.CStr.from_str(s) catch {
+                    std.Malformed { .. } => fail .InteriorNul
+                }
+                IoSinkSys.usb_open_aoa(c_serial)
+            }
+        }
+    }
+    if handle == 0 {
+        fail .Unavailable
+    }
+    UsbDevice { handle: handle, max_packet_size: 0 }
+}
+
+/// Returns whether this handle still owns an open USB device session.
+pub fn UsbDevice.is_open(u: UsbDevice) -> bool {
+    u.handle != 0
+}
+
+/// Returns the underlying opaque native handle (`0` once closed).
+pub fn UsbDevice.handle(u: UsbDevice) -> u64 {
+    u.handle
+}
+
+/// Returns the ADB bulk endpoint `wMaxPacketSize` (typically 512 HS or 1024 SS).
+pub fn UsbDevice.max_packet_size(u: UsbDevice) -> u16 {
+    u.max_packet_size
+}
+
+/// Writes `data` to the ADB bulk OUT endpoint, optionally appending a zero-length packet.
+pub fn UsbDevice.bulk_write(
+    u: UsbDevice,
+    data: [u8],
+    send_zlp: bool,
+    timeout_ms: u32
+) -> u32 needs { IoSinkSys } fails { IoSinkError } {
+    if u.handle == 0 {
+        fail .InvalidHandle
+    }
+    if data.len() > 0x7FFF_FFFF {
+        fail .InvalidArg
+    }
+    let zlp_flag: i32 = if send_zlp { 1 } else { 0 }
+    let rc = IoSinkSys.usb_bulk_write(u.handle, data, data.len().to_u32(), zlp_flag, timeout_ms)
+    if rc < 0 {
+        check_io_status(rc)?
+    }
+    rc.to_u32()
+}
+
+/// Reads up to `out_buf.len()` bytes from the ADB bulk IN endpoint.
+pub fn UsbDevice.bulk_read(
+    u: UsbDevice,
+    mut out_buf: [u8],
+    timeout_ms: u32
+) -> u32 needs { IoSinkSys } fails { IoSinkError } {
+    if u.handle == 0 {
+        fail .InvalidHandle
+    }
+    if out_buf.is_empty() || out_buf.len() > 0x7FFF_FFFF {
+        fail .InvalidArg
+    }
+    let rc = IoSinkSys.usb_bulk_read(u.handle, mut out_buf, out_buf.len().to_u32(), timeout_ms)
+    if rc < 0 {
+        check_io_status(rc)?
+    }
+    rc.to_u32()
+}
+
+/// Registers an AOA2 HID accessory device (`ACCESSORY_REGISTER_HID = 54`).
+pub fn UsbDevice.aoa_register_hid(
+    u: UsbDevice,
+    accessory_id: u16,
+    desc_len: u16
+) needs { IoSinkSys } fails { IoSinkError } {
+    if u.handle == 0 {
+        fail .InvalidHandle
+    }
+    let rc = IoSinkSys.usb_aoa_register_hid(u.handle, accessory_id, desc_len)
+    check_io_status(rc)?
+}
+
+/// Sends an AOA2 HID report descriptor (`ACCESSORY_SET_HID_REPORT_DESC = 56`), chunked in C.
+pub fn UsbDevice.aoa_set_hid_report_desc(
+    u: UsbDevice,
+    accessory_id: u16,
+    desc: [u8]
+) needs { IoSinkSys } fails { IoSinkError } {
+    if u.handle == 0 {
+        fail .InvalidHandle
+    }
+    if desc.is_empty() || desc.len() > 65535 {
+        fail .InvalidArg
+    }
+    let rc = IoSinkSys.usb_aoa_set_hid_report_desc(u.handle, accessory_id, desc, desc.len().to_u16())
+    check_io_status(rc)?
+}
+
+/// Sends an AOA2 HID input report (`ACCESSORY_SEND_HID_EVENT = 57`).
+pub fn UsbDevice.aoa_send_hid_event(
+    u: UsbDevice,
+    accessory_id: u16,
+    report: [u8]
+) needs { IoSinkSys } fails { IoSinkError } {
+    if u.handle == 0 {
+        fail .InvalidHandle
+    }
+    if report.is_empty() || report.len() > 65535 {
+        fail .InvalidArg
+    }
+    let rc = IoSinkSys.usb_aoa_send_hid_event(u.handle, accessory_id, report, report.len().to_u16())
+    check_io_status(rc)?
+}
+
+/// Unregisters an AOA2 HID accessory device (`ACCESSORY_UNREGISTER_HID = 55`).
+pub fn UsbDevice.aoa_unregister_hid(
+    u: UsbDevice,
+    accessory_id: u16
+) needs { IoSinkSys } fails { IoSinkError } {
+    if u.handle == 0 {
+        fail .InvalidHandle
+    }
+    let rc = IoSinkSys.usb_aoa_unregister_hid(u.handle, accessory_id)
+    check_io_status(rc)?
+}
+
+/// Explicitly releases the ADB interface (if claimed) and closes the USB device and libusb context.
+pub fn UsbDevice.close(move u: UsbDevice) needs { IoSinkSys } {
+    let UsbDevice { handle, max_packet_size: _ } = u
+    if handle != 0 {
+        IoSinkSys.usb_close(handle)
+    }
+}
+
+/// Verifies `path` is a non-symlink directory owned by the effective user and sets mode `0700`.
+pub fn ipc_harden_dir(path: str) needs { IoSinkSys } fails { IoSinkError } {
+    if path.is_empty() {
+        fail .InvalidArg
+    }
+    let rc = provide { std.mem.Arena } {
+        let c_path = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => fail .InteriorNul
+        }
+        IoSinkSys.ipc_harden_dir(c_path)
+    }
+    check_io_status(rc)?
+}
+
+/// Verifies `path` is not a symlink and is owned by the effective user, then sets mode `0600`.
+pub fn ipc_chmod_0600(path: str) needs { IoSinkSys } fails { IoSinkError } {
+    if path.is_empty() {
+        fail .InvalidArg
+    }
+    let rc = provide { std.mem.Arena } {
+        let c_path = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => fail .InteriorNul
+        }
+        IoSinkSys.ipc_chmod_0600(c_path)
+    }
+    check_io_status(rc)?
+}

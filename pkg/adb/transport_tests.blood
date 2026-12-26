@@ -1,0 +1,1337 @@
+namespace hydraulics.adb
+
+// ---------------------------------------------------------------------------
+// Pure unit tests
+// ---------------------------------------------------------------------------
+
+test "parse_adb_server_socket handles defaults, IPv4, IPv6, bare port, and bad inputs" {
+    assert parse_adb_server_socket(.None) == Endpoint { host: "127.0.0.1", port: 5037 }
+    assert parse_adb_server_socket(.Some("")) == Endpoint { host: "127.0.0.1", port: 5037 }
+    assert parse_adb_server_socket(.Some("unix:/tmp/adb.sock")) == Endpoint { host: "127.0.0.1", port: 5037 }
+    assert parse_adb_server_socket(.Some("tcp:127.0.0.1:5037")) == Endpoint { host: "127.0.0.1", port: 5037 }
+    assert parse_adb_server_socket(.Some("  tcp:10.0.0.2:15037  ")) == Endpoint { host: "10.0.0.2", port: 15037 }
+    assert parse_adb_server_socket(.Some("tcp:[::1]:5038")) == Endpoint { host: "::1", port: 5038 }
+    assert parse_adb_server_socket(.Some("tcp:6000")) == Endpoint { host: "127.0.0.1", port: 6000 }
+    assert parse_adb_server_socket(.Some("tcp:127.0.0.1:0")) == Endpoint { host: "127.0.0.1", port: 5037 }
+    assert parse_adb_server_socket(.Some("tcp:127.0.0.1:70000")) == Endpoint { host: "127.0.0.1", port: 5037 }
+    assert parse_adb_server_socket(.Some("tcp::5037")) == Endpoint { host: "127.0.0.1", port: 5037 }
+    assert parse_adb_server_socket(.Some("tcp:127.0.0.1:abc")) == Endpoint { host: "127.0.0.1", port: 5037 }
+    assert parse_adb_server_socket(.Some("tcp:[::1]5038")) == Endpoint { host: "127.0.0.1", port: 5037 }
+}
+
+test "scrcpy_socket_name masks to 31 bits and formats SCID_NONE as plain scrcpy" {
+    assert scrcpy_socket_name(SCID_NONE) == "scrcpy"
+    assert scrcpy_socket_name(0) == "scrcpy_00000000"
+    assert scrcpy_socket_name(0x1234_5678) == "scrcpy_12345678"
+    assert scrcpy_socket_name(0x89AB_CDEF) == "scrcpy_09abcdef"
+}
+
+test "next_backoff_ms ramps 5 -> 10 -> 20 -> 40 and caps at 40" {
+    assert next_backoff_ms(0) == 5
+    assert next_backoff_ms(5) == 10
+    assert next_backoff_ms(10) == 20
+    assert next_backoff_ms(20) == 40
+    assert next_backoff_ms(40) == 40
+    assert next_backoff_ms(100) == 40
+}
+
+test "plan_tunnel selects direct, reverse, or force_forward cleanly" {
+    let ep = Endpoint.default()
+    let spec = TunnelSpec { serial: "emulator-5554", scid: 0x42 }
+    let direct = plan_tunnel(ep, spec, .PreferDirect)
+    assert direct.mode == .DirectSmartAbstract && direct.socket_name == "scrcpy_00000042"
+    let rev = plan_tunnel(ep, spec, .PreferReverse)
+    assert rev.mode == .Reverse
+    let forced = plan_tunnel(ep, TunnelSpec { force_forward: true, ..spec }, .PreferDirect)
+    assert forced.mode == .Forward
+}
+
+// ---------------------------------------------------------------------------
+// Mock ADB server over std.sim.NetEnv + Tasks.Deterministic
+// ---------------------------------------------------------------------------
+
+priv struct MockAdbConfig {
+    reverse_mode: MockReverseMode = .DoubleOkay
+    forward_mode: MockForwardMode = .DoubleOkay
+    devices_reply: str = "emulator-5554\tdevice product:sdk model:Pixel_9 transport_id:1\n"
+    fail_devices: bool = false
+    fail_sync: bool = false
+    fail_localabstract: bool = false
+    send_dummy_on_abstract: bool = true
+    dummy_byte: u8 = 0
+}
+
+@derive(Copy, Eq)
+priv enum MockReverseMode {
+    SingleOkay
+    DoubleOkay
+    FailFirst
+    FailSecond
+}
+
+@derive(Copy, Eq)
+priv enum MockForwardMode {
+    SingleOkay
+    DoubleOkay
+    FailFirst
+    FailSecond
+}
+
+priv struct MockAdbRecord {
+    commands: Vec<str> = []
+    pushed_spec: str = ""
+    pushed_data: Vec<u8> = []
+    data_chunks: Vec<u64> = []
+    saw_quit: bool = false
+    stream_rx: Vec<u8> = []
+}
+
+priv fn mock_send_okay(fd: std.os.Fd) needs { std.sys.Net } fails { AdbSmartError } {
+    send_all(fd, b"OKAY")?
+}
+
+priv fn mock_send_fail(fd: std.os.Fd, msg: str) needs { std.sys.Net } fails { AdbSmartError } {
+    let tx = std.bytes.Bytes.with_capacity(8 + msg.len())
+    tx.push_bytes(b"FAIL")
+    let n = msg.len()
+    let hi = "0123456789abcdef"
+    tx.push_byte(hi.byte((n >> 12) & 0xf))
+    tx.push_byte(hi.byte((n >> 8) & 0xf))
+    tx.push_byte(hi.byte((n >> 4) & 0xf))
+    tx.push_byte(hi.byte(n & 0xf))
+    tx.push_str(msg)
+    send_all_bytes(fd, tx)?
+}
+
+priv fn mock_send_payload(fd: std.os.Fd, body: str) needs { std.sys.Net } fails { AdbSmartError } {
+    let tx = std.bytes.Bytes.with_capacity(4 + body.len())
+    let n = body.len()
+    let hi = "0123456789abcdef"
+    tx.push_byte(hi.byte((n >> 12) & 0xf))
+    tx.push_byte(hi.byte((n >> 8) & 0xf))
+    tx.push_byte(hi.byte((n >> 4) & 0xf))
+    tx.push_byte(hi.byte(n & 0xf))
+    tx.push_str(body)
+    send_all_bytes(fd, tx)?
+}
+
+priv fn mock_read_cmd(fd: std.os.Fd) -> str needs { std.sys.Net } fails { AdbSmartError } {
+    read_smart_payload(fd)?
+}
+
+priv fn mock_accept_yield(listener: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net } fails { std.sys.IoError } {
+    loop (spins: u64 = 0) {
+        if spins >= 2048 {
+            return .None
+        }
+        let step: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Net.accept(listener)?)
+        } catch {
+            e => .Err(e),
+        }
+        match move step {
+            .Ok(fd) => return .Some(move fd),
+            .Err(err) => {
+                if err.kind is .WouldBlock {
+                    std.tasks.fiber_yield()
+                    continue(spins + 1)
+                }
+                fail err
+            },
+        }
+    }
+}
+
+priv fn mock_handle_sync(
+    fd: std.os.Fd,
+    cfg: MockAdbConfig,
+    rec_shared: std.sync.Shared<std.sync.Mutex<MockAdbRecord>>,
+) needs { std.sys.Net } fails { AdbSmartError } {
+    mock_send_okay(fd)?
+    let hdr = std.bytes.Bytes.with_capacity(8)
+    recv_exact(fd, 8, mut hdr)?
+    let id: [u8] = hdr.view_of()[0..4]
+    let len = std.bytes.load_u32_le(hdr.view_of(), 4).to_u64()
+    if id != b"SEND"[..] {
+        fail .Protocol("expected SEND")
+    }
+    let spec_buf = std.bytes.Bytes.with_capacity(len)
+    recv_exact(fd, len, mut spec_buf)?
+    let spec_str = try {
+        spec_buf.to_str()?
+    } catch {
+        std.Malformed { .. } => fail .Protocol("bad utf-8 spec"),
+    }
+    std.sync.Shared.with_mutex<MockAdbRecord, ()>(rec_shared) { mut rec =>
+        rec.pushed_spec = spec_str
+        rec.pushed_data.clear()
+        rec.data_chunks.clear()
+        rec.saw_quit = false
+    }
+    loop {
+        let fhdr = std.bytes.Bytes.with_capacity(8)
+        recv_exact(fd, 8, mut fhdr)?
+        let fid: [u8] = fhdr.view_of()[0..4]
+        let flen = std.bytes.load_u32_le(fhdr.view_of(), 4).to_u64()
+        if fid == b"DATA"[..] {
+            let payload = std.bytes.Bytes.with_capacity(flen)
+            recv_exact(fd, flen, mut payload)?
+            std.sync.Shared.with_mutex<MockAdbRecord, ()>(rec_shared) { mut rec =>
+                rec.data_chunks.push(flen)
+                rec.pushed_data.push_bytes(payload.view_of())
+            }
+            continue
+        }
+        if fid == b"DONE"[..] {
+            break
+        }
+        fail .Protocol("expected DATA or DONE")
+    }
+    if cfg.fail_sync {
+        let msg = "read-only file system"
+        let rep = std.bytes.Bytes.with_capacity(8 + msg.len())
+        rep.push_bytes(b"FAIL")
+        rep.push_u32_le(msg.len().to_u32())
+        rep.push_str(msg)
+        send_all_bytes(fd, rep)?
+        return
+    }
+    let ok_rep = std.bytes.Bytes.with_capacity(8)
+    ok_rep.push_bytes(b"OKAY")
+    ok_rep.push_u32_le(0u32)
+    send_all_bytes(fd, ok_rep)?
+
+    let qhdr = std.bytes.Bytes.with_capacity(8)
+    recv_exact(fd, 8, mut qhdr)?
+    if qhdr.view_of()[0..4] == b"QUIT"[..] {
+        std.sync.Shared.with_mutex<MockAdbRecord, ()>(rec_shared) { mut rec =>
+            rec.saw_quit = true
+        }
+    }
+}
+
+priv fn mock_handle_conn(
+    move fd: std.os.Fd,
+    cfg: MockAdbConfig,
+    rec_shared: std.sync.Shared<std.sync.Mutex<MockAdbRecord>>,
+) needs { std.sys.Net } fails { AdbSmartError } {
+    defer std.sys.Net.close_quiet(move fd)
+    let cmd = mock_read_cmd(fd)?
+    std.sync.Shared.with_mutex<MockAdbRecord, ()>(rec_shared) { mut rec =>
+        rec.commands.push(cmd.clone())
+    }
+    if cmd == "host:version" {
+        mock_send_okay(fd)?
+        mock_send_payload(fd, "0029")?
+        return
+    }
+    if cmd == "host:devices-l" {
+        if cfg.fail_devices {
+            mock_send_fail(fd, "device unauthorized")?
+            return
+        }
+        mock_send_okay(fd)?
+        mock_send_payload(fd, cfg.devices_reply)?
+        return
+    }
+    if cmd.starts_with("host-serial:") {
+        if cmd.contains(":reverse:") {
+            mock_send_fail(fd, "reverse is a transport service, not host-serial")?
+            return
+        }
+        if cmd.contains(":forward:killforward:") {
+            mock_send_fail(fd, "use host-serial:<serial>:killforward:<local>")?
+            return
+        }
+        if cmd.contains(":killforward:") {
+            match cfg.forward_mode {
+                .SingleOkay => { mock_send_okay(fd)? },
+                .DoubleOkay | .FailFirst | .FailSecond => { mock_send_okay(fd)?; mock_send_okay(fd)? },
+            }
+            return
+        }
+        if cmd.contains(":forward:") {
+            match cfg.forward_mode {
+                .SingleOkay => { mock_send_okay(fd)? },
+                .DoubleOkay => { mock_send_okay(fd)?; mock_send_okay(fd)? },
+                .FailFirst => { mock_send_fail(fd, "cannot bind listener")? },
+                .FailSecond => { mock_send_okay(fd)?; mock_send_fail(fd, "port busy")? },
+            }
+            return
+        }
+        mock_send_fail(fd, "unknown host-serial command")?
+        return
+    }
+    if cmd.starts_with("host:transport:") {
+        mock_send_okay(fd)?
+        let sub = mock_read_cmd(fd)?
+        std.sync.Shared.with_mutex<MockAdbRecord, ()>(rec_shared) { mut rec =>
+            rec.commands.push(sub.clone())
+        }
+        if sub.starts_with("reverse:forward:") {
+            match cfg.reverse_mode {
+                .SingleOkay => { mock_send_okay(fd)? },
+                .DoubleOkay => { mock_send_okay(fd)?; mock_send_okay(fd)? },
+                .FailFirst => { mock_send_fail(fd, "cannot reverse over tcp")? },
+                .FailSecond => { mock_send_okay(fd)?; mock_send_fail(fd, "reverse rejected")? },
+            }
+            return
+        }
+        if sub.starts_with("reverse:killforward:") {
+            match cfg.reverse_mode {
+                .SingleOkay => { mock_send_okay(fd)? },
+                .DoubleOkay | .FailFirst | .FailSecond => { mock_send_okay(fd)?; mock_send_okay(fd)? },
+            }
+            return
+        }
+        if sub == "sync:" {
+            mock_handle_sync(fd, cfg, rec_shared)?
+            return
+        }
+        if sub.starts_with("localabstract:") {
+            if cfg.fail_localabstract {
+                mock_send_fail(fd, "socket closed")?
+                return
+            }
+            mock_send_okay(fd)?
+            if cfg.send_dummy_on_abstract {
+                send_all(fd, [cfg.dummy_byte])?
+            }
+            let ping = std.bytes.Bytes.with_capacity(4)
+            recv_exact(fd, 4, mut ping)?
+            std.sync.Shared.with_mutex<MockAdbRecord, ()>(rec_shared) { mut rec =>
+                rec.stream_rx.push_bytes(ping.view_of())
+            }
+            send_all(fd, b"PONG")?
+            return
+        }
+        if sub.starts_with("shell:") {
+            mock_send_okay(fd)?
+            send_all(fd, b"server-started\n")?
+            return
+        }
+        mock_send_fail(fd, "unknown device service")?
+        return
+    }
+    mock_send_fail(fd, "unknown host command")?
+}
+
+priv fn wait_ready(ready: std.sync.Atomic<bool>) {
+    loop (spins: u64 = 0) {
+        if ready.load(.Acquire) || spins >= 2048 {
+            break
+        }
+        std.tasks.fiber_yield()
+        continue(spins + 1)
+    }
+}
+
+priv fn serve_mock_adb_on(
+    port: u16,
+    ready: std.sync.Atomic<bool>,
+    count: u64,
+    cfg: MockAdbConfig,
+    move rec_shared: std.sync.Shared<std.sync.Mutex<MockAdbRecord>>,
+) -> Result<(), AdbSmartError> needs { std.sys.Net } {
+    defer std.sync.Shared.release_mutex<MockAdbRecord>(move rec_shared)
+    let listener = try {
+        listen_mock_adb(port)?
+    } catch {
+        e => {
+            ready.store(true, .Release)
+            return .Err(.Io(e))
+        },
+    }
+    ready.store(true, .Release)
+    defer std.sys.Net.close_quiet(move listener)
+    for _ in 0..count {
+        let acc = try {
+            mock_accept_yield(listener)?
+        } catch {
+            e => return .Err(.Io(e)),
+        }
+        let .Some(conn) = acc else {
+            return .Err(.Truncated)
+        }
+        let handled: Result<(), AdbSmartError> = try {
+            mock_handle_conn(move conn, cfg, rec_shared)?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        if handled is .Err(err) {
+            return .Err(err)
+        }
+    }
+    .Ok(())
+}
+
+priv fn listen_mock_adb(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(port),
+        std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8 },
+    )?
+}
+
+priv fn wait_and_serve_forward_on(
+    port: u16,
+    ready: std.sync.Atomic<bool>,
+    drop_attempts: u64,
+    dummy_byte: u8,
+) -> Result<(), AdbSmartError> needs { std.sys.Net } {
+    let listener = try {
+        listen_mock_adb(port)?
+    } catch {
+        e => {
+            ready.store(true, .Release)
+            return .Err(.Io(e))
+        },
+    }
+    ready.store(true, .Release)
+    defer std.sys.Net.close_quiet(move listener)
+    for _ in 0..drop_attempts {
+        let acc = try {
+            mock_accept_yield(listener)?
+        } catch {
+            e => return .Err(.Io(e)),
+        }
+        let .Some(conn) = acc else {
+            return .Err(.Truncated)
+        }
+        std.sys.Net.close_quiet(move conn)
+    }
+    let acc = try {
+        mock_accept_yield(listener)?
+    } catch {
+        e => return .Err(.Io(e)),
+    }
+    let .Some(conn) = acc else {
+        return .Err(.Truncated)
+    }
+    defer std.sys.Net.close_quiet(move conn)
+    try {
+        send_all(conn, [dummy_byte])?
+        send_all(conn, b"HI")?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+}
+
+/// Wrapping `std.sys.Net` layer for deterministic VM fiber tests: yields on `WouldBlock` so the
+/// peer fiber makes progress while still surfacing `WouldBlock` to exercise `smart_socket`'s
+/// retry loops.
+priv layer YieldingSimNet: std.sys.Net needs { std.sys.Net } {
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut into, max_bytes)?)
+        } catch {
+            e => .Err(e),
+        }
+        match res {
+            .Ok(n) => n,
+            .Err(err) => {
+                if err.kind is .WouldBlock {
+                    std.tasks.fiber_yield()
+                }
+                fail err
+            },
+        }
+    }
+
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(fd, tx, from)?)
+        } catch {
+            e => .Err(e),
+        }
+        match res {
+            .Ok(n) => n,
+            .Err(err) => {
+                if err.kind is .WouldBlock {
+                    std.tasks.fiber_yield()
+                }
+                fail err
+            },
+        }
+    }
+
+    ..
+}
+
+// ---------------------------------------------------------------------------
+// SimNet + Tasks.Deterministic smart-socket tests
+// ---------------------------------------------------------------------------
+
+test "smart_version, smart_devices_l, and FAIL propagation work over SimNet" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic, YieldingSimNet,
+    } {
+        let rec = std.sync.Shared.new_mutex<MockAdbRecord>(MockAdbRecord {})
+        defer std.sync.Shared.release_mutex<MockAdbRecord>(move rec)
+        let ready = std.sync.Atomic.new<bool>(false)
+
+        let (srv_res, cli_res) = scope {
+            let srv = fork {
+                serve_mock_adb_on(5037, ready, 2, MockAdbConfig {}, rec.share())
+            }
+            wait_ready(ready)
+            let ep = Endpoint.default()
+            let got: Result<(str, str), AdbSmartError> = try {
+                let v = smart_version(ep)?
+                let d = smart_devices_l(ep)?
+                .Ok((v, d))
+            } catch {
+                e => .Err(e),
+            }
+            (std.tasks.Task.join_ok(move srv), got)
+        }
+        assert srv_res is .Ok(())
+        assert cli_res is .Ok((ver, devs)) && ver == "0029" && devs.contains("emulator-5554")
+
+        // Separate run verifying FAIL error propagation.
+        let rec2 = std.sync.Shared.new_mutex<MockAdbRecord>(MockAdbRecord {})
+        defer std.sync.Shared.release_mutex<MockAdbRecord>(move rec2)
+        let ready2 = std.sync.Atomic.new<bool>(false)
+        let (srv_res2, got_err) = scope {
+            let srv = fork {
+                serve_mock_adb_on(5037, ready2, 1, MockAdbConfig { fail_devices: true }, rec2.share())
+            }
+            wait_ready(ready2)
+            let res: Result<str, AdbSmartError> = try {
+                .Ok(smart_devices_l(Endpoint.default())?)
+            } catch {
+                e => .Err(e),
+            }
+            (std.tasks.Task.join_ok(move srv), res)
+        }
+        assert srv_res2 is .Ok(())
+        assert got_err is .Err(.ServerFail("device unauthorized"))
+        assert std.sim.NetCtrl.open_socket_count() == 0
+    }
+}
+
+test "smart_push_bytes chunks payloads over 64 KiB cleanly and sends QUIT" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic, YieldingSimNet,
+    } {
+        let payload: Vec<u8> = Vec.with_capacity(150_000)
+        for i in 0..150_000 {
+            payload.push(((i * 37 + 13) & 0xff).to_u8())
+        }
+        let rec = std.sync.Shared.new_mutex<MockAdbRecord>(MockAdbRecord {})
+        defer std.sync.Shared.release_mutex<MockAdbRecord>(move rec)
+        let ready = std.sync.Atomic.new<bool>(false)
+
+        let (srv_res, push_res) = scope {
+            let srv = fork {
+                serve_mock_adb_on(5037, ready, 1, MockAdbConfig {}, rec.share())
+            }
+            wait_ready(ready)
+            let res: Result<(), AdbSmartError> = try {
+                smart_push_bytes(
+                    Endpoint.default(),
+                    "emulator-5554",
+                    "/data/local/tmp/scrcpy-server.jar",
+                    0o644,
+                    payload.view_of(),
+                )?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            }
+            (std.tasks.Task.join_ok(move srv), res)
+        }
+        assert srv_res is .Ok(())
+        assert push_res is .Ok(())
+        let spec_ok = false
+        let chunks_ok = false
+        let data_ok = false
+        let quit_ok = false
+        std.sync.Shared.with_mutex<MockAdbRecord, ()>(rec) { mut r =>
+            spec_ok = r.pushed_spec == "/data/local/tmp/scrcpy-server.jar,420"
+            chunks_ok = r.data_chunks.len() == 3
+                && r.data_chunks[0] == 65_536
+                && r.data_chunks[1] == 65_536
+                && r.data_chunks[2] == 18_928
+            data_ok = r.pushed_data == payload
+            quit_ok = r.saw_quit
+        }
+        assert spec_ok && chunks_ok && data_ok && quit_ok
+        assert std.sim.NetCtrl.open_socket_count() == 0
+    }
+}
+
+test "smart_push_bytes propagates sync FAIL responses and rejects paths over ADB_SYNC_MAX_PATH" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic, YieldingSimNet,
+    } {
+        // Oversized remote path fails locally with TooLarge before opening any socket.
+        let long_bytes = Vec.filled<u8>(ADB_SYNC_MAX_PATH, 'x')
+        let long_path = std.text.from_utf8_lossy(long_bytes)
+        let too_big: Result<(), AdbSmartError> = try {
+            smart_push_bytes(Endpoint.default(), "dev1", long_path, 0o644, b"abc")?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        assert too_big is .Err(.TooLarge)
+        assert std.sim.NetCtrl.open_socket_count() == 0
+
+        let rec = std.sync.Shared.new_mutex<MockAdbRecord>(MockAdbRecord {})
+        defer std.sync.Shared.release_mutex<MockAdbRecord>(move rec)
+        let ready = std.sync.Atomic.new<bool>(false)
+        let (srv_res, push_res) = scope {
+            let srv = fork {
+                serve_mock_adb_on(5037, ready, 1, MockAdbConfig { fail_sync: true }, rec.share())
+            }
+            wait_ready(ready)
+            let res: Result<(), AdbSmartError> = try {
+                smart_push_bytes(Endpoint.default(), "dev1", "/system/nope", 0o644, b"abc")?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            }
+            (std.tasks.Task.join_ok(move srv), res)
+        }
+        assert srv_res is .Ok(())
+        assert push_res is .Err(.ServerFail("read-only file system"))
+        assert std.sim.NetCtrl.open_socket_count() == 0
+    }
+}
+
+test "open_tunnel falls back from reverse FAIL to forward and connect verifies 0x00 dummy byte" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic, YieldingSimNet,
+    } {
+        let rec = std.sync.Shared.new_mutex<MockAdbRecord>(MockAdbRecord {})
+        defer std.sync.Shared.release_mutex<MockAdbRecord>(move rec)
+        let ready = std.sync.Atomic.new<bool>(false)
+        let spec = TunnelSpec { serial: "wifi-dev:5555", scid: 0x00AB_CD01, port_min: 27183, port_max: 27185 }
+
+        // 1) reverse fails -> automatic forward fallback -> remove on close.
+        let (srv_res, open_res) = scope {
+            let srv = fork {
+                serve_mock_adb_on(
+                    5037,
+                    ready,
+                    3,
+                    MockAdbConfig { reverse_mode: .FailFirst, forward_mode: .DoubleOkay },
+                    rec.share(),
+                )
+            }
+            wait_ready(ready)
+            let res: Result<(TunnelMode, u16, bool), AdbSmartError> = try {
+                let tunnel = open_tunnel(Endpoint.default(), spec)?
+                let mode = tunnel.mode()
+                let port: u16 = tunnel.local_port() ?? 0
+                let closed_ok = close_tunnel(move tunnel) is .Ok(())
+                .Ok((mode, port, closed_ok))
+            } catch {
+                e => .Err(e),
+            }
+            (std.tasks.Task.join_ok(move srv), res)
+        }
+        assert srv_res is .Ok(())
+        assert open_res is .Ok((mode, port, closed_ok)) && mode == .Forward && port == 27183 && closed_ok
+        let fwd_cmds_ok = false
+        std.sync.Shared.with_mutex<MockAdbRecord, ()>(rec) { mut r =>
+            fwd_cmds_ok = r.commands.len() == 4
+                && r.commands[0] == "host:transport:wifi-dev:5555"
+                && r.commands[1] == "reverse:forward:localabstract:scrcpy_00abcd01;tcp:27183"
+                && r.commands[2] == "host-serial:wifi-dev:5555:forward:tcp:27183;localabstract:scrcpy_00abcd01"
+                && r.commands[3] == "host-serial:wifi-dev:5555:killforward:tcp:27183"
+        }
+        assert fwd_cmds_ok
+
+        // 2) Forward connect retries with 5ms -> 10ms -> 20ms backoff until 0x00 dummy byte arrives.
+        let fwd_ready = std.sync.Atomic.new<bool>(false)
+        let t0 = std.sim.ClockCtrl.peek_ns()
+        let (fwd_srv_res, dial_res) = scope {
+            let srv = fork { wait_and_serve_forward_on(27183, fwd_ready, 3, 0u8) }
+            wait_ready(fwd_ready)
+            let res: Result<str, AdbSmartError> = try {
+                let sock = connect_forward_with_backoff(Endpoint.default(), 27183, .ExpectZero, 6)?
+                defer std.sys.Net.close_quiet(move sock)
+                let buf = std.bytes.Bytes.with_capacity(2)
+                recv_exact(sock, 2, mut buf)?
+                let text = try { buf.to_str()? } catch { std.Malformed { .. } => fail AdbSmartError.Protocol("bad utf-8") }
+                .Ok(text)
+            } catch {
+                e => .Err(e),
+            }
+            (std.tasks.Task.join_ok(move srv), res)
+        }
+        let elapsed_ms = (std.sim.ClockCtrl.peek_ns() - t0) / 1_000_000
+        assert fwd_srv_res is .Ok(())
+        assert dial_res is .Ok("HI")
+        assert elapsed_ms == 35
+        assert std.sim.NetCtrl.open_socket_count() == 0
+    }
+}
+
+test "smart_forward rejects OKAY followed by FAIL and non-zero dummy byte fails Protocol" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic, YieldingSimNet,
+    } {
+        let rec = std.sync.Shared.new_mutex<MockAdbRecord>(MockAdbRecord {})
+        defer std.sync.Shared.release_mutex<MockAdbRecord>(move rec)
+        let ready = std.sync.Atomic.new<bool>(false)
+        let (srv_res, fwd_res) = scope {
+            let srv = fork {
+                serve_mock_adb_on(5037, ready, 1, MockAdbConfig { forward_mode: .FailSecond }, rec.share())
+            }
+            wait_ready(ready)
+            let res: Result<(), AdbSmartError> = try {
+                smart_forward(Endpoint.default(), "dev1", "tcp:27183", "localabstract:scrcpy")?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            }
+            (std.tasks.Task.join_ok(move srv), res)
+        }
+        assert srv_res is .Ok(())
+        assert fwd_res is .Err(.ServerFail("port busy"))
+
+        let bad_ready = std.sync.Atomic.new<bool>(false)
+        let (bad_srv_res, bad_conn) = scope {
+            let srv = fork { wait_and_serve_forward_on(27184, bad_ready, 0, 0x42u8) }
+            wait_ready(bad_ready)
+            let res: Result<(), AdbSmartError> = try {
+                let fd = connect_forward_with_backoff(Endpoint.default(), 27184, .ExpectZero, 3)?
+                std.sys.Net.close_quiet(move fd)
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            }
+            (std.tasks.Task.join_ok(move srv), res)
+        }
+        assert bad_srv_res is .Ok(())
+        assert bad_conn is .Err(.Protocol(_))
+        assert std.sim.NetCtrl.open_socket_count() == 0
+    }
+}
+
+test "open_reverse_tunnel skips busy port, removes failed reverse rule, and cleans up on close" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic, YieldingSimNet,
+    } {
+        let blocker = listen_mock_adb(27183)?
+        defer std.sys.Net.close_quiet(move blocker)
+
+        let rec = std.sync.Shared.new_mutex<MockAdbRecord>(MockAdbRecord {})
+        defer std.sync.Shared.release_mutex<MockAdbRecord>(move rec)
+        let ready = std.sync.Atomic.new<bool>(false)
+        let spec = TunnelSpec { serial: "usb1", scid: 7, port_min: 27183, port_max: 27185 }
+
+        // Calls: reverse(27183), killforward(27183), reverse(27184), killforward(27184).
+        let (srv_res, rev_res) = scope {
+            let srv = fork {
+                serve_mock_adb_on(5037, ready, 4, MockAdbConfig { reverse_mode: .SingleOkay }, rec.share())
+            }
+            wait_ready(ready)
+            let res: Result<(TunnelMode, u16, bool), AdbSmartError> = try {
+                let tunnel = open_tunnel(Endpoint.default(), spec)?
+                let mode = tunnel.mode()
+                let p: u16 = tunnel.local_port() ?? 0
+                let closed_ok = close_tunnel(move tunnel) is .Ok(())
+                .Ok((mode, p, closed_ok))
+            } catch {
+                e => .Err(e),
+            }
+            (std.tasks.Task.join_ok(move srv), res)
+        }
+        assert srv_res is .Ok(())
+        assert rev_res is .Ok((mode, p, closed_ok)) && mode == .Reverse && p == 27184 && closed_ok
+        let saw_cleanup = false
+        std.sync.Shared.with_mutex<MockAdbRecord, ()>(rec) { mut r =>
+            saw_cleanup = r.commands.len() == 8
+                && r.commands[0] == "host:transport:usb1"
+                && r.commands[1] == "reverse:forward:localabstract:scrcpy_00000007;tcp:27183"
+                && r.commands[2] == "host:transport:usb1"
+                && r.commands[3] == "reverse:killforward:localabstract:scrcpy_00000007"
+                && r.commands[4] == "host:transport:usb1"
+                && r.commands[5] == "reverse:forward:localabstract:scrcpy_00000007;tcp:27184"
+                && r.commands[6] == "host:transport:usb1"
+                && r.commands[7] == "reverse:killforward:localabstract:scrcpy_00000007"
+        }
+        assert saw_cleanup
+    }
+}
+
+test "mock_handle_conn rejects invalid host-serial reverse and forward:killforward routing" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic, YieldingSimNet,
+    } {
+        let rec = std.sync.Shared.new_mutex<MockAdbRecord>(MockAdbRecord {})
+        defer std.sync.Shared.release_mutex<MockAdbRecord>(move rec)
+        let ready = std.sync.Atomic.new<bool>(false)
+        let (srv_res, cli_res) = scope {
+            let srv = fork { serve_mock_adb_on(5037, ready, 2, MockAdbConfig {}, rec.share()) }
+            wait_ready(ready)
+            let ep = Endpoint.default()
+            let res: Result<(AdbSmartError, AdbSmartError), AdbSmartError> = try {
+                let e1: Result<(), AdbSmartError> = try {
+                    let fd = smart_connect(ep)?
+                    defer std.sys.Net.close_quiet(move fd)
+                    send_smart_cmd(fd, "host-serial:usb1:reverse:forward:localabstract:x;tcp:27183")?
+                    read_smart_status(fd)?
+                    .Ok(())
+                } catch {
+                    e => .Err(e),
+                }
+                let e2: Result<(), AdbSmartError> = try {
+                    let fd = smart_connect(ep)?
+                    defer std.sys.Net.close_quiet(move fd)
+                    send_smart_cmd(fd, "host-serial:usb1:forward:killforward:tcp:27183")?
+                    read_smart_status(fd)?
+                    .Ok(())
+                } catch {
+                    e => .Err(e),
+                }
+                match (e1, e2) {
+                    (.Err(a), .Err(b)) => .Ok((a, b)),
+                    _ => fail AdbSmartError.Protocol("expected mock server to reject invalid host-serial commands"),
+                }
+            } catch {
+                e => .Err(e),
+            }
+            (std.tasks.Task.join_ok(move srv), res)
+        }
+        assert srv_res is .Ok(())
+        assert cli_res is .Ok((.ServerFail(_), .ServerFail(_)))
+        assert std.sim.NetCtrl.open_socket_count() == 0
+    }
+}
+
+test "smart_open_localabstract and smart_open_shell stream directly with zero TCP tunnel setup" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic, YieldingSimNet,
+    } {
+        let rec = std.sync.Shared.new_mutex<MockAdbRecord>(MockAdbRecord {})
+        defer std.sync.Shared.release_mutex<MockAdbRecord>(move rec)
+        let ready = std.sync.Atomic.new<bool>(false)
+        let spec = TunnelSpec { serial: "usb1", scid: 0x10 }
+
+        let (srv_res, io_res) = scope {
+            let srv = fork { serve_mock_adb_on(5037, ready, 2, MockAdbConfig {}, rec.share()) }
+            wait_ready(ready)
+            let res: Result<(str, str), AdbSmartError> = try {
+                let direct = open_direct_smart_abstract(Endpoint.default(), spec)?
+                let pong_text = match move direct {
+                    .DirectSmartAbstract { stream_fd, .. } => {
+                        defer std.sys.Net.close_quiet(move stream_fd)
+                        send_all(stream_fd, b"PING")?
+                        let rx = std.bytes.Bytes.with_capacity(4)
+                        recv_exact(stream_fd, 4, mut rx)?
+                        try { rx.to_str()? } catch { std.Malformed { .. } => fail AdbSmartError.Protocol("bad utf-8") }
+                    },
+                    other => {
+                        let _ = close_tunnel_quiet(move other)
+                        ""
+                    },
+                }
+                let sh_fd = smart_open_shell(Endpoint.default(), "usb1", "CLASSPATH=/data/local/tmp/s app_process /")?
+                defer std.sys.Net.close_quiet(move sh_fd)
+                let sh_buf = std.bytes.Bytes.with_capacity(15)
+                recv_exact(sh_fd, 15, mut sh_buf)?
+                let sh_text = try { sh_buf.to_str()? } catch { std.Malformed { .. } => fail AdbSmartError.Protocol("bad utf-8") }
+                .Ok((pong_text, sh_text))
+            } catch {
+                e => .Err(e),
+            }
+            (std.tasks.Task.join_ok(move srv), res)
+        }
+        assert srv_res is .Ok(())
+        assert io_res is .Ok((pong, shell_out)) && pong == "PONG" && shell_out == "server-started\n"
+        let saw_ping = false
+        std.sync.Shared.with_mutex<MockAdbRecord, ()>(rec) { mut r =>
+            saw_ping = r.stream_rx == b"PING"
+        }
+        assert saw_ping
+        assert std.sim.NetCtrl.open_socket_count() == 0
+    }
+}
+
+test "smart-socket survives short_io and eagain_one_in fault injection without hangs" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic, YieldingSimNet,
+    } {
+        std.sim.Env.seed(42)
+        std.sim.Env.set_net_faults(std.sim.NetFaults {
+            short_io: true,
+            eagain_one_in: 3,
+        })
+
+        let payload: Vec<u8> = Vec.with_capacity(70_000)
+        for i in 0..70_000 {
+            payload.push(((i * 19 + 7) & 0xff).to_u8())
+        }
+        let rec = std.sync.Shared.new_mutex<MockAdbRecord>(MockAdbRecord {})
+        defer std.sync.Shared.release_mutex<MockAdbRecord>(move rec)
+        let ready = std.sync.Atomic.new<bool>(false)
+
+        let (srv_res, cli_res) = scope {
+            let srv = fork { serve_mock_adb_on(5037, ready, 2, MockAdbConfig {}, rec.share()) }
+            wait_ready(ready)
+            let res: Result<str, AdbSmartError> = try {
+                let v = smart_version(Endpoint.default())?
+                smart_push_bytes(Endpoint.default(), "usb1", "/data/local/tmp/srv", 0o644, payload.view_of())?
+                .Ok(v)
+            } catch {
+                e => .Err(e),
+            }
+            (std.tasks.Task.join_ok(move srv), res)
+        }
+        assert srv_res is .Ok(())
+        assert cli_res is .Ok("0029")
+        let matches = false
+        std.sync.Shared.with_mutex<MockAdbRecord, ()>(rec) { mut r =>
+            matches = r.pushed_data == payload && r.saw_quit
+        }
+        assert matches
+        assert std.sim.NetCtrl.open_socket_count() == 0
+    }
+}
+
+test "smart-socket propagates reset_one_in cleanly and leaks zero sockets" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic, YieldingSimNet,
+    } {
+        std.sim.Env.seed(99)
+        std.sim.Env.set_net_faults(std.sim.NetFaults {
+            reset_one_in: 2,
+        })
+
+        let saw_io_err = false
+        for _ in 0..8 {
+            let rec = std.sync.Shared.new_mutex<MockAdbRecord>(MockAdbRecord {})
+            defer std.sync.Shared.release_mutex<MockAdbRecord>(move rec)
+            let ready = std.sync.Atomic.new<bool>(false)
+            let (srv_res, client_res) = scope {
+                let srv = fork { serve_mock_adb_on(5037, ready, 1, MockAdbConfig {}, rec.share()) }
+                wait_ready(ready)
+                let res: Result<str, AdbSmartError> = try {
+                    .Ok(smart_devices_l(Endpoint.default())?)
+                } catch {
+                    e => .Err(e),
+                }
+                (std.tasks.Task.join_ok(move srv), res)
+            }
+            if client_res is .Err(.Io(_)) {
+                saw_io_err = true
+            }
+            let _ = srv_res
+        }
+        assert saw_io_err
+        assert std.sim.NetCtrl.open_socket_count() == 0
+    }
+}
+
+priv layer CannedVersionNet: std.sys.Net needs { std.sys.Net } {
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        let (cfd, sfd) = std.sim.SimNet.pair()?
+        errdefer std.sys.Net.close_quiet(move cfd)
+        let sent: Result<(), std.sys.IoError> = try {
+            std.sys.Net.send(sfd, b"OKAY00040029")?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        std.sys.Net.close_quiet(move sfd)
+        if sent is .Err(err) {
+            fail err
+        }
+        cfd
+    }
+
+    fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        if from > tx.len() {
+            fail std.sys.io(.Invalid, "")
+        }
+        tx.len() - from
+    }
+
+    ..
+}
+
+test "adb_start_server_if_needed skips subprocess when smart_version answers and install rejects empty args" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        CannedVersionNet, std.sys.Process.Test, std.sys.Env.Empty,
+    } {
+        let start_res: Result<(), AdbSmartError> = try {
+            adb_start_server_if_needed(Endpoint.default(), DEFAULT_ADB_TIMEOUT_NS)?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        assert start_res is .Ok(())
+        assert std.sim.NetCtrl.open_socket_count() == 0
+
+        let bad_serial: Result<(), AdbSmartError> = try {
+            adb_install_apk("", "/tmp/app.apk", DEFAULT_ADB_TIMEOUT_NS)?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        assert bad_serial is .Err(.Protocol(_))
+
+        let bad_path: Result<(), AdbSmartError> = try {
+            adb_install_apk("usb1", "", DEFAULT_ADB_TIMEOUT_NS)?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        assert bad_path is .Err(.Protocol(_))
+    }
+}
+
+test "run_program_subprocess handles timeout_ns=0, captures stderr on failure, and avoids inherited pipe hangs" {
+    provide { std.sys.SystemProcess } {
+        let args_ok: Vec<str> = ["-c", "exit 0"]
+        let (ex_ok, err_ok) = run_program_subprocess("sh", args_ok, 0)?
+        assert ex_ok is .Code { code: 0 } && err_ok.is_empty()
+
+        let args_fail: Vec<str> = ["-c", "echo boom-stderr >&2; exit 7"]
+        let (ex_fail, err_fail) = run_program_subprocess("sh", args_fail, 5_000_000_000)?
+        assert ex_fail is .Code { code: 7 } && err_fail == "boom-stderr"
+
+        // Grandchild inherits stderr and sleeps longer than our timeout; parent exits 0 immediately.
+        let args_daemon: Vec<str> = ["-c", "(sleep 5) & exit 0"]
+        let (ex_daemon, _) = run_program_subprocess("sh", args_daemon, 2_000_000_000)?
+        assert ex_daemon is .Code { code: 0 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// pkg/verify Model + liveness proof for tunnel lifecycle & resource cleanup
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct TunnelModelState {
+    phase: TunnelPhase
+    direct_open: bool
+    reverse_active: bool
+    listener_open: bool
+    forward_active: bool
+    stream_open: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum TunnelAct {
+    OpenDirect
+    DirectFailed
+    StartReverse
+    ReverseRegistered
+    ReverseListenOk
+    ReverseListenFailedRollback
+    ReverseFailed
+    ForwardBound
+    AcceptClient
+    BeginClose
+    ReleaseListener
+    RemoveReverse
+    RemoveForward
+    CloseDirect
+    CloseStream
+    FinishClose
+    Restart
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum TunnelPred {
+    InClosing
+    CleanClosed
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum TunnelLaw {
+    ReleaseListener
+    RemoveReverse
+    RemoveForward
+    CloseDirect
+    CloseStream
+    FinishClose
+}
+
+@derive(Copy)
+priv struct TunnelModel {
+    leak_reverse_on_close: bool = false
+    leak_reverse_on_listen_fail: bool = false
+}
+
+impl verify.Named<TunnelAct> for TunnelModel {
+    fn action_name(_m: Self, a: TunnelAct) -> str {
+        match a {
+            .OpenDirect => "open_direct",
+            .DirectFailed => "direct_failed",
+            .StartReverse => "start_reverse",
+            .ReverseRegistered => "reverse_registered",
+            .ReverseListenOk => "reverse_listen_ok",
+            .ReverseListenFailedRollback => "reverse_listen_failed_rollback",
+            .ReverseFailed => "reverse_failed",
+            .ForwardBound => "forward_bound",
+            .AcceptClient => "accept_client",
+            .BeginClose => "begin_close",
+            .ReleaseListener => "release_listener",
+            .RemoveReverse => "remove_reverse",
+            .RemoveForward => "remove_forward",
+            .CloseDirect => "close_direct",
+            .CloseStream => "close_stream",
+            .FinishClose => "finish_close",
+            .Restart => "restart",
+        }
+    }
+}
+
+impl verify.Model<TunnelModelState, TunnelAct> for TunnelModel {
+    fn init(_m: Self, mut out: Vec<TunnelModelState>) {
+        out.push(TunnelModelState {
+            phase: .Idle,
+            direct_open: false,
+            reverse_active: false,
+            listener_open: false,
+            forward_active: false,
+            stream_open: false,
+        })
+    }
+
+    fn actions(m: Self, s: TunnelModelState, mut out: Vec<TunnelAct>) {
+        match s.phase {
+            .Idle => {
+                out.push(.OpenDirect)
+                out.push(.DirectFailed)
+                out.push(.StartReverse)
+            },
+            .Reversing => {
+                if !s.reverse_active {
+                    out.push(.ReverseRegistered)
+                    out.push(.ReverseFailed)
+                } else {
+                    out.push(.ReverseListenOk)
+                    out.push(.ReverseListenFailedRollback)
+                    if m.leak_reverse_on_listen_fail {
+                        out.push(.ReverseFailed)
+                    }
+                }
+            },
+            .Listening => {
+                out.push(.AcceptClient)
+                out.push(.BeginClose)
+            },
+            .Forwarding => {
+                out.push(.ForwardBound)
+                out.push(.BeginClose)
+            },
+            .Connected => {
+                out.push(.BeginClose)
+            },
+            .Closing => {
+                if s.listener_open { out.push(.ReleaseListener) }
+                if s.reverse_active && !m.leak_reverse_on_close { out.push(.RemoveReverse) }
+                if s.forward_active { out.push(.RemoveForward) }
+                if s.direct_open { out.push(.CloseDirect) }
+                if s.stream_open { out.push(.CloseStream) }
+                if !s.direct_open && !s.listener_open && !s.reverse_active && !s.forward_active && !s.stream_open {
+                    out.push(.FinishClose)
+                } else if m.leak_reverse_on_close && !s.direct_open && !s.listener_open && !s.forward_active && !s.stream_open {
+                    out.push(.FinishClose)
+                }
+            },
+            .Closed => {
+                out.push(.Restart)
+            },
+        }
+    }
+
+    fn step(m: Self, s: TunnelModelState, a: TunnelAct) -> Option<TunnelModelState> {
+        match a {
+            .OpenDirect => if s.phase == .Idle {
+                .Some(TunnelModelState {
+                    phase: .Connected,
+                    direct_open: true,
+                    reverse_active: false,
+                    listener_open: false,
+                    forward_active: false,
+                    stream_open: true,
+                })
+            } else { .None },
+            .DirectFailed => if s.phase == .Idle {
+                .Some(TunnelModelState { phase: .Reversing, ..s })
+            } else { .None },
+            .StartReverse => if s.phase == .Idle {
+                .Some(TunnelModelState { phase: .Reversing, ..s })
+            } else { .None },
+            .ReverseRegistered => if s.phase == .Reversing && !s.reverse_active {
+                .Some(TunnelModelState { reverse_active: true, ..s })
+            } else { .None },
+            .ReverseListenOk => if s.phase == .Reversing && s.reverse_active {
+                .Some(TunnelModelState {
+                    phase: .Listening,
+                    direct_open: false,
+                    reverse_active: true,
+                    listener_open: true,
+                    forward_active: false,
+                    stream_open: false,
+                })
+            } else { .None },
+            .ReverseListenFailedRollback => if s.phase == .Reversing && s.reverse_active {
+                .Some(TunnelModelState { reverse_active: false, listener_open: false, ..s })
+            } else { .None },
+            .ReverseFailed => if s.phase == .Reversing && (!s.reverse_active || m.leak_reverse_on_listen_fail) {
+                .Some(TunnelModelState {
+                    phase: .Forwarding,
+                    direct_open: false,
+                    listener_open: false,
+                    forward_active: false,
+                    stream_open: false,
+                    ..s
+                })
+            } else { .None },
+            .ForwardBound => if s.phase == .Forwarding {
+                .Some(TunnelModelState {
+                    phase: .Connected,
+                    direct_open: false,
+                    listener_open: false,
+                    forward_active: true,
+                    stream_open: true,
+                    ..s
+                })
+            } else { .None },
+            .AcceptClient => if s.phase == .Listening {
+                .Some(TunnelModelState { phase: .Connected, stream_open: true, ..s })
+            } else { .None },
+            .BeginClose => if s.phase is .Listening | .Forwarding | .Connected {
+                .Some(TunnelModelState { phase: .Closing, ..s })
+            } else { .None },
+            .ReleaseListener => if s.phase == .Closing && s.listener_open {
+                .Some(TunnelModelState { listener_open: false, ..s })
+            } else { .None },
+            .RemoveReverse => if s.phase == .Closing && s.reverse_active && !m.leak_reverse_on_close {
+                .Some(TunnelModelState { reverse_active: false, ..s })
+            } else { .None },
+            .RemoveForward => if s.phase == .Closing && s.forward_active {
+                .Some(TunnelModelState { forward_active: false, ..s })
+            } else { .None },
+            .CloseDirect => if s.phase == .Closing && s.direct_open {
+                .Some(TunnelModelState { direct_open: false, ..s })
+            } else { .None },
+            .CloseStream => if s.phase == .Closing && s.stream_open {
+                .Some(TunnelModelState { stream_open: false, ..s })
+            } else { .None },
+            .FinishClose => {
+                let all_clean = !s.direct_open && !s.listener_open && !s.reverse_active && !s.forward_active && !s.stream_open
+                let buggy_ok = m.leak_reverse_on_close && !s.direct_open && !s.listener_open && !s.forward_active && !s.stream_open
+                if s.phase == .Closing && (all_clean || buggy_ok) {
+                    .Some(TunnelModelState { phase: .Closed, ..s })
+                } else {
+                    .None
+                }
+            },
+            .Restart => if s.phase == .Closed {
+                .Some(TunnelModelState {
+                    phase: .Idle,
+                    direct_open: false,
+                    reverse_active: false,
+                    listener_open: false,
+                    forward_active: false,
+                    stream_open: false,
+                })
+            } else { .None },
+        }
+    }
+
+    fn check(_m: Self, s: TunnelModelState, mut broken: Vec<verify.FailureId>) {
+        if s.reverse_active && s.forward_active {
+            broken.push(verify.FailureId.invariant("tunnel", .Custom("both_reverse_and_forward")))
+        }
+        if s.direct_open && (s.reverse_active || s.forward_active || s.listener_open) {
+            broken.push(verify.FailureId.invariant("tunnel", .Custom("direct_mixed_with_tunnel")))
+        }
+        if s.phase == .Forwarding && s.reverse_active {
+            broken.push(verify.FailureId.invariant("tunnel", .Custom("reverse_leaked_into_forward")))
+        }
+        if s.phase == .Idle || s.phase == .Closed {
+            if s.direct_open || s.reverse_active || s.listener_open || s.forward_active || s.stream_open {
+                broken.push(verify.FailureId.invariant("tunnel", .Custom("leaked_resource")))
+            }
+        }
+        if s.phase == .Connected && !s.stream_open {
+            broken.push(verify.FailureId.invariant("tunnel", .Custom("connected_without_stream")))
+        }
+    }
+}
+
+impl verify.Temporal<TunnelModelState, TunnelAct, TunnelPred, TunnelLaw> for TunnelModel {
+    fn law(_m: Self, a: TunnelAct) -> Option<TunnelLaw> {
+        match a {
+            .ReleaseListener => .Some(.ReleaseListener),
+            .RemoveReverse => .Some(.RemoveReverse),
+            .RemoveForward => .Some(.RemoveForward),
+            .CloseDirect => .Some(.CloseDirect),
+            .CloseStream => .Some(.CloseStream),
+            .FinishClose => .Some(.FinishClose),
+            _ => .None,
+        }
+    }
+
+    fn law_bit(_m: Self, law: TunnelLaw) -> u8 {
+        match law {
+            .ReleaseListener => 0u8,
+            .RemoveReverse => 1u8,
+            .RemoveForward => 2u8,
+            .CloseDirect => 3u8,
+            .CloseStream => 4u8,
+            .FinishClose => 5u8,
+        }
+    }
+
+    fn holds(_m: Self, p: TunnelPred, s: TunnelModelState) -> bool {
+        match p {
+            .InClosing => s.phase == .Closing,
+            .CleanClosed => s.phase == .Closed
+                && !s.direct_open
+                && !s.reverse_active
+                && !s.listener_open
+                && !s.forward_active
+                && !s.stream_open,
+        }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<TunnelPred>>, mut fair: Vec<verify.Fairness<TunnelLaw>>) {
+        props.push(.LeadsTo { trigger: .InClosing, response: .CleanClosed })
+        fair.push(.Weak { law: .ReleaseListener })
+        fair.push(.Weak { law: .RemoveReverse })
+        fair.push(.Weak { law: .RemoveForward })
+        fair.push(.Weak { law: .CloseDirect })
+        fair.push(.Weak { law: .CloseStream })
+        fair.push(.Weak { law: .FinishClose })
+    }
+}
+
+test "tunnel lifecycle model proves zero leaked resources and Closing ~> CleanClosed" {
+    let spec = verify.spec<TunnelModel, TunnelModelState, TunnelAct>(TunnelModel {})
+    let space = spec.explore(.{ name: "adb_tunnel", deadlock: true })
+    assert space.states_len() > 0
+    spec.liveness(space, .{ name: "adb_tunnel" })
+
+    let mutant_spec = verify.spec<TunnelModel, TunnelModelState, TunnelAct>(TunnelModel { leak_reverse_on_close: true })
+    let mutant = mutant_spec.try_explore(.{ name: "adb_tunnel_mutant", deadlock: true })
+    let listen_fail_spec = verify.spec<TunnelModel, TunnelModelState, TunnelAct>(TunnelModel { leak_reverse_on_listen_fail: true })
+    let listen_fail = listen_fail_spec.try_explore(.{ name: "adb_tunnel_listen_fail", deadlock: true })
+    verify.assert_all_break([
+        verify.breaks("leak_reverse_on_close", mutant.verdict, op: .Some("tunnel"), kind: .Some(.Custom("leaked_resource"))),
+        verify.breaks("leak_reverse_on_listen_fail", listen_fail.verdict, op: .Some("tunnel"), kind: .Some(.Custom("reverse_leaked_into_forward"))),
+    ])
+}

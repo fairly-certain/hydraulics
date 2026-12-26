@@ -1,0 +1,357 @@
+namespace hydraulics.core
+
+/// Axis-aligned rectangle in integer pixel coordinates.
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: i32
+    pub y: i32
+    pub width: u32
+    pub height: u32
+}
+
+/// 2D integer pixel coordinate.
+@derive(Copy, Eq, Show)
+pub struct PointI32 {
+    pub x: i32
+    pub y: i32
+}
+
+/// 2D floating-point coordinate.
+@derive(Copy, Eq, Show)
+pub struct PointF64 {
+    pub x: f64
+    pub y: f64
+}
+
+/// Axis selector for `AffineMatrix.flip`.
+@derive(Copy, Eq, Show)
+pub enum FlipAxis {
+    None
+    Horizontal
+    Vertical
+    Both
+}
+
+/// 2D affine transform stored as the 6 non-trivial coefficients `[a, c, e, b, d, f]`
+/// of the 3x3 matrix `[a, c, e; b, d, f; 0, 0, 1]`, matching `com.genymobile.scrcpy.util.AffineMatrix`.
+/// Stored as `[f64; 6]` (48 bytes) to keep `@derive(Copy)` compact.
+@derive(Copy)
+pub struct AffineMatrix {
+    pub m: [f64; 6]
+}
+
+/// Constructs an affine matrix from `AffineMatrix.java` coefficients `(a, b, c, d, e, f)`.
+pub fn AffineMatrix.new(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) -> AffineMatrix {
+    AffineMatrix { m: [a, c, e, b, d, f] }
+}
+
+/// Exports `mat` as a row-major 3x3 matrix `[a, c, e, b, d, f, 0, 0, 1]`.
+pub fn AffineMatrix.to_mat3(mat: AffineMatrix) -> [f64; 9] {
+    [
+        mat.m[0], mat.m[1], mat.m[2],
+        mat.m[3], mat.m[4], mat.m[5],
+        0.0, 0.0, 1.0,
+    ]
+}
+
+/// Returns the 2D affine identity matrix.
+pub fn AffineMatrix.identity() -> AffineMatrix {
+    AffineMatrix.new(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+}
+
+/// Converts from pixel coordinates to Normalized Device Coordinates (`[0, 1]`).
+pub fn AffineMatrix.ndc_from_pixels(size: Size) -> AffineMatrix {
+    let w = size.width.to_f64()
+    let h = size.height.to_f64()
+    AffineMatrix.new(1.0 / w, 0.0, 0.0, -1.0 / h, 0.0, 1.0)
+}
+
+/// Converts from Normalized Device Coordinates (`[0, 1]`) to pixel coordinates.
+pub fn AffineMatrix.ndc_to_pixels(size: Size) -> AffineMatrix {
+    let w = size.width.to_f64()
+    let h = size.height.to_f64()
+    AffineMatrix.new(w, 0.0, 0.0, -h, 0.0, h)
+}
+
+/// Returns a translation matrix by `(x, y)`.
+pub fn AffineMatrix.translate(x: f64, y: f64) -> AffineMatrix {
+    AffineMatrix.new(1.0, 0.0, 0.0, 1.0, x, y)
+}
+
+/// Returns a scaling matrix by `(x, y)`.
+pub fn AffineMatrix.scale(x: f64, y: f64) -> AffineMatrix {
+    AffineMatrix.new(x, 0.0, 0.0, y, 0.0, 0.0)
+}
+
+/// Returns a matrix scaling from `from` dimensions to `to` dimensions.
+pub fn AffineMatrix.scale_size(from: Size, to: Size) -> AffineMatrix {
+    AffineMatrix.scale(
+        to.width.to_f64() / from.width.to_f64(),
+        to.height.to_f64() / from.height.to_f64(),
+    )
+}
+
+/// Returns a counter-clockwise rotation matrix for `ccw_degrees`.
+pub fn AffineMatrix.rotate(ccw_degrees: f64) -> AffineMatrix {
+    let radians = ccw_degrees * std.f64.PI / 180.0
+    let c = std.f64.cos(radians)
+    let s = std.f64.sin(radians)
+    AffineMatrix.new(c, s, -s, c, 0.0, 0.0)
+}
+
+/// Returns an orthogonal counter-clockwise rotation matrix over unit square `[0, 1]^2`.
+pub fn AffineMatrix.rotate_ortho(ccw_quarter_turns: u8) -> AffineMatrix {
+    match ccw_quarter_turns & 3 {
+        0 => AffineMatrix.identity()
+        1 => AffineMatrix.new(0.0, 1.0, -1.0, 0.0, 1.0, 0.0)
+        2 => AffineMatrix.new(-1.0, 0.0, 0.0, -1.0, 1.0, 1.0)
+        _ => AffineMatrix.new(0.0, -1.0, 1.0, 0.0, 0.0, 1.0)
+    }
+}
+
+/// Returns a horizontal flip matrix over unit square `[0, 1]^2`.
+pub fn AffineMatrix.hflip() -> AffineMatrix {
+    AffineMatrix.new(-1.0, 0.0, 0.0, 1.0, 1.0, 0.0)
+}
+
+/// Returns a vertical flip matrix over unit square `[0, 1]^2`.
+pub fn AffineMatrix.vflip() -> AffineMatrix {
+    AffineMatrix.new(1.0, 0.0, 0.0, -1.0, 0.0, 1.0)
+}
+
+/// Returns a combined flip matrix over unit square `[0, 1]^2`.
+pub fn AffineMatrix.flip(axis: FlipAxis) -> AffineMatrix {
+    match axis {
+        .None => AffineMatrix.identity()
+        .Horizontal => AffineMatrix.hflip()
+        .Vertical => AffineMatrix.vflip()
+        .Both => AffineMatrix.new(-1.0, 0.0, 0.0, -1.0, 1.0, 1.0)
+    }
+}
+
+/// Returns a cropping/reframing matrix for bottom-left `(x, y)` and size `(w, h)`.
+/// Returns `.None` when inputs are non-finite, `w == 0.0`, `h == 0.0`, or the result overflows.
+pub fn AffineMatrix.crop(x: f64, y: f64, w: f64, h: f64) -> Option<AffineMatrix> {
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w == 0.0 || h == 0.0 {
+        return .None
+    }
+    let inv_w = 1.0 / w
+    let inv_h = 1.0 / h
+    if !inv_w.is_finite() || !inv_h.is_finite() {
+        return .None
+    }
+    let mat = AffineMatrix.scale(inv_w, inv_h).multiply(AffineMatrix.translate(-x, -y))
+    if !mat.m[0].is_finite() || !mat.m[1].is_finite() || !mat.m[2].is_finite()
+        || !mat.m[3].is_finite() || !mat.m[4].is_finite() || !mat.m[5].is_finite()
+    {
+        return .None
+    }
+    .Some(mat)
+}
+
+/// Computes the matrix product `lhs * rhs`.
+pub fn AffineMatrix.multiply(lhs: AffineMatrix, rhs: AffineMatrix) -> AffineMatrix {
+    let a1 = lhs.m[0]
+    let c1 = lhs.m[1]
+    let e1 = lhs.m[2]
+    let b1 = lhs.m[3]
+    let d1 = lhs.m[4]
+    let f1 = lhs.m[5]
+
+    let a2 = rhs.m[0]
+    let c2 = rhs.m[1]
+    let e2 = rhs.m[2]
+    let b2 = rhs.m[3]
+    let d2 = rhs.m[4]
+    let f2 = rhs.m[5]
+
+    AffineMatrix.new(
+        a1 * a2 + c1 * b2,
+        b1 * a2 + d1 * b2,
+        a1 * c2 + c1 * d2,
+        b1 * c2 + d1 * d2,
+        a1 * e2 + c1 * f2 + e1,
+        b1 * e2 + d1 * f2 + f1,
+    )
+}
+
+/// Returns this transform conjugated around the unit-square center `(0.5, 0.5)`.
+pub fn AffineMatrix.from_center(mat: AffineMatrix) -> AffineMatrix {
+    AffineMatrix.translate(0.5, 0.5)
+        .multiply(mat)
+        .multiply(AffineMatrix.translate(-0.5, -0.5))
+}
+
+/// Applies this transform adjusted for aspect ratio `ar` (`width / height`).
+pub fn AffineMatrix.with_aspect_ratio(mat: AffineMatrix, ar: f64) -> AffineMatrix {
+    AffineMatrix.scale(1.0 / ar, 1.0)
+        .multiply(mat)
+        .multiply(AffineMatrix.scale(ar, 1.0))
+}
+
+/// Returns the inverse matrix, or `.None` if singular (`det == 0.0`) or non-finite.
+pub fn AffineMatrix.invert(mat: AffineMatrix) -> Option<AffineMatrix> {
+    let a = mat.m[0]
+    let c = mat.m[1]
+    let e = mat.m[2]
+    let b = mat.m[3]
+    let d = mat.m[4]
+    let f = mat.m[5]
+
+    let det = a * d - c * b
+    if !det.is_finite() || det == 0.0 {
+        return .None
+    }
+    let out = AffineMatrix.new(
+        d / det,
+        -b / det,
+        -c / det,
+        a / det,
+        (c * f - d * e) / det,
+        (b * e - a * f) / det,
+    )
+    if !out.m[0].is_finite() || !out.m[1].is_finite() || !out.m[2].is_finite()
+        || !out.m[3].is_finite() || !out.m[4].is_finite() || !out.m[5].is_finite()
+    {
+        return .None
+    }
+    .Some(out)
+}
+
+/// Transforms a floating-point 2D point by `mat`.
+pub fn AffineMatrix.transform_point(mat: AffineMatrix, p: PointF64) -> PointF64 {
+    PointF64 {
+        x: mat.m[0] * p.x + mat.m[1] * p.y + mat.m[2]
+        y: mat.m[3] * p.x + mat.m[4] * p.y + mat.m[5]
+    }
+}
+
+/// Transforms an integer point by `mat`, truncating toward zero (matching `AffineMatrix.apply`).
+pub fn AffineMatrix.apply_i32(mat: AffineMatrix, p: PointI32) -> PointI32 {
+    let x = p.x.to_f64()
+    let y = p.y.to_f64()
+    PointI32 {
+        x: (mat.m[0] * x + mat.m[1] * y + mat.m[2]).to_i32()
+        y: (mat.m[3] * x + mat.m[4] * y + mat.m[5]).to_i32()
+    }
+}
+
+/// Builds a unit-square `[0, 1]^2` affine transform matching `o` (hflip first, then clockwise rotation in NDC).
+pub fn AffineMatrix.from_orientation(o: Orientation) -> AffineMatrix {
+    let cw_turns = o.to_u8() & 3
+    let ccw_turns = (4 - cw_turns) & 3
+    let rot = AffineMatrix.rotate_ortho(ccw_turns)
+    if o.is_mirror() {
+        rot.multiply(AffineMatrix.hflip())
+    } else {
+        rot
+    }
+}
+
+/// Exports `mat` as a column-major 4x4 `f32` matrix suitable for OpenGL/Vulkan shaders.
+pub fn AffineMatrix.to_gl_mat4(mat: AffineMatrix) -> [f32; 16] {
+    [
+        mat.m[0].to_f32(), mat.m[3].to_f32(), 0.0, 0.0,
+        mat.m[1].to_f32(), mat.m[4].to_f32(), 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        mat.m[2].to_f32(), mat.m[5].to_f32(), 0.0, 1.0,
+    ]
+}
+
+priv fn align_down_u32(value: u32, alignment: u32) -> u32 {
+    if alignment <= 1 {
+        return value
+    }
+    if (alignment & (alignment - 1)) == 0 {
+        return value & (~(alignment - 1))
+    }
+    (value / alignment) * alignment
+}
+
+/// Rounds both dimensions of `s` down to a multiple of `alignment`.
+pub fn Size.align_down(s: Size, alignment: u32) -> Size {
+    Size {
+        width: align_down_u32(s.width, alignment)
+        height: align_down_u32(s.height, alignment)
+    }
+}
+
+/// Scales `size` down to fit within `max_size` (preserving aspect ratio) and aligns down to
+/// `alignment` with a floor of `alignment`, matching scrcpy v5.2 `Size.constrain` (no encoder caps).
+pub fn scale_max_size(size: Size, max_size: u32, alignment: u32) -> Size {
+    let align = if alignment == 0 { 1 } else { alignment }
+    let w: u64 = size.width.to_u64()
+    let h: u64 = size.height.to_u64()
+    let scaled_w: u64 = if max_size > 0 && (w > max_size.to_u64() || h > max_size.to_u64()) {
+        let m = max_size.to_u64()
+        if w > h { m } else { (w * m) / h }
+    } else {
+        w
+    }
+    let scaled_h: u64 = if max_size > 0 && (w > max_size.to_u64() || h > max_size.to_u64()) {
+        let m = max_size.to_u64()
+        if w > h { (h * m) / w } else { m }
+    } else {
+        h
+    }
+    let aw = align_down_u32(scaled_w.to_u32(), align)
+    let ah = align_down_u32(scaled_h.to_u32(), align)
+    Size {
+        width: if aw < align { align } else { aw }
+        height: if ah < align { align } else { ah }
+    }
+}
+
+/// Maps a client window point `(px, py)` inside `content_rect` back to device video pixel coordinates
+/// in `[0, video_size.width) x [0, video_size.height)`, inverting `orientation` (hflip then CW rotation).
+/// Returns `.None` when the point lies outside `content_rect` (such as letterbox bars) or dimensions are zero.
+pub fn map_client_point_to_device(
+    px: i32,
+    py: i32,
+    content_rect: Rect,
+    video_size: Size,
+    orientation: Orientation,
+) -> Option<PointI32> {
+    if content_rect.width == 0 || content_rect.height == 0 {
+        return .None
+    }
+    if video_size.width == 0 || video_size.height == 0 {
+        return .None
+    }
+    if px < content_rect.x || py < content_rect.y {
+        return .None
+    }
+    let rx = px.wrapping_sub(content_rect.x).to_u32()
+    let ry = py.wrapping_sub(content_rect.y).to_u32()
+    if rx >= content_rect.width || ry >= content_rect.height {
+        return .None
+    }
+
+    let vw = video_size.width.to_u64()
+    let vh = video_size.height.to_u64()
+    let disp_w = if orientation.is_swap() { vh } else { vw }
+    let disp_h = if orientation.is_swap() { vw } else { vh }
+    let cw = content_rect.width.to_u64()
+    let ch = content_rect.height.to_u64()
+
+    let dx_raw = (rx.to_u64() * disp_w) / cw
+    let dy_raw = (ry.to_u64() * disp_h) / ch
+    let dx = if dx_raw >= disp_w { disp_w - 1 } else { dx_raw }
+    let dy = if dy_raw >= disp_h { disp_h - 1 } else { dy_raw }
+
+    let rot = orientation.to_u8() & 3
+    let x1 = match rot {
+        0 => dx
+        1 => dy
+        2 => (vw - 1) - dx
+        _ => (vw - 1) - dy
+    }
+    let y1 = match rot {
+        0 => dy
+        1 => (vh - 1) - dx
+        2 => (vh - 1) - dy
+        _ => dx
+    }
+    let sx = if orientation.is_mirror() { (vw - 1) - x1 } else { x1 }
+    .Some(PointI32 { x: sx.to_i32(), y: y1.to_i32() })
+}

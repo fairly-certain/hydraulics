@@ -1,0 +1,386 @@
+namespace hydraulics.media.native
+
+/// Minimal valid 128x128 H.264 Baseline Annex-B SPS + PPS config payload.
+priv fn sample_h264_config_128x128() -> Vec<u8> {
+    [
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x0b, 0xdc, 0x20, 0x46, 0xc0,
+        0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xf0, 0x3c,
+        0x50, 0xae, 0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x0f, 0x2c, 0x80,
+    ]
+}
+
+/// Minimal valid 128x128 H.264 Baseline Annex-B IDR slice payload.
+priv fn sample_h264_idr_slice_128x128() -> Vec<u8> {
+    [
+        0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x04, 0xbc, 0x46, 0x28, 0x00,
+        0x09, 0x0b, 0xc7, 0x00, 0x01, 0x2d, 0x68, 0xe0, 0x00, 0x26, 0x67, 0x27,
+        0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+        0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+        0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+        0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+        0x5d, 0x75, 0xd7, 0xd7, 0x80,
+    ]
+}
+
+/// Standard 19-byte RFC 7845 OpusHead header: stereo, 48 kHz, pre-skip 312.
+priv fn sample_opus_head() -> Vec<u8> {
+    [
+        0x4f, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64,
+        0x01, 0x02, 0x38, 0x01, 0x80, 0xbb, 0x00, 0x00,
+        0x00, 0x00, 0x00,
+    ]
+}
+
+/// Minimal 3-byte Opus 20ms stereo silence frame (CELT FB).
+priv fn sample_opus_silence_packet() -> Vec<u8> {
+    [0xfc, 0xff, 0xfe]
+}
+
+priv fn contains_ascii_4(hay: [u8], a: u8, b: u8, c: u8, d: u8) -> bool {
+    if hay.len() < 4 {
+        return false
+    }
+    for i in 0..=(hay.len() - 4) {
+        if hay[i] == a && hay[i + 1] == b && hay[i + 2] == c && hay[i + 3] == d {
+            return true
+        }
+    }
+    false
+}
+
+priv fn write_sample_av_container(path: str, format: u32) needs { IoSinkSys } fails { IoSinkError } {
+    let rec = Recorder.open(
+        path,
+        format,
+        hydraulics.proto.VIDEO_CODEC_H264,
+        128,
+        128,
+        hydraulics.proto.AUDIO_CODEC_OPUS
+    )?
+    let vcfg = sample_h264_config_128x128()
+    let vidr = sample_h264_idr_slice_128x128()
+    let acfg = sample_opus_head()
+    let apkt = sample_opus_silence_packet()
+
+    let body_res: Result<(), IoSinkError> = try {
+        rec.set_video_config(vcfg.view_of())?
+        rec.set_audio_config(acfg.view_of())?
+        rec.set_pts_origin(980_000)?
+        // Write audio slightly after the explicit origin, then an earlier video frame.
+        rec.write_packet(.Audio, apkt.view_of(), 1_000_000)?
+        rec.write_packet(.Video { keyframe: true }, vidr.view_of(), 980_000)?
+        rec.write_packet(.Audio, apkt.view_of(), 1_020_000)?
+        rec.write_packet(.Video { keyframe: true }, vidr.view_of(), 1_013_333)?
+    }
+    let close_res: Result<(), IoSinkError> = try {
+        Recorder.close(move rec)?
+    }
+    body_res?
+    close_res?
+}
+
+test "recorder muxes H264 and Opus into valid MKV and MP4 containers" {
+    provide { std.sys.Host } {
+        provide { IoSinkSys } {
+            let dir = std.r#test.TempDir.with_prefix("hyd_io_rec_")?
+            let paths_res: Result<(str, str, str), std.sys.IoError> = try {
+                let mkv = dir.join("clip.mkv")?
+                let mp4 = dir.join("clip.mp4")?
+                let wav = dir.join("audio.wav")?
+                (mkv, mp4, wav)
+            }
+            let (mkv_path, mp4_path, wav_path) = match paths_res {
+                .Ok(p) => p
+                .Err(e) => {
+                    std.r#test.TempDir.close_quiet(move dir)
+                    fail e
+                }
+            }
+
+            let run_res: Result<(), IoSinkError> = try {
+                write_sample_av_container(mkv_path, REC_FMT_MKV)?
+                write_sample_av_container(mp4_path, REC_FMT_MP4)?
+
+                let wav_rec = Recorder.open(
+                    wav_path,
+                    REC_FMT_WAV,
+                    0,
+                    0,
+                    0,
+                    hydraulics.proto.AUDIO_CODEC_RAW
+                )?
+                let pcm: Vec<u8> = Vec.filled(1920, 0)
+                let wres: Result<(), IoSinkError> = try {
+                    wav_rec.write_packet(.Audio, pcm.view_of(), 0)?
+                }
+                let wcres: Result<(), IoSinkError> = try {
+                    Recorder.close(move wav_rec)?
+                }
+                wres?
+                wcres?
+            }
+
+            if run_res is .Err(e) {
+                std.r#test.TempDir.close_quiet(move dir)
+                fail e
+            }
+
+            let mkv_bytes: Result<Vec<u8>, std.sys.IoError> = try { std.sys.Fs.read(mkv_path)? }
+            let mp4_bytes: Result<Vec<u8>, std.sys.IoError> = try { std.sys.Fs.read(mp4_path)? }
+            let wav_bytes: Result<Vec<u8>, std.sys.IoError> = try { std.sys.Fs.read(wav_path)? }
+            std.r#test.TempDir.close(move dir)?
+
+            let mkv = mkv_bytes?
+            assert mkv.len() >= 16
+            assert mkv[0] == 0x1a
+            assert mkv[1] == 0x45
+            assert mkv[2] == 0xdf
+            assert mkv[3] == 0xa3
+
+            let mp4 = mp4_bytes?
+            assert mp4.len() >= 16
+            assert contains_ascii_4(mp4.view_of(), 'f', 't', 'y', 'p')
+
+            let wav = wav_bytes?
+            assert wav.len() >= 44
+            assert contains_ascii_4(wav.view_of(), 'R', 'I', 'F', 'F')
+            assert contains_ascii_4(wav.view_of(), 'W', 'A', 'V', 'E')
+        }
+    }
+}
+
+test "libusb dynamic probe reports version >= 1.0.20 and enumerates ADB devices" {
+    provide { IoSinkSys } {
+        let ver = probe_usb_version()
+        dbg(ver)
+        assert ver >= 10020
+        let count = count_adb_devices()?
+        dbg(count)
+        assert count >= 0
+    }
+}
+
+test "recorder v4l2 and usb invalid handles fail safely without crashing" {
+    provide { IoSinkSys } {
+        let payload: Vec<u8> = [0x01, 0x02, 0x03, 0x04]
+        let rx_buf: Vec<u8> = Vec.filled(64, 0)
+
+        assert IoSinkSys.rec_set_video_config(0, payload, 4) == IO_ERR_INVALID_HANDLE
+        assert IoSinkSys.rec_set_video_config(0xDEAD_BEEF, payload, 4) == IO_ERR_INVALID_HANDLE
+        assert IoSinkSys.rec_set_audio_config(0, payload, 4) == IO_ERR_INVALID_HANDLE
+        assert IoSinkSys.rec_set_pts_origin(0, 0) == IO_ERR_INVALID_HANDLE
+        assert IoSinkSys.rec_write_packet(0, 0, payload, 4, 0, 1) == IO_ERR_INVALID_HANDLE
+        assert IoSinkSys.rec_close(0) == IO_ERR_INVALID_HANDLE
+        assert IoSinkSys.rec_close(0xDEAD_BEEF) == IO_ERR_INVALID_HANDLE
+
+        let expected_v4l2_rc = if std.os.target() is .Linux {
+            IO_ERR_INVALID_HANDLE
+        } else {
+            IO_ERR_UNAVAILABLE
+        }
+        assert IoSinkSys.v4l2_write_frame(0, payload, 4) == expected_v4l2_rc
+        assert IoSinkSys.v4l2_write_frame(0xDEAD_BEEF, payload, 4) == expected_v4l2_rc
+        IoSinkSys.v4l2_close(0)
+        IoSinkSys.v4l2_close(0xDEAD_BEEF)
+
+        assert IoSinkSys.usb_bulk_write(0, payload, 4, 0, 100) == IO_ERR_INVALID_HANDLE
+        assert IoSinkSys.usb_bulk_write(0xDEAD_BEEF, payload, 4, 1, 100) == IO_ERR_INVALID_HANDLE
+        assert IoSinkSys.usb_bulk_read(0, mut rx_buf, 64, 100) == IO_ERR_INVALID_HANDLE
+        assert IoSinkSys.usb_bulk_read(0xDEAD_BEEF, mut rx_buf, 64, 100) == IO_ERR_INVALID_HANDLE
+        assert IoSinkSys.usb_aoa_register_hid(0, 1, 4) == IO_ERR_INVALID_HANDLE
+        assert IoSinkSys.usb_aoa_set_hid_report_desc(0, 1, payload, 4) == IO_ERR_INVALID_HANDLE
+        assert IoSinkSys.usb_aoa_send_hid_event(0, 1, payload, 4) == IO_ERR_INVALID_HANDLE
+        assert IoSinkSys.usb_aoa_unregister_hid(0, 1) == IO_ERR_INVALID_HANDLE
+        IoSinkSys.usb_close(0)
+        IoSinkSys.usb_close(0xDEAD_BEEF)
+    }
+}
+
+test "wrappers reject bad arguments cleanly" {
+    provide { IoSinkSys } {
+        let bad_rec = try {
+            let r = Recorder.open(
+                "/tmp/should_not_exist.mkv",
+                REC_FMT_MKV,
+                0,
+                0,
+                0,
+                0
+            )?
+            Recorder.close(move r)?
+            false
+        } catch {
+            IoSinkError.InvalidArg => true
+            IoSinkError.Unavailable => false
+            IoSinkError.InvalidHandle => false
+            IoSinkError.InteriorNul => false
+            IoSinkError.Timeout => false
+            IoSinkError.Disconnected => false
+            IoSinkError.Failed { code: _ } => false
+        }
+        assert bad_rec
+
+        let bad_v4l2 = try {
+            let s = V4l2Sink.open("/dev/video99", 0, 480)?
+            V4l2Sink.close(move s)
+            false
+        } catch {
+            IoSinkError.InvalidArg => true
+            IoSinkError.Unavailable => false
+            IoSinkError.InvalidHandle => false
+            IoSinkError.InteriorNul => false
+            IoSinkError.Timeout => false
+            IoSinkError.Disconnected => false
+            IoSinkError.Failed { code: _ } => false
+        }
+        assert bad_v4l2
+
+        let non_v4l2 = try {
+            let s = V4l2Sink.open("/dev/null", 64, 64)?
+            V4l2Sink.close(move s)
+            false
+        } catch {
+            IoSinkError.Unavailable => true
+            IoSinkError.InvalidArg => false
+            IoSinkError.InvalidHandle => false
+            IoSinkError.InteriorNul => false
+            IoSinkError.Timeout => false
+            IoSinkError.Disconnected => false
+            IoSinkError.Failed { code: _ } => false
+        }
+        assert non_v4l2
+
+        let nul_usb = try {
+            let u = UsbDevice.open_adb(.Some("bad\0serial"))?
+            UsbDevice.close(move u)
+            false
+        } catch {
+            IoSinkError.InteriorNul => true
+            IoSinkError.Unavailable => false
+            IoSinkError.InvalidArg => false
+            IoSinkError.InvalidHandle => false
+            IoSinkError.Timeout => false
+            IoSinkError.Disconnected => false
+            IoSinkError.Failed { code: _ } => false
+        }
+        assert nul_usb
+
+        let nul_aoa = try {
+            let u = UsbDevice.open_aoa(.Some("bad\0serial"))?
+            UsbDevice.close(move u)
+            false
+        } catch {
+            IoSinkError.InteriorNul => true
+            IoSinkError.Unavailable => false
+            IoSinkError.InvalidArg => false
+            IoSinkError.InvalidHandle => false
+            IoSinkError.Timeout => false
+            IoSinkError.Disconnected => false
+            IoSinkError.Failed { code: _ } => false
+        }
+        assert nul_aoa
+    }
+}
+
+test "ipc_harden_dir and ipc_chmod_0600 harden owned paths and reject bad paths" {
+    provide { std.sys.Host } {
+        provide { IoSinkSys } {
+            let dir = std.r#test.TempDir.with_prefix("hyd_ipc_perm_")?
+            let res: Result<(), IoSinkError> = try {
+                ipc_harden_dir(dir.path())?
+
+                let file_path = dir.join("ctrl.sock") catch {
+                    _ => fail IoSinkError.Failed { code: -1 }
+                }
+                std.sys.Fs.write(file_path, [0x01]) catch {
+                    _ => fail IoSinkError.Failed { code: -2 }
+                }
+                ipc_chmod_0600(file_path)?
+
+                let missing_dir = dir.join("does_not_exist") catch {
+                    _ => fail IoSinkError.Failed { code: -3 }
+                }
+                let missing_rejected = try {
+                    ipc_harden_dir(missing_dir)?
+                    false
+                } catch {
+                    IoSinkError.Failed { code: _ } => true
+                    IoSinkError.Unavailable => false
+                    IoSinkError.InvalidArg => false
+                    IoSinkError.InvalidHandle => false
+                    IoSinkError.InteriorNul => false
+                    IoSinkError.Timeout => false
+                    IoSinkError.Disconnected => false
+                }
+                assert missing_rejected
+
+                let nul_dir_rejected = try {
+                    ipc_harden_dir("bad\0dir")?
+                    false
+                } catch {
+                    IoSinkError.InteriorNul => true
+                    IoSinkError.Unavailable => false
+                    IoSinkError.InvalidArg => false
+                    IoSinkError.InvalidHandle => false
+                    IoSinkError.Timeout => false
+                    IoSinkError.Disconnected => false
+                    IoSinkError.Failed { code: _ } => false
+                }
+                assert nul_dir_rejected
+
+                let nul_file_rejected = try {
+                    ipc_chmod_0600("bad\0sock")?
+                    false
+                } catch {
+                    IoSinkError.InteriorNul => true
+                    IoSinkError.Unavailable => false
+                    IoSinkError.InvalidArg => false
+                    IoSinkError.InvalidHandle => false
+                    IoSinkError.Timeout => false
+                    IoSinkError.Disconnected => false
+                    IoSinkError.Failed { code: _ } => false
+                }
+                assert nul_file_rejected
+            }
+            std.r#test.TempDir.close_quiet(move dir)
+            res?
+        }
+    }
+}
+
+test "recorder opens and closes MP4 with AAC frame_size cleanly" {
+    provide { std.sys.Host } {
+        provide { IoSinkSys } {
+            let dir = std.r#test.TempDir.with_prefix("hyd_io_aac_")?
+            let mp4_res: Result<str, std.sys.IoError> = try { dir.join("aac.mp4")? }
+            let mp4_path = match mp4_res {
+                .Ok(p) => p
+                .Err(e) => {
+                    std.r#test.TempDir.close_quiet(move dir)
+                    fail e
+                }
+            }
+            let run_res: Result<(), IoSinkError> = try {
+                let rec = Recorder.open(
+                    mp4_path,
+                    REC_FMT_MP4,
+                    0,
+                    0,
+                    0,
+                    hydraulics.proto.AUDIO_CODEC_AAC
+                )?
+                let asc: Vec<u8> = [0x11, 0x90]
+                let cfg_res: Result<(), IoSinkError> = try {
+                    rec.set_audio_config(asc.view_of())?
+                }
+                let close_res: Result<(), IoSinkError> = try {
+                    Recorder.close(move rec)?
+                }
+                cfg_res?
+                close_res?
+            }
+            std.r#test.TempDir.close_quiet(move dir)
+            run_res?
+        }
+    }
+}

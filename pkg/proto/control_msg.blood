@@ -1,0 +1,606 @@
+namespace hydraulics.proto
+
+/// Control message type IDs (scrcpy v5.2, `0..=22`).
+pub const CONTROL_MSG_TYPE_INJECT_KEYCODE: u8 = 0
+pub const CONTROL_MSG_TYPE_INJECT_TEXT: u8 = 1
+pub const CONTROL_MSG_TYPE_INJECT_TOUCH_EVENT: u8 = 2
+pub const CONTROL_MSG_TYPE_INJECT_SCROLL_EVENT: u8 = 3
+pub const CONTROL_MSG_TYPE_BACK_OR_SCREEN_ON: u8 = 4
+pub const CONTROL_MSG_TYPE_EXPAND_NOTIFICATION_PANEL: u8 = 5
+pub const CONTROL_MSG_TYPE_EXPAND_SETTINGS_PANEL: u8 = 6
+pub const CONTROL_MSG_TYPE_COLLAPSE_PANELS: u8 = 7
+pub const CONTROL_MSG_TYPE_GET_CLIPBOARD: u8 = 8
+pub const CONTROL_MSG_TYPE_SET_CLIPBOARD: u8 = 9
+pub const CONTROL_MSG_TYPE_SET_DISPLAY_POWER: u8 = 10
+pub const CONTROL_MSG_TYPE_ROTATE_DEVICE: u8 = 11
+pub const CONTROL_MSG_TYPE_UHID_CREATE: u8 = 12
+pub const CONTROL_MSG_TYPE_UHID_INPUT: u8 = 13
+pub const CONTROL_MSG_TYPE_UHID_DESTROY: u8 = 14
+pub const CONTROL_MSG_TYPE_OPEN_HARD_KEYBOARD_SETTINGS: u8 = 15
+pub const CONTROL_MSG_TYPE_START_APP: u8 = 16
+pub const CONTROL_MSG_TYPE_RESET_VIDEO: u8 = 17
+pub const CONTROL_MSG_TYPE_CAMERA_SET_TORCH: u8 = 18
+pub const CONTROL_MSG_TYPE_CAMERA_ZOOM_IN: u8 = 19
+pub const CONTROL_MSG_TYPE_CAMERA_ZOOM_OUT: u8 = 20
+pub const CONTROL_MSG_TYPE_RESIZE_DISPLAY: u8 = 21
+pub const CONTROL_MSG_TYPE_SCAN_FILE: u8 = 22
+
+/// Maximum UTF-8 byte lengths for variable-length control message strings.
+pub const CONTROL_MSG_INJECT_TEXT_MAX_LEN: u64 = 300
+pub const CONTROL_MSG_CLIPBOARD_MAX_LEN: u64 = 262_130
+pub const CONTROL_MSG_UHID_NAME_MAX_LEN: u64 = 127
+pub const CONTROL_MSG_START_APP_MAX_LEN: u64 = 255
+pub const CONTROL_MSG_SCAN_FILE_MAX_LEN: u64 = 256
+
+/// Reserved pointer IDs matching `control_msg.h`.
+pub const POINTER_ID_MOUSE: u64 = 0xffff_ffff_ffff_ffff
+pub const POINTER_ID_GENERIC_FINGER: u64 = 0xffff_ffff_ffff_fffe
+pub const POINTER_ID_VIRTUAL_FINGER: u64 = 0xffff_ffff_ffff_fffd
+
+const SCROLL_SCALE: f32 = 16.0
+const MAX_U16_LEN: u64 = 65_535
+
+/// Screen-space integer point.
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub x: i32
+    pub y: i32
+}
+
+/// Device display dimensions attached to pointer coordinates.
+@derive(Copy, Eq, Show)
+pub struct ScreenSize {
+    pub width: u16
+    pub height: u16
+}
+
+/// Pointer position paired with the source screen dimensions.
+@derive(Copy, Eq, Show)
+pub struct Position {
+    pub point: Point
+    pub screen_size: ScreenSize
+}
+
+/// Optional key injected before reading the device clipboard.
+@derive(Copy, Eq, Show)
+pub enum CopyKey {
+    None
+    Copy
+    Cut
+}
+
+/// All 23 scrcpy v5.2 client-to-server control messages (`0..=22`).
+@derive(Eq, Show)
+pub enum ControlMessage {
+    InjectKeycode { action: u8, keycode: u32, repeat: u32, metastate: u32 }
+    InjectText { text: str }
+    InjectTouchEvent {
+        action: u8
+        pointer_id: u64
+        position: Position
+        pressure: f32
+        action_button: u32
+        buttons: u32
+    }
+    InjectScrollEvent { position: Position, hscroll: f32, vscroll: f32, buttons: u32 }
+    BackOrScreenOn { action: u8 }
+    ExpandNotificationPanel
+    ExpandSettingsPanel
+    CollapsePanels
+    GetClipboard { copy_key: CopyKey }
+    SetClipboard { sequence: u64, paste: bool, text: str }
+    SetDisplayPower { on: bool }
+    RotateDevice
+    UhidCreate {
+        id: u16
+        vendor_id: u16
+        product_id: u16
+        name: str
+        report_desc: Vec<u8>
+    }
+    UhidInput { id: u16, data: Vec<u8> }
+    UhidDestroy { id: u16 }
+    OpenHardKeyboardSettings
+    StartApp { name: str }
+    ResetVideo
+    CameraSetTorch { on: bool }
+    CameraZoomIn
+    CameraZoomOut
+    ResizeDisplay { width: u16, height: u16 }
+    ScanFile { path: str }
+}
+
+/// Result of attempting to parse one control message from a stream buffer.
+@derive(Eq, Show)
+pub enum ControlDecodeResult {
+    Parsed { msg: ControlMessage, consumed: u64 }
+    NeedMore
+}
+
+priv fn read_position(raw: [u8], at: u64) -> Position {
+    Position {
+        point: Point {
+            x: std.bytes.load_i32_be(raw, at)
+            y: std.bytes.load_i32_be(raw, at + 4)
+        }
+        screen_size: ScreenSize {
+            width: std.bytes.load_u16_be(raw, at + 8)
+            height: std.bytes.load_u16_be(raw, at + 10)
+        }
+    }
+}
+
+@inline(always)
+priv fn push_prefixed_str_u32(mut out: std.bytes.Bytes, msg_type: u8, s: str, max_len: u64) {
+    let n = utf8_truncation_index(s, max_len)
+    let n32 = n.to_u32()
+    out.push_u32_be((msg_type.to_u32() << 24) | (n32 >> 8))
+    out.push_byte(n32.to_u8())
+    if n > 0 {
+        out.push_str_range(s, 0, n)
+    }
+}
+
+@inline(always)
+priv fn push_prefixed_str_u8(mut out: std.bytes.Bytes, msg_type: u8, s: str, max_len: u64) {
+    let n = utf8_truncation_index(s, max_len)
+    out.push_u16_be((msg_type.to_u16() << 8) | n.to_u16())
+    if n > 0 {
+        out.push_str_range(s, 0, n)
+    }
+}
+
+priv fn decode_utf8_field(raw: [u8]) -> str fails { WireError } {
+    if raw.is_empty() {
+        return ""
+    }
+    std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => fail .InvalidUtf8,
+    }
+}
+
+priv fn copy_bytes_to_vec(raw: [u8]) -> Vec<u8> {
+    if raw.is_empty() {
+        []
+    } else {
+        std.slice.to_vec(raw)
+    }
+}
+
+@inline(always)
+priv fn scroll_to_i16fp(scroll: f32) -> i16 {
+    // Dividing by 16.0 scales the IEEE 754 exponent exactly, and float_to_i16fp handles NaN and clamping.
+    float_to_i16fp(scroll / SCROLL_SCALE)
+}
+
+priv fn copy_key_to_u8(key: CopyKey) -> u8 {
+    match key {
+        .None => 0
+        .Copy => 1
+        .Cut => 2
+    }
+}
+
+priv fn copy_key_from_u8(raw: u8) -> CopyKey fails { WireError } {
+    match raw {
+        0 => .None
+        1 => .Copy
+        2 => .Cut
+        _ => fail .InvalidHeader
+    }
+}
+
+/// Zero-allocation helper that serializes an `INJECT_KEYCODE` control message into `out`.
+@inline(always)
+pub fn serialize_inject_keycode(
+    action: u8,
+    keycode: u32,
+    repeat: u32,
+    metastate: u32,
+    mut out: std.bytes.Bytes,
+) {
+    let w0: u64 = (CONTROL_MSG_TYPE_INJECT_KEYCODE.to_u64() << 56)
+        | (action.to_u64() << 48)
+        | (keycode.to_u64() << 16)
+        | (repeat.to_u64() >> 16)
+    let w1: u32 = (repeat << 16) | (metastate >> 16)
+    out.push_u64_be(w0)
+    out.push_u32_be(w1)
+    out.push_u16_be(metastate.to_u16())
+}
+
+/// Zero-allocation helper that serializes an `INJECT_TEXT` control message into `out`.
+@inline(always)
+pub fn serialize_inject_text(text: str, mut out: std.bytes.Bytes) {
+    push_prefixed_str_u32(mut out, CONTROL_MSG_TYPE_INJECT_TEXT, text, CONTROL_MSG_INJECT_TEXT_MAX_LEN)
+}
+
+/// Zero-allocation helper that serializes an `INJECT_TOUCH_EVENT` control message into `out`.
+@inline(always)
+pub fn serialize_inject_touch_event(
+    action: u8,
+    pointer_id: u64,
+    position: Position,
+    pressure: f32,
+    action_button: u32,
+    buttons: u32,
+    mut out: std.bytes.Bytes,
+) {
+    let x = position.point.x.to_u32().to_u64()
+    let y = position.point.y.to_u32().to_u64()
+    let w = position.screen_size.width.to_u64()
+    let h = position.screen_size.height.to_u64()
+    let p = float_to_u16fp(pressure).to_u64()
+    let w0: u64 = (CONTROL_MSG_TYPE_INJECT_TOUCH_EVENT.to_u64() << 56)
+        | (action.to_u64() << 48)
+        | (pointer_id >> 16)
+    let w1: u64 = (pointer_id << 48) | (x << 16) | (y >> 16)
+    let w2: u64 = (y << 48) | (w << 32) | (h << 16) | p
+    let w3: u64 = (action_button.to_u64() << 32) | buttons.to_u64()
+    out.push_u64_be(w0)
+    out.push_u64_be(w1)
+    out.push_u64_be(w2)
+    out.push_u64_be(w3)
+}
+
+/// Zero-allocation helper that serializes an `INJECT_SCROLL_EVENT` control message into `out`.
+@inline(always)
+pub fn serialize_inject_scroll_event(
+    position: Position,
+    hscroll: f32,
+    vscroll: f32,
+    buttons: u32,
+    mut out: std.bytes.Bytes,
+) {
+    let x = position.point.x.to_u32().to_u64()
+    let y = position.point.y.to_u32().to_u64()
+    let w = position.screen_size.width.to_u64()
+    let h = position.screen_size.height.to_u64()
+    let hs = scroll_to_i16fp(hscroll).to_u16().to_u64()
+    let vs = scroll_to_i16fp(vscroll).to_u16().to_u64()
+    let w0: u64 = (CONTROL_MSG_TYPE_INJECT_SCROLL_EVENT.to_u64() << 56) | (x << 24) | (y >> 8)
+    let w1: u64 = (y << 56) | (w << 40) | (h << 24) | (hs << 8) | (vs >> 8)
+    let w2: u32 = (vs.to_u32() << 24) | (buttons >> 8)
+    out.push_u64_be(w0)
+    out.push_u64_be(w1)
+    out.push_u32_be(w2)
+    out.push_byte(buttons.to_u8())
+}
+
+/// Zero-allocation helper that serializes a `SET_CLIPBOARD` control message into `out`.
+@inline(always)
+pub fn serialize_set_clipboard(sequence: u64, paste: bool, text: str, mut out: std.bytes.Bytes) {
+    let n = utf8_truncation_index(text, CONTROL_MSG_CLIPBOARD_MAX_LEN)
+    let n32 = n.to_u32()
+    let p: u32 = if paste { 1 } else { 0 }
+    let w0: u64 = (CONTROL_MSG_TYPE_SET_CLIPBOARD.to_u64() << 56) | (sequence >> 8)
+    let w1: u32 = (sequence.to_u32() << 24) | (p << 16) | (n32 >> 16)
+    out.push_u64_be(w0)
+    out.push_u32_be(w1)
+    out.push_u16_be(n32.to_u16())
+    if n > 0 {
+        out.push_str_range(text, 0, n)
+    }
+}
+
+/// Zero-allocation helper that serializes a `UHID_CREATE` control message into `out`,
+/// failing with `WireError.MessageTooLarge` when `report_desc.len() > 65_535`.
+@inline(always)
+pub fn serialize_uhid_create(
+    id: u16,
+    vendor_id: u16,
+    product_id: u16,
+    name: str,
+    report_desc: [u8],
+    mut out: std.bytes.Bytes,
+) fails { WireError } {
+    let desc_len = report_desc.len()
+    if desc_len > MAX_U16_LEN {
+        fail .MessageTooLarge
+    }
+    let name_len = utf8_truncation_index(name, CONTROL_MSG_UHID_NAME_MAX_LEN)
+    let w0: u64 = (CONTROL_MSG_TYPE_UHID_CREATE.to_u64() << 56)
+        | (id.to_u64() << 40)
+        | (vendor_id.to_u64() << 24)
+        | (product_id.to_u64() << 8)
+        | name_len
+    out.push_u64_be(w0)
+    if name_len > 0 {
+        out.push_str_range(name, 0, name_len)
+    }
+    out.push_u16_be(desc_len.to_u16())
+    if desc_len > 0 {
+        out.push_bytes(report_desc)
+    }
+}
+
+/// Zero-allocation helper that serializes a `UHID_INPUT` control message into `out`,
+/// failing with `WireError.MessageTooLarge` when `data.len() > 65_535`.
+@inline(always)
+pub fn serialize_uhid_input(id: u16, data: [u8], mut out: std.bytes.Bytes) fails { WireError } {
+    let data_len = data.len()
+    if data_len > MAX_U16_LEN {
+        fail .MessageTooLarge
+    }
+    let dlen = data_len.to_u32()
+    let w0: u32 = (CONTROL_MSG_TYPE_UHID_INPUT.to_u32() << 24) | (id.to_u32() << 8) | (dlen >> 8)
+    out.push_u32_be(w0)
+    out.push_byte(dlen.to_u8())
+    if data_len > 0 {
+        out.push_bytes(data)
+    }
+}
+
+/// Zero-allocation helper that serializes a `START_APP` control message into `out`.
+@inline
+pub fn serialize_start_app(name: str, mut out: std.bytes.Bytes) {
+    push_prefixed_str_u8(mut out, CONTROL_MSG_TYPE_START_APP, name, CONTROL_MSG_START_APP_MAX_LEN)
+}
+
+/// Zero-allocation helper that serializes a `SCAN_FILE` control message into `out`.
+@inline
+pub fn serialize_scan_file(path: str, mut out: std.bytes.Bytes) {
+    push_prefixed_str_u32(mut out, CONTROL_MSG_TYPE_SCAN_FILE, path, CONTROL_MSG_SCAN_FILE_MAX_LEN)
+}
+
+/// Serializes a control message into `out`, matching upstream `sc_control_msg_serialize`
+/// byte-for-byte with zero heap allocations when `out` has sufficient capacity.
+/// Fails with `WireError.MessageTooLarge` when a UHID payload exceeds `65_535` bytes.
+pub fn serialize_control_msg(msg: ControlMessage, mut out: std.bytes.Bytes) fails { WireError } {
+    match msg {
+        .InjectKeycode { action, keycode, repeat, metastate } =>
+            serialize_inject_keycode(action, keycode, repeat, metastate, mut out),
+        .InjectText { text } => serialize_inject_text(text, mut out),
+        .InjectTouchEvent { action, pointer_id, position, pressure, action_button, buttons } =>
+            serialize_inject_touch_event(
+                action,
+                pointer_id,
+                position,
+                pressure,
+                action_button,
+                buttons,
+                mut out,
+            ),
+        .InjectScrollEvent { position, hscroll, vscroll, buttons } =>
+            serialize_inject_scroll_event(position, hscroll, vscroll, buttons, mut out),
+        .BackOrScreenOn { action } => {
+            out.push_byte(CONTROL_MSG_TYPE_BACK_OR_SCREEN_ON)
+            out.push_byte(action)
+        }
+        .ExpandNotificationPanel => out.push_byte(CONTROL_MSG_TYPE_EXPAND_NOTIFICATION_PANEL)
+        .ExpandSettingsPanel => out.push_byte(CONTROL_MSG_TYPE_EXPAND_SETTINGS_PANEL)
+        .CollapsePanels => out.push_byte(CONTROL_MSG_TYPE_COLLAPSE_PANELS)
+        .GetClipboard { copy_key } => {
+            out.push_byte(CONTROL_MSG_TYPE_GET_CLIPBOARD)
+            out.push_byte(copy_key_to_u8(copy_key))
+        }
+        .SetClipboard { sequence, paste, text } =>
+            serialize_set_clipboard(sequence, paste, text, mut out),
+        .SetDisplayPower { on } => {
+            out.push_byte(CONTROL_MSG_TYPE_SET_DISPLAY_POWER)
+            out.push_byte(if on { 1 } else { 0 })
+        }
+        .RotateDevice => out.push_byte(CONTROL_MSG_TYPE_ROTATE_DEVICE)
+        .UhidCreate { id, vendor_id, product_id, name, report_desc } =>
+            serialize_uhid_create(id, vendor_id, product_id, name, report_desc, mut out)?,
+        .UhidInput { id, data } => serialize_uhid_input(id, data, mut out)?,
+        .UhidDestroy { id } => {
+            out.push_byte(CONTROL_MSG_TYPE_UHID_DESTROY)
+            out.push_u16_be(id)
+        }
+        .OpenHardKeyboardSettings => out.push_byte(CONTROL_MSG_TYPE_OPEN_HARD_KEYBOARD_SETTINGS)
+        .StartApp { name } => serialize_start_app(name, mut out),
+        .ResetVideo => out.push_byte(CONTROL_MSG_TYPE_RESET_VIDEO)
+        .CameraSetTorch { on } => {
+            out.push_byte(CONTROL_MSG_TYPE_CAMERA_SET_TORCH)
+            out.push_byte(if on { 1 } else { 0 })
+        }
+        .CameraZoomIn => out.push_byte(CONTROL_MSG_TYPE_CAMERA_ZOOM_IN)
+        .CameraZoomOut => out.push_byte(CONTROL_MSG_TYPE_CAMERA_ZOOM_OUT)
+        .ResizeDisplay { width, height } => {
+            out.push_byte(CONTROL_MSG_TYPE_RESIZE_DISPLAY)
+            out.push_u16_be(width)
+            out.push_u16_be(height)
+        }
+        .ScanFile { path } => serialize_scan_file(path, mut out),
+    }
+}
+
+/// Strictly parses one scrcpy v5.2 control message from `raw`.
+/// Rejects unknown type IDs and oversized payloads before waiting or allocating,
+/// fixing upstream `ControlMessageReader.java`'s unbounded allocation bug.
+pub fn deserialize_control_msg(raw: [u8]) -> ControlDecodeResult fails { WireError } {
+    if raw.is_empty() {
+        return .NeedMore
+    }
+    let msg_type = raw[0]
+    match msg_type {
+        0 => {
+            if raw.len() < 14 {
+                return .NeedMore
+            }
+            let msg = ControlMessage.InjectKeycode {
+                action: raw[1]
+                keycode: std.bytes.load_u32_be(raw, 2)
+                repeat: std.bytes.load_u32_be(raw, 6)
+                metastate: std.bytes.load_u32_be(raw, 10)
+            }
+            .Parsed { msg, consumed: 14 }
+        }
+        1 => {
+            if raw.len() < 5 {
+                return .NeedMore
+            }
+            let len = std.bytes.load_u32_be(raw, 1).to_u64()
+            if len > CONTROL_MSG_INJECT_TEXT_MAX_LEN {
+                fail .MessageTooLarge
+            }
+            if raw.len() - 5 < len {
+                return .NeedMore
+            }
+            let text = decode_utf8_field(raw[5..(5 + len)])?
+            .Parsed { msg: .InjectText { text }, consumed: 5 + len }
+        }
+        2 => {
+            if raw.len() < 32 {
+                return .NeedMore
+            }
+            let msg = ControlMessage.InjectTouchEvent {
+                action: raw[1]
+                pointer_id: std.bytes.load_u64_be(raw, 2)
+                position: read_position(raw, 10)
+                pressure: u16fp_to_float(std.bytes.load_u16_be(raw, 22))
+                action_button: std.bytes.load_u32_be(raw, 24)
+                buttons: std.bytes.load_u32_be(raw, 28)
+            }
+            .Parsed { msg, consumed: 32 }
+        }
+        3 => {
+            if raw.len() < 21 {
+                return .NeedMore
+            }
+            let msg = ControlMessage.InjectScrollEvent {
+                position: read_position(raw, 1)
+                hscroll: i16fp_to_float(std.bytes.load_i16_be(raw, 13)) * SCROLL_SCALE
+                vscroll: i16fp_to_float(std.bytes.load_i16_be(raw, 15)) * SCROLL_SCALE
+                buttons: std.bytes.load_u32_be(raw, 17)
+            }
+            .Parsed { msg, consumed: 21 }
+        }
+        4 => {
+            if raw.len() < 2 {
+                return .NeedMore
+            }
+            .Parsed { msg: .BackOrScreenOn { action: raw[1] }, consumed: 2 }
+        }
+        5 => .Parsed { msg: .ExpandNotificationPanel, consumed: 1 }
+        6 => .Parsed { msg: .ExpandSettingsPanel, consumed: 1 }
+        7 => .Parsed { msg: .CollapsePanels, consumed: 1 }
+        8 => {
+            if raw.len() < 2 {
+                return .NeedMore
+            }
+            let copy_key = copy_key_from_u8(raw[1])?
+            .Parsed { msg: .GetClipboard { copy_key }, consumed: 2 }
+        }
+        9 => {
+            if raw.len() < 14 {
+                return .NeedMore
+            }
+            let sequence = std.bytes.load_u64_be(raw, 1)
+            let paste = raw[9] != 0
+            let len = std.bytes.load_u32_be(raw, 10).to_u64()
+            if len > CONTROL_MSG_CLIPBOARD_MAX_LEN {
+                fail .MessageTooLarge
+            }
+            if raw.len() - 14 < len {
+                return .NeedMore
+            }
+            let text = decode_utf8_field(raw[14..(14 + len)])?
+            .Parsed { msg: .SetClipboard { sequence, paste, text }, consumed: 14 + len }
+        }
+        10 => {
+            if raw.len() < 2 {
+                return .NeedMore
+            }
+            .Parsed { msg: .SetDisplayPower { on: raw[1] != 0 }, consumed: 2 }
+        }
+        11 => .Parsed { msg: .RotateDevice, consumed: 1 }
+        12 => {
+            if raw.len() < 8 {
+                return .NeedMore
+            }
+            let id = std.bytes.load_u16_be(raw, 1)
+            let vendor_id = std.bytes.load_u16_be(raw, 3)
+            let product_id = std.bytes.load_u16_be(raw, 5)
+            let name_len = raw[7].to_u64()
+            if name_len > CONTROL_MSG_UHID_NAME_MAX_LEN {
+                fail .MessageTooLarge
+            }
+            let desc_len_off = 8 + name_len
+            if raw.len() < desc_len_off + 2 {
+                return .NeedMore
+            }
+            let desc_len = std.bytes.load_u16_be(raw, desc_len_off).to_u64()
+            let total = desc_len_off + 2 + desc_len
+            if total > MSG_MAX_SIZE {
+                fail .MessageTooLarge
+            }
+            if raw.len() < total {
+                return .NeedMore
+            }
+            let name = decode_utf8_field(raw[8..desc_len_off])?
+            let report_desc = copy_bytes_to_vec(raw[(desc_len_off + 2)..total])
+            let msg = ControlMessage.UhidCreate { id, vendor_id, product_id, name, report_desc }
+            .Parsed { msg, consumed: total }
+        }
+        13 => {
+            if raw.len() < 5 {
+                return .NeedMore
+            }
+            let id = std.bytes.load_u16_be(raw, 1)
+            let len = std.bytes.load_u16_be(raw, 3).to_u64()
+            let total = 5 + len
+            if total > MSG_MAX_SIZE {
+                fail .MessageTooLarge
+            }
+            if raw.len() < total {
+                return .NeedMore
+            }
+            let data = copy_bytes_to_vec(raw[5..total])
+            .Parsed { msg: .UhidInput { id, data }, consumed: total }
+        }
+        14 => {
+            if raw.len() < 3 {
+                return .NeedMore
+            }
+            .Parsed { msg: .UhidDestroy { id: std.bytes.load_u16_be(raw, 1) }, consumed: 3 }
+        }
+        15 => .Parsed { msg: .OpenHardKeyboardSettings, consumed: 1 }
+        16 => {
+            if raw.len() < 2 {
+                return .NeedMore
+            }
+            let len = raw[1].to_u64()
+            if raw.len() - 2 < len {
+                return .NeedMore
+            }
+            let name = decode_utf8_field(raw[2..(2 + len)])?
+            .Parsed { msg: .StartApp { name }, consumed: 2 + len }
+        }
+        17 => .Parsed { msg: .ResetVideo, consumed: 1 }
+        18 => {
+            if raw.len() < 2 {
+                return .NeedMore
+            }
+            .Parsed { msg: .CameraSetTorch { on: raw[1] != 0 }, consumed: 2 }
+        }
+        19 => .Parsed { msg: .CameraZoomIn, consumed: 1 }
+        20 => .Parsed { msg: .CameraZoomOut, consumed: 1 }
+        21 => {
+            if raw.len() < 5 {
+                return .NeedMore
+            }
+            let msg = ControlMessage.ResizeDisplay {
+                width: std.bytes.load_u16_be(raw, 1)
+                height: std.bytes.load_u16_be(raw, 3)
+            }
+            .Parsed { msg, consumed: 5 }
+        }
+        22 => {
+            if raw.len() < 5 {
+                return .NeedMore
+            }
+            let len = std.bytes.load_u32_be(raw, 1).to_u64()
+            if len > CONTROL_MSG_SCAN_FILE_MAX_LEN {
+                fail .MessageTooLarge
+            }
+            if raw.len() - 5 < len {
+                return .NeedMore
+            }
+            let path = decode_utf8_field(raw[5..(5 + len)])?
+            .Parsed { msg: .ScanFile { path }, consumed: 5 + len }
+        }
+        _ => fail .UnknownMessageType
+    }
+}

@@ -1,0 +1,790 @@
+namespace hydraulics.core
+
+@budget(max_heap_allocs: 0)
+priv fn vfinger_invert_point_zero_alloc(
+    point: PointI32,
+    size: Size,
+    axis: FlipAxis,
+) -> PointI32 {
+    vfinger_invert_point(point, size, axis)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn key_composition_decompose_zero_alloc(c: u32) -> Option<DecomposedKey> {
+    KeyComposition.decompose(c)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn translate_sdk_key_zero_alloc(
+    evt: HostKeyEvent,
+    mode: KeyInjectMode,
+    repeat: u32,
+) -> Option<hydraulics.proto.ControlMessage> {
+    translate_sdk_key(evt, mode, repeat)
+}
+
+priv fn default_state() -> InputState {
+    InputState.new(InputConfig {
+        content_rect: Rect { x: 100, y: 50, width: 540, height: 1200 }
+        video_size: Size { width: 1080, height: 2400 }
+        orientation: .Orient0
+    })
+}
+
+priv fn mod_alt() -> HostMods {
+    HostMods.from_bits(HOST_MOD_LALT)
+}
+
+priv fn mod_alt_shift() -> HostMods {
+    HostMods.from_bits(HOST_MOD_LALT | HOST_MOD_LSHIFT)
+}
+
+priv fn key_down(key: HostKeyCode, mods: HostMods) -> HostKeyEvent {
+    HostKeyEvent { action: .Down, key, scancode: 30, mods }
+}
+
+priv fn key_up(key: HostKeyCode, mods: HostMods) -> HostKeyEvent {
+    HostKeyEvent { action: .Up, key, scancode: 30, mods }
+}
+
+priv fn assert_single_keycode(
+    actions: [InputAction],
+    want_action: u32,
+    want_keycode: u32,
+    want_repeat: u32,
+    want_meta: u32,
+) {
+    assert actions.len() == 1
+    assert actions[0] == .SendControl(.InjectKeycode {
+        action: want_action.to_u8()
+        keycode: want_keycode
+        repeat: want_repeat
+        metastate: want_meta
+    })
+}
+
+test "shortcuts match upstream input_manager.c" {
+    let st = default_state()
+
+    // MOD+f and F11 fullscreen
+    let f_down = st.process_key(key_down(.F, mod_alt()))
+    assert f_down.len() == 1 && f_down[0] == .ToggleFullscreen
+    assert st.process_key(key_up(.F, mod_alt())).is_empty()
+    assert st.process_key(HostKeyEvent {
+        action: .Down
+        key: .F
+        scancode: 33
+        mods: mod_alt()
+        repeat: true
+    }).is_empty()
+
+    let f11 = st.process_key(key_down(.F11, HostMods.none()))
+    assert f11.len() == 1 && f11[0] == .ToggleFullscreen
+    assert st.process_key(key_down(.F11, HostMods.from_bits(HOST_MOD_LCTRL))).is_empty()
+    assert st.process_key(key_down(.F11, HostMods.from_bits(HOST_MOD_LSHIFT))).is_empty()
+    assert st.process_key(key_down(.F11, mod_alt())).is_empty()
+
+    // MOD+w resize fit, MOD+g pixel perfect
+    let w = st.process_key(key_down(.W, mod_alt()))
+    assert w.len() == 1 && w[0] == .ResizeToFit
+    let g = st.process_key(key_down(.G, mod_alt()))
+    assert g.len() == 1 && g[0] == .ResizeToPixelPerfect
+
+    // MOD+h home, MOD+b and MOD+backspace back, MOD+s app switch, MOD+m menu, MOD+p power
+    assert_single_keycode(st.process_key(key_down(.H, mod_alt())), AKEY_EVENT_ACTION_DOWN, AKEYCODE_HOME, 0, 0)
+    assert_single_keycode(st.process_key(key_up(.H, mod_alt())), AKEY_EVENT_ACTION_UP, AKEYCODE_HOME, 0, 0)
+    assert_single_keycode(st.process_key(key_down(.B, mod_alt())), AKEY_EVENT_ACTION_DOWN, AKEYCODE_BACK, 0, 0)
+    assert_single_keycode(st.process_key(key_down(.Backspace, mod_alt())), AKEY_EVENT_ACTION_DOWN, AKEYCODE_BACK, 0, 0)
+    assert_single_keycode(st.process_key(key_down(.S, mod_alt())), AKEY_EVENT_ACTION_DOWN, AKEYCODE_APP_SWITCH, 0, 0)
+    assert_single_keycode(st.process_key(key_down(.M, mod_alt())), AKEY_EVENT_ACTION_DOWN, AKEYCODE_MENU, 0, 0)
+    assert_single_keycode(st.process_key(key_down(.P, mod_alt())), AKEY_EVENT_ACTION_DOWN, AKEYCODE_POWER, 0, 0)
+
+    // MOD+up / MOD+down volume (repeats forwarded)
+    assert_single_keycode(st.process_key(HostKeyEvent {
+        action: .Down
+        key: .Up
+        scancode: 103
+        mods: mod_alt()
+        repeat: true
+    }), AKEY_EVENT_ACTION_DOWN, AKEYCODE_VOLUME_UP, 0, 0)
+    assert_single_keycode(st.process_key(key_down(.Down, mod_alt())), AKEY_EVENT_ACTION_DOWN, AKEYCODE_VOLUME_DOWN, 0, 0)
+
+    // MOD+o screen off, MOD+shift+o screen on
+    let o_off = st.process_key(key_down(.O, mod_alt()))
+    assert o_off.len() == 1 && o_off[0] == .SendControl(.SetDisplayPower { on: false })
+    let o_on = st.process_key(key_down(.O, mod_alt_shift()))
+    assert o_on.len() == 1 && o_on[0] == .SendControl(.SetDisplayPower { on: true })
+
+    // MOD+r rotate device, MOD+shift+r reset video
+    let r = st.process_key(key_down(.R, mod_alt()))
+    assert r.len() == 1 && r[0] == .SendControl(.RotateDevice)
+    let sr = st.process_key(key_down(.R, mod_alt_shift()))
+    assert sr.len() == 1 && sr[0] == .SendControl(.ResetVideo)
+
+    // MOD+n notification panel -> second MOD+n settings panel -> MOD+shift+n collapse
+    let n1 = st.process_key(key_down(.N, mod_alt()))
+    assert n1.len() == 1 && n1[0] == .SendControl(.ExpandNotificationPanel)
+    let n2 = st.process_key(key_down(.N, mod_alt()))
+    assert n2.len() == 1 && n2[0] == .SendControl(.ExpandSettingsPanel)
+    let sn = st.process_key(key_down(.N, mod_alt_shift()))
+    assert sn.len() == 1 && sn[0] == .SendControl(.CollapsePanels)
+
+    // MOD+c / MOD+x / MOD+v / MOD+shift+v clipboard
+    let c = st.process_key(key_down(.C, mod_alt()))
+    assert c.len() == 1 && c[0] == .SendControl(.GetClipboard { copy_key: .Copy })
+    let x = st.process_key(key_down(.X, mod_alt()))
+    assert x.len() == 1 && x[0] == .SendControl(.GetClipboard { copy_key: .Cut })
+    let v = st.process_key(key_down(.V, mod_alt()))
+    assert v.len() == 1 && v[0] == .PasteHostClipboard { legacy_text: false, sequence: 0, sync_only: false }
+    let sv = st.process_key(key_down(.V, mod_alt_shift()))
+    assert sv.len() == 1 && sv[0] == .PasteHostClipboard { legacy_text: true, sequence: 0, sync_only: false }
+
+    // MOD+i fps counter toggle
+    assert !st.fps_counter_enabled
+    let i1 = st.process_key(key_down(.I, mod_alt()))
+    assert i1.len() == 1 && i1[0] == .ToggleFpsCounter
+    assert st.fps_counter_enabled
+    let i2 = st.process_key(key_down(.I, mod_alt()))
+    assert i2.len() == 1 && i2[0] == .ToggleFpsCounter
+    assert !st.fps_counter_enabled
+
+    // Client orientation shortcuts
+    let rl = st.process_key(key_down(.Left, mod_alt()))
+    assert rl.len() == 1 && rl[0] == .RotateClientLeft
+    assert st.orientation == .Orient270
+    let rr = st.process_key(key_down(.Right, mod_alt()))
+    assert rr.len() == 1 && rr[0] == .RotateClientRight
+    assert st.orientation == .Orient0
+    let fh = st.process_key(key_down(.Left, mod_alt_shift()))
+    assert fh.len() == 1 && fh[0] == .FlipClientHorizontal
+    assert st.orientation == .Flip0
+    let fv = st.process_key(key_down(.Down, mod_alt_shift()))
+    assert fv.len() == 1 && fv[0] == .FlipClientVertical
+    assert st.orientation == .Orient180
+
+    // MOD+z pause / MOD+shift+z unpause
+    let pz = st.process_key(key_down(.Z, mod_alt()))
+    assert pz.len() == 1 && pz[0] == .PauseDisplay { paused: true }
+    assert st.paused
+    assert st.process_key(key_down(.R, mod_alt())).is_empty()
+    let uz = st.process_key(key_down(.Z, mod_alt_shift()))
+    assert uz.len() == 1 && uz[0] == .PauseDisplay { paused: false }
+    assert !st.paused
+
+    // MOD+q quit
+    let q = st.process_key(key_down(.Q, mod_alt()))
+    assert q.len() == 1 && q[0] == .Quit
+
+    // Release of shortcut modifier itself must not leak to device
+    assert st.process_key(key_up(.LAlt, HostMods.none())).is_empty()
+
+    // MOD+k only fires for HID keyboard
+    assert st.process_key(key_down(.K, mod_alt())).is_empty()
+    let hid_st = InputState.new(InputConfig { kp_hid: true })
+    let k = hid_st.process_key(key_down(.K, mod_alt()))
+    assert k.len() == 1 && k[0] == .SendControl(.OpenHardKeyboardSettings)
+}
+
+test "camera mode, disconnected state, and AltGr shortcut normalization" {
+    let cam = InputState.new(InputConfig { camera: true })
+    let ton = cam.process_key(key_down(.T, mod_alt()))
+    assert ton.len() == 1 && ton[0] == .SendControl(.CameraSetTorch { on: true })
+    let toff = cam.process_key(key_down(.T, mod_alt_shift()))
+    assert toff.len() == 1 && toff[0] == .SendControl(.CameraSetTorch { on: false })
+    let zin = cam.process_key(key_down(.Up, mod_alt()))
+    assert zin.len() == 1 && zin[0] == .SendControl(.CameraZoomIn)
+    let zout = cam.process_key(key_down(.Down, mod_alt()))
+    assert zout.len() == 1 && zout[0] == .SendControl(.CameraZoomOut)
+    assert cam.process_key(key_down(.H, mod_alt())).is_empty()
+
+    let disc = default_state()
+    disc.on_disconnected()
+    assert disc.process_key(key_down(.R, mod_alt())).is_empty()
+    assert disc.process_key(key_down(.A, HostMods.none())).is_empty()
+    assert disc.process_key(key_down(.V, HostMods.from_bits(HOST_MOD_LCTRL))).is_empty()
+    assert disc.next_sequence == 1
+    let dq = disc.process_key(key_down(.Q, mod_alt()))
+    assert dq.len() == 1 && dq[0] == .Quit
+
+    // kp_hid suppresses non-shortcut SDK InjectKeycode duplication while preserving Ctrl+V paste and MOD+k
+    let hid_st = InputState.new(InputConfig { kp_hid: true, kp_async_paste: true })
+    assert hid_st.process_key(key_down(.A, HostMods.none())).is_empty()
+    let hid_cv = hid_st.process_key(key_down(.V, HostMods.from_bits(HOST_MOD_LCTRL)))
+    assert hid_cv.len() == 1
+    assert hid_cv[0] == .PasteHostClipboard { legacy_text: false, sequence: 1, sync_only: true }
+    let hid_k = hid_st.process_key(key_down(.K, mod_alt()))
+    assert hid_k.len() == 1 && hid_k[0] == .SendControl(.OpenHardKeyboardSettings)
+
+    let ralt_st = InputState.new(InputConfig { shortcut_mods: SHORTCUT_MOD_RALT })
+    let altgr_f = ralt_st.process_key(key_down(.F, HostMods.from_bits(HOST_MOD_MODE)))
+    assert altgr_f.len() == 1 && altgr_f[0] == .ToggleFullscreen
+}
+
+test "non-shortcut key passthrough, SDK translation, and text handling" {
+    let st = default_state()
+
+    // Non-shortcut key requires nonzero scancode
+    assert st.process_key(HostKeyEvent { action: .Down, key: .A, scancode: 0 }).is_empty()
+
+    let a_evt = key_down(.A, HostMods.none())
+    assert_single_keycode(st.process_key(a_evt), AKEY_EVENT_ACTION_DOWN, AKEYCODE_A, 0, 0)
+    assert translate_sdk_key_zero_alloc(a_evt, .Mixed, 0) == .Some(.InjectKeycode {
+        action: AKEY_EVENT_ACTION_DOWN.to_u8()
+        keycode: AKEYCODE_A
+        repeat: 0
+        metastate: 0
+    })
+
+    // Key repeat counter
+    let a_rep = HostKeyEvent { action: .Down, key: .A, scancode: 30, repeat: true }
+    assert_single_keycode(st.process_key(a_rep), AKEY_EVENT_ACTION_DOWN, AKEYCODE_A, 1, 0)
+    assert_single_keycode(st.process_key(a_rep), AKEY_EVENT_ACTION_DOWN, AKEYCODE_A, 2, 0)
+    assert_single_keycode(st.process_key(key_up(.A, HostMods.none())), AKEY_EVENT_ACTION_UP, AKEYCODE_A, 0, 0)
+
+    // forward_key_repeat = false suppresses repeated keys
+    let no_rep = InputState.new(InputConfig { forward_key_repeat: false })
+    assert no_rep.process_key(a_rep).is_empty()
+
+    // Text mode blocks bare letters, allows Ctrl+letter
+    assert translate_sdk_key(a_evt, .Text, 0).is_none()
+    let ctrl_a = key_down(.A, HostMods.from_bits(HOST_MOD_LCTRL))
+    assert translate_sdk_key(ctrl_a, .Text, 0) == .Some(.InjectKeycode {
+        action: AKEY_EVENT_ACTION_DOWN.to_u8()
+        keycode: AKEYCODE_A
+        repeat: 0
+        metastate: AMETA_CTRL_LEFT_ON | AMETA_CTRL_ON
+    })
+
+    // Raw mode forwards digits/punctuation
+    assert translate_sdk_key(key_down(.Digit1, HostMods.none()), .Mixed, 0).is_none()
+    assert translate_sdk_key(key_down(.Digit1, HostMods.none()), .Raw, 0) == .Some(.InjectKeycode {
+        action: AKEY_EVENT_ACTION_DOWN.to_u8()
+        keycode: AKEYCODE_1
+        repeat: 0
+        metastate: 0
+    })
+    assert translate_sdk_key(key_down(.Percent, HostMods.none()), .Raw, 0) == .Some(.InjectKeycode {
+        action: AKEY_EVENT_ACTION_DOWN.to_u8()
+        keycode: AKEYCODE_PERIOD
+        repeat: 0
+        metastate: 0
+    })
+
+    // Numpad navigation when NumLock and Shift are off
+    assert translate_sdk_key(key_down(.Kp8, HostMods.none()), .Mixed, 0) == .Some(.InjectKeycode {
+        action: AKEY_EVENT_ACTION_DOWN.to_u8()
+        keycode: AKEYCODE_DPAD_UP
+        repeat: 0
+        metastate: 0
+    })
+    assert translate_sdk_key(key_down(.Kp8, HostMods.from_bits(HOST_MOD_NUM)), .Mixed, 0).is_none()
+
+    // Metastate autocomplete covers all modifier groups
+    let all_mods = HostMods.from_bits(
+        HOST_MOD_LSHIFT | HOST_MOD_RCTRL | HOST_MOD_LALT | HOST_MOD_RSUPER | HOST_MOD_NUM | HOST_MOD_CAPS
+    )
+    let want_meta = AMETA_SHIFT_LEFT_ON | AMETA_SHIFT_ON
+        | AMETA_CTRL_RIGHT_ON | AMETA_CTRL_ON
+        | AMETA_ALT_LEFT_ON | AMETA_ALT_ON
+        | AMETA_META_RIGHT_ON | AMETA_META_ON
+        | AMETA_NUM_LOCK_ON | AMETA_CAPS_LOCK_ON
+    assert all_mods.to_android_metastate() == want_meta
+
+    // Ctrl+V with clipboard_autosync and async_paste
+    let async_st = InputState.new(InputConfig { kp_async_paste: true })
+    let cv = async_st.process_key(key_down(.V, HostMods.from_bits(HOST_MOD_LCTRL)))
+    assert cv.len() == 2
+    assert cv[0] == .PasteHostClipboard { legacy_text: false, sequence: 1, sync_only: true }
+    assert cv[1] == .SendControl(.InjectKeycode {
+        action: AKEY_EVENT_ACTION_DOWN.to_u8()
+        keycode: AKEYCODE_V
+        repeat: 0
+        metastate: AMETA_CTRL_LEFT_ON | AMETA_CTRL_ON
+    })
+    assert async_st.next_sequence == 2
+
+    // Text input filtering
+    assert st.process_text("a", HostMods.none()).is_empty()
+    assert st.process_text(" ", HostMods.none()).is_empty()
+    assert st.process_text("hi", mod_alt()).is_empty()
+    let utf8_tx = st.process_text("é", HostMods.none())
+    assert utf8_tx.len() == 1 && utf8_tx[0] == .SendControl(.InjectText { text: "é" })
+    let raw_st = InputState.new(InputConfig { key_inject_mode: .Raw })
+    assert raw_st.process_text("é", HostMods.none()).is_empty()
+}
+
+test "virtual finger pinch symmetry across all orientations and zero heap allocs" {
+    let size = Size { width: 1080, height: 2400 }
+    let sample = PointI32 { x: 240, y: 700 }
+    let inv_both = vfinger_invert_point_zero_alloc(sample, size, .Both)
+    assert inv_both == PointI32 { x: 840, y: 1700 }
+    assert vfinger_invert_point_zero_alloc(inv_both, size, .Both) == sample
+    assert sample.x + inv_both.x == size.width.to_i32()
+    assert sample.y + inv_both.y == size.height.to_i32()
+    assert vfinger_invert_point_zero_alloc(sample, size, .None) == sample
+    assert vfinger_invert_point_zero_alloc(sample, size, .Horizontal) == PointI32 { x: 840, y: 700 }
+    assert vfinger_invert_point_zero_alloc(sample, size, .Vertical) == PointI32 { x: 240, y: 1700 }
+
+    // Check pinch/rotate symmetry through process_mouse_button & process_mouse_motion across all 8 orientations
+    let content = Rect { x: 0, y: 0, width: 540, height: 1200 }
+    for o in 0..8 {
+        let .Some(orient) = Orientation.from_u8(o.to_u8()) else { assert false; return }
+        let st = InputState.new(InputConfig {
+            content_rect: content
+            video_size: size
+            orientation: orient
+        })
+        let down = st.process_mouse_button(HostMouseButtonEvent {
+            action: .Down
+            button: .Left
+            x: 150
+            y: 300
+            mods: HostMods.from_bits(HOST_MOD_LCTRL)
+        })
+        assert down.len() == 2
+        assert st.vfinger_down
+        assert st.vfinger_axis == .Both
+        let .SendControl(.InjectTouchEvent {
+            action: a0,
+            pointer_id: pid0,
+            position: pos0,
+            pressure: p0,
+            ..
+        }) = down[0] else { assert false; return }
+        let .SendControl(.InjectTouchEvent {
+            action: a1,
+            pointer_id: pid1,
+            position: pos1,
+            pressure: p1,
+            ..
+        }) = down[1] else { assert false; return }
+        assert a0 == AMOTION_EVENT_ACTION_DOWN.to_u8()
+        assert a1 == AMOTION_EVENT_ACTION_DOWN.to_u8()
+        assert pid0 == hydraulics.proto.POINTER_ID_GENERIC_FINGER
+        assert pid1 == hydraulics.proto.POINTER_ID_VIRTUAL_FINGER
+        assert p0 == 1.0 && p1 == 1.0
+        assert pos0.point.x + pos1.point.x == size.width.to_i32()
+        assert pos0.point.y + pos1.point.y == size.height.to_i32()
+
+        let moved = st.process_mouse_motion(HostMouseMotion { x: 200, y: 400 })
+        assert moved.len() == 2
+        let .SendControl(.InjectTouchEvent { position: mp0, .. }) = moved[0] else { assert false; return }
+        let .SendControl(.InjectTouchEvent { position: mp1, .. }) = moved[1] else { assert false; return }
+        assert mp0.point.x + mp1.point.x == size.width.to_i32()
+        assert mp0.point.y + mp1.point.y == size.height.to_i32()
+
+        let up = st.process_mouse_button(HostMouseButtonEvent {
+            action: .Up
+            button: .Left
+            x: 200
+            y: 400
+            mods: HostMods.none()
+        })
+        assert up.len() == 2
+        assert !st.vfinger_down
+        let .SendControl(.InjectTouchEvent { action: ua1, pressure: up1, .. }) = up[1] else { assert false; return }
+        assert ua1 == AMOTION_EVENT_ACTION_UP.to_u8()
+        assert up1 == 0.0
+    }
+
+    // Shift -> vertical tilt (.Horizontal axis); Ctrl+Shift -> horizontal tilt (.Vertical axis)
+    let st_v = default_state()
+    let vd = st_v.process_mouse_button(HostMouseButtonEvent {
+        action: .Down
+        button: .Left
+        x: 200
+        y: 250
+        mods: HostMods.from_bits(HOST_MOD_LSHIFT)
+    })
+    assert vd.len() == 2 && st_v.vfinger_axis == .Horizontal
+
+    let st_h = default_state()
+    let hd = st_h.process_mouse_button(HostMouseButtonEvent {
+        action: .Down
+        button: .Left
+        x: 200
+        y: 250
+        mods: HostMods.from_bits(HOST_MOD_LCTRL | HOST_MOD_LSHIFT)
+    })
+    assert hd.len() == 2 && st_h.vfinger_axis == .Vertical
+}
+
+test "SDK mouse bindings, click/drag/scroll coordinate mapping, and touch events" {
+    let st = default_state()
+
+    // Right-click in SDK mode sends BackOrScreenOn
+    let rdown = st.process_mouse_button(HostMouseButtonEvent {
+        action: .Down
+        button: .Right
+        x: 200
+        y: 250
+    })
+    assert rdown.len() == 1
+    assert rdown[0] == .SendControl(.BackOrScreenOn { action: AKEY_EVENT_ACTION_DOWN.to_u8() })
+    assert st.mouse_buttons_state == 0
+
+    // Shift + Right-click in SDK mode forwards secondary mouse click
+    let srdown = st.process_mouse_button(HostMouseButtonEvent {
+        action: .Down
+        button: .Right
+        x: 200
+        y: 250
+        mods: HostMods.from_bits(HOST_MOD_LSHIFT)
+    })
+    assert srdown.len() == 1
+    assert srdown[0] == .SendControl(.InjectTouchEvent {
+        action: AMOTION_EVENT_ACTION_DOWN.to_u8()
+        pointer_id: hydraulics.proto.POINTER_ID_MOUSE
+        position: hydraulics.proto.Position {
+            point: hydraulics.proto.Point { x: 200, y: 400 }
+            screen_size: hydraulics.proto.ScreenSize { width: 1080, height: 2400 }
+        }
+        pressure: 1.0
+        action_button: AMOTION_EVENT_BUTTON_SECONDARY
+        buttons: AMOTION_EVENT_BUTTON_SECONDARY
+    })
+    assert st.mouse_buttons_state == HOST_MOUSE_BUTTON_RIGHT
+    let _rup = st.process_mouse_button(HostMouseButtonEvent {
+        action: .Up
+        button: .Right
+        x: 200
+        y: 250
+        mods: HostMods.from_bits(HOST_MOD_LSHIFT)
+    })
+    assert st.mouse_buttons_state == 0
+
+    // UHID/non-SDK mode forwards right-click directly
+    let uhid = InputState.new(InputConfig {
+        mouse_mode: .Uhid
+        content_rect: Rect { x: 0, y: 0, width: 540, height: 1200 }
+        video_size: Size { width: 1080, height: 2400 }
+    })
+    let ur = uhid.process_mouse_button(HostMouseButtonEvent {
+        action: .Down
+        button: .Right
+        x: 100
+        y: 100
+    })
+    assert ur.len() == 1
+    assert ur[0] == .SendControl(.InjectTouchEvent {
+        action: AMOTION_EVENT_ACTION_DOWN.to_u8()
+        pointer_id: hydraulics.proto.POINTER_ID_MOUSE
+        position: hydraulics.proto.Position {
+            point: hydraulics.proto.Point { x: 200, y: 200 }
+            screen_size: hydraulics.proto.ScreenSize { width: 1080, height: 2400 }
+        }
+        pressure: 1.0
+        action_button: AMOTION_EVENT_BUTTON_SECONDARY
+        buttons: AMOTION_EVENT_BUTTON_SECONDARY
+    })
+
+    // Middle, X1, X2 SDK bindings
+    assert_single_keycode(st.process_mouse_button(HostMouseButtonEvent {
+        action: .Down
+        button: .Middle
+        x: 200
+        y: 250
+    }), AKEY_EVENT_ACTION_DOWN, AKEYCODE_HOME, 0, 0)
+    assert_single_keycode(st.process_mouse_button(HostMouseButtonEvent {
+        action: .Down
+        button: .X1
+        x: 200
+        y: 250
+    }), AKEY_EVENT_ACTION_DOWN, AKEYCODE_APP_SWITCH, 0, 0)
+    let x2_1 = st.process_mouse_button(HostMouseButtonEvent {
+        action: .Down
+        button: .X2
+        x: 200
+        y: 250
+        clicks: 1
+    })
+    assert x2_1.len() == 1 && x2_1[0] == .SendControl(.ExpandNotificationPanel)
+    let x2_2 = st.process_mouse_button(HostMouseButtonEvent {
+        action: .Down
+        button: .X2
+        x: 200
+        y: 250
+        clicks: 2
+    })
+    assert x2_2.len() == 1 && x2_2[0] == .SendControl(.ExpandSettingsPanel)
+
+    // Left click outside letterbox ignored; double-click outside triggers ResizeToFit
+    assert st.process_mouse_button(HostMouseButtonEvent {
+        action: .Down
+        button: .Left
+        x: 10
+        y: 10
+        clicks: 1
+    }).is_empty()
+    let border_dbl = st.process_mouse_button(HostMouseButtonEvent {
+        action: .Down
+        button: .Left
+        x: 10
+        y: 10
+        clicks: 2
+    })
+    assert border_dbl.len() == 1 && border_dbl[0] == .ResizeToFit
+
+    // Left drag + wheel scroll + hover suppression
+    let hover = st.process_mouse_motion(HostMouseMotion { x: 200, y: 250 })
+    assert hover.len() == 1
+    let .SendControl(.InjectTouchEvent { action: ha, .. }) = hover[0] else { assert false; return }
+    assert ha == AMOTION_EVENT_ACTION_HOVER_MOVE.to_u8()
+
+    let no_hover = InputState.new(InputConfig {
+        mouse_hover: false
+        content_rect: Rect { x: 0, y: 0, width: 540, height: 1200 }
+        video_size: Size { width: 1080, height: 2400 }
+    })
+    assert no_hover.process_mouse_motion(HostMouseMotion { x: 100, y: 100 }).is_empty()
+
+    let ldown = st.process_mouse_button(HostMouseButtonEvent {
+        action: .Down
+        button: .Left
+        x: 200
+        y: 250
+    })
+    assert ldown.len() == 1
+    let drag = st.process_mouse_motion(HostMouseMotion { x: 370, y: 650 })
+    assert drag.len() == 1
+    assert drag[0] == .SendControl(.InjectTouchEvent {
+        action: AMOTION_EVENT_ACTION_MOVE.to_u8()
+        pointer_id: hydraulics.proto.POINTER_ID_MOUSE
+        position: hydraulics.proto.Position {
+            point: hydraulics.proto.Point { x: 540, y: 1200 }
+            screen_size: hydraulics.proto.ScreenSize { width: 1080, height: 2400 }
+        }
+        pressure: 1.0
+        action_button: 0
+        buttons: AMOTION_EVENT_BUTTON_PRIMARY
+    })
+    let wheel = st.process_mouse_wheel(HostMouseWheel { x: 370, y: 650, hscroll: 1.0, vscroll: -2.0 })
+    assert wheel.len() == 1
+    assert wheel[0] == .SendControl(.InjectScrollEvent {
+        position: hydraulics.proto.Position {
+            point: hydraulics.proto.Point { x: 540, y: 1200 }
+            screen_size: hydraulics.proto.ScreenSize { width: 1080, height: 2400 }
+        }
+        hscroll: 1.0
+        vscroll: -2.0
+        buttons: AMOTION_EVENT_BUTTON_PRIMARY
+    })
+    // Duplicate touch-emulated mouse event ignored
+    assert st.process_mouse_motion(HostMouseMotion { x: 370, y: 650, from_touch: true }).is_empty()
+    let lup = st.process_mouse_button(HostMouseButtonEvent {
+        action: .Up
+        button: .Left
+        x: 370
+        y: 650
+    })
+    assert lup.len() == 1 && st.mouse_buttons_state == 0
+
+    // Rotated orientation (90 deg CW) coordinate mapping on touch event
+    let rot_st = InputState.new(InputConfig {
+        content_rect: Rect { x: 0, y: 0, width: 1200, height: 540 }
+        video_size: Size { width: 1080, height: 2400 }
+        orientation: .Orient90
+    })
+    let touch = rot_st.process_touch(HostTouchEvent {
+        action: .Down
+        pointer_id: 7
+        x: 0
+        y: 0
+        pressure: 0.5
+    })
+    assert touch.len() == 1
+    assert touch[0] == .SendControl(.InjectTouchEvent {
+        action: AMOTION_EVENT_ACTION_DOWN.to_u8()
+        pointer_id: 7
+        position: hydraulics.proto.Position {
+            point: hydraulics.proto.Point { x: 0, y: 2399 }
+            screen_size: hydraulics.proto.ScreenSize { width: 1080, height: 2400 }
+        }
+        pressure: 0.5
+        action_button: 0
+        buttons: 0
+    })
+
+    // Relative mode disables absolute coords and virtual finger
+    let rel_st = InputState.new(InputConfig {
+        relative_mode: true
+        content_rect: Rect { x: 0, y: 0, width: 540, height: 1200 }
+        video_size: Size { width: 1080, height: 2400 }
+    })
+    let rel_click = rel_st.process_mouse_button(HostMouseButtonEvent {
+        action: .Down
+        button: .Left
+        x: 100
+        y: 100
+        mods: HostMods.from_bits(HOST_MOD_LCTRL)
+    })
+    assert rel_click.len() == 1 && !rel_st.vfinger_down
+    assert rel_click[0] == .SendControl(.InjectTouchEvent {
+        action: AMOTION_EVENT_ACTION_DOWN.to_u8()
+        pointer_id: hydraulics.proto.POINTER_ID_MOUSE
+        position: hydraulics.proto.Position {
+            point: hydraulics.proto.Point { x: 0, y: 0 }
+            screen_size: hydraulics.proto.ScreenSize { width: 0, height: 0 }
+        }
+        pressure: 1.0
+        action_button: AMOTION_EVENT_BUTTON_PRIMARY
+        buttons: AMOTION_EVENT_BUTTON_PRIMARY
+    })
+}
+
+test "drag out and release outside content_rect clamps and clears vfinger" {
+    let st = default_state() // content_rect: x=100, y=50, w=540, h=1200 -> max (639, 1249)
+
+    // Normal left drag outside content_rect clamps MOVE and UP, and clears mouse_buttons_state
+    let down = st.process_mouse_button(HostMouseButtonEvent {
+        action: .Down
+        button: .Left
+        x: 200
+        y: 250
+    })
+    assert down.len() == 1
+    let mv_out = st.process_mouse_motion(HostMouseMotion { x: 900, y: -50 })
+    assert mv_out.len() == 1
+    assert mv_out[0] == .SendControl(.InjectTouchEvent {
+        action: AMOTION_EVENT_ACTION_MOVE.to_u8()
+        pointer_id: hydraulics.proto.POINTER_ID_MOUSE
+        position: hydraulics.proto.Position {
+            point: hydraulics.proto.Point { x: 1078, y: 0 }
+            screen_size: hydraulics.proto.ScreenSize { width: 1080, height: 2400 }
+        }
+        pressure: 1.0
+        action_button: 0
+        buttons: AMOTION_EVENT_BUTTON_PRIMARY
+    })
+    // Release outside (even with clicks=2) must emit ACTION_UP and NOT swallow as ResizeToFit
+    let up_out = st.process_mouse_button(HostMouseButtonEvent {
+        action: .Up
+        button: .Left
+        x: 900
+        y: 2000
+        clicks: 2
+    })
+    assert up_out.len() == 1
+    assert up_out[0] == .SendControl(.InjectTouchEvent {
+        action: AMOTION_EVENT_ACTION_UP.to_u8()
+        pointer_id: hydraulics.proto.POINTER_ID_MOUSE
+        position: hydraulics.proto.Position {
+            point: hydraulics.proto.Point { x: 1078, y: 2398 }
+            screen_size: hydraulics.proto.ScreenSize { width: 1080, height: 2400 }
+        }
+        pressure: 0.0
+        action_button: AMOTION_EVENT_BUTTON_PRIMARY
+        buttons: 0
+    })
+    assert st.mouse_buttons_state == 0
+
+    // Stray release outside content_rect when nothing is held is ignored
+    assert st.process_mouse_button(HostMouseButtonEvent {
+        action: .Up
+        button: .Left
+        x: 10
+        y: 10
+    }).is_empty()
+
+    // Ctrl virtual-finger pinch dragged and released outside content_rect clears vfinger_down
+    let pv_down = st.process_mouse_button(HostMouseButtonEvent {
+        action: .Down
+        button: .Left
+        x: 200
+        y: 250
+        mods: HostMods.from_bits(HOST_MOD_LCTRL)
+    })
+    assert pv_down.len() == 2 && st.vfinger_down
+    let pv_mv = st.process_mouse_motion(HostMouseMotion { x: 0, y: 2000 })
+    assert pv_mv.len() == 2
+    let .SendControl(.InjectTouchEvent { action: ma0, position: mp0, .. }) = pv_mv[0] else { assert false; return }
+    let .SendControl(.InjectTouchEvent { action: ma1, position: mp1, .. }) = pv_mv[1] else { assert false; return }
+    assert ma0 == AMOTION_EVENT_ACTION_MOVE.to_u8() && ma1 == AMOTION_EVENT_ACTION_MOVE.to_u8()
+    assert mp0.point == hydraulics.proto.Point { x: 0, y: 2398 }
+    assert mp1.point == hydraulics.proto.Point { x: 1080, y: 2 }
+
+    let pv_up = st.process_mouse_button(HostMouseButtonEvent {
+        action: .Up
+        button: .Left
+        x: 0
+        y: 2000
+    })
+    assert pv_up.len() == 2
+    assert !st.vfinger_down
+    assert st.mouse_buttons_state == 0
+    let .SendControl(.InjectTouchEvent { action: ua0, pointer_id: pid0, pressure: p0, .. }) = pv_up[0] else { assert false; return }
+    let .SendControl(.InjectTouchEvent { action: ua1, pointer_id: pid1, pressure: p1, .. }) = pv_up[1] else { assert false; return }
+    assert ua0 == AMOTION_EVENT_ACTION_UP.to_u8() && pid0 == hydraulics.proto.POINTER_ID_GENERIC_FINGER && p0 == 0.0
+    assert ua1 == AMOTION_EVENT_ACTION_UP.to_u8() && pid1 == hydraulics.proto.POINTER_ID_VIRTUAL_FINGER && p1 == 0.0
+
+    // Shift virtual-finger pinch released outside when content_rect collapses still clears vfinger_down
+    let sv_down = st.process_mouse_button(HostMouseButtonEvent {
+        action: .Down
+        button: .Left
+        x: 200
+        y: 250
+        mods: HostMods.from_bits(HOST_MOD_LSHIFT)
+    })
+    assert sv_down.len() == 2 && st.vfinger_down
+    st.set_geometry(Rect { x: 0, y: 0, width: 0, height: 0 }, Size { width: 1080, height: 2400 }, .Orient0)
+    let _ = st.process_mouse_button(HostMouseButtonEvent {
+        action: .Up
+        button: .Left
+        x: 999
+        y: 999
+    })
+    assert !st.vfinger_down
+}
+
+test "KeyComposition decomposes upstream accented characters with zero allocs" {
+    assert key_composition_decompose_zero_alloc(0x00E1) == .Some(DecomposedKey {
+        dead_key: KEY_DEAD_ACUTE
+        base_char: 0x0061 // á -> a
+    })
+    assert key_composition_decompose_zero_alloc(0x00E9) == .Some(DecomposedKey {
+        dead_key: KEY_DEAD_ACUTE
+        base_char: 0x0065 // é -> e
+    })
+    assert key_composition_decompose_zero_alloc(0x00F1) == .Some(DecomposedKey {
+        dead_key: KEY_DEAD_TILDE
+        base_char: 0x006E // ñ -> n
+    })
+    assert key_composition_decompose_zero_alloc(0x00FC) == .Some(DecomposedKey {
+        dead_key: KEY_DEAD_UMLAUT
+        base_char: 0x0075 // ü -> u
+    })
+    assert key_composition_decompose_zero_alloc(0x00C0) == .Some(DecomposedKey {
+        dead_key: KEY_DEAD_GRAVE
+        base_char: 0x0041 // À -> A
+    })
+    assert key_composition_decompose_zero_alloc(0x00F4) == .Some(DecomposedKey {
+        dead_key: KEY_DEAD_CIRCUMFLEX
+        base_char: 0x006F // ô -> o
+    })
+    assert key_composition_decompose_zero_alloc(0x1E08) == .Some(DecomposedKey {
+        dead_key: KEY_DEAD_ACUTE
+        base_char: 0x00C7 // Ḉ -> Ç
+    })
+    assert key_composition_decompose_zero_alloc(0x1E09) == .Some(DecomposedKey {
+        dead_key: KEY_DEAD_ACUTE
+        base_char: 0x00E7 // ḉ -> ç
+    })
+    assert key_composition_decompose_zero_alloc(0x1E97) == .Some(DecomposedKey {
+        dead_key: KEY_DEAD_UMLAUT
+        base_char: 0x0074 // ẗ -> t
+    })
+    assert key_composition_decompose_zero_alloc(0x1EF9) == .Some(DecomposedKey {
+        dead_key: KEY_DEAD_TILDE
+        base_char: 0x0079 // ỹ -> y
+    })
+    assert key_composition_decompose_zero_alloc(0x00E7).is_none() // ç unmapped in KeyComposition.java
+    assert key_composition_decompose_zero_alloc(0x0061).is_none() // a
+    assert key_composition_decompose_zero_alloc(0x1F600).is_none() // emoji
+
+    assert KeyComposition.decompose_str(0x00E1) == .Some("\u{0301}a")
+    assert KeyComposition.decompose_str(0x00E9) == .Some("\u{0301}e")
+    assert KeyComposition.decompose_str(0x00F1) == .Some("\u{0303}n")
+    assert KeyComposition.decompose_str(0x00FC) == .Some("\u{0308}u")
+    assert KeyComposition.decompose_str(0x1E09) == .Some("\u{0301}ç")
+    assert KeyComposition.decompose_str(0x0061).is_none()
+}

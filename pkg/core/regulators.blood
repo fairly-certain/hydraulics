@@ -1,0 +1,676 @@
+namespace hydraulics.core
+
+/// Default maximum queued packets before `VideoPacer` signals backpressure.
+pub const VIDEO_BACKPRESSURE_THRESHOLD: u64 = 8
+
+/// Default noise floor below which `AdaptiveJitter` pins extra delay at `0 us` (clean USB).
+pub const ADAPTIVE_JITTER_USB_FLOOR_US: u64 = 2_000
+
+/// Default ceiling for extra adaptive jitter buffering delay (`120 ms`).
+pub const ADAPTIVE_JITTER_MAX_EXTRA_US: u64 = 120_000
+
+/// Slow upward drift per frame (`20 us`, ~1.2 ms/s at 60 fps) so `min_transit_us` tracks
+/// crystal clock drift and permanent route shifts without erasing congestion bursts.
+priv const ADAPTIVE_JITTER_MIN_DRIFT_US: i64 = 20
+
+/// Frames to hold a queueing-delay peak before decaying (`24` frames = 400 ms at 60 fps).
+priv const ADAPTIVE_JITTER_HOLD_FRAMES: u32 = 24
+
+/// Default sample-count window for audio buffering smoothing (from `audio_regulator.c`).
+pub const AUDIO_AVG_RANGE: u32 = 128
+
+/// PTS jump threshold in microseconds treated as an audio stream discontinuity (`100 ms`).
+pub const AUDIO_DISCONTINUITY_US: i64 = 100_000
+
+/// Fixed-range moving average matching upstream `app/src/util/average.c`.
+@derive(Copy, Show)
+pub struct RollingAverage {
+    priv avg: f64
+    priv range: u32
+    priv count: u32
+}
+
+/// Creates a rolling average with smoothing window `range` (`>= 1`).
+pub fn RollingAverage.new(range: u32) -> RollingAverage
+    requires range > 0
+{
+    RollingAverage {
+        avg: 0.0
+        range
+        count: 0
+    }
+}
+
+/// Pushes a new sample into the rolling average, ignoring non-finite values.
+pub fn RollingAverage.push(mut a: RollingAverage, value: f64) {
+    if !value.is_finite() {
+        return
+    }
+    if a.count < a.range {
+        a.count += 1
+    }
+    let n = a.count.to_f64()
+    a.avg = ((n - 1.0) * a.avg + value) / n
+}
+
+/// Returns the current average; traps if no sample has been pushed yet.
+pub fn RollingAverage.get(a: RollingAverage) -> f64 {
+    assert a.count > 0
+    a.avg
+}
+
+/// Returns the current average, or `.None` before the first sample.
+pub fn RollingAverage.try_get(a: RollingAverage) -> Option<f64> {
+    if a.count == 0 {
+        .None
+    } else {
+        .Some(a.avg)
+    }
+}
+
+/// Returns the number of samples accumulated so far (capped at `range`).
+pub fn RollingAverage.count(a: RollingAverage) -> u32 {
+    a.count
+}
+
+/// Returns the configured smoothing window.
+pub fn RollingAverage.range(a: RollingAverage) -> u32 {
+    a.range
+}
+
+/// Resets the moving average to empty.
+pub fn RollingAverage.clear(mut a: RollingAverage) {
+    a.avg = 0.0
+    a.count = 0
+}
+
+/// Sets the running average directly (used on discontinuity resets).
+pub fn RollingAverage.set_value(mut a: RollingAverage, value: f64) {
+    a.avg = value
+}
+
+/// Applies an unsmoothed instant adjustment, clamping negative averages to zero.
+pub fn RollingAverage.add_instant_clamped(mut a: RollingAverage, delta: f64) {
+    let next = a.avg + delta
+    a.avg = if next < 0.0 { 0.0 } else { next }
+}
+
+/// Adaptive queueing-delay envelope estimator that stays pinned at `0 us` on clean USB,
+/// expands rapidly into Wi-Fi bursts using a slow-drifting minimum-transit baseline, and
+/// decays cleanly back to `0 us` after congestion clears.
+@derive(Copy, Show)
+pub struct AdaptiveJitter {
+    priv clean_floor_us: u64
+    priv max_extra_us: u64
+    priv ewma_us: f64
+    priv min_transit_us: i64
+    priv extra_delay_us: u64
+    priv hold_frames: u32
+    priv has_prev: bool
+}
+
+/// Creates a custom adaptive jitter estimator with dead-zone `clean_floor_us` and cap `max_extra_us`.
+/// Caps `max_extra_us` at `u64.MAX / 2` so internal clamping cannot overflow.
+pub fn AdaptiveJitter.new(clean_floor_us: u64, max_extra_us: u64) -> AdaptiveJitter {
+    let half_max = std.u64.MAX / 2
+    let capped_max = if max_extra_us > half_max { half_max } else { max_extra_us }
+    AdaptiveJitter {
+        clean_floor_us
+        max_extra_us: capped_max
+        ewma_us: 0.0
+        min_transit_us: 0
+        extra_delay_us: 0
+        hold_frames: 0
+        has_prev: false
+    }
+}
+
+/// Creates an estimator tuned for zero extra delay on clean USB and smooth Wi-Fi expansion.
+pub fn AdaptiveJitter.default_usb_wifi() -> AdaptiveJitter {
+    AdaptiveJitter.new(ADAPTIVE_JITTER_USB_FLOOR_US, ADAPTIVE_JITTER_MAX_EXTRA_US)
+}
+
+/// Records a frame arrival `(recv_us, pts_us)` and returns the updated extra delay in microseconds.
+pub fn AdaptiveJitter.observe(mut j: AdaptiveJitter, recv_us: i64, pts_us: i64) -> u64 {
+    let transit_us = recv_us.wrapping_sub(pts_us)
+    if !j.has_prev {
+        j.min_transit_us = transit_us
+        j.has_prev = true
+        return 0
+    }
+
+    // Track queueing delay directly above a slow-drifting minimum transit baseline.
+    // Wrapping signed differences stay trap-free across `i64.MIN` / `i64.MAX` extremes.
+    let delta_from_min = transit_us.wrapping_sub(j.min_transit_us)
+    let raw_excess_us: u64 = if delta_from_min <= 0 {
+        j.min_transit_us = transit_us
+        0
+    } else {
+        let drift = if delta_from_min < ADAPTIVE_JITTER_MIN_DRIFT_US {
+            delta_from_min
+        } else {
+            ADAPTIVE_JITTER_MIN_DRIFT_US
+        }
+        j.min_transit_us = j.min_transit_us.wrapping_add(drift)
+        transit_us.wrapping_sub(j.min_transit_us).to_u64()
+    }
+
+    let sample_us = if raw_excess_us > j.max_extra_us { j.max_extra_us } else { raw_excess_us }
+    let sample_f = sample_us.to_f64()
+    let max_f = j.max_extra_us.to_f64()
+
+    // Fast-attack (3/4), peak-hold (24 frames), and smooth decay (15/16) envelope.
+    // Cap any single-frame jump to max_extra_us / 3 so one stall cannot saturate buffering.
+    if sample_f >= j.ewma_us {
+        let step = (sample_f - j.ewma_us) * 0.75
+        let max_step = max_f / 3.0
+        let clamped_step = if step > max_step { max_step } else { step }
+        let next = j.ewma_us + clamped_step
+        j.ewma_us = if !next.is_finite() || next > max_f { max_f } else { next }
+        j.hold_frames = ADAPTIVE_JITTER_HOLD_FRAMES
+    } else if j.hold_frames > 0 {
+        j.hold_frames -= 1
+    } else {
+        let next = sample_f + (j.ewma_us - sample_f) * (15.0 / 16.0)
+        j.ewma_us = if !next.is_finite() || next < 0.0 { 0.0 } else { next }
+    }
+
+    let floor_f = j.clean_floor_us.to_f64()
+    if j.ewma_us <= floor_f {
+        j.extra_delay_us = 0
+    } else {
+        // Add 12.5% headroom (9/8) above the smoothed queueing peak to absorb burst tails.
+        let scaled_f = j.ewma_us * (9.0 / 8.0)
+        j.extra_delay_us = if !scaled_f.is_finite() || scaled_f >= max_f {
+            j.max_extra_us
+        } else {
+            scaled_f.to_u64()
+        }
+    }
+    j.extra_delay_us
+}
+
+/// Returns the current extra buffering delay in microseconds (`0` on clean USB).
+pub fn AdaptiveJitter.extra_delay_us(j: AdaptiveJitter) -> u64 {
+    j.extra_delay_us
+}
+
+/// Returns the current smoothed excess queueing delay estimate in microseconds.
+pub fn AdaptiveJitter.jitter_us(j: AdaptiveJitter) -> f64 {
+    j.ewma_us
+}
+
+/// Resets jitter tracking to its initial zero-delay state.
+pub fn AdaptiveJitter.reset(mut j: AdaptiveJitter) {
+    j.ewma_us = 0.0
+    j.min_transit_us = 0
+    j.extra_delay_us = 0
+    j.hold_frames = 0
+    j.has_prev = false
+}
+
+/// Pending video frame metadata held inside `VideoPacer`.
+@derive(Copy, Eq, Show)
+pub struct PendingFrame {
+    pub pts_us: i64
+    pub recv_us: i64
+    pub slot_id: u64
+}
+
+/// Action returned when pushing a frame into `VideoPacer`.
+@derive(Copy, Eq, Show)
+pub enum PaceDecision {
+    EmitNow
+    Queued
+}
+
+/// Pure video frame pacing and backpressure state machine modeled after `app/src/video_regulator.c`.
+///
+/// Accepts an explicit `pts_to_sys_offset_us` so `pkg/core` regulators stay independent of
+/// clock-estimation modules while supporting fixed delay or adaptive jitter expansion.
+pub struct VideoPacer {
+    pub target_buffering_us: u64
+    pub first_frame_asap: bool
+    pub backpressure_threshold: u64
+    priv adaptive: bool
+    priv jitter: AdaptiveJitter
+    priv pts_to_sys_offset_us: i64
+    priv has_offset: bool
+    priv seen_first: bool
+    priv queue: std.VecDeque<PendingFrame>
+}
+
+/// Creates a fixed-delay `VideoPacer` with default backpressure threshold (`8`).
+pub fn VideoPacer.new(target_buffering_us: u64, first_frame_asap: bool) -> VideoPacer {
+    VideoPacer {
+        target_buffering_us
+        first_frame_asap
+        backpressure_threshold: VIDEO_BACKPRESSURE_THRESHOLD
+        adaptive: false
+        jitter: AdaptiveJitter.default_usb_wifi()
+        pts_to_sys_offset_us: 0
+        has_offset: false
+        seen_first: false
+        queue: std.VecDeque.new<PendingFrame>()
+    }
+}
+
+/// Mode controlling whether `VideoPacer` uses a fixed buffering target or expands with jitter.
+@derive(Copy, Eq, Show)
+pub enum PacingMode {
+    Fixed
+    Adaptive
+}
+
+/// Configuration for `VideoPacer.with_options`.
+@derive(Copy, Eq, Show)
+pub struct VideoPacerOptions {
+    pub target_buffering_us: u64
+    pub first_frame_asap: bool = true
+    pub backpressure_threshold: u64 = VIDEO_BACKPRESSURE_THRESHOLD
+    pub mode: PacingMode = .Fixed
+}
+
+/// Creates a `VideoPacer` with custom backpressure threshold (`0` disables backpressure)
+/// and pacing mode (`Fixed` or `Adaptive` jitter buffering).
+pub fn VideoPacer.with_options(options: VideoPacerOptions) -> VideoPacer {
+    VideoPacer {
+        target_buffering_us: options.target_buffering_us
+        first_frame_asap: options.first_frame_asap
+        backpressure_threshold: options.backpressure_threshold
+        adaptive: options.mode is .Adaptive
+        jitter: AdaptiveJitter.default_usb_wifi()
+        pts_to_sys_offset_us: 0
+        has_offset: false
+        seen_first: false
+        queue: std.VecDeque.new<PendingFrame>()
+    }
+}
+
+/// Configures the adaptive jitter estimator used when adaptive mode is enabled.
+pub fn VideoPacer.set_adaptive_jitter(mut p: VideoPacer, enabled: bool, jitter: AdaptiveJitter) {
+    p.adaptive = enabled
+    p.jitter = jitter
+}
+
+/// Updates the PTS-to-system clock offset (in microseconds) used to compute frame deadlines.
+pub fn VideoPacer.set_pts_to_sys_offset_us(mut p: VideoPacer, offset_us: i64) {
+    p.pts_to_sys_offset_us = offset_us
+    p.has_offset = true
+}
+
+/// Returns the current effective buffering delay in microseconds.
+pub fn VideoPacer.effective_delay_us(p: VideoPacer) -> u64 {
+    if p.adaptive {
+        p.target_buffering_us.saturating_add(p.jitter.extra_delay_us())
+    } else {
+        p.target_buffering_us
+    }
+}
+
+/// Returns the current adaptive jitter estimate in microseconds.
+pub fn VideoPacer.extra_jitter_us(p: VideoPacer) -> u64 {
+    p.jitter.extra_delay_us()
+}
+
+/// Returns the number of queued frames waiting for their deadline.
+pub fn VideoPacer.queued_len(p: VideoPacer) -> u64 {
+    p.queue.len()
+}
+
+/// Returns `true` when queued frame count exceeds `backpressure_threshold` (if enabled).
+pub fn VideoPacer.should_backpressure(p: VideoPacer) -> bool {
+    p.backpressure_threshold > 0 && p.queue.len() > p.backpressure_threshold
+}
+
+/// Registers a frame arrival using an explicit PTS-to-system offset and returns whether to
+/// emit immediately (`first_frame_asap`) or wait in the pacing queue.
+pub fn VideoPacer.push_with_offset(
+    mut p: VideoPacer
+    frame: PendingFrame
+    pts_to_sys_offset_us: i64
+) -> PaceDecision {
+    p.pts_to_sys_offset_us = pts_to_sys_offset_us
+    p.has_offset = true
+    let _ = p.jitter.observe(frame.recv_us, frame.pts_us)
+
+    if !p.seen_first {
+        p.seen_first = true
+        if p.first_frame_asap {
+            return .EmitNow
+        }
+    }
+    p.queue.push_back(frame)
+    .Queued
+}
+
+/// Registers a frame arrival using the currently configured offset (initializing it from the
+/// first frame if none has been set yet).
+pub fn VideoPacer.push(mut p: VideoPacer, frame: PendingFrame) -> PaceDecision {
+    let offset = if p.has_offset {
+        p.pts_to_sys_offset_us
+    } else {
+        frame.recv_us.wrapping_sub(frame.pts_us)
+    }
+    p.push_with_offset(frame, offset)
+}
+
+priv fn frame_deadline_us(p: VideoPacer, frame: PendingFrame) -> i64 {
+    let delay = p.effective_delay_us().to_i64()
+    let target = frame.pts_us.wrapping_add(p.pts_to_sys_offset_us).wrapping_add(delay)
+    let cap = frame.recv_us.wrapping_add(delay)
+    if target > cap { cap } else { target }
+}
+
+/// Returns the wake-up deadline in microseconds for the oldest queued frame, if any.
+pub fn VideoPacer.next_deadline_us(p: VideoPacer) -> Option<i64> {
+    if p.queue.front() is .Some(frame) {
+        .Some(frame_deadline_us(p, frame))
+    } else {
+        .None
+    }
+}
+
+/// Pops the oldest queued frame if its deadline has elapsed by `now_us`.
+pub fn VideoPacer.pop_ready(mut p: VideoPacer, now_us: i64) -> Option<PendingFrame> {
+    let due = if p.queue.front() is .Some(frame) {
+        now_us >= frame_deadline_us(p, frame)
+    } else {
+        false
+    }
+    if due {
+        p.queue.pop_front()
+    } else {
+        .None
+    }
+}
+
+/// Clears all queued frames and resets first-frame and jitter state.
+pub fn VideoPacer.clear(mut p: VideoPacer) {
+    p.queue.clear()
+    p.has_offset = false
+    p.seen_first = false
+    p.jitter.reset()
+}
+
+/// Action emitted by `AudioDriftController.on_pull`.
+@derive(Copy, Eq, Show)
+pub struct AudioPullPlan {
+    pub read_samples: u64
+    pub silence_samples: u64
+    pub started_playback: bool
+}
+
+/// Action emitted by `AudioDriftController.on_before_push`.
+@derive(Copy, Eq, Show)
+pub struct AudioDiscontinuityPlan {
+    pub discontinuity: bool
+    pub silence_pad_samples: u64
+}
+
+/// Action emitted by `AudioDriftController.on_after_push`.
+@derive(Copy, Eq, Show)
+pub struct AudioRegulationAction {
+    pub drop_samples: u64
+    pub compensation_updated: bool
+    pub compensation_diff: i64
+    pub compensation_distance: u64
+}
+
+/// Pure buffering, underflow/overflow accounting, and clock-drift compensation controller
+/// ported from `app/src/audio_regulator.c`.
+@derive(Show)
+pub struct AudioDriftController {
+    pub target_buffering: u64
+    pub sample_rate: u64
+    priv avg_buffering: RollingAverage
+    priv samples_since_resync: u64
+    priv pending_underflow: u64
+    priv underflow_total: u64
+    priv underflow_report: u64
+    priv overflow_dropped_total: u64
+    priv compensation_active: bool
+    priv last_compensation: i64
+    priv last_distance: u64
+    priv last_input_samples: u64
+    priv received: bool
+    priv played: bool
+    priv next_expected_pts_us: i64
+    priv has_expected_pts: bool
+}
+
+/// Creates a drift controller targeting `target_buffering` samples at `sample_rate` Hz.
+pub fn AudioDriftController.new(sample_rate: u64, target_buffering: u64) -> AudioDriftController
+    requires sample_rate > 0
+{
+    AudioDriftController {
+        target_buffering
+        sample_rate
+        avg_buffering: RollingAverage.new(AUDIO_AVG_RANGE)
+        samples_since_resync: 0
+        pending_underflow: 0
+        underflow_total: 0
+        underflow_report: 0
+        overflow_dropped_total: 0
+        compensation_active: false
+        last_compensation: 0
+        last_distance: 0
+        last_input_samples: 0
+        received: false
+        played: false
+        next_expected_pts_us: 0
+        has_expected_pts: false
+    }
+}
+
+/// Returns total silence samples inserted due to post-start buffer underflows.
+pub fn AudioDriftController.underflow_total(c: AudioDriftController) -> u64 {
+    c.underflow_total
+}
+
+/// Returns total samples dropped due to buffer overflow or excess latency.
+pub fn AudioDriftController.overflow_dropped_total(c: AudioDriftController) -> u64 {
+    c.overflow_dropped_total
+}
+
+/// Returns whether non-zero resampling compensation is currently active.
+pub fn AudioDriftController.compensation_active(c: AudioDriftController) -> bool {
+    c.compensation_active
+}
+
+/// Returns the most recently computed resampling compensation delta in samples.
+pub fn AudioDriftController.last_compensation(c: AudioDriftController) -> i64 {
+    c.last_compensation
+}
+
+/// Returns the most recently computed resampling compensation distance in samples.
+pub fn AudioDriftController.last_distance(c: AudioDriftController) -> u64 {
+    c.last_distance
+}
+
+/// Returns the smoothed buffering level, or `.None` before the first post-play push.
+pub fn AudioDriftController.avg_buffering(c: AudioDriftController) -> Option<f64> {
+    c.avg_buffering.try_get()
+}
+
+/// Returns whether playback has started (reached `target_buffering` on a pull).
+pub fn AudioDriftController.has_played(c: AudioDriftController) -> bool {
+    c.played
+}
+
+/// Returns the current maximum buffered sample ceiling before overflow trimming.
+pub fn AudioDriftController.max_buffered_samples(c: AudioDriftController) -> u64 {
+    if c.played {
+        c.target_buffering * 11 / 10 + (60 * c.sample_rate) / 1000
+    } else {
+        c.target_buffering + (10 * c.sample_rate) / 1000
+    }
+}
+
+/// Computes how many real samples to read and how many silence samples to emit on an audio pull.
+pub fn AudioDriftController.on_pull(
+    mut c: AudioDriftController
+    buffered_samples: u64
+    requested_samples: u64
+) -> AudioPullPlan {
+    if !c.played && buffered_samples < c.target_buffering {
+        return AudioPullPlan {
+            read_samples: 0
+            silence_samples: requested_samples
+            started_playback: false
+        }
+    }
+    let read_samples = if buffered_samples < requested_samples {
+        buffered_samples
+    } else {
+        requested_samples
+    }
+    let silence_samples = requested_samples - read_samples
+    if silence_samples > 0 && c.received {
+        c.pending_underflow += silence_samples
+        c.underflow_total += silence_samples
+    }
+    c.played = true
+    AudioPullPlan {
+        read_samples
+        silence_samples
+        started_playback: true
+    }
+}
+
+/// Detects PTS discontinuities before writing a decoded audio frame into `AudioBuf`.
+/// Callers must write `silence_pad_samples` of silence BEFORE writing the new frame so
+/// `can_read_before_write + silence_pad_samples + input_samples == target_buffering`.
+pub fn AudioDriftController.on_before_push(
+    mut c: AudioDriftController
+    pts_us: i64
+    input_samples: u64
+    can_read_before_write: u64
+) -> AudioDiscontinuityPlan {
+    let discontinuity = c.has_expected_pts && pts_us.wrapping_sub(c.next_expected_pts_us) > AUDIO_DISCONTINUITY_US
+    let silence_pad_samples: u64 = if discontinuity {
+        let current = can_read_before_write.saturating_add(input_samples)
+        let pad = if current < c.target_buffering {
+            c.target_buffering - current
+        } else {
+            0
+        }
+        c.avg_buffering.set_value(c.target_buffering.to_f64())
+        c.compensation_active = false
+        c.last_compensation = 0
+        c.samples_since_resync = 0
+        c.pending_underflow = 0
+        pad
+    } else {
+        0
+    }
+
+    let packet_duration_us = if input_samples <= std.u64.MAX / 1_000_000 {
+        (input_samples * 1_000_000) / c.sample_rate
+    } else {
+        (input_samples / c.sample_rate) * 1_000_000
+    }
+    c.next_expected_pts_us = pts_us.wrapping_add(packet_duration_us.to_i64())
+    c.has_expected_pts = true
+    c.last_input_samples = input_samples
+
+    AudioDiscontinuityPlan {
+        discontinuity
+        silence_pad_samples
+    }
+}
+
+/// Computes overflow drops and periodic resampling compensation after writing any silence
+/// padding and the decoded audio frame into `AudioBuf`, matching `sc_audio_regulator_push`.
+pub fn AudioDriftController.on_after_push(
+    mut c: AudioDriftController
+    written_samples: u64
+    dropped_samples: u64
+    can_read_after_write: u64
+) -> AudioRegulationAction {
+    let max_buffered = if c.played {
+        c.target_buffering * 11 / 10 + (60 * c.sample_rate) / 1000
+    } else {
+        c.target_buffering + (10 * c.sample_rate) / 1000
+    }
+
+    let drop_samples = if can_read_after_write > max_buffered {
+        can_read_after_write - max_buffered
+    } else {
+        0
+    }
+    let total_dropped = dropped_samples.saturating_add(drop_samples)
+    c.overflow_dropped_total = c.overflow_dropped_total.saturating_add(total_dropped)
+    let can_read_final = can_read_after_write - drop_samples
+
+    let underflow: u64 = if c.played {
+        let u = c.pending_underflow
+        c.pending_underflow = 0
+        c.underflow_report = c.underflow_report.saturating_add(u)
+        u
+    } else {
+        0
+    }
+
+    c.received = true
+    if !c.played {
+        return AudioRegulationAction {
+            drop_samples
+            compensation_updated: false
+            compensation_diff: c.last_compensation
+            compensation_distance: c.last_distance
+        }
+    }
+
+    // Apply instant compensation, inserted silence, and dropped samples without smoothing.
+    let instant_comp = written_samples.to_i64().wrapping_sub(c.last_input_samples.to_i64())
+    let delta = instant_comp.wrapping_add(underflow.to_i64()).wrapping_sub(total_dropped.to_i64())
+    c.avg_buffering.add_instant_clamped(delta.to_f64())
+    c.avg_buffering.push(can_read_final.to_f64())
+
+    c.samples_since_resync = c.samples_since_resync.saturating_add(written_samples)
+    if c.samples_since_resync < c.sample_rate {
+        return AudioRegulationAction {
+            drop_samples
+            compensation_updated: false
+            compensation_diff: c.last_compensation
+            compensation_distance: c.last_distance
+        }
+    }
+
+    c.samples_since_resync = 0
+    let avg = c.avg_buffering.get()
+    let raw_diff = c.target_buffering.to_i64() - avg.to_i64()
+
+    // Hysteresis: enable at +/- 4 ms, disable once back within +/- 1 ms.
+    let threshold = if c.compensation_active {
+        (c.sample_rate / 1000).to_i64()
+    } else {
+        ((c.sample_rate * 4) / 1000).to_i64()
+    }
+    let abs_diff = if raw_diff < 0 { -raw_diff } else { raw_diff }
+    let gated_diff = if abs_diff < threshold {
+        0
+    } else if raw_diff < 0 && can_read_final < c.target_buffering {
+        0
+    } else {
+        raw_diff
+    }
+
+    // Compensate over 4 seconds, capped at +/- 2%.
+    let distance = (4 * c.sample_rate).to_i64()
+    let abs_max_diff = distance / 50
+    let clamped_diff = std.num.clamp(gated_diff, -abs_max_diff, abs_max_diff)
+
+    c.underflow_report = 0
+    c.compensation_active = clamped_diff != 0
+    c.last_compensation = clamped_diff
+    c.last_distance = distance.to_u64()
+
+    AudioRegulationAction {
+        drop_samples
+        compensation_updated: true
+        compensation_diff: clamped_diff
+        compensation_distance: distance.to_u64()
+    }
+}

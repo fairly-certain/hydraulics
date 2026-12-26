@@ -1,0 +1,128 @@
+namespace hydraulics.proto
+
+/// Upstream scrcpy wire protocol version targeted by hydraulics.
+pub const PROTOCOL_VERSION: str = "5.2"
+
+/// Fixed length of the device name field sent on the first connected socket.
+pub const DEVICE_NAME_LEN: u64 = 64
+
+/// Fixed wire size of a video session header or media packet header.
+pub const PACKET_HEADER_LEN: u64 = 12
+
+/// Maximum media packet payload accepted by scrcpy v5.2 (`SC_PACKET_MAX_SIZE`).
+pub const PACKET_MAX_SIZE: u32 = 67_108_864
+
+/// Maximum serialized control or device message size (`SC_CONTROL_MSG_MAX_SIZE`).
+pub const MSG_MAX_SIZE: u64 = 262_144
+
+/// Stream disable and fatal configuration sentinel codec IDs.
+pub const CODEC_ID_DISABLED: u32 = 0
+pub const CODEC_ID_CONFIG_ERROR: u32 = 1
+
+/// Video codec IDs (big-endian 4-byte tags).
+pub const VIDEO_CODEC_H264: u32 = 0x68323634
+pub const VIDEO_CODEC_H265: u32 = 0x68323635
+pub const VIDEO_CODEC_AV1: u32 = 0x00617631
+pub const VIDEO_CODEC_VP8: u32 = 0x00767038
+pub const VIDEO_CODEC_VP9: u32 = 0x00767039
+
+/// Audio codec IDs (big-endian 4-byte tags).
+pub const AUDIO_CODEC_OPUS: u32 = 0x6f707573
+pub const AUDIO_CODEC_AAC: u32 = 0x00616163
+pub const AUDIO_CODEC_FLAC: u32 = 0x666c6163
+pub const AUDIO_CODEC_RAW: u32 = 0x00726177
+
+/// Packet header bit flags (v5.2).
+pub const PACKET_FLAG_SESSION_U32: u32 = 0x8000_0000
+pub const SESSION_FLAG_CLIENT_RESIZED: u32 = 1
+pub const PACKET_FLAG_CONFIG: u64 = 0x4000_0000_0000_0000
+pub const PACKET_FLAG_KEY_FRAME: u64 = 0x2000_0000_0000_0000
+pub const PACKET_PTS_MASK: u64 = 0x1fff_ffff_ffff_ffff
+
+/// Wire decoding failure for scrcpy v5.2 framing.
+@derive(Copy, Eq, Show)
+pub enum WireError {
+    Truncated
+    PacketTooLarge
+    EmptyPacket
+    InvalidConfigFlags
+    UnknownMessageType
+    MessageTooLarge
+    InvalidUtf8
+    InvalidHeader
+}
+
+/// Decoded 12-byte stream header (either a video session reset or a media packet).
+@derive(Copy, Eq, Show)
+pub enum PacketHeader {
+    Session {
+        client_resized: bool
+        width: u32
+        height: u32
+    }
+    Media {
+        config: bool
+        key_frame: bool
+        pts_us: u64
+        size: u32
+    }
+}
+
+/// Encodes a 12-byte scrcpy v5.2 stream header into `out` (big-endian).
+@inline(always)
+pub fn encode_packet_header(header: PacketHeader, mut out: std.bytes.Bytes) {
+    match header {
+        .Session { client_resized, width, height } => {
+            let flags: u32 = if client_resized {
+                PACKET_FLAG_SESSION_U32 | SESSION_FLAG_CLIENT_RESIZED
+            } else {
+                PACKET_FLAG_SESSION_U32
+            }
+            out.push_u64_be((flags.to_u64() << 32) | width.to_u64())
+            out.push_u32_be(height)
+        }
+        .Media { config, key_frame, pts_us, size } => {
+            let word: u64 = if config {
+                PACKET_FLAG_CONFIG
+            } else {
+                let base = pts_us & PACKET_PTS_MASK
+                if key_frame { base | PACKET_FLAG_KEY_FRAME } else { base }
+            }
+            out.push_u64_be(word)
+            out.push_u32_be(size)
+        }
+    }
+}
+
+/// Decodes a 12-byte scrcpy v5.2 stream header from `raw` (big-endian) without allocating.
+@inline(always)
+pub fn decode_packet_header(raw: [u8]) -> PacketHeader fails { WireError } {
+    if raw.len() < PACKET_HEADER_LEN {
+        fail .Truncated
+    }
+    if (raw[0] & 0x80) != 0 {
+        let flags = std.bytes.load_u32_be(raw, 0)
+        let width = std.bytes.load_u32_be(raw, 4)
+        let height = std.bytes.load_u32_be(raw, 8)
+        return .Session {
+            client_resized: (flags & SESSION_FLAG_CLIENT_RESIZED) != 0
+            width
+            height
+        }
+    }
+    let pts_and_flags = std.bytes.load_u64_be(raw, 0)
+    let size = std.bytes.load_u32_be(raw, 8)
+    if size == 0 {
+        fail .EmptyPacket
+    }
+    if size > PACKET_MAX_SIZE {
+        fail .PacketTooLarge
+    }
+    let config = (pts_and_flags & PACKET_FLAG_CONFIG) != 0
+    if config && pts_and_flags != PACKET_FLAG_CONFIG {
+        fail .InvalidConfigFlags
+    }
+    let key_frame = !config && (pts_and_flags & PACKET_FLAG_KEY_FRAME) != 0
+    let pts_us = if config { 0 } else { pts_and_flags & PACKET_PTS_MASK }
+    .Media { config, key_frame, pts_us, size }
+}

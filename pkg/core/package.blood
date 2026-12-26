@@ -1,0 +1,9 @@
+/// Pure-Blood scrcpy core logic: options, geometry, orientation algebra, clock,
+/// packet merging, video/audio regulation, HID descriptors, and input state machines.
+Package {
+    name: "hydraulics.core"
+    src: "."
+    caps: []
+    deps: [Dep { name: "hydraulics.proto" }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

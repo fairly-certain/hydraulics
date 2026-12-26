@@ -1,0 +1,29 @@
+# Upstream reference checkouts (re-clone via scripts or README pins)
+upstream/
+
+# Blood local stores and build artifacts
+.blood/
+*.profraw
+*.profdata
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+/hydraulics
+/apps/hydraulics/hydraulics
+
+# Android / Java shim build outputs
+build/
+android/java-shim/.gradle/
+android/java-shim/build/
+android/server/build/
+harness/c_oracle/build/
+pkg/media_native/c/sysroot_inc/
+*.apk
+*.dex
+*.jar
+
+# OS / editor noise
+.DS_Store
+*.swp

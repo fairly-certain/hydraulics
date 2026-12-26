@@ -1,0 +1,262 @@
+namespace hydraulics.server
+
+priv fn write_packed_str(
+    slot: u64,
+    s: str,
+    mut out_strs: [u8],
+    mut out_offsets: [u32],
+    mut out_lens: [u32],
+    cursor: u64,
+) -> Option<u64> {
+    let n = s.len()
+    if cursor + n > out_strs.len() {
+        return .None
+    }
+    for i in 0..n {
+        out_strs[cursor + i] = s.byte(i)
+    }
+    out_offsets[slot] = cursor.to_u32()
+    out_lens[slot] = n.to_u32()
+    .Some(cursor + n)
+}
+
+priv fn pack_options_into_buffers(
+    options: Options,
+    mut out_ints: [i64],
+    mut out_strs: [u8],
+    mut out_str_offsets: [u32],
+    mut out_str_lens: [u32],
+) -> i32 {
+    if out_ints.len() < 24 || out_str_offsets.len() < 8 || out_str_lens.len() < 8 {
+        return -22
+    }
+    out_ints[0] = options.scid.to_i64()
+    out_ints[1] = if options.tunnel_forward { 1 } else { 0 }
+    out_ints[2] = if options.video { 1 } else { 0 }
+    out_ints[3] = if options.audio { 1 } else { 0 }
+    out_ints[4] = if options.control { 1 } else { 0 }
+    out_ints[5] = options.video_codec.id().to_i64()
+    out_ints[6] = options.audio_codec.id().to_i64()
+    out_ints[7] = options.max_size.to_i64()
+    out_ints[8] = options.video_bit_rate.to_i64()
+    out_ints[9] = options.audio_bit_rate.to_i64()
+    out_ints[10] = (options.max_fps.to_f64() * 1000.0 + 0.5).to_i64()
+    out_ints[11] = options.display_id.to_i64()
+    out_ints[12] = if options.send_device_meta { 1 } else { 0 }
+    out_ints[13] = if options.send_frame_meta { 1 } else { 0 }
+    out_ints[14] = if options.send_dummy_byte { 1 } else { 0 }
+    out_ints[15] = if options.send_stream_meta { 1 } else { 0 }
+    out_ints[16] = if options.raw_stream { 1 } else { 0 }
+    out_ints[17] = if options.cleanup { 1 } else { 0 }
+    out_ints[18] = if options.power_off_on_close { 1 } else { 0 }
+    out_ints[19] = if options.stay_awake { 1 } else { 0 }
+    out_ints[20] = if options.show_touches { 1 } else { 0 }
+    out_ints[21] = if options.clipboard_autosync { 1 } else { 0 }
+    out_ints[22] = if options.power_on { 1 } else { 0 }
+    out_ints[23] = options.list_flags()
+
+    let cur: u64 = 0
+    let .Some(c1) = write_packed_str(0, options.video_encoder, mut out_strs, mut out_str_offsets, mut out_str_lens, cur) else { return -12 }
+    let .Some(c2) = write_packed_str(1, options.audio_encoder, mut out_strs, mut out_str_offsets, mut out_str_lens, c1) else { return -12 }
+    let .Some(c3) = write_packed_str(2, options.video_codec_options_raw, mut out_strs, mut out_str_offsets, mut out_str_lens, c2) else { return -12 }
+    let .Some(c4) = write_packed_str(3, options.audio_codec_options_raw, mut out_strs, mut out_str_offsets, mut out_str_lens, c3) else { return -12 }
+    let .Some(c5) = write_packed_str(4, options.crop_raw, mut out_strs, mut out_str_offsets, mut out_str_lens, c4) else { return -12 }
+    let .Some(c6) = write_packed_str(5, options.new_display_raw, mut out_strs, mut out_str_offsets, mut out_str_lens, c5) else { return -12 }
+    let .Some(c7) = write_packed_str(6, options.vd_name, mut out_strs, mut out_str_offsets, mut out_str_lens, c6) else { return -12 }
+    let .Some(_) = write_packed_str(7, options.audio_source.to_name(), mut out_strs, mut out_str_offsets, mut out_str_lens, c7) else { return -12 }
+    0
+}
+
+/// Parses length-prefixed (`[u32_be len][utf8 bytes]...`) server args and fills the
+/// exact 24-int / 8-string JNI contract for `NativeBridge.nativeParseAndValidate`.
+@export("hyd_srv_parse_options_flat")
+pub fn hyd_srv_parse_options_flat(
+    args_packed: [u8],
+    mut out_ints: [i64],
+    mut out_strs: [u8],
+    mut out_str_offsets: [u32],
+    mut out_str_lens: [u32],
+) -> i32 {
+    let args: Vec<str> = []
+    let pos: u64 = 0
+    while pos < args_packed.len() {
+        if args_packed.len() - pos < 4 {
+            return -22
+        }
+        let item_len = std.bytes.load_u32_be(args_packed, pos).to_u64()
+        pos += 4
+        if args_packed.len() - pos < item_len {
+            return -22
+        }
+        let s = if item_len == 0 {
+            ""
+        } else {
+            std.text.from_utf8_slice(args_packed[pos..(pos + item_len)]) catch {
+                std.Malformed { .. } => return -22
+            }
+        }
+        args.push(s)
+        pos += item_len
+    }
+    match parse_server_args(args) {
+        .Ok(opts) => pack_options_into_buffers(opts, mut out_ints, mut out_strs, mut out_str_offsets, mut out_str_lens)
+        .Err(_) => -22
+    }
+}
+
+/// Encodes a 64-byte UTF-8-truncated NUL-padded scrcpy device metadata header.
+@export("hyd_srv_encode_device_meta")
+@budget(max_heap_allocs: 0)
+pub fn hyd_srv_encode_device_meta(name: [u8], mut out64: [u8]) -> i32 {
+    if out64.len() < hydraulics.proto.DEVICE_NAME_LEN {
+        return -22
+    }
+    let n = hydraulics.proto.utf8_truncation_index(name, hydraulics.proto.DEVICE_NAME_LEN - 1)
+    for i in 0..n {
+        out64[i] = name[i]
+    }
+    for i in n..hydraulics.proto.DEVICE_NAME_LEN {
+        out64[i] = 0
+    }
+    0
+}
+
+priv fn put_u32_be_slice(mut dst: [u8], off: u64, val: u32) {
+    dst[off] = (val >> 24).to_u8()
+    dst[off + 1] = ((val >> 16) & 0xff).to_u8()
+    dst[off + 2] = ((val >> 8) & 0xff).to_u8()
+    dst[off + 3] = (val & 0xff).to_u8()
+}
+
+priv fn put_u64_be_slice(mut dst: [u8], off: u64, val: u64) {
+    dst[off] = ((val >> 56) & 0xff).to_u8()
+    dst[off + 1] = ((val >> 48) & 0xff).to_u8()
+    dst[off + 2] = ((val >> 40) & 0xff).to_u8()
+    dst[off + 3] = ((val >> 32) & 0xff).to_u8()
+    dst[off + 4] = ((val >> 24) & 0xff).to_u8()
+    dst[off + 5] = ((val >> 16) & 0xff).to_u8()
+    dst[off + 6] = ((val >> 8) & 0xff).to_u8()
+    dst[off + 7] = (val & 0xff).to_u8()
+}
+
+/// Bit flags for `hyd_srv_encode_media_header`.
+pub const MEDIA_HDR_FLAG_CONFIG: u32 = 1
+pub const MEDIA_HDR_FLAG_KEY_FRAME: u32 = 2
+
+/// Encodes a 12-byte scrcpy v5.2 media packet header into `out12` with zero allocations.
+/// `flags`: bit 0 = config packet, bit 1 = key frame.
+@budget(max_heap_allocs: 0)
+pub fn encode_media_header_into(
+    flags: u32,
+    pts_us: u64,
+    payload_len: u32,
+    mut out12: [u8],
+) -> i32 {
+    if out12.len() < hydraulics.proto.PACKET_HEADER_LEN || payload_len == 0 || payload_len > hydraulics.proto.PACKET_MAX_SIZE {
+        return -22
+    }
+    let is_config = (flags & MEDIA_HDR_FLAG_CONFIG) != 0
+    let is_key = (flags & MEDIA_HDR_FLAG_KEY_FRAME) != 0
+    let word: u64 = if is_config {
+        hydraulics.proto.PACKET_FLAG_CONFIG
+    } else {
+        let base = pts_us & hydraulics.proto.PACKET_PTS_MASK
+        if is_key { base | hydraulics.proto.PACKET_FLAG_KEY_FRAME } else { base }
+    }
+    put_u64_be_slice(mut out12, 0, word)
+    put_u32_be_slice(mut out12, 8, payload_len)
+    0
+}
+
+/// Encodes a 12-byte scrcpy v5.2 media packet header into `out12` with zero allocations.
+/// `flags`: bit 0 = config packet, bit 1 = key frame.
+@export("hyd_srv_encode_media_header")
+@budget(max_heap_allocs: 0)
+pub fn hyd_srv_encode_media_header(
+    flags: u32,
+    pts_us: u64,
+    payload_len: u32,
+    mut out12: [u8],
+) -> i32 {
+    encode_media_header_into(flags, pts_us, payload_len, mut out12)
+}
+
+/// Encodes a 12-byte scrcpy v5.2 video session header into `out12` with zero allocations.
+@budget(max_heap_allocs: 0)
+pub fn encode_session_header_into(
+    client_resized: bool,
+    width: u32,
+    height: u32,
+    mut out12: [u8],
+) -> i32 {
+    if out12.len() < hydraulics.proto.PACKET_HEADER_LEN {
+        return -22
+    }
+    let flags: u32 = if client_resized {
+        hydraulics.proto.PACKET_FLAG_SESSION_U32 | hydraulics.proto.SESSION_FLAG_CLIENT_RESIZED
+    } else {
+        hydraulics.proto.PACKET_FLAG_SESSION_U32
+    }
+    put_u32_be_slice(mut out12, 0, flags)
+    put_u32_be_slice(mut out12, 4, width)
+    put_u32_be_slice(mut out12, 8, height)
+    0
+}
+
+/// Encodes a 12-byte scrcpy v5.2 video session header into `out12` with zero allocations.
+@export("hyd_srv_encode_session_header")
+@budget(max_heap_allocs: 0)
+pub fn hyd_srv_encode_session_header(
+    client_resized: bool,
+    width: u32,
+    height: u32,
+    mut out12: [u8],
+) -> i32 {
+    encode_session_header_into(client_resized, width, height, mut out12)
+}
+
+/// Validates and computes frame length of a leading control message without allocating.
+/// Returns `> 0` (frame length), `0` (need more bytes), or `< 0` (`-71` EPROTO / `-90` EMSGSIZE).
+@export("hyd_srv_probe_control_msg")
+@budget(max_heap_allocs: 0)
+pub fn hyd_srv_probe_control_msg(raw: [u8]) -> i32 {
+    let probe = parse_control_msg_header(raw) catch {
+        hydraulics.proto.WireError.MessageTooLarge => return -90
+        hydraulics.proto.WireError.Truncated => return -71
+        hydraulics.proto.WireError.PacketTooLarge => return -90
+        hydraulics.proto.WireError.EmptyPacket => return -71
+        hydraulics.proto.WireError.InvalidConfigFlags => return -71
+        hydraulics.proto.WireError.UnknownMessageType => return -71
+        hydraulics.proto.WireError.InvalidUtf8 => return -71
+        hydraulics.proto.WireError.InvalidHeader => return -71
+    }
+    match probe {
+        .NeedMore => 0
+        .Ready { msg_type: _, frame_len } => frame_len.to_i32()
+    }
+}
+
+/// Computes the 4x4 column-major GL texture matrix into `out16` without allocating.
+@export("hyd_srv_compute_affine_matrix")
+@budget(max_heap_allocs: 0)
+pub fn hyd_srv_compute_affine_matrix(
+    display_w: i32,
+    display_h: i32,
+    orient_ord: i32,
+    flip: bool,
+    angle_deg: f32,
+    crop_x: i32,
+    crop_y: i32,
+    crop_w: i32,
+    crop_h: i32,
+    mut out16: [f32],
+) -> i32 {
+    if compute_gl_tex_matrix(
+        display_w, display_h, orient_ord, flip, angle_deg,
+        crop_x, crop_y, crop_w, crop_h, mut out16,
+    ) {
+        0
+    } else {
+        -22
+    }
+}

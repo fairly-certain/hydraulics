@@ -1,0 +1,893 @@
+namespace hydraulics.server
+
+/// Bit flags packed into `outIntParams[23]` for `NativeBridge.nativeParseAndValidate`.
+pub const LIST_FLAG_ENCODERS: i64 = 1
+pub const LIST_FLAG_DISPLAYS: i64 = 2
+pub const LIST_FLAG_CAMERAS: i64 = 4
+pub const LIST_FLAG_CAMERA_SIZES: i64 = 8
+pub const LIST_FLAG_APPS: i64 = 16
+
+/// Sentinel matching `Device.DISPLAY_ID_NONE` when `new_display` is selected.
+pub const DISPLAY_ID_NONE: i32 = -1
+
+/// Server log verbosity matching `Ln.Level`.
+@derive(Copy, Eq, Show)
+pub enum LogLevel {
+    Verbose
+    Debug
+    Info
+    Warn
+    Error
+}
+
+/// Supported server video codecs matching `VideoCodec.java`.
+@derive(Copy, Eq, Show)
+pub enum VideoCodec {
+    H264
+    H265
+    Av1
+    Vp8
+    Vp9
+}
+
+/// Returns the big-endian 4-byte scrcpy codec ID tag.
+pub fn VideoCodec.id(c: VideoCodec) -> u32 {
+    match c {
+        .H264 => hydraulics.proto.VIDEO_CODEC_H264
+        .H265 => hydraulics.proto.VIDEO_CODEC_H265
+        .Av1 => hydraulics.proto.VIDEO_CODEC_AV1
+        .Vp8 => hydraulics.proto.VIDEO_CODEC_VP8
+        .Vp9 => hydraulics.proto.VIDEO_CODEC_VP9
+    }
+}
+
+/// Supported server audio codecs matching `AudioCodec.java`.
+@derive(Copy, Eq, Show)
+pub enum AudioCodec {
+    Opus
+    Aac
+    Flac
+    Raw
+}
+
+/// Returns the big-endian 4-byte scrcpy audio codec ID tag.
+pub fn AudioCodec.id(c: AudioCodec) -> u32 {
+    match c {
+        .Opus => hydraulics.proto.AUDIO_CODEC_OPUS
+        .Aac => hydraulics.proto.AUDIO_CODEC_AAC
+        .Flac => hydraulics.proto.AUDIO_CODEC_FLAC
+        .Raw => hydraulics.proto.AUDIO_CODEC_RAW
+    }
+}
+
+/// Video capture source matching `VideoSource.java`.
+@derive(Copy, Eq, Show)
+pub enum VideoSource {
+    Display
+    Camera
+}
+
+/// Audio capture source matching `AudioSource.java`.
+@derive(Copy, Eq, Show)
+pub enum AudioSource {
+    Output
+    Mic
+    Playback
+    MicUnprocessed
+    MicCamcorder
+    MicVoiceRecognition
+    MicVoiceCommunication
+    VoiceCall
+    VoiceCallUplink
+    VoiceCallDownlink
+    VoicePerformance
+}
+
+/// Returns the canonical wire name for `s`.
+pub fn AudioSource.to_name(s: AudioSource) -> str {
+    match s {
+        .Output => "output"
+        .Mic => "mic"
+        .Playback => "playback"
+        .MicUnprocessed => "mic-unprocessed"
+        .MicCamcorder => "mic-camcorder"
+        .MicVoiceRecognition => "mic-voice-recognition"
+        .MicVoiceCommunication => "mic-voice-communication"
+        .VoiceCall => "voice-call"
+        .VoiceCallUplink => "voice-call-uplink"
+        .VoiceCallDownlink => "voice-call-downlink"
+        .VoicePerformance => "voice-performance"
+    }
+}
+
+/// Camera lens facing matching `CameraFacing.java`.
+@derive(Copy, Eq, Show)
+pub enum CameraFacing {
+    Front
+    Back
+    External
+}
+
+/// Camera aspect ratio specification matching `CameraAspectRatio.java`.
+@derive(Copy, Show)
+pub enum CameraAspectRatio {
+    Sensor
+    Fraction { width: i32, height: i32 }
+    FloatRatio { value: f64 }
+}
+
+/// Crop rectangle in `width:height:x:y` format matching `Options.parseCrop`.
+@derive(Copy, Eq, Show)
+pub struct CropSpec {
+    pub width: u32
+    pub height: u32
+    pub x: u32
+    pub y: u32
+}
+
+/// Positive 2D size specification matching `<width>x<height>`.
+@derive(Copy, Eq, Show)
+pub struct DimSpec {
+    pub width: u32
+    pub height: u32
+}
+
+/// Virtual display specification matching `NewDisplay.java` (`0` = unspecified).
+@derive(Copy, Eq, Show)
+pub struct NewDisplaySpec {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub dpi: u32 = 0
+}
+
+/// Display IME policy constants matching `WindowManager.DISPLAY_IME_POLICY_*`.
+@derive(Copy, Eq, Show)
+pub enum DisplayImePolicy {
+    Unset
+    Local
+    Fallback
+    Hide
+}
+
+/// Typed MediaFormat codec option value matching `CodecOption.java`.
+@derive(Show)
+pub enum CodecOptionValue {
+    Int(i32)
+    Long(i64)
+    Float(f32)
+    Str(str)
+}
+
+/// Single parsed `key[:type]=value` MediaCodec option.
+@derive(Show)
+pub struct CodecOption {
+    pub key: str
+    pub value: CodecOptionValue
+}
+
+/// Parsed scrcpy v5.2 server options matching `Options.java`.
+@derive(Show)
+pub struct Options {
+    pub version: str = "5.2"
+    pub scid: i32 = -1
+    pub log_level: LogLevel = .Debug
+    pub video: bool = true
+    pub audio: bool = true
+    pub control: bool = true
+    pub video_codec: VideoCodec = .H264
+    pub audio_codec: AudioCodec = .Opus
+    pub video_source: VideoSource = .Display
+    pub audio_source: AudioSource = .Output
+    pub audio_dup: bool = false
+    pub max_size: i32 = 0
+    pub min_size_alignment: i32 = 1
+    pub video_bit_rate: i32 = 8_000_000
+    pub audio_bit_rate: i32 = 128_000
+    pub max_fps: f32 = 0.0
+    pub crop: Option<CropSpec> = .None
+    pub crop_raw: str = ""
+    pub angle: f32 = 0.0
+    pub capture_orientation: hydraulics.core.CaptureOrientation = .None
+    pub display_id: i32 = 0
+    pub new_display: Option<NewDisplaySpec> = .None
+    pub new_display_raw: str = ""
+    pub vd_name: str = "scrcpy"
+    pub vd_destroy_content: bool = true
+    pub vd_system_decorations: bool = true
+    pub vd_desktop_mode: bool = false
+    pub flex_display: bool = false
+    pub keep_active: bool = false
+    pub ignore_video_encoder_constraints: bool = false
+    pub display_ime_policy: DisplayImePolicy = .Unset
+    pub tunnel_forward: bool = false
+    pub send_device_meta: bool = true
+    pub send_frame_meta: bool = true
+    pub send_dummy_byte: bool = true
+    pub send_stream_meta: bool = true
+    pub raw_stream: bool = false
+    pub cleanup: bool = true
+    pub power_off_on_close: bool = false
+    pub stay_awake: bool = false
+    pub show_touches: bool = false
+    pub clipboard_autosync: bool = true
+    pub power_on: bool = true
+    pub screen_off_timeout: i32 = -1
+    pub downsize_on_error: bool = true
+    pub video_encoder: str = ""
+    pub audio_encoder: str = ""
+    pub video_codec_options_raw: str = ""
+    pub video_codec_options: Vec<CodecOption> = []
+    pub audio_codec_options_raw: str = ""
+    pub audio_codec_options: Vec<CodecOption> = []
+    pub camera_id: str = ""
+    pub camera_size: Option<DimSpec> = .None
+    pub camera_facing: Option<CameraFacing> = .None
+    pub camera_ar: Option<CameraAspectRatio> = .None
+    pub camera_zoom: f32 = 1.0
+    pub camera_fps: i32 = 0
+    pub camera_high_speed: bool = false
+    pub camera_torch: bool = false
+    pub list_encoders: bool = false
+    pub list_displays: bool = false
+    pub list_cameras: bool = false
+    pub list_camera_sizes: bool = false
+    pub list_apps: bool = false
+}
+
+/// Returns the combined `LIST_FLAG_*` bitmask for listing modes.
+pub fn Options.list_flags(options: Options) -> i64 {
+    let flags: i64 = 0
+    if options.list_encoders { flags |= LIST_FLAG_ENCODERS }
+    if options.list_displays { flags |= LIST_FLAG_DISPLAYS }
+    if options.list_cameras { flags |= LIST_FLAG_CAMERAS }
+    if options.list_camera_sizes { flags |= LIST_FLAG_CAMERA_SIZES }
+    if options.list_apps { flags |= LIST_FLAG_APPS }
+    flags
+}
+
+/// Checks whether a server protocol version string is `"5.2"` or a valid `"5.x"` version.
+pub fn is_supported_server_version(ver: str) -> bool {
+    if ver == hydraulics.proto.PROTOCOL_VERSION {
+        return true
+    }
+    if ver.len() < 3 || ver.byte(0) != '5' || ver.byte(1) != '.' {
+        return false
+    }
+    for i in 2..ver.len() {
+        let b = ver.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_bool_strict(key: str, val: str) -> Result<bool, str> {
+    if val == "true" || val == "TRUE" {
+        return .Ok(true)
+    }
+    if val == "false" || val == "FALSE" {
+        return .Ok(false)
+    }
+    .Err("invalid boolean for $key: '$val'")
+}
+
+priv fn parse_i32_strict(key: str, val: str) -> Result<i32, str> {
+    if val.is_empty() {
+        return .Err("empty integer for $key")
+    }
+    let v = std.num.parse_i64(val) catch {
+        std.Malformed { .. } => return .Err("invalid integer for $key: '$val'")
+        std.Overflow { .. } => return .Err("integer overflow for $key: '$val'")
+    }
+    if v < -2_147_483_648 || v > 2_147_483_647 {
+        return .Err("integer out of range for $key: '$val'")
+    }
+    .Ok(v.to_i32())
+}
+
+priv fn parse_i64_strict(key: str, val: str) -> Result<i64, str> {
+    if val.is_empty() {
+        return .Err("empty integer for $key")
+    }
+    let v = std.num.parse_i64(val) catch {
+        std.Malformed { .. } => return .Err("invalid integer for $key: '$val'")
+        std.Overflow { .. } => return .Err("integer overflow for $key: '$val'")
+    }
+    .Ok(v)
+}
+
+priv fn parse_f32_strict(key: str, val: str) -> Result<f32, str> {
+    if val.is_empty() {
+        return .Err("empty float for $key")
+    }
+    match try std.num.parse_f64(val) {
+        .Ok(v) => {
+            let f = v.to_f32()
+            if !f.is_finite() {
+                return .Err("non-finite float for $key: '$val'")
+            }
+            .Ok(f)
+        }
+        .Err(_) => .Err("invalid float for $key: '$val'")
+    }
+}
+
+priv fn parse_scid(val: str) -> Result<i32, str> {
+    if val == "-1" {
+        return .Ok(-1)
+    }
+    if val.is_empty() {
+        return .Err("empty scid")
+    }
+    if val.byte(0) == '-' {
+        return .Err("scid may not be negative (except -1 for 'none'): $val")
+    }
+    let acc: u64 = 0
+    for i in 0..val.len() {
+        let b = val.byte(i)
+        let digit: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10).to_u64()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10).to_u64()
+        } else {
+            return .Err("invalid hex digit in scid: '$val'")
+        }
+        acc = (acc << 4) | digit
+        if acc > 0x7fff_ffff {
+            return .Err("scid exceeds 31-bit signed max: '$val'")
+        }
+    }
+    .Ok(acc.to_i32())
+}
+
+priv fn parse_log_level(val: str) -> Result<LogLevel, str> {
+    if val == "verbose" || val == "VERBOSE" { return .Ok(.Verbose) }
+    if val == "debug" || val == "DEBUG" { return .Ok(.Debug) }
+    if val == "info" || val == "INFO" { return .Ok(.Info) }
+    if val == "warn" || val == "WARN" { return .Ok(.Warn) }
+    if val == "error" || val == "ERROR" { return .Ok(.Error) }
+    .Err("invalid log_level: '$val'")
+}
+
+priv fn parse_video_codec(val: str) -> Result<VideoCodec, str> {
+    match val {
+        "h264" => .Ok(.H264)
+        "h265" => .Ok(.H265)
+        "av1" => .Ok(.Av1)
+        "vp8" => .Ok(.Vp8)
+        "vp9" => .Ok(.Vp9)
+        _ => .Err("video codec '$val' not supported")
+    }
+}
+
+priv fn parse_audio_codec(val: str) -> Result<AudioCodec, str> {
+    match val {
+        "opus" => .Ok(.Opus)
+        "aac" => .Ok(.Aac)
+        "flac" => .Ok(.Flac)
+        "raw" => .Ok(.Raw)
+        _ => .Err("audio codec '$val' not supported")
+    }
+}
+
+priv fn parse_video_source(val: str) -> Result<VideoSource, str> {
+    match val {
+        "display" => .Ok(.Display)
+        "camera" => .Ok(.Camera)
+        _ => .Err("video source '$val' not supported")
+    }
+}
+
+priv fn parse_audio_source(val: str) -> Result<AudioSource, str> {
+    match val {
+        "output" => .Ok(.Output)
+        "mic" => .Ok(.Mic)
+        "playback" => .Ok(.Playback)
+        "mic-unprocessed" => .Ok(.MicUnprocessed)
+        "mic-camcorder" => .Ok(.MicCamcorder)
+        "mic-voice-recognition" => .Ok(.MicVoiceRecognition)
+        "mic-voice-communication" => .Ok(.MicVoiceCommunication)
+        "voice-call" => .Ok(.VoiceCall)
+        "voice-call-uplink" => .Ok(.VoiceCallUplink)
+        "voice-call-downlink" => .Ok(.VoiceCallDownlink)
+        "voice-performance" => .Ok(.VoicePerformance)
+        _ => .Err("audio source '$val' not supported")
+    }
+}
+
+priv fn parse_camera_facing(val: str) -> Result<CameraFacing, str> {
+    match val {
+        "front" => .Ok(.Front)
+        "back" => .Ok(.Back)
+        "external" => .Ok(.External)
+        _ => .Err("camera facing '$val' not supported")
+    }
+}
+
+priv fn parse_crop(val: str) -> Result<CropSpec, str> {
+    let parts = val.split(":")
+    if parts.len() != 4 {
+        return .Err("crop must contain 4 values separated by colons: '$val'")
+    }
+    let w = match parse_i32_strict("crop.width", parts[0]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let h = match parse_i32_strict("crop.height", parts[1]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if w <= 0 || h <= 0 {
+        return .Err("invalid crop size: ${w}x${h}")
+    }
+    let x = match parse_i32_strict("crop.x", parts[2]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let y = match parse_i32_strict("crop.y", parts[3]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if x < 0 || y < 0 {
+        return .Err("invalid crop offset: ${x}:${y}")
+    }
+    .Ok(CropSpec { width: w.to_u32(), height: h.to_u32(), x: x.to_u32(), y: y.to_u32() })
+}
+
+priv fn parse_size(key: str, val: str) -> Result<DimSpec, str> {
+    let parts = val.split("x")
+    if parts.len() != 2 {
+        return .Err("invalid size format for $key (expected WxH): '$val'")
+    }
+    let w = match parse_i32_strict(key, parts[0]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let h = match parse_i32_strict(key, parts[1]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if w <= 0 || h <= 0 {
+        return .Err("invalid non-positive size for $key: '$val'")
+    }
+    .Ok(DimSpec { width: w.to_u32(), height: h.to_u32() })
+}
+
+priv fn parse_camera_ar(val: str) -> Result<CameraAspectRatio, str> {
+    if val == "sensor" {
+        return .Ok(.Sensor)
+    }
+    let parts = val.split(":")
+    if parts.len() == 2 {
+        let w = match parse_i32_strict("camera_ar.w", parts[0]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let h = match parse_i32_strict("camera_ar.h", parts[1]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if w <= 0 || h <= 0 {
+            return .Err("invalid camera_ar fraction: '$val'")
+        }
+        return .Ok(.Fraction { width: w, height: h })
+    }
+    match try std.num.parse_f64(val) {
+        .Ok(f) => {
+            if !f.is_finite() || f <= 0.0 {
+                return .Err("invalid camera_ar float: '$val'")
+            }
+            .Ok(.FloatRatio { value: f })
+        }
+        .Err(_) => .Err("invalid camera_ar: '$val'")
+    }
+}
+
+priv fn parse_new_display(val: str) -> Result<NewDisplaySpec, str> {
+    if val.is_empty() {
+        return .Ok(NewDisplaySpec {})
+    }
+    let parts = val.split("/")
+    if parts.len() > 2 {
+        return .Err("invalid new_display format: '$val'")
+    }
+    let w: u32 = 0
+    let h: u32 = 0
+    if !parts[0].is_empty() {
+        let sz = match parse_size("new_display", parts[0]) { .Ok(s) => s, .Err(e) => return .Err(e) }
+        w = sz.width
+        h = sz.height
+    }
+    let dpi: u32 = 0
+    if parts.len() == 2 {
+        let d = match parse_i32_strict("new_display.dpi", parts[1]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if d <= 0 {
+            return .Err("invalid non-positive dpi: '${parts[1]}'")
+        }
+        dpi = d.to_u32()
+    }
+    .Ok(NewDisplaySpec { width: w, height: h, dpi })
+}
+
+priv fn parse_display_ime_policy(val: str) -> Result<DisplayImePolicy, str> {
+    match val {
+        "local" => .Ok(.Local)
+        "fallback" => .Ok(.Fallback)
+        "hide" => .Ok(.Hide)
+        _ => .Err("invalid display_ime_policy: '$val'")
+    }
+}
+
+priv fn parse_one_codec_option(entry: str) -> Result<CodecOption, str> {
+    let eq = entry.find("=") catch {
+        NotFound { .. } => return .Err("codec option missing '=': '$entry'")
+    }
+    if eq == 0 {
+        return .Err("codec option key may not be empty: '$entry'")
+    }
+    let key_and_type = entry[0..eq]
+    let val_str = entry[(eq + 1)..]
+    let key = key_and_type
+    let typ = "int"
+    if (try key_and_type.find(":")) is .Ok(colon) {
+        key = key_and_type[0..colon]
+        typ = key_and_type[(colon + 1)..]
+    }
+    if key.is_empty() {
+        return .Err("codec option key may not be empty: '$entry'")
+    }
+    let val: CodecOptionValue = match typ {
+        "int" => {
+            match parse_i32_strict(key, val_str) {
+                .Ok(v) => .Int(v)
+                .Err(e) => return .Err(e)
+            }
+        }
+        "long" => {
+            match parse_i64_strict(key, val_str) {
+                .Ok(v) => .Long(v)
+                .Err(e) => return .Err(e)
+            }
+        }
+        "float" => {
+            match parse_f32_strict(key, val_str) {
+                .Ok(v) => .Float(v)
+                .Err(e) => return .Err(e)
+            }
+        }
+        "string" => .Str(val_str.clone())
+        _ => return .Err("invalid codec option type '$typ' for '$key'")
+    }
+    .Ok(CodecOption { key: key.clone(), value: val })
+}
+
+/// Parses comma-separated `key[:type]=value` MediaCodec options with `\\` and `\,` escapes.
+pub fn parse_codec_options(raw: str) -> Result<Vec<CodecOption>, str> {
+    let out: Vec<CodecOption> = []
+    if raw.is_empty() {
+        return .Ok(out)
+    }
+    let buf = std.bytes.Bytes.new()
+    let escape = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if escape {
+            buf.push_byte(b)
+            escape = false
+        } else if b == '\\' {
+            escape = true
+        } else if b == ',' {
+            let token = buf.to_str() catch {
+                std.Malformed { .. } => return .Err("invalid UTF-8 in codec option: '$raw'")
+            }
+            let opt = match parse_one_codec_option(token) {
+                .Ok(o) => o
+                .Err(e) => return .Err(e)
+            }
+            out.push(opt)
+            buf.clear()
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    if escape {
+        return .Err("trailing escape in codec options: '$raw'")
+    }
+    if !buf.is_empty() {
+        let token = buf.to_str() catch {
+            std.Malformed { .. } => return .Err("invalid UTF-8 in codec option: '$raw'")
+        }
+        let opt = match parse_one_codec_option(token) {
+            .Ok(o) => o
+            .Err(e) => return .Err(e)
+        }
+        out.push(opt)
+    }
+    .Ok(out)
+}
+
+/// Parses `scrcpy v5.2` server command-line arguments (`args[0]` = version, `args[1..]` = `key=value`).
+pub fn parse_server_args(args: [str]) -> Result<Options, str> {
+    if args.is_empty() {
+        return .Err("missing client version")
+    }
+    let ver = args[0]
+    if !is_supported_server_version(ver) {
+        return .Err("unsupported server version '$ver' (expected 5.2 or 5.x)")
+    }
+    let options = Options { version: ver.clone() }
+    for i in 1..args.len() {
+        let arg = args[i]
+        let eq = arg.find("=") catch {
+            NotFound { .. } => return .Err("invalid key=value pair: '$arg'")
+        }
+        let key = arg[0..eq]
+        let val = arg[(eq + 1)..]
+        match key {
+            "scid" => {
+                match parse_scid(val) { .Ok(v) => options.scid = v, .Err(e) => return .Err(e) }
+            }
+            "log_level" => {
+                match parse_log_level(val) { .Ok(v) => options.log_level = v, .Err(e) => return .Err(e) }
+            }
+            "video" => {
+                match parse_bool_strict(key, val) { .Ok(v) => options.video = v, .Err(e) => return .Err(e) }
+            }
+            "audio" => {
+                match parse_bool_strict(key, val) { .Ok(v) => options.audio = v, .Err(e) => return .Err(e) }
+            }
+            "control" => {
+                match parse_bool_strict(key, val) { .Ok(v) => options.control = v, .Err(e) => return .Err(e) }
+            }
+            "video_codec" => {
+                match parse_video_codec(val) { .Ok(v) => options.video_codec = v, .Err(e) => return .Err(e) }
+            }
+            "audio_codec" => {
+                match parse_audio_codec(val) { .Ok(v) => options.audio_codec = v, .Err(e) => return .Err(e) }
+            }
+            "video_source" => {
+                match parse_video_source(val) { .Ok(v) => options.video_source = v, .Err(e) => return .Err(e) }
+            }
+            "audio_source" => {
+                match parse_audio_source(val) { .Ok(v) => options.audio_source = v, .Err(e) => return .Err(e) }
+            }
+            "audio_dup" => {
+                match parse_bool_strict(key, val) { .Ok(v) => options.audio_dup = v, .Err(e) => return .Err(e) }
+            }
+            "max_size" => {
+                match parse_i32_strict(key, val) {
+                    .Ok(v) => {
+                        if v < 0 { return .Err("max_size must be non-negative: $v") }
+                        options.max_size = v
+                    }
+                    .Err(e) => return .Err(e)
+                }
+            }
+            "min_size_alignment" => {
+                match parse_i32_strict(key, val) {
+                    .Ok(v) => {
+                        if v < 1 || v > 16 || (v & (v - 1)) != 0 {
+                            return .Err("min_size_alignment ($v) must be 1, 2, 4, 8 or 16")
+                        }
+                        options.min_size_alignment = v
+                    }
+                    .Err(e) => return .Err(e)
+                }
+            }
+            "video_bit_rate" => {
+                match parse_i32_strict(key, val) {
+                    .Ok(v) => {
+                        if v < 0 { return .Err("video_bit_rate must be non-negative: $v") }
+                        options.video_bit_rate = v
+                    }
+                    .Err(e) => return .Err(e)
+                }
+            }
+            "audio_bit_rate" => {
+                match parse_i32_strict(key, val) {
+                    .Ok(v) => {
+                        if v < 0 { return .Err("audio_bit_rate must be non-negative: $v") }
+                        options.audio_bit_rate = v
+                    }
+                    .Err(e) => return .Err(e)
+                }
+            }
+            "max_fps" => {
+                match parse_f32_strict(key, val) {
+                    .Ok(v) => {
+                        if v < 0.0 { return .Err("max_fps must be non-negative: $v") }
+                        options.max_fps = v
+                    }
+                    .Err(e) => return .Err(e)
+                }
+            }
+            "angle" => {
+                match parse_f32_strict(key, val) { .Ok(v) => options.angle = v, .Err(e) => return .Err(e) }
+            }
+            "capture_orientation" => {
+                let .Some(co) = hydraulics.core.CaptureOrientation.parse(val) else {
+                    return .Err("invalid capture_orientation: '$val'")
+                }
+                options.capture_orientation = co
+            }
+            "crop" => {
+                if !val.is_empty() {
+                    match parse_crop(val) {
+                        .Ok(c) => {
+                            options.crop = .Some(c)
+                            options.crop_raw = val.clone()
+                        }
+                        .Err(e) => return .Err(e)
+                    }
+                }
+            }
+            "display_id" => {
+                match parse_i32_strict(key, val) { .Ok(v) => options.display_id = v, .Err(e) => return .Err(e) }
+            }
+            "new_display" => {
+                match parse_new_display(val) {
+                    .Ok(nd) => {
+                        options.new_display = .Some(nd)
+                        options.new_display_raw = val.clone()
+                    }
+                    .Err(e) => return .Err(e)
+                }
+            }
+            "vd_name" => {
+                if val.is_empty() {
+                    return .Err("vd_name must not be empty")
+                }
+                options.vd_name = val.clone()
+            }
+            "vd_destroy_content" => {
+                match parse_bool_strict(key, val) { .Ok(v) => options.vd_destroy_content = v, .Err(e) => return .Err(e) }
+            }
+            "vd_system_decorations" => {
+                match parse_bool_strict(key, val) { .Ok(v) => options.vd_system_decorations = v, .Err(e) => return .Err(e) }
+            }
+            "vd_desktop_mode" => {
+                match parse_bool_strict(key, val) { .Ok(v) => options.vd_desktop_mode = v, .Err(e) => return .Err(e) }
+            }
+            "flex_display" => {
+                match parse_bool_strict(key, val) { .Ok(v) => options.flex_display = v, .Err(e) => return .Err(e) }
+            }
+            "keep_active" => {
+                match parse_bool_strict(key, val) { .Ok(v) => options.keep_active = v, .Err(e) => return .Err(e) }
+            }
+            "ignore_video_encoder_constraints" => {
+                match parse_bool_strict(key, val) {
+                    .Ok(v) => options.ignore_video_encoder_constraints = v
+                    .Err(e) => return .Err(e)
+                }
+            }
+            "display_ime_policy" => {
+                match parse_display_ime_policy(val) { .Ok(v) => options.display_ime_policy = v, .Err(e) => return .Err(e) }
+            }
+            "tunnel_forward" => {
+                match parse_bool_strict(key, val) { .Ok(v) => options.tunnel_forward = v, .Err(e) => return .Err(e) }
+            }
+            "send_device_meta" => {
+                match parse_bool_strict(key, val) { .Ok(v) => options.send_device_meta = v, .Err(e) => return .Err(e) }
+            }
+            "send_frame_meta" => {
+                match parse_bool_strict(key, val) { .Ok(v) => options.send_frame_meta = v, .Err(e) => return .Err(e) }
+            }
+            "send_dummy_byte" => {
+                match parse_bool_strict(key, val) { .Ok(v) => options.send_dummy_byte = v, .Err(e) => return .Err(e) }
+            }
+            "send_stream_meta" => {
+                match parse_bool_strict(key, val) { .Ok(v) => options.send_stream_meta = v, .Err(e) => return .Err(e) }
+            }
+            "raw_stream" => {
+                match parse_bool_strict(key, val) {
+                    .Ok(v) => {
+                        options.raw_stream = v
+                        if v {
+                            options.send_device_meta = false
+                            options.send_frame_meta = false
+                            options.send_dummy_byte = false
+                            options.send_stream_meta = false
+                        }
+                    }
+                    .Err(e) => return .Err(e)
+                }
+            }
+            "cleanup" => {
+                match parse_bool_strict(key, val) { .Ok(v) => options.cleanup = v, .Err(e) => return .Err(e) }
+            }
+            "power_off_on_close" => {
+                match parse_bool_strict(key, val) { .Ok(v) => options.power_off_on_close = v, .Err(e) => return .Err(e) }
+            }
+            "stay_awake" => {
+                match parse_bool_strict(key, val) { .Ok(v) => options.stay_awake = v, .Err(e) => return .Err(e) }
+            }
+            "show_touches" => {
+                match parse_bool_strict(key, val) { .Ok(v) => options.show_touches = v, .Err(e) => return .Err(e) }
+            }
+            "clipboard_autosync" => {
+                match parse_bool_strict(key, val) { .Ok(v) => options.clipboard_autosync = v, .Err(e) => return .Err(e) }
+            }
+            "power_on" => {
+                match parse_bool_strict(key, val) { .Ok(v) => options.power_on = v, .Err(e) => return .Err(e) }
+            }
+            "screen_off_timeout" => {
+                match parse_i32_strict(key, val) {
+                    .Ok(v) => {
+                        if v < -1 { return .Err("invalid screen_off_timeout: $v") }
+                        options.screen_off_timeout = v
+                    }
+                    .Err(e) => return .Err(e)
+                }
+            }
+            "downsize_on_error" => {
+                match parse_bool_strict(key, val) { .Ok(v) => options.downsize_on_error = v, .Err(e) => return .Err(e) }
+            }
+            "video_encoder" => {
+                if !val.is_empty() { options.video_encoder = val.clone() }
+            }
+            "audio_encoder" => {
+                if !val.is_empty() { options.audio_encoder = val.clone() }
+            }
+            "video_codec_options" => {
+                match parse_codec_options(val) {
+                    .Ok(parsed) => {
+                        options.video_codec_options_raw = val.clone()
+                        options.video_codec_options = parsed
+                    }
+                    .Err(e) => return .Err(e)
+                }
+            }
+            "audio_codec_options" => {
+                match parse_codec_options(val) {
+                    .Ok(parsed) => {
+                        options.audio_codec_options_raw = val.clone()
+                        options.audio_codec_options = parsed
+                    }
+                    .Err(e) => return .Err(e)
+                }
+            }
+            "camera_id" => {
+                if !val.is_empty() { options.camera_id = val.clone() }
+            }
+            "camera_size" => {
+                if !val.is_empty() {
+                    match parse_size(key, val) { .Ok(sz) => options.camera_size = .Some(sz), .Err(e) => return .Err(e) }
+                }
+            }
+            "camera_facing" => {
+                if !val.is_empty() {
+                    match parse_camera_facing(val) { .Ok(f) => options.camera_facing = .Some(f), .Err(e) => return .Err(e) }
+                }
+            }
+            "camera_ar" => {
+                if !val.is_empty() {
+                    match parse_camera_ar(val) { .Ok(ar) => options.camera_ar = .Some(ar), .Err(e) => return .Err(e) }
+                }
+            }
+            "camera_zoom" => {
+                if !val.is_empty() {
+                    match parse_f32_strict(key, val) { .Ok(z) => options.camera_zoom = z, .Err(e) => return .Err(e) }
+                }
+            }
+            "camera_fps" => {
+                match parse_i32_strict(key, val) {
+                    .Ok(v) => {
+                        if v < 0 { return .Err("camera_fps must be non-negative: $v") }
+                        options.camera_fps = v
+                    }
+                    .Err(e) => return .Err(e)
+                }
+            }
+            "camera_high_speed" => {
+                match parse_bool_strict(key, val) { .Ok(v) => options.camera_high_speed = v, .Err(e) => return .Err(e) }
+            }
+            "camera_torch" => {
+                match parse_bool_strict(key, val) { .Ok(v) => options.camera_torch = v, .Err(e) => return .Err(e) }
+            }
+            "list_encoders" => {
+                match parse_bool_strict(key, val) { .Ok(v) => options.list_encoders = v, .Err(e) => return .Err(e) }
+            }
+            "list_displays" => {
+                match parse_bool_strict(key, val) { .Ok(v) => options.list_displays = v, .Err(e) => return .Err(e) }
+            }
+            "list_cameras" => {
+                match parse_bool_strict(key, val) { .Ok(v) => options.list_cameras = v, .Err(e) => return .Err(e) }
+            }
+            "list_camera_sizes" => {
+                match parse_bool_strict(key, val) { .Ok(v) => options.list_camera_sizes = v, .Err(e) => return .Err(e) }
+            }
+            "list_apps" => {
+                match parse_bool_strict(key, val) { .Ok(v) => options.list_apps = v, .Err(e) => return .Err(e) }
+            }
+            _ => {
+                // Unknown server options are ignored for forward compatibility (matching Options.java).
+            }
+        }
+    }
+    if options.new_display is .Some(_) {
+        if options.display_id != 0 {
+            return .Err("must not set both display_id and new_display")
+        }
+        options.display_id = DISPLAY_ID_NONE
+    }
+    .Ok(options)
+}

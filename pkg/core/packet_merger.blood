@@ -1,0 +1,55 @@
+namespace hydraulics.core
+
+/// Caches the most recent in-band H.264/H.265 codec config packet (SPS/PPS/VPS) so it can be
+/// emitted ahead of every key frame without `memmove`, replacing `app/src/packet_merger.c`.
+pub struct PacketMerger {
+    priv config: std.bytes.Bytes
+}
+
+/// Returns an empty `PacketMerger` with no cached config bytes.
+pub fn PacketMerger.new() -> PacketMerger {
+    PacketMerger { config: std.bytes.Bytes.new() }
+}
+
+/// Replaces the cached config packet with a copy of `config_bytes`, reusing buffer capacity.
+pub fn PacketMerger.on_config(mut m: PacketMerger, config_bytes: [u8]) {
+    m.config.clear()
+    m.config.push_bytes(config_bytes)
+}
+
+/// Drops any cached config bytes while retaining buffer capacity.
+pub fn PacketMerger.clear(mut m: PacketMerger) {
+    m.config.clear()
+}
+
+/// Reports whether a non-empty config packet is cached for prepending to key frames.
+pub fn PacketMerger.has_pending_config(m: PacketMerger) -> bool {
+    !m.config.is_empty()
+}
+
+/// Returns a zero-copy borrowed view of the cached config bytes for vectored `writev` consumers.
+pub fn PacketMerger.pending_config_view(m: PacketMerger) -> [u8] {
+    m.config.view_of()
+}
+
+/// Appends the cached config bytes (if any) followed sequentially by `payload` into `out`.
+/// Performs zero `memmove` shifts.
+pub fn PacketMerger.merge_into(m: PacketMerger, payload: [u8], mut out: std.bytes.Bytes) {
+    if !m.config.is_empty() {
+        out.push_bytes(m.config.view_of())
+    }
+    out.push_bytes(payload)
+}
+
+/// Appends `payload` to `out`, prepending the cached config bytes only when `is_key_frame` is true.
+pub fn PacketMerger.merge_media_into(
+    m: PacketMerger,
+    is_key_frame: bool,
+    payload: [u8],
+    mut out: std.bytes.Bytes,
+) {
+    if is_key_frame && !m.config.is_empty() {
+        out.push_bytes(m.config.view_of())
+    }
+    out.push_bytes(payload)
+}

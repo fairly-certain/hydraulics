@@ -1,0 +1,1569 @@
+namespace hydraulics.core
+
+/// Dead-key grave accent combining mark (`U+0300`, `KeyComposition.KEY_DEAD_GRAVE`).
+pub const KEY_DEAD_GRAVE: u32 = 0x0300
+
+/// Dead-key acute accent combining mark (`U+0301`, `KeyComposition.KEY_DEAD_ACUTE`).
+pub const KEY_DEAD_ACUTE: u32 = 0x0301
+
+/// Dead-key circumflex accent combining mark (`U+0302`, `KeyComposition.KEY_DEAD_CIRCUMFLEX`).
+pub const KEY_DEAD_CIRCUMFLEX: u32 = 0x0302
+
+/// Dead-key tilde combining mark (`U+0303`, `KeyComposition.KEY_DEAD_TILDE`).
+pub const KEY_DEAD_TILDE: u32 = 0x0303
+
+/// Dead-key umlaut/diaeresis combining mark (`U+0308`, `KeyComposition.KEY_DEAD_UMLAUT`).
+pub const KEY_DEAD_UMLAUT: u32 = 0x0308
+
+/// Decomposed Android dead-key diacritic and base character scalar pair.
+@derive(Copy, Eq, Show)
+pub struct DecomposedKey {
+    pub dead_key: u32
+    pub base_char: u32
+}
+
+/// Shared key decomposition table matching `com.genymobile.scrcpy.control.KeyComposition`.
+/// Android's `KeyCharacterMap.getEvents()` requires dead-key + base character pairs for these
+/// precomposed characters. Only the 5 dead keys from upstream `KeyComposition.java` are mapped
+/// (grave, acute, circumflex, tilde, umlaut); characters such as `ç` return `.None`, while `Ḉ`
+/// and `ḉ` decompose to acute + `Ç`/`ç`.
+@derive(Copy, Eq, Show)
+pub struct KeyComposition {}
+
+/// Decomposes a Unicode scalar value into its `(dead_key, base_char)` pair, or `.None` if
+/// no dead-key composition entry exists. Zero heap allocations.
+pub fn KeyComposition.decompose(c: u32) -> Option<DecomposedKey> {
+    let pair = match c {
+        // Grave (`U+0300`)
+        0x00C0 => DecomposedKey { dead_key: KEY_DEAD_GRAVE, base_char: 0x0041 } // À -> A
+        0x00C8 => DecomposedKey { dead_key: KEY_DEAD_GRAVE, base_char: 0x0045 } // È -> E
+        0x00CC => DecomposedKey { dead_key: KEY_DEAD_GRAVE, base_char: 0x0049 } // Ì -> I
+        0x00D2 => DecomposedKey { dead_key: KEY_DEAD_GRAVE, base_char: 0x004F } // Ò -> O
+        0x00D9 => DecomposedKey { dead_key: KEY_DEAD_GRAVE, base_char: 0x0055 } // Ù -> U
+        0x00E0 => DecomposedKey { dead_key: KEY_DEAD_GRAVE, base_char: 0x0061 } // à -> a
+        0x00E8 => DecomposedKey { dead_key: KEY_DEAD_GRAVE, base_char: 0x0065 } // è -> e
+        0x00EC => DecomposedKey { dead_key: KEY_DEAD_GRAVE, base_char: 0x0069 } // ì -> i
+        0x00F2 => DecomposedKey { dead_key: KEY_DEAD_GRAVE, base_char: 0x006F } // ò -> o
+        0x00F9 => DecomposedKey { dead_key: KEY_DEAD_GRAVE, base_char: 0x0075 } // ù -> u
+        0x01F8 => DecomposedKey { dead_key: KEY_DEAD_GRAVE, base_char: 0x004E } // Ǹ -> N
+        0x01F9 => DecomposedKey { dead_key: KEY_DEAD_GRAVE, base_char: 0x006E } // ǹ -> n
+        0x1E80 => DecomposedKey { dead_key: KEY_DEAD_GRAVE, base_char: 0x0057 } // Ẁ -> W
+        0x1E81 => DecomposedKey { dead_key: KEY_DEAD_GRAVE, base_char: 0x0077 } // ẁ -> w
+        0x1EF2 => DecomposedKey { dead_key: KEY_DEAD_GRAVE, base_char: 0x0059 } // Ỳ -> Y
+        0x1EF3 => DecomposedKey { dead_key: KEY_DEAD_GRAVE, base_char: 0x0079 } // ỳ -> y
+
+        // Acute (`U+0301`)
+        0x00C1 => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x0041 } // Á -> A
+        0x00C9 => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x0045 } // É -> E
+        0x00CD => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x0049 } // Í -> I
+        0x00D3 => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x004F } // Ó -> O
+        0x00DA => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x0055 } // Ú -> U
+        0x00DD => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x0059 } // Ý -> Y
+        0x00E1 => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x0061 } // á -> a
+        0x00E9 => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x0065 } // é -> e
+        0x00ED => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x0069 } // í -> i
+        0x00F3 => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x006F } // ó -> o
+        0x00FA => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x0075 } // ú -> u
+        0x00FD => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x0079 } // ý -> y
+        0x0106 => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x0043 } // Ć -> C
+        0x0107 => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x0063 } // ć -> c
+        0x0139 => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x004C } // Ĺ -> L
+        0x013A => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x006C } // ĺ -> l
+        0x0143 => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x004E } // Ń -> N
+        0x0144 => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x006E } // ń -> n
+        0x0154 => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x0052 } // Ŕ -> R
+        0x0155 => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x0072 } // ŕ -> r
+        0x015A => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x0053 } // Ś -> S
+        0x015B => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x0073 } // ś -> s
+        0x0179 => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x005A } // Ź -> Z
+        0x017A => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x007A } // ź -> z
+        0x01F4 => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x0047 } // Ǵ -> G
+        0x01F5 => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x0067 } // ǵ -> g
+        0x1E08 => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x00C7 } // Ḉ -> Ç
+        0x1E09 => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x00E7 } // ḉ -> ç
+        0x1E30 => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x004B } // Ḱ -> K
+        0x1E31 => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x006B } // ḱ -> k
+        0x1E3E => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x004D } // Ḿ -> M
+        0x1E3F => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x006D } // ḿ -> m
+        0x1E54 => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x0050 } // Ṕ -> P
+        0x1E55 => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x0070 } // ṕ -> p
+        0x1E82 => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x0057 } // Ẃ -> W
+        0x1E83 => DecomposedKey { dead_key: KEY_DEAD_ACUTE, base_char: 0x0077 } // ẃ -> w
+
+        // Circumflex (`U+0302`)
+        0x00C2 => DecomposedKey { dead_key: KEY_DEAD_CIRCUMFLEX, base_char: 0x0041 } // Â -> A
+        0x00CA => DecomposedKey { dead_key: KEY_DEAD_CIRCUMFLEX, base_char: 0x0045 } // Ê -> E
+        0x00CE => DecomposedKey { dead_key: KEY_DEAD_CIRCUMFLEX, base_char: 0x0049 } // Î -> I
+        0x00D4 => DecomposedKey { dead_key: KEY_DEAD_CIRCUMFLEX, base_char: 0x004F } // Ô -> O
+        0x00DB => DecomposedKey { dead_key: KEY_DEAD_CIRCUMFLEX, base_char: 0x0055 } // Û -> U
+        0x00E2 => DecomposedKey { dead_key: KEY_DEAD_CIRCUMFLEX, base_char: 0x0061 } // â -> a
+        0x00EA => DecomposedKey { dead_key: KEY_DEAD_CIRCUMFLEX, base_char: 0x0065 } // ê -> e
+        0x00EE => DecomposedKey { dead_key: KEY_DEAD_CIRCUMFLEX, base_char: 0x0069 } // î -> i
+        0x00F4 => DecomposedKey { dead_key: KEY_DEAD_CIRCUMFLEX, base_char: 0x006F } // ô -> o
+        0x00FB => DecomposedKey { dead_key: KEY_DEAD_CIRCUMFLEX, base_char: 0x0075 } // û -> u
+        0x0108 => DecomposedKey { dead_key: KEY_DEAD_CIRCUMFLEX, base_char: 0x0043 } // Ĉ -> C
+        0x0109 => DecomposedKey { dead_key: KEY_DEAD_CIRCUMFLEX, base_char: 0x0063 } // ĉ -> c
+        0x011C => DecomposedKey { dead_key: KEY_DEAD_CIRCUMFLEX, base_char: 0x0047 } // Ĝ -> G
+        0x011D => DecomposedKey { dead_key: KEY_DEAD_CIRCUMFLEX, base_char: 0x0067 } // ĝ -> g
+        0x0124 => DecomposedKey { dead_key: KEY_DEAD_CIRCUMFLEX, base_char: 0x0048 } // Ĥ -> H
+        0x0125 => DecomposedKey { dead_key: KEY_DEAD_CIRCUMFLEX, base_char: 0x0068 } // ĥ -> h
+        0x0134 => DecomposedKey { dead_key: KEY_DEAD_CIRCUMFLEX, base_char: 0x004A } // Ĵ -> J
+        0x0135 => DecomposedKey { dead_key: KEY_DEAD_CIRCUMFLEX, base_char: 0x006A } // ĵ -> j
+        0x015C => DecomposedKey { dead_key: KEY_DEAD_CIRCUMFLEX, base_char: 0x0053 } // Ŝ -> S
+        0x015D => DecomposedKey { dead_key: KEY_DEAD_CIRCUMFLEX, base_char: 0x0073 } // ŝ -> s
+        0x0174 => DecomposedKey { dead_key: KEY_DEAD_CIRCUMFLEX, base_char: 0x0057 } // Ŵ -> W
+        0x0175 => DecomposedKey { dead_key: KEY_DEAD_CIRCUMFLEX, base_char: 0x0077 } // ŵ -> w
+        0x0176 => DecomposedKey { dead_key: KEY_DEAD_CIRCUMFLEX, base_char: 0x0059 } // Ŷ -> Y
+        0x0177 => DecomposedKey { dead_key: KEY_DEAD_CIRCUMFLEX, base_char: 0x0079 } // ŷ -> y
+        0x1E90 => DecomposedKey { dead_key: KEY_DEAD_CIRCUMFLEX, base_char: 0x005A } // Ẑ -> Z
+        0x1E91 => DecomposedKey { dead_key: KEY_DEAD_CIRCUMFLEX, base_char: 0x007A } // ẑ -> z
+
+        // Tilde (`U+0303`)
+        0x00C3 => DecomposedKey { dead_key: KEY_DEAD_TILDE, base_char: 0x0041 } // Ã -> A
+        0x00D1 => DecomposedKey { dead_key: KEY_DEAD_TILDE, base_char: 0x004E } // Ñ -> N
+        0x00D5 => DecomposedKey { dead_key: KEY_DEAD_TILDE, base_char: 0x004F } // Õ -> O
+        0x00E3 => DecomposedKey { dead_key: KEY_DEAD_TILDE, base_char: 0x0061 } // ã -> a
+        0x00F1 => DecomposedKey { dead_key: KEY_DEAD_TILDE, base_char: 0x006E } // ñ -> n
+        0x00F5 => DecomposedKey { dead_key: KEY_DEAD_TILDE, base_char: 0x006F } // õ -> o
+        0x0128 => DecomposedKey { dead_key: KEY_DEAD_TILDE, base_char: 0x0049 } // Ĩ -> I
+        0x0129 => DecomposedKey { dead_key: KEY_DEAD_TILDE, base_char: 0x0069 } // ĩ -> i
+        0x0168 => DecomposedKey { dead_key: KEY_DEAD_TILDE, base_char: 0x0055 } // Ũ -> U
+        0x0169 => DecomposedKey { dead_key: KEY_DEAD_TILDE, base_char: 0x0075 } // ũ -> u
+        0x1EBC => DecomposedKey { dead_key: KEY_DEAD_TILDE, base_char: 0x0045 } // Ẽ -> E
+        0x1EBD => DecomposedKey { dead_key: KEY_DEAD_TILDE, base_char: 0x0065 } // ẽ -> e
+        0x1EF8 => DecomposedKey { dead_key: KEY_DEAD_TILDE, base_char: 0x0059 } // Ỹ -> Y
+        0x1EF9 => DecomposedKey { dead_key: KEY_DEAD_TILDE, base_char: 0x0079 } // ỹ -> y
+
+        // Umlaut (`U+0308`)
+        0x00C4 => DecomposedKey { dead_key: KEY_DEAD_UMLAUT, base_char: 0x0041 } // Ä -> A
+        0x00CB => DecomposedKey { dead_key: KEY_DEAD_UMLAUT, base_char: 0x0045 } // Ë -> E
+        0x00CF => DecomposedKey { dead_key: KEY_DEAD_UMLAUT, base_char: 0x0049 } // Ï -> I
+        0x00D6 => DecomposedKey { dead_key: KEY_DEAD_UMLAUT, base_char: 0x004F } // Ö -> O
+        0x00DC => DecomposedKey { dead_key: KEY_DEAD_UMLAUT, base_char: 0x0055 } // Ü -> U
+        0x00E4 => DecomposedKey { dead_key: KEY_DEAD_UMLAUT, base_char: 0x0061 } // ä -> a
+        0x00EB => DecomposedKey { dead_key: KEY_DEAD_UMLAUT, base_char: 0x0065 } // ë -> e
+        0x00EF => DecomposedKey { dead_key: KEY_DEAD_UMLAUT, base_char: 0x0069 } // ï -> i
+        0x00F6 => DecomposedKey { dead_key: KEY_DEAD_UMLAUT, base_char: 0x006F } // ö -> o
+        0x00FC => DecomposedKey { dead_key: KEY_DEAD_UMLAUT, base_char: 0x0075 } // ü -> u
+        0x00FF => DecomposedKey { dead_key: KEY_DEAD_UMLAUT, base_char: 0x0079 } // ÿ -> y
+        0x0178 => DecomposedKey { dead_key: KEY_DEAD_UMLAUT, base_char: 0x0059 } // Ÿ -> Y
+        0x1E26 => DecomposedKey { dead_key: KEY_DEAD_UMLAUT, base_char: 0x0048 } // Ḧ -> H
+        0x1E27 => DecomposedKey { dead_key: KEY_DEAD_UMLAUT, base_char: 0x0068 } // ḧ -> h
+        0x1E84 => DecomposedKey { dead_key: KEY_DEAD_UMLAUT, base_char: 0x0057 } // Ẅ -> W
+        0x1E85 => DecomposedKey { dead_key: KEY_DEAD_UMLAUT, base_char: 0x0077 } // ẅ -> w
+        0x1E8C => DecomposedKey { dead_key: KEY_DEAD_UMLAUT, base_char: 0x0058 } // Ẍ -> X
+        0x1E8D => DecomposedKey { dead_key: KEY_DEAD_UMLAUT, base_char: 0x0078 } // ẍ -> x
+        0x1E97 => DecomposedKey { dead_key: KEY_DEAD_UMLAUT, base_char: 0x0074 } // ẗ -> t
+
+        _ => return .None
+    }
+    .Some(pair)
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, scalar: u32) {
+    if scalar <= 0x7F {
+        out.push_byte(scalar.to_u8())
+    } else if scalar <= 0x7FF {
+        out.push_byte((0xC0 | (scalar >> 6)).to_u8())
+        out.push_byte((0x80 | (scalar & 0x3F)).to_u8())
+    } else if scalar <= 0xFFFF {
+        out.push_byte((0xE0 | (scalar >> 12)).to_u8())
+        out.push_byte((0x80 | ((scalar >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (scalar & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (scalar >> 18)).to_u8())
+        out.push_byte((0x80 | ((scalar >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((scalar >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (scalar & 0x3F)).to_u8())
+    }
+}
+
+/// Returns the decomposed UTF-8 string (`dead_key + base_char`) for `c`, matching Java's
+/// `KeyComposition.decompose(char)`, or `.None` if `c` has no decomposition entry.
+pub fn KeyComposition.decompose_str(c: u32) -> Option<str> {
+    let pair = KeyComposition.decompose(c)?
+    let out = std.bytes.Bytes.with_capacity(4)
+    push_utf8_scalar(mut out, pair.dead_key)
+    push_utf8_scalar(mut out, pair.base_char)
+    let s = out.to_str() catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(s)
+}
+
+/// Platform-neutral keyboard modifier bit constants.
+pub const HOST_MOD_NONE: u16 = 0
+pub const HOST_MOD_LSHIFT: u16 = 1 << 0
+pub const HOST_MOD_RSHIFT: u16 = 1 << 1
+pub const HOST_MOD_LCTRL: u16 = 1 << 2
+pub const HOST_MOD_RCTRL: u16 = 1 << 3
+pub const HOST_MOD_LALT: u16 = 1 << 4
+pub const HOST_MOD_RALT: u16 = 1 << 5
+pub const HOST_MOD_LSUPER: u16 = 1 << 6
+pub const HOST_MOD_RSUPER: u16 = 1 << 7
+pub const HOST_MOD_NUM: u16 = 1 << 8
+pub const HOST_MOD_CAPS: u16 = 1 << 9
+/// AltGr / ISO Level3 Shift modifier; normalized to `HOST_MOD_RALT` matching `sc_sdl_mod_normalize`.
+pub const HOST_MOD_MODE: u16 = 1 << 10
+
+pub const HOST_MOD_SHIFT: u16 = HOST_MOD_LSHIFT | HOST_MOD_RSHIFT
+pub const HOST_MOD_CTRL: u16 = HOST_MOD_LCTRL | HOST_MOD_RCTRL
+pub const HOST_MOD_ALT: u16 = HOST_MOD_LALT | HOST_MOD_RALT
+pub const HOST_MOD_SUPER: u16 = HOST_MOD_LSUPER | HOST_MOD_RSUPER
+pub const HOST_MOD_SHORTCUT_MASK: u16 = HOST_MOD_CTRL | HOST_MOD_ALT | HOST_MOD_SUPER
+
+/// Platform-neutral keyboard modifier bitmask.
+@derive(Copy, Eq, Show)
+pub struct HostMods {
+    pub bits: u16 = HOST_MOD_NONE
+}
+
+/// Returns an empty modifier bitmask.
+pub fn HostMods.none() -> HostMods {
+    HostMods { bits: HOST_MOD_NONE }
+}
+
+/// Constructs a modifier bitmask from raw `HOST_MOD_*` bits.
+pub fn HostMods.from_bits(bits: u16) -> HostMods {
+    HostMods { bits }
+}
+
+/// Reports whether any bit in `mask` is set in `mods`.
+pub fn HostMods.has(mods: HostMods, mask: u16) -> bool {
+    (mods.bits & mask) != 0
+}
+
+/// Normalizes AltGr (`HOST_MOD_MODE`) to Right-Alt (`HOST_MOD_RALT`).
+pub fn HostMods.normalize(mods: HostMods) -> HostMods {
+    let bits = if (mods.bits & HOST_MOD_MODE) != 0 {
+        mods.bits | HOST_MOD_RALT
+    } else {
+        mods.bits
+    }
+    HostMods { bits }
+}
+
+/// Converts a `SHORTCUT_MOD_*` bitmask from `options.blood` into `HOST_MOD_*` bits.
+pub fn shortcut_mods_to_host_mask(shortcut_mods: u8) -> u16 {
+    let mask: u16 = 0
+    if (shortcut_mods & SHORTCUT_MOD_LCTRL) != 0 { mask |= HOST_MOD_LCTRL }
+    if (shortcut_mods & SHORTCUT_MOD_RCTRL) != 0 { mask |= HOST_MOD_RCTRL }
+    if (shortcut_mods & SHORTCUT_MOD_LALT) != 0 { mask |= HOST_MOD_LALT }
+    if (shortcut_mods & SHORTCUT_MOD_RALT) != 0 { mask |= HOST_MOD_RALT }
+    if (shortcut_mods & SHORTCUT_MOD_LSUPER) != 0 { mask |= HOST_MOD_LSUPER }
+    if (shortcut_mods & SHORTCUT_MOD_RSUPER) != 0 { mask |= HOST_MOD_RSUPER }
+    mask
+}
+
+/// Reports whether `mods` has at least one configured shortcut modifier pressed.
+pub fn HostMods.is_shortcut_mod(mods: HostMods, shortcut_mask: u16) -> bool {
+    let norm = mods.normalize()
+    (norm.bits & (shortcut_mask & HOST_MOD_SHORTCUT_MASK)) != 0
+}
+
+/// Converts `HostMods` into Android `AMETA_*` flags, filling aggregate flags via `autocomplete_metastate`.
+pub fn HostMods.to_android_metastate(mods: HostMods) -> u32 {
+    let norm = mods.normalize()
+    let meta: u32 = AMETA_NONE
+    if norm.has(HOST_MOD_LSHIFT) { meta |= AMETA_SHIFT_LEFT_ON }
+    if norm.has(HOST_MOD_RSHIFT) { meta |= AMETA_SHIFT_RIGHT_ON }
+    if norm.has(HOST_MOD_LCTRL) { meta |= AMETA_CTRL_LEFT_ON }
+    if norm.has(HOST_MOD_RCTRL) { meta |= AMETA_CTRL_RIGHT_ON }
+    if norm.has(HOST_MOD_LALT) { meta |= AMETA_ALT_LEFT_ON }
+    if norm.has(HOST_MOD_RALT) { meta |= AMETA_ALT_RIGHT_ON }
+    if norm.has(HOST_MOD_LSUPER) { meta |= AMETA_META_LEFT_ON }
+    if norm.has(HOST_MOD_RSUPER) { meta |= AMETA_META_RIGHT_ON }
+    if norm.has(HOST_MOD_NUM) { meta |= AMETA_NUM_LOCK_ON }
+    if norm.has(HOST_MOD_CAPS) { meta |= AMETA_CAPS_LOCK_ON }
+    autocomplete_metastate(meta)
+}
+
+/// Sentinel indicating an unknown physical scancode (`SC_SCANCODE_UNKNOWN`).
+pub const HOST_SCANCODE_UNKNOWN: u32 = 0
+
+/// Platform-neutral mouse button state bit flags.
+pub const HOST_MOUSE_BUTTON_LEFT: u8 = 1 << 0
+pub const HOST_MOUSE_BUTTON_RIGHT: u8 = 1 << 1
+pub const HOST_MOUSE_BUTTON_MIDDLE: u8 = 1 << 2
+pub const HOST_MOUSE_BUTTON_X1: u8 = 1 << 3
+pub const HOST_MOUSE_BUTTON_X2: u8 = 1 << 4
+
+/// Platform-neutral key or button press/release action.
+@derive(Copy, Eq, Show)
+pub enum HostKeyAction {
+    Down
+    Up
+}
+
+/// Platform-neutral touch contact phase.
+@derive(Copy, Eq, Show)
+pub enum HostTouchAction {
+    Down
+    Up
+    Move
+}
+
+/// Platform-neutral logical key identifiers covering `input_manager.c` and `keyboard_sdk.c`.
+@derive(Copy, Eq, Show)
+pub enum HostKeyCode {
+    Unknown
+    A
+    B
+    C
+    D
+    E
+    F
+    G
+    H
+    I
+    J
+    K
+    L
+    M
+    N
+    O
+    P
+    Q
+    R
+    S
+    T
+    U
+    V
+    W
+    X
+    Y
+    Z
+    Digit0
+    Digit1
+    Digit2
+    Digit3
+    Digit4
+    Digit5
+    Digit6
+    Digit7
+    Digit8
+    Digit9
+    Return
+    Escape
+    Backspace
+    Tab
+    Space
+    Hash
+    Percent
+    Quote
+    Asterisk
+    Plus
+    Comma
+    Minus
+    Period
+    Slash
+    Semicolon
+    Equals
+    At
+    LeftBracket
+    Backslash
+    RightBracket
+    Backquote
+    F1
+    F2
+    F3
+    F4
+    F5
+    F6
+    F7
+    F8
+    F9
+    F10
+    F11
+    F12
+    Insert
+    Delete
+    Home
+    End
+    PageUp
+    PageDown
+    Right
+    Left
+    Down
+    Up
+    Kp0
+    Kp1
+    Kp2
+    Kp3
+    Kp4
+    Kp5
+    Kp6
+    Kp7
+    Kp8
+    Kp9
+    KpDivide
+    KpMultiply
+    KpMinus
+    KpPlus
+    KpEnter
+    KpPeriod
+    KpEquals
+    KpLeftParen
+    KpRightParen
+    LCtrl
+    RCtrl
+    LShift
+    RShift
+    LAlt
+    RAlt
+    LSuper
+    RSuper
+    Mode
+    CapsLock
+    NumLock
+}
+
+/// Platform-neutral keyboard event. Non-shortcut keys require a nonzero `scancode` to be
+/// forwarded to the SDK key processor, matching `input_manager.c`.
+@derive(Copy, Eq, Show)
+pub struct HostKeyEvent {
+    pub action: HostKeyAction
+    pub key: HostKeyCode
+    pub scancode: u32 = HOST_SCANCODE_UNKNOWN
+    pub mods: HostMods = HostMods {}
+    pub repeat: bool = false
+}
+
+/// Platform-neutral mouse button identifier.
+@derive(Copy, Eq, Show)
+pub enum HostMouseButton {
+    Left
+    Right
+    Middle
+    X1
+    X2
+    Unknown
+}
+
+/// Platform-neutral mouse button press/release event in client window coordinates.
+@derive(Copy, Eq, Show)
+pub struct HostMouseButtonEvent {
+    pub action: HostKeyAction
+    pub button: HostMouseButton
+    pub x: i32
+    pub y: i32
+    pub clicks: u8 = 1
+    pub mods: HostMods = HostMods {}
+    pub from_touch: bool = false
+}
+
+/// Platform-neutral mouse motion event in client window coordinates.
+@derive(Copy, Eq, Show)
+pub struct HostMouseMotion {
+    pub x: i32
+    pub y: i32
+    pub xrel: f32 = 0.0
+    pub yrel: f32 = 0.0
+    pub from_touch: bool = false
+}
+
+/// Platform-neutral mouse wheel event in client window coordinates.
+@derive(Copy, Eq, Show)
+pub struct HostMouseWheel {
+    pub x: i32
+    pub y: i32
+    pub hscroll: f32
+    pub vscroll: f32
+}
+
+/// Platform-neutral touch contact event in client window coordinates.
+@derive(Copy, Eq, Show)
+pub struct HostTouchEvent {
+    pub action: HostTouchAction
+    pub pointer_id: u64
+    pub x: i32
+    pub y: i32
+    pub pressure: f32
+}
+
+/// Actions emitted by `InputState` for the host/client loop to execute.
+@derive(Eq, Show)
+pub enum InputAction {
+    SendControl(hydraulics.proto.ControlMessage)
+    ToggleFullscreen
+    ResizeToFit
+    ResizeToPixelPerfect
+    ToggleFpsCounter
+    RotateClientLeft
+    RotateClientRight
+    FlipClientHorizontal
+    FlipClientVertical
+    PauseDisplay { paused: bool }
+    Quit
+    PasteHostClipboard { legacy_text: bool, sequence: u64, sync_only: bool }
+}
+
+/// Configuration for creating an `InputState` instance.
+@derive(Copy, Eq, Show)
+pub struct InputConfig {
+    pub control: bool = true
+    pub has_kp: bool = true
+    pub has_mp: bool = true
+    pub kp_hid: bool = false
+    pub kp_async_paste: bool = false
+    pub video: bool = true
+    pub camera: bool = false
+    pub relative_mode: bool = false
+    pub mouse_mode: MouseInputMode = .Sdk
+    pub mouse_bindings: MouseBindings = MouseBindings {}
+    pub mouse_hover: bool = true
+    pub key_inject_mode: KeyInjectMode = .Mixed
+    pub forward_key_repeat: bool = true
+    pub legacy_paste: bool = false
+    pub clipboard_autosync: bool = true
+    pub shortcut_mods: u8 = DEFAULT_SHORTCUT_MODS
+    pub content_rect: Rect = Rect { x: 0, y: 0, width: 0, height: 0 }
+    pub video_size: Size = Size { width: 0, height: 0 }
+    pub orientation: Orientation = .Orient0
+}
+
+/// Pure scrcpy input state machine covering shortcuts, virtual-finger pinch/tilt/rotate,
+/// SDK keyboard translation, and SDK mouse/touch coordinate mapping.
+@derive(Eq, Show)
+pub struct InputState {
+    pub control: bool
+    pub has_kp: bool
+    pub has_mp: bool
+    pub kp_hid: bool
+    pub kp_async_paste: bool
+    pub video: bool
+    pub camera: bool
+    pub paused: bool
+    pub disconnected: bool
+    pub relative_mode: bool
+    pub mouse_bindings: MouseBindings
+    pub mouse_hover: bool
+    pub key_inject_mode: KeyInjectMode
+    pub forward_key_repeat: bool
+    pub legacy_paste: bool
+    pub clipboard_autosync: bool
+    pub shortcut_mods_mask: u16
+    pub content_rect: Rect
+    pub video_size: Size
+    pub orientation: Orientation
+    pub fps_counter_enabled: bool
+    pub vfinger_down: bool
+    pub vfinger_axis: FlipAxis
+    pub mouse_buttons_state: u8
+    pub last_keycode: HostKeyCode
+    pub last_mod: u16
+    pub key_repeat: u32
+    pub sdk_repeat: u32
+    pub next_sequence: u64
+}
+
+/// Resolves `.Auto` mouse bindings matching `app/src/cli.c` (default shortcuts in SDK mode;
+/// forward all clicks with shift-modified shortcuts in UHID/AOA mode).
+pub fn resolve_mouse_bindings(bindings: MouseBindings, mouse_mode: MouseInputMode) -> MouseBindings {
+    if !(bindings.pri.right_click is .Auto) {
+        return bindings
+    }
+    let default_shortcuts = MouseBindingSet {
+        right_click: .Back
+        middle_click: .Home
+        click4: .AppSwitch
+        click5: .ExpandNotificationPanel
+    }
+    let forward = MouseBindingSet {
+        right_click: .Click
+        middle_click: .Click
+        click4: .Click
+        click5: .Click
+    }
+    if mouse_mode is .Sdk {
+        MouseBindings { pri: default_shortcuts, sec: forward }
+    } else {
+        MouseBindings { pri: forward, sec: default_shortcuts }
+    }
+}
+
+/// Creates a new `InputState` initialized from `config`.
+pub fn InputState.new(config: InputConfig) -> InputState {
+    InputState {
+        control: config.control
+        has_kp: config.has_kp
+        has_mp: config.has_mp
+        kp_hid: config.kp_hid
+        kp_async_paste: config.kp_async_paste
+        video: config.video
+        camera: config.camera
+        paused: false
+        disconnected: false
+        relative_mode: config.relative_mode
+        mouse_bindings: resolve_mouse_bindings(config.mouse_bindings, config.mouse_mode)
+        mouse_hover: config.mouse_hover
+        key_inject_mode: config.key_inject_mode
+        forward_key_repeat: config.forward_key_repeat
+        legacy_paste: config.legacy_paste
+        clipboard_autosync: config.clipboard_autosync
+        shortcut_mods_mask: shortcut_mods_to_host_mask(config.shortcut_mods)
+        content_rect: config.content_rect
+        video_size: config.video_size
+        orientation: config.orientation
+        fps_counter_enabled: false
+        vfinger_down: false
+        vfinger_axis: .None
+        mouse_buttons_state: 0
+        last_keycode: .Unknown
+        last_mod: 0
+        key_repeat: 0
+        sdk_repeat: 0
+        next_sequence: 1
+    }
+}
+
+/// Updates the active client content rectangle, video frame dimensions, and display orientation.
+pub fn InputState.set_geometry(
+    mut state: InputState,
+    content_rect: Rect,
+    video_size: Size,
+    orientation: Orientation,
+) {
+    state.content_rect = content_rect
+    state.video_size = video_size
+    state.orientation = orientation
+}
+
+/// Marks the device disconnected and stops the FPS counter flag matching `sc_input_manager_on_device_disconnected`.
+pub fn InputState.on_disconnected(mut state: InputState) {
+    state.disconnected = true
+    state.fps_counter_enabled = false
+}
+
+/// Inverts `point` across the center or axes of `size`, matching `inverse_point` in `input_manager.c`.
+/// `.Both` mirrors X and Y (pinch/rotate), `.Horizontal` mirrors X only (vertical tilt),
+/// and `.Vertical` mirrors Y only (horizontal tilt). Zero heap allocations.
+pub fn vfinger_invert_point(point: PointI32, size: Size, axis: FlipAxis) -> PointI32 {
+    let x = match axis {
+        .Horizontal | .Both => (size.width.to_i64() - point.x.to_i64()).to_i32()
+        .None | .Vertical => point.x
+    }
+    let y = match axis {
+        .Vertical | .Both => (size.height.to_i64() - point.y.to_i64()).to_i32()
+        .None | .Horizontal => point.y
+    }
+    PointI32 { x, y }
+}
+
+priv fn is_shortcut_key(shortcut_mask: u16, key: HostKeyCode) -> bool {
+    match key {
+        .LCtrl => (shortcut_mask & HOST_MOD_LCTRL) != 0
+        .RCtrl => (shortcut_mask & HOST_MOD_RCTRL) != 0
+        .LShift | .RShift => false
+        .LAlt => (shortcut_mask & HOST_MOD_LALT) != 0
+        .RAlt | .Mode => (shortcut_mask & HOST_MOD_RALT) != 0
+        .LSuper => (shortcut_mask & HOST_MOD_LSUPER) != 0
+        .RSuper => (shortcut_mask & HOST_MOD_RSUPER) != 0
+        _ => false
+    }
+}
+
+priv fn key_action_to_android(action: HostKeyAction) -> u8 {
+    match action {
+        .Down => AKEY_EVENT_ACTION_DOWN.to_u8()
+        .Up => AKEY_EVENT_ACTION_UP.to_u8()
+    }
+}
+
+priv fn mouse_action_to_android(action: HostKeyAction) -> u8 {
+    match action {
+        .Down => AMOTION_EVENT_ACTION_DOWN.to_u8()
+        .Up => AMOTION_EVENT_ACTION_UP.to_u8()
+    }
+}
+
+priv fn touch_action_to_android(action: HostTouchAction) -> u8 {
+    match action {
+        .Down => AMOTION_EVENT_ACTION_DOWN.to_u8()
+        .Up => AMOTION_EVENT_ACTION_UP.to_u8()
+        .Move => AMOTION_EVENT_ACTION_MOVE.to_u8()
+    }
+}
+
+priv fn button_to_mask(button: HostMouseButton) -> u8 {
+    match button {
+        .Left => HOST_MOUSE_BUTTON_LEFT
+        .Right => HOST_MOUSE_BUTTON_RIGHT
+        .Middle => HOST_MOUSE_BUTTON_MIDDLE
+        .X1 => HOST_MOUSE_BUTTON_X1
+        .X2 => HOST_MOUSE_BUTTON_X2
+        .Unknown => 0
+    }
+}
+
+priv fn convert_mouse_buttons(buttons_mask: u8) -> u32 {
+    let out: u32 = 0
+    if (buttons_mask & HOST_MOUSE_BUTTON_LEFT) != 0 { out |= AMOTION_EVENT_BUTTON_PRIMARY }
+    if (buttons_mask & HOST_MOUSE_BUTTON_RIGHT) != 0 { out |= AMOTION_EVENT_BUTTON_SECONDARY }
+    if (buttons_mask & HOST_MOUSE_BUTTON_MIDDLE) != 0 { out |= AMOTION_EVENT_BUTTON_TERTIARY }
+    if (buttons_mask & HOST_MOUSE_BUTTON_X1) != 0 { out |= AMOTION_EVENT_BUTTON_BACK }
+    if (buttons_mask & HOST_MOUSE_BUTTON_X2) != 0 { out |= AMOTION_EVENT_BUTTON_FORWARD }
+    out
+}
+
+priv fn to_screen_size(size: Size) -> hydraulics.proto.ScreenSize {
+    let max_u16: u32 = 65_535
+    let w = if size.width > max_u16 { max_u16 } else { size.width }
+    let h = if size.height > max_u16 { max_u16 } else { size.height }
+    hydraulics.proto.ScreenSize { width: w.to_u16(), height: h.to_u16() }
+}
+
+priv fn to_proto_position(point: PointI32, size: Size) -> hydraulics.proto.Position {
+    hydraulics.proto.Position {
+        point: hydraulics.proto.Point { x: point.x, y: point.y }
+        screen_size: to_screen_size(size)
+    }
+}
+
+priv fn keycode_action(keycode: u32, action: HostKeyAction) -> InputAction {
+    .SendControl(.InjectKeycode {
+        action: key_action_to_android(action)
+        keycode
+        repeat: 0
+        metastate: AMETA_NONE
+    })
+}
+
+priv fn virtual_finger_action(action: u8, point: PointI32, size: Size) -> InputAction {
+    let pressure: f32 = if action == AMOTION_EVENT_ACTION_UP.to_u8() { 0.0 } else { 1.0 }
+    .SendControl(.InjectTouchEvent {
+        action
+        pointer_id: hydraulics.proto.POINTER_ID_VIRTUAL_FINGER
+        position: to_proto_position(point, size)
+        pressure
+        action_button: 0
+        buttons: 0
+    })
+}
+
+priv fn convert_sdk_keycode(key: HostKeyCode, mods: HostMods, mode: KeyInjectMode) -> Option<u32> {
+    let special = match key {
+        .Return => AKEYCODE_ENTER
+        .KpEnter => AKEYCODE_NUMPAD_ENTER
+        .Escape => AKEYCODE_ESCAPE
+        .Backspace => AKEYCODE_DEL
+        .Tab => AKEYCODE_TAB
+        .PageUp => AKEYCODE_PAGE_UP
+        .Delete => AKEYCODE_FORWARD_DEL
+        .Home => AKEYCODE_MOVE_HOME
+        .End => AKEYCODE_MOVE_END
+        .PageDown => AKEYCODE_PAGE_DOWN
+        .Right => AKEYCODE_DPAD_RIGHT
+        .Left => AKEYCODE_DPAD_LEFT
+        .Down => AKEYCODE_DPAD_DOWN
+        .Up => AKEYCODE_DPAD_UP
+        .LCtrl => AKEYCODE_CTRL_LEFT
+        .RCtrl => AKEYCODE_CTRL_RIGHT
+        .LShift => AKEYCODE_SHIFT_LEFT
+        .RShift => AKEYCODE_SHIFT_RIGHT
+        .LAlt => AKEYCODE_ALT_LEFT
+        .RAlt | .Mode => AKEYCODE_ALT_RIGHT
+        .LSuper => AKEYCODE_META_LEFT
+        .RSuper => AKEYCODE_META_RIGHT
+        _ => 0
+    }
+    if special != 0 {
+        return .Some(special)
+    }
+
+    if !mods.has(HOST_MOD_NUM | HOST_MOD_SHIFT) {
+        let kp_nav = match key {
+            .Kp0 => AKEYCODE_INSERT
+            .Kp1 => AKEYCODE_MOVE_END
+            .Kp2 => AKEYCODE_DPAD_DOWN
+            .Kp3 => AKEYCODE_PAGE_DOWN
+            .Kp4 => AKEYCODE_DPAD_LEFT
+            .Kp6 => AKEYCODE_DPAD_RIGHT
+            .Kp7 => AKEYCODE_MOVE_HOME
+            .Kp8 => AKEYCODE_DPAD_UP
+            .Kp9 => AKEYCODE_PAGE_UP
+            .KpPeriod => AKEYCODE_FORWARD_DEL
+            _ => 0
+        }
+        if kp_nav != 0 {
+            return .Some(kp_nav)
+        }
+    }
+
+    if (mode is .Text) && !mods.has(HOST_MOD_CTRL) {
+        return .None
+    }
+
+    let alpha = match key {
+        .A => AKEYCODE_A
+        .B => AKEYCODE_B
+        .C => AKEYCODE_C
+        .D => AKEYCODE_D
+        .E => AKEYCODE_E
+        .F => AKEYCODE_F
+        .G => AKEYCODE_G
+        .H => AKEYCODE_H
+        .I => AKEYCODE_I
+        .J => AKEYCODE_J
+        .K => AKEYCODE_K
+        .L => AKEYCODE_L
+        .M => AKEYCODE_M
+        .N => AKEYCODE_N
+        .O => AKEYCODE_O
+        .P => AKEYCODE_P
+        .Q => AKEYCODE_Q
+        .R => AKEYCODE_R
+        .S => AKEYCODE_S
+        .T => AKEYCODE_T
+        .U => AKEYCODE_U
+        .V => AKEYCODE_V
+        .W => AKEYCODE_W
+        .X => AKEYCODE_X
+        .Y => AKEYCODE_Y
+        .Z => AKEYCODE_Z
+        .Space => AKEYCODE_SPACE
+        _ => 0
+    }
+    if alpha != 0 {
+        return .Some(alpha)
+    }
+
+    if mode is .Raw {
+        let raw_code = match key {
+            .Hash => AKEYCODE_POUND
+            .Percent => AKEYCODE_PERIOD
+            .Quote => AKEYCODE_APOSTROPHE
+            .Asterisk => AKEYCODE_STAR
+            .Plus => AKEYCODE_PLUS
+            .Comma => AKEYCODE_COMMA
+            .Minus => AKEYCODE_MINUS
+            .Period => AKEYCODE_PERIOD
+            .Slash => AKEYCODE_SLASH
+            .Digit0 => AKEYCODE_0
+            .Digit1 => AKEYCODE_1
+            .Digit2 => AKEYCODE_2
+            .Digit3 => AKEYCODE_3
+            .Digit4 => AKEYCODE_4
+            .Digit5 => AKEYCODE_5
+            .Digit6 => AKEYCODE_6
+            .Digit7 => AKEYCODE_7
+            .Digit8 => AKEYCODE_8
+            .Digit9 => AKEYCODE_9
+            .Semicolon => AKEYCODE_SEMICOLON
+            .Equals => AKEYCODE_EQUALS
+            .At => AKEYCODE_AT
+            .LeftBracket => AKEYCODE_LEFT_BRACKET
+            .Backslash => AKEYCODE_BACKSLASH
+            .RightBracket => AKEYCODE_RIGHT_BRACKET
+            .Backquote => AKEYCODE_GRAVE
+            .Kp1 => AKEYCODE_NUMPAD_1
+            .Kp2 => AKEYCODE_NUMPAD_2
+            .Kp3 => AKEYCODE_NUMPAD_3
+            .Kp4 => AKEYCODE_NUMPAD_4
+            .Kp5 => AKEYCODE_NUMPAD_5
+            .Kp6 => AKEYCODE_NUMPAD_6
+            .Kp7 => AKEYCODE_NUMPAD_7
+            .Kp8 => AKEYCODE_NUMPAD_8
+            .Kp9 => AKEYCODE_NUMPAD_9
+            .Kp0 => AKEYCODE_NUMPAD_0
+            .KpDivide => AKEYCODE_NUMPAD_DIVIDE
+            .KpMultiply => AKEYCODE_NUMPAD_MULTIPLY
+            .KpMinus => AKEYCODE_NUMPAD_SUBTRACT
+            .KpPlus => AKEYCODE_NUMPAD_ADD
+            .KpPeriod => AKEYCODE_NUMPAD_DOT
+            .KpEquals => AKEYCODE_NUMPAD_EQUALS
+            .KpLeftParen => AKEYCODE_NUMPAD_LEFT_PAREN
+            .KpRightParen => AKEYCODE_NUMPAD_RIGHT_PAREN
+            _ => 0
+        }
+        if raw_code != 0 {
+            return .Some(raw_code)
+        }
+    }
+
+    .None
+}
+
+/// Translates a host key event into an Android `InjectKeycode` control message matching `keyboard_sdk.c`.
+pub fn translate_sdk_key(
+    evt: HostKeyEvent,
+    key_inject_mode: KeyInjectMode,
+    repeat: u32,
+) -> Option<hydraulics.proto.ControlMessage> {
+    let norm = evt.mods.normalize()
+    let keycode = convert_sdk_keycode(evt.key, norm, key_inject_mode)?
+    .Some(.InjectKeycode {
+        action: key_action_to_android(evt.action)
+        keycode
+        repeat
+        metastate: norm.to_android_metastate()
+    })
+}
+
+priv fn get_mouse_binding(bindings: MouseBindingSet, button: HostMouseButton) -> MouseBinding {
+    match button {
+        .Left => .Click
+        .Right => bindings.right_click
+        .Middle => bindings.middle_click
+        .X1 => bindings.click4
+        .X2 => bindings.click5
+        .Unknown => .Disabled
+    }
+}
+
+priv fn apply_client_orientation(mut state: InputState, transform: Orientation) {
+    state.orientation = Orientation.apply(state.orientation, transform)
+}
+
+/// Processes a host keyboard event, updating `state` and returning emitted actions.
+pub fn InputState.process_key(mut state: InputState, evt: HostKeyEvent) -> Vec<InputAction> {
+    let out: Vec<InputAction> = []
+    let norm = evt.mods.normalize()
+    let down = evt.action is .Down
+    let ctrl = norm.has(HOST_MOD_CTRL)
+    let shift = norm.has(HOST_MOD_SHIFT)
+    let alt = norm.has(HOST_MOD_ALT)
+    let super_key = norm.has(HOST_MOD_SUPER)
+    let repeat = evt.repeat
+
+    let is_shortcut = norm.is_shortcut_mod(state.shortcut_mods_mask)
+        || is_shortcut_key(state.shortcut_mods_mask, evt.key)
+
+    if down && !repeat && !state.disconnected {
+        if evt.key == state.last_keycode && norm.bits == state.last_mod {
+            state.key_repeat += 1
+        } else {
+            state.key_repeat = 0
+            state.last_keycode = evt.key
+            state.last_mod = norm.bits
+        }
+    }
+
+    // Shortcuts that do not involve MOD
+    if evt.key is .F11 {
+        if state.video && !repeat && down && !ctrl && !shift && !alt && !super_key {
+            out.push(.ToggleFullscreen)
+        }
+        return out
+    }
+
+    if is_shortcut {
+        let handled_video = match evt.key {
+            .Z => {
+                if state.video && down && !repeat {
+                    let paused = !shift
+                    state.paused = paused
+                    out.push(.PauseDisplay { paused })
+                }
+                true
+            }
+            .Down => {
+                if shift {
+                    if state.video && !repeat && down {
+                        apply_client_orientation(mut state, .Flip180)
+                        out.push(.FlipClientVertical)
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            .Up => {
+                if shift {
+                    if state.video && !repeat && down {
+                        apply_client_orientation(mut state, .Flip180)
+                        out.push(.FlipClientVertical)
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            .Left => {
+                if state.video && !repeat && down {
+                    if shift {
+                        apply_client_orientation(mut state, .Flip0)
+                        out.push(.FlipClientHorizontal)
+                    } else {
+                        apply_client_orientation(mut state, .Orient270)
+                        out.push(.RotateClientLeft)
+                    }
+                }
+                true
+            }
+            .Right => {
+                if state.video && !repeat && down {
+                    if shift {
+                        apply_client_orientation(mut state, .Flip0)
+                        out.push(.FlipClientHorizontal)
+                    } else {
+                        apply_client_orientation(mut state, .Orient90)
+                        out.push(.RotateClientRight)
+                    }
+                }
+                true
+            }
+            .F => {
+                if state.video && !shift && !repeat && down {
+                    out.push(.ToggleFullscreen)
+                }
+                true
+            }
+            .W => {
+                if state.video && !shift && !repeat && down {
+                    out.push(.ResizeToFit)
+                }
+                true
+            }
+            .G => {
+                if state.video && !shift && !repeat && down {
+                    out.push(.ResizeToPixelPerfect)
+                }
+                true
+            }
+            .I => {
+                if state.video && !shift && !repeat && down {
+                    state.fps_counter_enabled = !state.fps_counter_enabled
+                    out.push(.ToggleFpsCounter)
+                }
+                true
+            }
+            .Q => {
+                if down {
+                    out.push(.Quit)
+                }
+                true
+            }
+            _ => false
+        }
+        if handled_video {
+            return out
+        }
+
+        if state.disconnected {
+            return out
+        }
+
+        if state.control && (evt.key is .R) && shift {
+            if !repeat && down && !state.paused {
+                out.push(.SendControl(.ResetVideo))
+            }
+            return out
+        }
+
+        if state.control && !state.camera {
+            match evt.key {
+                .H => {
+                    if state.has_kp && !shift && !repeat && !state.paused {
+                        out.push(keycode_action(AKEYCODE_HOME, evt.action))
+                    }
+                }
+                .B | .Backspace => {
+                    if state.has_kp && !shift && !repeat && !state.paused {
+                        out.push(keycode_action(AKEYCODE_BACK, evt.action))
+                    }
+                }
+                .S => {
+                    if state.has_kp && !shift && !repeat && !state.paused {
+                        out.push(keycode_action(AKEYCODE_APP_SWITCH, evt.action))
+                    }
+                }
+                .M => {
+                    if state.has_kp && !shift && !repeat && !state.paused {
+                        out.push(keycode_action(AKEYCODE_MENU, evt.action))
+                    }
+                }
+                .P => {
+                    if state.has_kp && !shift && !repeat && !state.paused {
+                        out.push(keycode_action(AKEYCODE_POWER, evt.action))
+                    }
+                }
+                .O => {
+                    if !repeat && down && !state.paused {
+                        out.push(.SendControl(.SetDisplayPower { on: shift }))
+                    }
+                }
+                .Down => {
+                    if state.has_kp && !shift && !state.paused {
+                        out.push(keycode_action(AKEYCODE_VOLUME_DOWN, evt.action))
+                    }
+                }
+                .Up => {
+                    if state.has_kp && !shift && !state.paused {
+                        out.push(keycode_action(AKEYCODE_VOLUME_UP, evt.action))
+                    }
+                }
+                .C => {
+                    if state.has_kp && !shift && !repeat && down && !state.paused {
+                        out.push(.SendControl(.GetClipboard { copy_key: .Copy }))
+                    }
+                }
+                .X => {
+                    if state.has_kp && !shift && !repeat && down && !state.paused {
+                        out.push(.SendControl(.GetClipboard { copy_key: .Cut }))
+                    }
+                }
+                .V => {
+                    if state.has_kp && !repeat && down && !state.paused {
+                        out.push(.PasteHostClipboard {
+                            legacy_text: shift || state.legacy_paste
+                            sequence: 0
+                            sync_only: false
+                        })
+                    }
+                }
+                .N => {
+                    if !repeat && down && !state.paused {
+                        if shift {
+                            out.push(.SendControl(.CollapsePanels))
+                        } else if state.key_repeat == 0 {
+                            out.push(.SendControl(.ExpandNotificationPanel))
+                        } else {
+                            out.push(.SendControl(.ExpandSettingsPanel))
+                        }
+                    }
+                }
+                .R => {
+                    if !repeat && !shift && down && !state.paused {
+                        out.push(.SendControl(.RotateDevice))
+                    }
+                }
+                .K => {
+                    if !shift && !repeat && down && !state.paused && state.has_kp && state.kp_hid {
+                        out.push(.SendControl(.OpenHardKeyboardSettings))
+                    }
+                }
+                _ => ()
+            }
+            return out
+        }
+
+        if state.control && state.camera {
+            match evt.key {
+                .T => {
+                    if !repeat && down {
+                        out.push(.SendControl(.CameraSetTorch { on: !shift }))
+                    }
+                }
+                .Down => {
+                    if !shift && down && !state.paused {
+                        out.push(.SendControl(.CameraZoomOut))
+                    }
+                }
+                .Up => {
+                    if !shift && down && !state.paused {
+                        out.push(.SendControl(.CameraZoomIn))
+                    }
+                }
+                _ => ()
+            }
+        }
+        return out
+    }
+
+    if !state.has_kp || state.paused || state.camera || state.disconnected {
+        return out
+    }
+
+    let is_ctrl_v = ctrl && !shift && (evt.key is .V) && down && !repeat
+    if state.clipboard_autosync && is_ctrl_v {
+        if state.legacy_paste {
+            out.push(.PasteHostClipboard {
+                legacy_text: true
+                sequence: 0
+                sync_only: false
+            })
+            return out
+        }
+        let seq = if state.kp_async_paste { state.next_sequence } else { 0 }
+        out.push(.PasteHostClipboard {
+            legacy_text: false
+            sequence: seq
+            sync_only: true
+        })
+        if state.kp_async_paste {
+            state.next_sequence += 1
+        }
+    }
+
+    if state.kp_hid {
+        return out
+    }
+
+    if evt.scancode == HOST_SCANCODE_UNKNOWN {
+        return out
+    }
+
+    if repeat {
+        if !state.forward_key_repeat {
+            return out
+        }
+        state.sdk_repeat += 1
+    } else {
+        state.sdk_repeat = 0
+    }
+
+    if translate_sdk_key(evt, state.key_inject_mode, state.sdk_repeat) is .Some(msg) {
+        out.push(.SendControl(msg))
+    }
+    out
+}
+
+/// Processes a committed UTF-8 text input event matching `keyboard_sdk.c`.
+pub fn InputState.process_text(
+    state: InputState,
+    text: str,
+    mods: HostMods,
+) -> Vec<InputAction> {
+    let out: Vec<InputAction> = []
+    if state.camera || !state.has_kp || state.paused || state.disconnected || text.is_empty() {
+        return out
+    }
+    if mods.is_shortcut_mod(state.shortcut_mods_mask) {
+        return out
+    }
+    if state.key_inject_mode is .Raw {
+        return out
+    }
+    if state.key_inject_mode is .Mixed {
+        if text.len() == 1 {
+            let b = text.byte(0)
+            let is_alpha = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+            if is_alpha || b == ' ' {
+                return out
+            }
+        }
+    }
+    out.push(.SendControl(.InjectText { text: text.clone() }))
+    out
+}
+
+priv fn clamp_client_point_to_rect(x: i32, y: i32, rect: Rect) -> Option<(i32, i32)> {
+    if rect.width == 0 || rect.height == 0 {
+        return .None
+    }
+    let min_x = rect.x.to_i64()
+    let min_y = rect.y.to_i64()
+    let max_x = min_x + rect.width.to_i64() - 1
+    let max_y = min_y + rect.height.to_i64() - 1
+    let cx = std.num.clamp(x.to_i64(), min_x, max_x).to_i32()
+    let cy = std.num.clamp(y.to_i64(), min_y, max_y).to_i32()
+    .Some((cx, cy))
+}
+
+priv fn map_client_point_clamped(
+    x: i32,
+    y: i32,
+    content_rect: Rect,
+    video_size: Size,
+    orientation: Orientation,
+) -> Option<PointI32> {
+    let .Some((cx, cy)) = clamp_client_point_to_rect(x, y, content_rect) else {
+        return .None
+    }
+    map_client_point_to_device(cx, cy, content_rect, video_size, orientation)
+}
+
+/// Processes a host mouse button event, handling configured mouse bindings, double-click border
+/// resize, SDK coordinate mapping, and virtual-finger pinch/rotate/tilt simulation.
+///
+/// Matches upstream `input_manager.c`: when virtual-finger mode activates, the primary click uses
+/// `POINTER_ID_GENERIC_FINGER` and the synthesized opposite finger uses `POINTER_ID_VIRTUAL_FINGER`.
+pub fn InputState.process_mouse_button(
+    mut state: InputState,
+    evt: HostMouseButtonEvent,
+) -> Vec<InputAction> {
+    let out: Vec<InputAction> = []
+    if state.camera || state.disconnected || evt.from_touch {
+        return out
+    }
+    let btn_mask = button_to_mask(evt.button)
+    if btn_mask == 0 {
+        return out
+    }
+
+    let was_down = (state.mouse_buttons_state & btn_mask) != 0
+    let down = evt.action is .Down
+    if !down {
+        state.mouse_buttons_state &= ~btn_mask
+    }
+
+    let norm = evt.mods.normalize()
+    let ctrl_pressed = norm.has(HOST_MOD_CTRL)
+    let shift_pressed = norm.has(HOST_MOD_SHIFT)
+
+    if state.control && !state.paused {
+        let bindings = if !shift_pressed {
+            state.mouse_bindings.pri
+        } else {
+            state.mouse_bindings.sec
+        }
+        let binding = get_mouse_binding(bindings, evt.button)
+        match binding {
+            .Disabled => return out
+            .Back => {
+                if state.has_kp {
+                    out.push(.SendControl(.BackOrScreenOn {
+                        action: key_action_to_android(evt.action)
+                    }))
+                }
+                return out
+            }
+            .Home => {
+                if state.has_kp {
+                    out.push(keycode_action(AKEYCODE_HOME, evt.action))
+                }
+                return out
+            }
+            .AppSwitch => {
+                if state.has_kp {
+                    out.push(keycode_action(AKEYCODE_APP_SWITCH, evt.action))
+                }
+                return out
+            }
+            .ExpandNotificationPanel => {
+                if down {
+                    if evt.clicks < 2 {
+                        out.push(.SendControl(.ExpandNotificationPanel))
+                    } else {
+                        out.push(.SendControl(.ExpandSettingsPanel))
+                    }
+                }
+                return out
+            }
+            .Click | .Auto => ()
+        }
+    }
+
+    let strict_mapped = if state.relative_mode {
+        Option.Some(PointI32 { x: 0, y: 0 })
+    } else {
+        map_client_point_to_device(
+            evt.x,
+            evt.y,
+            state.content_rect,
+            state.video_size,
+            state.orientation,
+        )
+    }
+
+    if state.video && !state.relative_mode && (evt.button is .Left) && evt.clicks == 2 && down {
+        if strict_mapped.is_none() {
+            out.push(.ResizeToFit)
+            return out
+        }
+    }
+
+    let ending_vfinger = !down && state.vfinger_down && (evt.button is .Left)
+    if !state.has_mp || state.paused {
+        if ending_vfinger {
+            state.vfinger_down = false
+        }
+        return out
+    }
+
+    let should_clamp = !state.relative_mode && ((!down && was_down) || ending_vfinger)
+    let mapped: Option<PointI32> = if strict_mapped.is_some() {
+        strict_mapped
+    } else if should_clamp {
+        map_client_point_clamped(
+            evt.x,
+            evt.y,
+            state.content_rect,
+            state.video_size,
+            state.orientation,
+        )
+    } else {
+        .None
+    }
+    let .Some(dev_point) = mapped else {
+        if ending_vfinger {
+            state.vfinger_down = false
+        }
+        return out
+    }
+
+    if down {
+        state.mouse_buttons_state |= btn_mask
+    }
+
+    let change_vfinger = (evt.button is .Left)
+        && ((down && !state.vfinger_down && (ctrl_pressed || shift_pressed))
+            || (!down && state.vfinger_down))
+        && !state.relative_mode
+    let use_finger = state.vfinger_down || change_vfinger
+    let pointer_id = if use_finger {
+        hydraulics.proto.POINTER_ID_GENERIC_FINGER
+    } else {
+        hydraulics.proto.POINTER_ID_MOUSE
+    }
+    let pos_size = if state.relative_mode {
+        Size { width: 0, height: 0 }
+    } else {
+        state.video_size
+    }
+    let pressure: f32 = if down { 1.0 } else { 0.0 }
+
+    out.push(.SendControl(.InjectTouchEvent {
+        action: mouse_action_to_android(evt.action)
+        pointer_id
+        position: to_proto_position(dev_point, pos_size)
+        pressure
+        action_button: convert_mouse_buttons(btn_mask)
+        buttons: convert_mouse_buttons(state.mouse_buttons_state)
+    }))
+
+    if change_vfinger {
+        if down {
+            state.vfinger_axis = if ctrl_pressed && shift_pressed {
+                .Vertical
+            } else if ctrl_pressed {
+                .Both
+            } else if shift_pressed {
+                .Horizontal
+            } else {
+                .None
+            }
+        }
+        let vfinger = vfinger_invert_point(dev_point, state.video_size, state.vfinger_axis)
+        out.push(virtual_finger_action(mouse_action_to_android(evt.action), vfinger, state.video_size))
+        state.vfinger_down = down
+    }
+    out
+}
+
+/// Processes a host mouse motion event, emitting hover/drag SDK events and mirroring the
+/// virtual finger whenever pinch/rotate/tilt simulation is active.
+pub fn InputState.process_mouse_motion(
+    state: InputState,
+    evt: HostMouseMotion,
+) -> Vec<InputAction> {
+    let out: Vec<InputAction> = []
+    if state.camera || !state.has_mp || state.paused || state.disconnected || evt.from_touch {
+        return out
+    }
+    if !state.mouse_hover && state.mouse_buttons_state == 0 {
+        return out
+    }
+
+    let active_drag = state.mouse_buttons_state != 0 || state.vfinger_down
+    let mapped = if state.relative_mode {
+        Option.Some(PointI32 { x: 0, y: 0 })
+    } else if active_drag {
+        map_client_point_clamped(
+            evt.x,
+            evt.y,
+            state.content_rect,
+            state.video_size,
+            state.orientation,
+        )
+    } else {
+        map_client_point_to_device(
+            evt.x,
+            evt.y,
+            state.content_rect,
+            state.video_size,
+            state.orientation,
+        )
+    }
+    let .Some(dev_point) = mapped else {
+        return out
+    }
+
+    let pointer_id = if state.vfinger_down {
+        hydraulics.proto.POINTER_ID_GENERIC_FINGER
+    } else {
+        hydraulics.proto.POINTER_ID_MOUSE
+    }
+    let action = if state.mouse_buttons_state != 0 {
+        AMOTION_EVENT_ACTION_MOVE.to_u8()
+    } else {
+        AMOTION_EVENT_ACTION_HOVER_MOVE.to_u8()
+    }
+    let pos_size = if state.relative_mode {
+        Size { width: 0, height: 0 }
+    } else {
+        state.video_size
+    }
+
+    out.push(.SendControl(.InjectTouchEvent {
+        action
+        pointer_id
+        position: to_proto_position(dev_point, pos_size)
+        pressure: 1.0
+        action_button: 0
+        buttons: convert_mouse_buttons(state.mouse_buttons_state)
+    }))
+
+    if state.vfinger_down && !state.relative_mode {
+        let vfinger = vfinger_invert_point(dev_point, state.video_size, state.vfinger_axis)
+        out.push(virtual_finger_action(AMOTION_EVENT_ACTION_MOVE.to_u8(), vfinger, state.video_size))
+    }
+    out
+}
+
+/// Processes a host mouse wheel event, mapping window coordinates to device coordinates.
+pub fn InputState.process_mouse_wheel(
+    state: InputState,
+    evt: HostMouseWheel,
+) -> Vec<InputAction> {
+    let out: Vec<InputAction> = []
+    if state.camera || !state.has_mp || state.paused || state.disconnected {
+        return out
+    }
+    let mapped = if state.relative_mode {
+        Option.Some(PointI32 { x: 0, y: 0 })
+    } else {
+        map_client_point_to_device(
+            evt.x,
+            evt.y,
+            state.content_rect,
+            state.video_size,
+            state.orientation,
+        )
+    }
+    let .Some(dev_point) = mapped else {
+        return out
+    }
+    let pos_size = if state.relative_mode {
+        Size { width: 0, height: 0 }
+    } else {
+        state.video_size
+    }
+    out.push(.SendControl(.InjectScrollEvent {
+        position: to_proto_position(dev_point, pos_size)
+        hscroll: evt.hscroll
+        vscroll: evt.vscroll
+        buttons: convert_mouse_buttons(state.mouse_buttons_state)
+    }))
+    out
+}
+
+/// Processes a host touch event, mapping window coordinates to device coordinates.
+pub fn InputState.process_touch(
+    state: InputState,
+    evt: HostTouchEvent,
+) -> Vec<InputAction> {
+    let out: Vec<InputAction> = []
+    if state.camera || !state.has_mp || state.paused || state.disconnected {
+        return out
+    }
+    let .Some(dev_point) = map_client_point_to_device(
+        evt.x,
+        evt.y,
+        state.content_rect,
+        state.video_size,
+        state.orientation,
+    ) else {
+        return out
+    }
+    out.push(.SendControl(.InjectTouchEvent {
+        action: touch_action_to_android(evt.action)
+        pointer_id: evt.pointer_id
+        position: to_proto_position(dev_point, state.video_size)
+        pressure: evt.pressure
+        action_button: 0
+        buttons: 0
+    }))
+    out
+}

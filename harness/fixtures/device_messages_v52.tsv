@@ -1,0 +1,17 @@
+case_id	origin	input_len	input_hex	expected_status	expected_consumed	msg_type_id	msg_type_name	expected_fields	source_ref
+deserialize_clipboard	upstream	8	0000000003414243	ok	8	0	CLIPBOARD	text=ABC	app/tests/test_device_msg_deserialize.c:test_deserialize_clipboard
+deserialize_clipboard_big	upstream	262144	000003fffb+61*262139	ok	262144	0	CLIPBOARD	text=repeat(a,262139)	app/tests/test_device_msg_deserialize.c:test_deserialize_clipboard_big
+deserialize_ack_set_clipboard	upstream	9	010102030405060708	ok	9	1	ACK_CLIPBOARD	sequence=0x0102030405060708	app/tests/test_device_msg_deserialize.c:test_deserialize_ack_set_clipboard
+deserialize_uhid_output	upstream	10	02002a00050102030405	ok	10	2	UHID_OUTPUT	id=42;size=5;data_hex=0102030405	app/tests/test_device_msg_deserialize.c:test_deserialize_uhid_output
+empty_buffer	derived	0		incomplete	0				app/src/device_msg.c
+clipboard_truncated_header	derived	4	00000000	incomplete	0				app/src/device_msg.c
+clipboard_truncated_payload	derived	7	00000000034142	incomplete	0				app/src/device_msg.c
+clipboard_empty_text	derived	5	0000000000	ok	5	0	CLIPBOARD	text=	app/src/device_msg.c
+clipboard_trailing_bytes	derived	9	000000000341424301	ok	8	0	CLIPBOARD	text=ABC	app/src/device_msg.c
+clipboard_len_u32_max_no_overflow	derived	5	00ffffffff	error	-1	0	CLIPBOARD	error=message_too_large	app/src/device_msg.c (hardened against fixed-buffer deadlock)
+ack_clipboard_truncated	derived	8	0101020304050607	incomplete	0				app/src/device_msg.c
+uhid_output_truncated_header	derived	4	02002a00	incomplete	0				app/src/device_msg.c
+uhid_output_truncated_payload	derived	8	02002a0005010203	incomplete	0				app/src/device_msg.c
+uhid_output_empty_data	derived	5	02002a0000	ok	5	2	UHID_OUTPUT	id=42;size=0;data_hex=	app/src/device_msg.c
+unknown_type_3	derived	1	03	error	-1			error=unknown_type	app/src/device_msg.c
+unknown_type_ff	derived	5	ff00000000	error	-1			error=unknown_type	app/src/device_msg.c

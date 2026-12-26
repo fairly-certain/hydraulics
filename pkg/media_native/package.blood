@@ -1,0 +1,45 @@
+/// Native C FFI media backends for hydraulics:
+/// - Primary Linux: Vulkan Video (`VK_KHR_video_decode_*`) + Wayland + PipeWire
+/// - Cross-platform fallback: SDL3 + FFmpeg (`VA-API`, `VideoToolbox`, `D3D11VA`, `dav1d`, `libopus`)
+Package {
+    name: "hydraulics.media.native"
+    src: "."
+    caps: []
+    test_caps: [.Env, .Fs]
+    deps: [
+        Dep { name: "hydraulics.proto" },
+        Dep { name: "hydraulics.core" },
+        Dep { name: "hydraulics.media" },
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["hyd_*"]
+        common: Link { include_dirs: ["c"] }
+        linux: Link {
+            c_sources: [
+                "c/protocols/xdg-shell-protocol.c",
+                "c/protocols/viewporter-protocol.c",
+                "c/protocols/fractional-scale-v1-protocol.c",
+                "c/protocols/relative-pointer-unstable-v1-protocol.c",
+                "c/protocols/pointer-constraints-unstable-v1-protocol.c",
+                "c/hydraulics_vk_wl.c",
+                "c/hydraulics_sdl3.c",
+                "c/hydraulics_audio.c",
+                "c/hydraulics_io.c",
+            ]
+            include_dirs: ["c", "c/protocols", "c/sysroot_inc"]
+            c_flags: ["-std=c11", "-D_GNU_SOURCE", "-I/usr/include/pipewire-0.3", "-I/usr/include/spa-0.2"]
+            libs: ["wayland-client", "xkbcommon", "pipewire-0.3", "dl", "m"]
+        }
+        macos: Link {
+            c_sources: [
+                "c/hydraulics_vk_wl.c",
+                "c/hydraulics_sdl3.c",
+                "c/hydraulics_audio.c",
+                "c/hydraulics_io.c",
+            ]
+            include_dirs: ["c"]
+            c_flags: ["-std=c11", "-I/opt/homebrew/include", "-I/usr/local/include"]
+            libs: ["dl", "m"]
+        }
+    } }
+}

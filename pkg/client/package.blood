@@ -1,0 +1,14 @@
+/// Host-side streaming pipeline orchestration (demuxer, controller, receiver,
+/// file pusher, screen/input routing, reconnect lifecycle).
+Package {
+    name: "hydraulics.client"
+    src: "."
+    caps: [.Net, .Process, .Env, .Fs, .Clock, .Scheduler]
+    deps: [
+        Dep { name: "hydraulics.proto" },
+        Dep { name: "hydraulics.core" },
+        Dep { name: "hydraulics.adb", caps: [.Net, .Process, .Env, .Fs, .Clock] },
+        Dep { name: "hydraulics.media" },
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

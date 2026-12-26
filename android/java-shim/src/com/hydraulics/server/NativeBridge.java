@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: Apache-2.0
+package com.hydraulics.server;
+
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
+import java.io.*;
+import java.nio.ByteBuffer;
+import java.util.zip.*;
+
+/**
+ * Exact JNI contract matching {@code libhydraulics_server.so}'s {@code RegisterNatives} table.
+ * All protocol framing, option parsing, socket I/O, UHID, and native encoding live in Blood.
+ */
+final class NativeBridge {
+
+    static final int INT_PARAM_COUNT = 24, STR_PARAM_COUNT = 8;
+    static final int P_SCID = 0, P_TUNNEL_FORWARD = 1, P_VIDEO = 2, P_AUDIO = 3, P_CONTROL = 4;
+    static final int P_VIDEO_CODEC_ID = 5, P_AUDIO_CODEC_ID = 6, P_MAX_SIZE = 7, P_VIDEO_BIT_RATE = 8;
+    static final int P_AUDIO_BIT_RATE = 9, P_MAX_FPS_MILLI = 10, P_DISPLAY_ID = 11, P_SEND_DEVICE_META = 12;
+    static final int P_SEND_FRAME_META = 13, P_SEND_DUMMY_BYTE = 14, P_SEND_STREAM_META = 15, P_RAW_STREAM = 16;
+    static final int P_CLEANUP = 17, P_POWER_OFF_ON_CLOSE = 18, P_STAY_AWAKE = 19, P_SHOW_TOUCHES = 20;
+    static final int P_CLIPBOARD_AUTOSYNC = 21, P_POWER_ON = 22, P_LIST_FLAGS = 23;
+
+    static final int S_VIDEO_ENCODER = 0, S_AUDIO_ENCODER = 1, S_VIDEO_CODEC_OPTIONS = 2, S_AUDIO_CODEC_OPTIONS = 3;
+    static final int S_CROP = 4, S_NEW_DISPLAY = 5, S_VD_NAME = 6, S_AUDIO_SOURCE = 7;
+
+    static final int LIST_ENCODERS = 0x01, LIST_DISPLAYS = 0x02, LIST_CAMERAS = 0x04, LIST_CAMERA_SIZES = 0x08, LIST_APPS = 0x10;
+
+    static final int CODEC_ID_DISABLED = 0;
+    static final int CODEC_ID_H264 = 0x68323634, CODEC_ID_H265 = 0x68323635, CODEC_ID_AV1 = 0x00617631;
+    static final int CODEC_ID_VP8 = 0x00767038, CODEC_ID_VP9 = 0x00767039;
+    static final int CODEC_ID_OPUS = 0x6f707573, CODEC_ID_AAC = 0x00616163, CODEC_ID_FLAC = 0x666c6163, CODEC_ID_RAW = 0x00726177;
+
+    private static final String DIRECT_LIB_PATH = "/data/local/tmp/libhydraulics_server.so";
+    private static final String JAR_LIB_ENTRY = "lib/arm64-v8a/libhydraulics_server.so";
+
+    private NativeBridge() {}
+
+    static void loadLibrary(String serverPath) {
+        if (serverPath != null && !serverPath.isEmpty()) {
+            File tmp = new File("/data/local/tmp/libhydraulics_server_" + Os.getpid() + ".so");
+            boolean created = false;
+            try (ZipFile zip = new ZipFile(serverPath)) {
+                ZipEntry entry = zip.getEntry(JAR_LIB_ENTRY);
+                if (entry != null) {
+                    FileDescriptor fd = Os.open(tmp.getAbsolutePath(),
+                            OsConstants.O_WRONLY | OsConstants.O_CREAT | OsConstants.O_EXCL | OsConstants.O_NOFOLLOW, 0700);
+                    created = true;
+                    boolean owned = false;
+                    try {
+                        try (InputStream in = zip.getInputStream(entry); FileOutputStream out = new FileOutputStream(fd)) {
+                            owned = true;
+                            byte[] buf = new byte[65536];
+                            int n;
+                            while ((n = in.read(buf)) != -1) { out.write(buf, 0, n); }
+                            out.flush();
+                            Os.fchmod(fd, 0700);
+                        }
+                    } finally {
+                        if (!owned) { try { Os.close(fd); } catch (ErrnoException ignored) {} }
+                    }
+                    System.load(tmp.getAbsolutePath());
+                    return;
+                }
+            } catch (IOException | ErrnoException e) {
+                throw new UnsatisfiedLinkError("Failed to extract " + JAR_LIB_ENTRY + " from " + serverPath + ": " + e.getMessage());
+            } finally {
+                if (created && !tmp.delete()) { Log.w("Could not unlink temp library " + tmp.getAbsolutePath()); }
+            }
+        }
+        File direct = new File(DIRECT_LIB_PATH);
+        if (direct.isFile() && direct.canRead()) {
+            System.load(direct.getAbsolutePath());
+            return;
+        }
+        throw new UnsatisfiedLinkError("Missing " + JAR_LIB_ENTRY + " in " + serverPath + " and " + DIRECT_LIB_PATH + " is unavailable");
+    }
+
+    static native int nativeParseAndValidate(String[] args, long[] outIntParams, String[] outStrParams);
+    static native long nativeOpenTransport(int scid, boolean tunnelForward, boolean video, boolean audio, boolean control, boolean sendDummyByte);
+    static native int nativeSendDeviceMeta(long transportHandle, String deviceName);
+    static native int nativeGetVideoFd(long transportHandle);
+    static native int nativeGetAudioFd(long transportHandle);
+    static native int nativeGetControlFd(long transportHandle);
+    static native int nativeWriteCodecHeader(int fd, int codecId);
+    static native int nativeWriteSessionHeader(int fd, boolean clientResized, int width, int height);
+    static native int nativeWritePacketDirect(int fd, ByteBuffer directBuf, int offset, int len, long ptsUs, boolean isConfig, boolean isKeyFrame, boolean sendFrameMeta);
+    static native long nativeVencOpen(int codecId, int width, int height, int bitRate, float maxFps, int iFrameIntervalSec, long repeatPreviousFrameAfterUs, String encoderName, String codecOptions, Object[] outSurfaceBox);
+    static native int nativeVencRunLoop(long vencHandle, int videoFd, int codecId, boolean sendStreamMeta, boolean sendFrameMeta, int width, int height, boolean clientResized);
+    static native void nativeVencStop(long vencHandle);
+    static native void nativeVencClose(long vencHandle);
+    static native long nativeGlFilterOpen(Object outputSurface, int inW, int inH, int outW, int outH, float[] mat4);
+    static native int nativeGlFilterDrawFrame(long glHandle, long timestampNs);
+    static native void nativeGlFilterClose(long glHandle);
+    static native int nativeRunControlLoop(long transportHandle, Object callbacks, int displayWidth, int displayHeight);
+    static native int nativeSendDeviceClipboard(long transportHandle, String text);
+    static native int nativeSendAckClipboard(long transportHandle, long sequence);
+    static native long nativeStartCleanupWatchdog(String jarPath, boolean restoreStayAwake, int origStayAwake, boolean restoreShowTouches, int restoreScreenOffTimeout, boolean restorePowerOff);
+    static native void nativeStopCleanupWatchdog(long wdHandle, boolean skipRestore);
+    static native void nativeShutdownTransport(long transportHandle);
+    static native void nativeCloseTransport(long transportHandle);
+    static native int nativeComputeAffineMatrix(int inW, int inH, int rotation, boolean flip, float angleDeg, int cropX, int cropY, int cropW, int cropH, float[] outMat4);
+}

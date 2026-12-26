@@ -1,0 +1,301 @@
+namespace hydraulics.client
+
+/// Length of one FPS counter reporting window in nanoseconds (1 second).
+pub const FPS_WINDOW_NS: u64 = 1_000_000_000
+
+/// Coarse lifecycle phase for a scrcpy streaming session.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SessionPhase {
+    Idle
+    Connecting
+    Handshaking
+    Streaming
+    Reconnecting
+    Stopping
+    Stopped
+}
+
+/// Policy controlling whether `display_power_off_applied` must be restored on close.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum PowerOffPolicy {
+    LeaveAsIs
+    RestoreOnClose
+}
+
+/// Complete resource and display-power state tracked by the session lifecycle machine.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SessionState {
+    pub phase: SessionPhase
+    pub video_open: bool
+    pub audio_open: bool
+    pub control_open: bool
+    pub server_running: bool
+    pub tunnel_active: bool
+    pub display_power_off_applied: bool
+    pub display_power_restored: bool
+    pub restore_power_on_close: bool
+    pub has_fatal_error: bool
+}
+
+/// Returns the initial `Idle` session state for `power_policy`.
+pub fn SessionState.initial(power_policy: PowerOffPolicy) -> SessionState {
+    let restore = power_policy is .RestoreOnClose
+    SessionState {
+        phase: .Idle
+        video_open: false
+        audio_open: false
+        control_open: false
+        server_running: false
+        tunnel_active: false
+        display_power_off_applied: false
+        display_power_restored: false
+        restore_power_on_close: restore
+        has_fatal_error: false
+    }
+}
+
+/// Reports whether any socket, server process, or tunnel resource is still open.
+pub fn SessionState.has_open_resources(s: SessionState) -> bool {
+    s.video_open || s.audio_open || s.control_open || s.server_running || s.tunnel_active
+}
+
+/// Reports whether all resources are closed and any required display-power restore completed.
+pub fn SessionState.is_cleanly_stopped(s: SessionState) -> bool {
+    let power_ok = !(s.display_power_off_applied && s.restore_power_on_close) || s.display_power_restored
+    s.phase is .Stopped && !s.has_open_resources() && power_ok
+}
+
+/// Events driving transitions of `SessionState`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SessionEvent {
+    StartConnect
+    TunnelReady
+    ServerStarted
+    HandshakeOk
+    VideoOpened
+    AudioOpened
+    ControlOpened
+    ApplyDisplayPowerOff
+    Disconnect
+    ReconnectAttempt
+    BeginStop
+    CleanupStep
+    Stop
+    FatalError
+}
+
+priv fn close_resources_into(state: SessionState, next_phase: SessionPhase) -> SessionState {
+    let restored = state.display_power_restored
+        || (state.display_power_off_applied && state.restore_power_on_close)
+    SessionState {
+        phase: next_phase
+        video_open: false
+        audio_open: false
+        control_open: false
+        server_running: false
+        tunnel_active: false
+        display_power_off_applied: state.display_power_off_applied
+        display_power_restored: restored
+        restore_power_on_close: state.restore_power_on_close
+        has_fatal_error: state.has_fatal_error
+    }
+}
+
+/// Pure session lifecycle transition function.
+/// On `Stop`, `Disconnect`, or `FatalError`, ALL resources close cleanly and display power is
+/// restored whenever `display_power_off_applied && restore_power_on_close`.
+pub fn step_lifecycle(state: SessionState, event: SessionEvent) -> SessionState {
+    if state.phase is .Stopped {
+        return state
+    }
+    match event {
+        .Stop | .Disconnect => close_resources_into(state, .Stopped)
+        .FatalError => {
+            let closed = close_resources_into(state, .Stopped)
+            SessionState { has_fatal_error: true, ..closed }
+        }
+        .BeginStop => SessionState { phase: .Stopping, ..state }
+        .CleanupStep => {
+            if state.phase is .Stopping {
+                close_resources_into(state, .Stopped)
+            } else {
+                state
+            }
+        }
+        .ReconnectAttempt => {
+            if state.phase is .Connecting | .Handshaking | .Streaming {
+                close_resources_into(state, .Reconnecting)
+            } else {
+                state
+            }
+        }
+        .StartConnect => {
+            if state.phase is .Idle | .Reconnecting {
+                SessionState {
+                    phase: .Connecting
+                    video_open: false
+                    audio_open: false
+                    control_open: false
+                    server_running: false
+                    tunnel_active: false
+                    display_power_off_applied: false
+                    display_power_restored: false
+                    restore_power_on_close: state.restore_power_on_close
+                    has_fatal_error: false
+                }
+            } else {
+                state
+            }
+        }
+        .TunnelReady => {
+            if state.phase is .Connecting {
+                SessionState { tunnel_active: true, ..state }
+            } else {
+                state
+            }
+        }
+        .ServerStarted => {
+            if state.phase is .Connecting && state.tunnel_active {
+                SessionState { phase: .Handshaking, server_running: true, ..state }
+            } else {
+                state
+            }
+        }
+        .VideoOpened => {
+            if state.phase is .Handshaking | .Streaming && state.server_running {
+                SessionState { video_open: true, ..state }
+            } else {
+                state
+            }
+        }
+        .AudioOpened => {
+            if state.phase is .Handshaking | .Streaming && state.server_running {
+                SessionState { audio_open: true, ..state }
+            } else {
+                state
+            }
+        }
+        .ControlOpened => {
+            if state.phase is .Handshaking | .Streaming && state.server_running {
+                SessionState { control_open: true, ..state }
+            } else {
+                state
+            }
+        }
+        .HandshakeOk => {
+            if state.phase is .Handshaking && state.server_running {
+                SessionState { phase: .Streaming, ..state }
+            } else {
+                state
+            }
+        }
+        .ApplyDisplayPowerOff => {
+            if state.phase is .Handshaking | .Streaming && state.server_running && !state.display_power_off_applied {
+                SessionState { display_power_off_applied: true, display_power_restored: false, ..state }
+            } else {
+                state
+            }
+        }
+    }
+}
+
+/// Completed 1-second FPS reporting snapshot.
+@derive(Copy, Eq, Show)
+pub struct FpsSample {
+    pub rendered_per_second: u64
+    pub skipped: u64
+    pub window_end_ns: u64
+}
+
+/// Pure, allocation-free 1-second FPS window counter matching `upstream/scrcpy/app/src/fps_counter.c`.
+@derive(Copy, Eq, Show)
+pub struct FpsCounter {
+    priv started: bool
+    priv next_timestamp_ns: u64
+    priv nr_rendered: u64
+    priv nr_skipped: u64
+    priv last_sample: Option<FpsSample>
+}
+
+/// Constructs a stopped `FpsCounter`.
+pub fn FpsCounter.new() -> FpsCounter {
+    FpsCounter {
+        started: false
+        next_timestamp_ns: 0
+        nr_rendered: 0
+        nr_skipped: 0
+        last_sample: .None
+    }
+}
+
+/// Starts or resets the 1-second reporting window anchored at `now_ns`.
+pub fn FpsCounter.start(mut c: FpsCounter, now_ns: u64) {
+    c.started = true
+    c.next_timestamp_ns = now_ns.saturating_add(FPS_WINDOW_NS)
+    c.nr_rendered = 0
+    c.nr_skipped = 0
+    c.last_sample = .None
+}
+
+/// Stops frame counting without clearing `last_sample`.
+pub fn FpsCounter.stop(mut c: FpsCounter) {
+    c.started = false
+}
+
+/// Reports whether the counter is currently active.
+pub fn FpsCounter.is_started(c: FpsCounter) -> bool {
+    c.started
+}
+
+/// Returns rendered frames accumulated in the active 1-second window.
+pub fn FpsCounter.rendered(c: FpsCounter) -> u64 {
+    c.nr_rendered
+}
+
+/// Returns skipped frames accumulated in the active 1-second window.
+pub fn FpsCounter.skipped(c: FpsCounter) -> u64 {
+    c.nr_skipped
+}
+
+/// Returns the most recently completed 1-second sample, if any.
+pub fn FpsCounter.last_sample(c: FpsCounter) -> Option<FpsSample> {
+    c.last_sample
+}
+
+/// Advances the 1-second window if `now_ns >= next_timestamp_ns`, emitting the completed sample.
+pub fn FpsCounter.advance(mut c: FpsCounter, now_ns: u64) -> Option<FpsSample> {
+    if !c.started || now_ns < c.next_timestamp_ns {
+        return .None
+    }
+    let sample = FpsSample {
+        rendered_per_second: c.nr_rendered
+        skipped: c.nr_skipped
+        window_end_ns: c.next_timestamp_ns
+    }
+    c.nr_rendered = 0
+    c.nr_skipped = 0
+    let elapsed_slices = (now_ns - c.next_timestamp_ns) / FPS_WINDOW_NS + 1
+    c.next_timestamp_ns = c.next_timestamp_ns.saturating_add(FPS_WINDOW_NS.saturating_mul(elapsed_slices))
+    c.last_sample = .Some(sample)
+    .Some(sample)
+}
+
+/// Records one rendered frame at `now_ns`, returning any sample emitted by crossing a window boundary.
+pub fn FpsCounter.add_rendered(mut c: FpsCounter, now_ns: u64) -> Option<FpsSample> {
+    if !c.started {
+        return .None
+    }
+    let sample = c.advance(now_ns)
+    c.nr_rendered += 1
+    sample
+}
+
+/// Records one skipped frame at `now_ns`, returning any sample emitted by crossing a window boundary.
+pub fn FpsCounter.add_skipped(mut c: FpsCounter, now_ns: u64) -> Option<FpsSample> {
+    if !c.started {
+        return .None
+    }
+    let sample = c.advance(now_ns)
+    c.nr_skipped += 1
+    sample
+}

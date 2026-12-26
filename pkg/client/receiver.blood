@@ -1,0 +1,210 @@
+namespace hydraulics.client
+
+/// Default per-call read batch for `DeviceMsgReceiver` (16 KiB, bounded by `MSG_MAX_SIZE`).
+pub const DEFAULT_DEVICE_MSG_READ_CHUNK: u64 = 16_384
+
+/// Bounded retry budget for transient `IoKind.WouldBlock` responses during device message reads.
+pub const DEFAULT_DEVICE_MSG_EAGAIN_RETRIES: u32 = 256
+
+/// Errors produced while receiving or decoding scrcpy v5.2 server-to-client device messages.
+@derive(Eq)
+pub enum ReceiverError {
+    Wire(hydraulics.proto.WireError)
+    Io { kind: std.sys.IoKind, path: str }
+    BufferFull
+}
+
+impl std.Show for ReceiverError {
+    fn show(e: ReceiverError, mut out: str) {
+        match e {
+            .Wire(w) => {
+                out.push("wire error: ")
+                std.Show.show(w, mut out)
+            }
+            .Io { kind, path } => {
+                out.push("io error: ")
+                out.push(kind.message())
+                if !path.is_empty() {
+                    out.push(" (")
+                    out.push(path)
+                    out.push(")")
+                }
+            }
+            .BufferFull => out.push("device message buffer full"),
+        }
+    }
+}
+
+/// Batched scrcpy v5.2 `DeviceMessage` receiver owning a reusable `MSG_MAX_SIZE` buffer.
+/// Calls `hydraulics.proto.parse_device_msg_slices` on staged bytes so `AckClipboard` is
+/// parsed with zero heap allocations and oversized clipboard headers fail immediately with
+/// `WireError.MessageTooLarge` without fixed-buffer deadlock.
+pub struct DeviceMsgReceiver {
+    priv buf: std.bytes.Bytes
+    priv head: u64
+    priv pending_consumed: u64
+    priv max_eagain_retries: u32
+    priv read_chunk: u64
+}
+
+/// Constructs a receiver with a reusable `MSG_MAX_SIZE` buffer and default retry/batch settings.
+pub fn DeviceMsgReceiver.new() -> DeviceMsgReceiver {
+    DeviceMsgReceiver.with_options(DEFAULT_DEVICE_MSG_READ_CHUNK, DEFAULT_DEVICE_MSG_EAGAIN_RETRIES)
+}
+
+/// Constructs a receiver with custom read batch size and transient `WouldBlock` retry budget.
+pub fn DeviceMsgReceiver.with_options(read_chunk: u64, max_eagain_retries: u32) -> DeviceMsgReceiver {
+    let clamped_chunk = if read_chunk < 64 {
+        64
+    } else if read_chunk > hydraulics.proto.MSG_MAX_SIZE {
+        hydraulics.proto.MSG_MAX_SIZE
+    } else {
+        read_chunk
+    }
+    DeviceMsgReceiver {
+        buf: std.bytes.Bytes.with_capacity(hydraulics.proto.MSG_MAX_SIZE)
+        head: 0
+        pending_consumed: 0
+        max_eagain_retries
+        read_chunk: clamped_chunk
+    }
+}
+
+/// Returns how many unread bytes are currently staged in the receiver buffer.
+pub fn DeviceMsgReceiver.buffered_len(r: DeviceMsgReceiver) -> u64 {
+    r.buf.len() - r.head
+}
+
+/// Advances past the last message returned by `recv_view` and resets the buffer once drained.
+pub fn DeviceMsgReceiver.commit_view(mut r: DeviceMsgReceiver) {
+    if r.pending_consumed == 0 {
+        return
+    }
+    r.head += r.pending_consumed
+    r.pending_consumed = 0
+    if r.head >= r.buf.len() {
+        r.buf.clear()
+        r.head = 0
+    }
+}
+
+/// Borrows the raw payload slice referenced by a `DeviceMessageView` returned from `recv_view`.
+/// Valid until the next mutating call on `r`.
+pub fn DeviceMsgReceiver.payload_view(r: DeviceMsgReceiver, raw_start: u64, raw_len: u64) -> [u8] {
+    let from = r.head + raw_start
+    r.buf.view_range(from, from + raw_len)
+}
+
+priv fn compact_receiver_if_needed(mut r: DeviceMsgReceiver) {
+    let total = r.buf.len()
+    if r.head == 0 {
+        return
+    }
+    if r.head >= total {
+        r.buf.clear()
+        r.head = 0
+        return
+    }
+    let avail = total - r.head
+    let spare = hydraulics.proto.MSG_MAX_SIZE - total
+    if spare < r.read_chunk || r.head >= (hydraulics.proto.MSG_MAX_SIZE >> 1) || avail == 0 {
+        r.buf.consume(r.head)
+        r.head = 0
+    }
+}
+
+priv fn recv_device_chunk(
+    mut r: DeviceMsgReceiver,
+    fd: std.os.Fd,
+    max_bytes: u64,
+) -> u64 needs { std.sys.Net } fails { ReceiverError } {
+    loop (retries: u32 = 0) {
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut r.buf, max_bytes)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(n) => break n
+            .Err(std.sys.IoError { kind, path }) => {
+                if kind is .WouldBlock && retries < r.max_eagain_retries {
+                    continue(retries + 1)
+                }
+                fail .Io { kind, path }
+            }
+        }
+    }
+}
+
+/// Reads and parses the next `DeviceMessageView` without allocating.
+/// Call `payload_view` to inspect `Clipboard`/`UhidOutput` bytes before calling `commit_view`
+/// (or letting the next `recv_view` / `recv_msg` auto-commit).
+/// Returns `.None` on clean EOF with zero unparsed bytes; fails `.Wire(.Truncated)` on mid-frame EOF.
+pub fn DeviceMsgReceiver.recv_view(
+    mut r: DeviceMsgReceiver,
+    fd: std.os.Fd,
+) -> Option<hydraulics.proto.DeviceMessageView> needs { std.sys.Net } fails { ReceiverError } {
+    r.commit_view()
+    loop {
+        if r.head < r.buf.len() {
+            let parsed = hydraulics.proto.parse_device_msg_slices(r.buf.view_range(r.head, r.buf.len())) catch {
+                e => fail .Wire(e),
+            }
+            if parsed is .Some((view, consumed)) {
+                r.pending_consumed = consumed
+                return .Some(view)
+            }
+        }
+        compact_receiver_if_needed(mut r)
+        let cur_len = r.buf.len()
+        if cur_len >= hydraulics.proto.MSG_MAX_SIZE {
+            fail .BufferFull
+        }
+        let room = hydraulics.proto.MSG_MAX_SIZE - cur_len
+        let want = if room < r.read_chunk { room } else { r.read_chunk }
+        let n = recv_device_chunk(mut r, fd, want)?
+        if n == 0 {
+            if r.head < r.buf.len() {
+                fail .Wire(.Truncated)
+            }
+            return .None
+        }
+    }
+}
+
+/// Receives and decodes the next full `DeviceMessage`.
+/// `AckClipboard` performs zero heap allocations.
+/// Oversized clipboard headers are rejected immediately via `parse_device_msg_slices`.
+pub fn DeviceMsgReceiver.recv_msg(
+    mut r: DeviceMsgReceiver,
+    fd: std.os.Fd,
+) -> Option<hydraulics.proto.DeviceMessage> needs { std.sys.Net } fails { ReceiverError } {
+    let .Some(view) = r.recv_view(fd)? else { return .None }
+    let msg: hydraulics.proto.DeviceMessage = match view {
+        .AckClipboard { sequence } => .AckClipboard { sequence }
+        .Clipboard { raw_start, raw_len } => {
+            let text = if raw_len == 0 {
+                ""
+            } else {
+                let slice = r.payload_view(raw_start, raw_len)
+                std.text.from_utf8_slice(slice) catch {
+                    std.Malformed { .. } => {
+                        r.commit_view()
+                        fail .Wire(.InvalidUtf8)
+                    }
+                }
+            }
+            .Clipboard { text }
+        }
+        .UhidOutput { id, raw_start, raw_len } => {
+            let data = if raw_len == 0 {
+                []
+            } else {
+                std.slice.to_vec(r.payload_view(raw_start, raw_len))
+            }
+            .UhidOutput { id, data }
+        }
+    }
+    r.commit_view()
+    .Some(msg)
+}

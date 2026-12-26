@@ -1,0 +1,570 @@
+namespace hydraulics.adb
+
+/// Default host and TCP port for the ADB server smart-socket listener.
+pub const DEFAULT_ADB_HOST: str = "127.0.0.1"
+pub const DEFAULT_ADB_PORT: u16 = 5037
+
+/// Maximum payload per ADB `sync:` `DATA` frame (64 KiB, per ADB protocol spec).
+pub const SYNC_DATA_MAX: u64 = ADB_SYNC_MAX_DATA
+
+/// Upper bound on any smart-socket or sync error/payload frame read into memory (16 MiB).
+pub const SMART_PAYLOAD_MAX: u64 = 16_777_216
+
+/// Consecutive retry limit for `WouldBlock` / `EINTR` without making byte progress.
+priv const MAX_TRANSIENT_RETRIES: u64 = 4_096
+
+/// Parsed TCP endpoint for the ADB server (`ANDROID_ADB_SERVER_SOCKET`).
+@derive(Eq, Show)
+pub struct Endpoint {
+    pub host: str
+    pub port: u16
+}
+
+/// Errors produced by the zero-subprocess ADB smart-socket client and tunnel helpers.
+@derive(Eq)
+pub enum AdbSmartError {
+    Io(std.sys.IoError)
+    Protocol(str)
+    ServerFail(str)
+    Truncated
+    TooLarge
+}
+
+priv fn io_kind_label(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "not found",
+        .Denied => "permission denied",
+        .Exists => "already exists",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .Invalid => "invalid argument",
+        .Other { code } => "os error $code",
+        .NotEmpty => "directory not empty",
+        .TimedOut => "timed out",
+        .BrokenPipe => "broken pipe",
+        .UnexpectedEof => "unexpected eof",
+        .WouldBlock => "would block",
+    }
+}
+
+impl std.Show for AdbSmartError {
+    fn show(e: Self, mut s: str) {
+        match e {
+            .Io(err) => {
+                let kind_text = io_kind_label(err.kind)
+                if err.path.is_empty() {
+                    s.push("io error: $kind_text")
+                } else {
+                    s.push("io error ($kind_text): ${err.path}")
+                }
+            },
+            .Protocol(msg) => s.push("adb protocol error: $msg"),
+            .ServerFail(msg) => s.push("adb server fail: $msg"),
+            .Truncated => s.push("adb truncated response"),
+            .TooLarge => s.push("adb payload too large"),
+        }
+    }
+}
+
+/// Default loopback endpoint (`127.0.0.1:5037`).
+pub fn Endpoint.default() -> Endpoint {
+    Endpoint { host: DEFAULT_ADB_HOST, port: DEFAULT_ADB_PORT }
+}
+
+/// Converts an `Endpoint` into a typed `std.sys.SocketAddr` (accepting `"localhost"` as loopback).
+pub fn Endpoint.to_socket_addr(ep: Endpoint) -> std.sys.SocketAddr fails { AdbSmartError } {
+    if ep.host == "localhost" {
+        return std.sys.SocketAddr.localhost(ep.port)
+    }
+    try {
+        std.sys.SocketAddr.parse_ip(ep.host, ep.port)?
+    } catch {
+        std.Malformed { .. } => fail .Protocol("invalid adb server host: ${ep.host}"),
+    }
+}
+
+priv fn parse_port_strict(raw: str) -> Option<u16> {
+    if raw.is_empty() {
+        return .None
+    }
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(raw)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    match parsed {
+        .Some(v) if v >= 1 && v <= 65_535 => .Some(v.to_u16()),
+        _ => .None,
+    }
+}
+
+/// Parses `ANDROID_ADB_SERVER_SOCKET` values such as `"tcp:127.0.0.1:5037"` or `"tcp:[::1]:5038"`
+/// (used by `cradle`'s SSH tunnel), falling back to `127.0.0.1:5037` when absent or malformed.
+pub fn parse_adb_server_socket(env_val: Option<str>) -> Endpoint {
+    let .Some(raw) = env_val else { return Endpoint.default() }
+    let trimmed = raw.trim()
+    if !trimmed.starts_with("tcp:") {
+        return Endpoint.default()
+    }
+    let spec: view str = trimmed[4..]
+    if spec.is_empty() {
+        return Endpoint.default()
+    }
+    if spec.starts_with("[") {
+        let close_idx: u64 = try {
+            spec.find("]")?
+        } catch {
+            NotFound {} => return Endpoint.default(),
+        }
+        if close_idx <= 1 || close_idx + 2 >= spec.len() {
+            return Endpoint.default()
+        }
+        if spec.byte(close_idx + 1) != ':' {
+            return Endpoint.default()
+        }
+        let host: view str = spec[1..close_idx]
+        let port_str: view str = spec[close_idx + 2..]
+        let .Some(port) = parse_port_strict(port_str.to_owned()) else {
+            return Endpoint.default()
+        }
+        return Endpoint { host: host.to_owned(), port }
+    }
+    // Single colon separates host and port; bare numeric spec sets port on 127.0.0.1.
+    let colon_idx: Option<u64> = try {
+        .Some(spec.find(":")?)
+    } catch {
+        NotFound {} => .None,
+    }
+    let .Some(idx) = colon_idx else {
+        let .Some(port) = parse_port_strict(spec.to_owned()) else {
+            return Endpoint.default()
+        }
+        return Endpoint { host: DEFAULT_ADB_HOST, port }
+    }
+    if idx == 0 || idx + 1 >= spec.len() {
+        return Endpoint.default()
+    }
+    let host: view str = spec[0..idx]
+    let port_str: view str = spec[idx + 1..]
+    if port_str.contains(":") {
+        return Endpoint.default()
+    }
+    let .Some(port) = parse_port_strict(port_str.to_owned()) else {
+        return Endpoint.default()
+    }
+    Endpoint { host: host.to_owned(), port }
+}
+
+priv fn is_retryable_io(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other { code } => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn decode_hex4(raw: [u8]) -> u64 fails { AdbSmartError } {
+    if raw.len() != 4 {
+        fail .Protocol("expected 4 hex digits")
+    }
+    let acc: u64 = 0
+    for i in 0..4 {
+        let .Some(nib) = std.enc.hex_nibble(raw[i]) else {
+            fail .Protocol("invalid hex length prefix")
+        }
+        acc = (acc << 4) | nib.to_u64()
+    }
+    acc
+}
+
+priv fn validate_non_empty_no_nul(val: str, field: str) fails { AdbSmartError } {
+    if val.is_empty() {
+        fail .Protocol("empty $field")
+    }
+    for i in 0..val.len() {
+        if val.byte(i) == 0 {
+            fail .Protocol("embedded NUL in $field")
+        }
+    }
+}
+
+priv fn validate_no_nul(val: str, field: str) fails { AdbSmartError } {
+    for i in 0..val.len() {
+        if val.byte(i) == 0 {
+            fail .Protocol("embedded NUL in $field")
+        }
+    }
+}
+
+priv fn bytes_eq4(raw: [u8], expected: [u8; 4]) -> bool {
+    raw.len() == 4
+        && raw[0] == expected[0]
+        && raw[1] == expected[1]
+        && raw[2] == expected[2]
+        && raw[3] == expected[3]
+}
+
+priv fn smart_connect(endpoint: Endpoint) -> std.os.Fd needs { std.sys.Net } fails { AdbSmartError } {
+    let addr = endpoint.to_socket_addr()?
+    try {
+        std.sys.Net.connect(addr, .None)?
+    } catch {
+        e => fail .Io(e),
+    }
+}
+
+/// Writes every byte of `tx` to `fd`, looping over short writes and bounded `WouldBlock`/`EINTR`.
+pub fn send_all_bytes(fd: std.os.Fd, tx: std.bytes.Bytes) needs { std.sys.Net } fails { AdbSmartError } {
+    let total = tx.len()
+    loop (off: u64 = 0, retries: u64 = 0) {
+        if off >= total {
+            break
+        }
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(fd, tx, off)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(sent) => {
+                if sent == 0 {
+                    fail .Truncated
+                }
+                continue(off + sent, 0)
+            },
+            .Err(err) => {
+                if is_retryable_io(err) && retries < MAX_TRANSIENT_RETRIES {
+                    continue(off, retries + 1)
+                }
+                fail .Io(err)
+            },
+        }
+    }
+}
+
+/// Writes every byte of `data` to `fd`, handling partial writes and bounded `WouldBlock`/`EINTR`.
+pub fn send_all(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { AdbSmartError } {
+    if data.is_empty() {
+        return
+    }
+    let tx = std.bytes.Bytes.with_capacity(data.len())
+    tx.push_bytes(data)
+    send_all_bytes(fd, tx)?
+}
+
+/// Appends exactly `want` bytes from `fd` onto `out`, handling short reads and bounded retries.
+pub fn recv_exact(fd: std.os.Fd, want: u64, mut out: std.bytes.Bytes) needs { std.sys.Net } fails { AdbSmartError } {
+    if want == 0 {
+        return
+    }
+    loop (got: u64 = 0, retries: u64 = 0) {
+        if got >= want {
+            break
+        }
+        let rem = want - got
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut out, rem)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(n) => {
+                if n == 0 {
+                    fail .Truncated
+                }
+                continue(got + n, 0)
+            },
+            .Err(err) => {
+                if is_retryable_io(err) && retries < MAX_TRANSIENT_RETRIES {
+                    continue(got, retries + 1)
+                }
+                fail .Io(err)
+            },
+        }
+    }
+}
+
+/// Sends a 4-hex-length-prefixed smart-socket command frame (`<XXXX><cmd>`).
+pub fn send_smart_cmd(fd: std.os.Fd, cmd: str) needs { std.sys.Net } fails { AdbSmartError } {
+    let tx = std.bytes.Bytes.with_capacity(4 + cmd.len())
+    try {
+        encode_smart_request(cmd, mut tx)?
+    } catch {
+        AdbWireError.InvalidService => fail .Protocol("empty adb smart-socket command"),
+        AdbWireError.PayloadTooLarge => fail .TooLarge,
+        e => fail .Protocol("failed to encode smart-socket command: $e"),
+    }
+    send_all_bytes(fd, tx)?
+}
+
+/// Reads a 4-hex-length-prefixed UTF-8 payload (`<XXXX><bytes>`) from `fd`.
+pub fn read_smart_payload(fd: std.os.Fd) -> str needs { std.sys.Net } fails { AdbSmartError } {
+    let hdr = std.bytes.Bytes.with_capacity(4)
+    recv_exact(fd, 4, mut hdr)?
+    let len = decode_hex4(hdr.view_of())?
+    if len > SMART_PAYLOAD_MAX {
+        fail .TooLarge
+    }
+    if len == 0 {
+        return ""
+    }
+    let body = std.bytes.Bytes.with_capacity(len)
+    recv_exact(fd, len, mut body)?
+    try {
+        body.to_str()?
+    } catch {
+        std.Malformed { .. } => fail .Protocol("invalid utf-8 in adb payload"),
+    }
+}
+
+priv fn check_status_tag(fd: std.os.Fd, tag: [u8]) needs { std.sys.Net } fails { AdbSmartError } {
+    if bytes_eq4(tag, b"OKAY") {
+        return
+    }
+    if bytes_eq4(tag, b"FAIL") {
+        let msg = read_smart_payload(fd)?
+        fail .ServerFail(msg)
+    }
+    fail .Protocol("expected OKAY or FAIL status from adb server")
+}
+
+/// Reads a 4-byte `OKAY` / `FAIL` status tag, failing `ServerFail(msg)` on `FAIL`.
+pub fn read_smart_status(fd: std.os.Fd) needs { std.sys.Net } fails { AdbSmartError } {
+    let tag = std.bytes.Bytes.with_capacity(4)
+    recv_exact(fd, 4, mut tag)?
+    check_status_tag(fd, tag.view_of())?
+}
+
+/// Accepts either a single `OKAY` (followed by clean EOF) or ADB's double `OKAY` / `OKAY`+`FAIL`.
+priv fn read_optional_second_status(fd: std.os.Fd) needs { std.sys.Net } fails { AdbSmartError } {
+    let tag = std.bytes.Bytes.with_capacity(4)
+    let first: u64 = loop (retries: u64 = 0) {
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut tag, 4)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(n) => break n,
+            .Err(err) => {
+                if is_retryable_io(err) && retries < MAX_TRANSIENT_RETRIES {
+                    continue(retries + 1)
+                }
+                fail .Io(err)
+            },
+        }
+    }
+    if first == 0 {
+        return
+    }
+    if first < 4 {
+        recv_exact(fd, 4 - first, mut tag)?
+    }
+    check_status_tag(fd, tag.view_of())?
+}
+
+priv fn smart_query(endpoint: Endpoint, cmd: str) -> str needs { std.sys.Net } fails { AdbSmartError } {
+    let fd = smart_connect(endpoint)?
+    defer std.sys.Net.close_quiet(move fd)
+    send_smart_cmd(fd, cmd)?
+    read_smart_status(fd)?
+    read_smart_payload(fd)?
+}
+
+priv fn smart_host_serial_status(endpoint: Endpoint, cmd: str) needs { std.sys.Net } fails { AdbSmartError } {
+    let fd = smart_connect(endpoint)?
+    defer std.sys.Net.close_quiet(move fd)
+    send_smart_cmd(fd, cmd)?
+    read_smart_status(fd)?
+    read_optional_second_status(fd)?
+}
+
+priv fn smart_open_transport(endpoint: Endpoint, serial: str) -> std.os.Fd needs { std.sys.Net } fails { AdbSmartError } {
+    validate_non_empty_no_nul(serial, "serial")?
+    let fd = smart_connect(endpoint)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    send_smart_cmd(fd, "host:transport:$serial")?
+    read_smart_status(fd)?
+    fd
+}
+
+/// Queries `host:version` and returns the raw hex protocol version string (e.g. `"0029"`).
+pub fn smart_version(endpoint: Endpoint) -> str needs { std.sys.Net } fails { AdbSmartError } {
+    smart_query(endpoint, "host:version")?
+}
+
+/// Queries `host:devices-l` and returns the raw multi-line device listing.
+pub fn smart_devices_l(endpoint: Endpoint) -> str needs { std.sys.Net } fails { AdbSmartError } {
+    smart_query(endpoint, "host:devices-l")?
+}
+
+/// Installs an ADB reverse tunnel over `host:transport:<serial>`
+/// (`reverse:forward:<remote>;<local>`).
+pub fn smart_reverse(
+    endpoint: Endpoint,
+    serial: str,
+    remote: str,
+    local: str,
+) needs { std.sys.Net } fails { AdbSmartError } {
+    validate_non_empty_no_nul(remote, "remote")?
+    validate_non_empty_no_nul(local, "local")?
+    let fd = smart_open_transport(endpoint, serial)?
+    defer std.sys.Net.close_quiet(move fd)
+    send_smart_cmd(fd, "reverse:forward:$remote;$local")?
+    read_smart_status(fd)?
+    read_optional_second_status(fd)?
+}
+
+/// Removes an ADB reverse tunnel over `host:transport:<serial>`
+/// (`reverse:killforward:<remote>`).
+pub fn smart_reverse_remove(
+    endpoint: Endpoint,
+    serial: str,
+    remote: str,
+) needs { std.sys.Net } fails { AdbSmartError } {
+    validate_non_empty_no_nul(remote, "remote")?
+    let fd = smart_open_transport(endpoint, serial)?
+    defer std.sys.Net.close_quiet(move fd)
+    send_smart_cmd(fd, "reverse:killforward:$remote")?
+    read_smart_status(fd)?
+    read_optional_second_status(fd)?
+}
+
+/// Installs an ADB forward tunnel (`host-serial:<serial>:forward:<local>;<remote>`).
+pub fn smart_forward(
+    endpoint: Endpoint,
+    serial: str,
+    local: str,
+    remote: str,
+) needs { std.sys.Net } fails { AdbSmartError } {
+    validate_non_empty_no_nul(serial, "serial")?
+    validate_non_empty_no_nul(local, "local")?
+    validate_non_empty_no_nul(remote, "remote")?
+    smart_host_serial_status(endpoint, "host-serial:$serial:forward:$local;$remote")?
+}
+
+/// Removes an ADB forward tunnel (`host-serial:<serial>:killforward:<local>`).
+pub fn smart_forward_remove(
+    endpoint: Endpoint,
+    serial: str,
+    local: str,
+) needs { std.sys.Net } fails { AdbSmartError } {
+    validate_non_empty_no_nul(serial, "serial")?
+    validate_non_empty_no_nul(local, "local")?
+    smart_host_serial_status(endpoint, "host-serial:$serial:killforward:$local")?
+}
+
+/// Opens a direct byte stream to `localabstract:<abstract_name>` on `serial` without setting up
+/// any host TCP listener or forward rule.
+pub fn smart_open_localabstract(
+    endpoint: Endpoint,
+    serial: str,
+    abstract_name: str,
+) -> std.os.Fd needs { std.sys.Net } fails { AdbSmartError } {
+    validate_non_empty_no_nul(abstract_name, "abstract_name")?
+    let fd = smart_open_transport(endpoint, serial)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    send_smart_cmd(fd, "localabstract:$abstract_name")?
+    read_smart_status(fd)?
+    fd
+}
+
+/// Opens a shell command stream (`shell:<shell_cmd>`) on `serial` without spawning an `adb` process.
+pub fn smart_open_shell(
+    endpoint: Endpoint,
+    serial: str,
+    shell_cmd: str,
+) -> std.os.Fd needs { std.sys.Net } fails { AdbSmartError } {
+    validate_non_empty_no_nul(shell_cmd, "shell_cmd")?
+    validate_no_nul(serial, "serial")?
+    let fd = smart_open_transport(endpoint, serial)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    send_smart_cmd(fd, "shell:$shell_cmd")?
+    read_smart_status(fd)?
+    fd
+}
+
+priv fn read_sync_response(fd: std.os.Fd) needs { std.sys.Net } fails { AdbSmartError } {
+    let hdr = std.bytes.Bytes.with_capacity(8)
+    recv_exact(fd, 8, mut hdr)?
+    let tag: [u8] = hdr.view_of()[0..4]
+    let msg_len: u64 = std.bytes.load_u32_le(hdr.view_of(), 4).to_u64()
+    if msg_len > SMART_PAYLOAD_MAX {
+        fail .TooLarge
+    }
+    if bytes_eq4(tag, b"OKAY") {
+        if msg_len > 0 {
+            let drain = std.bytes.Bytes.with_capacity(msg_len)
+            recv_exact(fd, msg_len, mut drain)?
+        }
+        return
+    }
+    if bytes_eq4(tag, b"FAIL") {
+        let body = std.bytes.Bytes.with_capacity(msg_len)
+        recv_exact(fd, msg_len, mut body)?
+        let msg = try {
+            body.to_str()?
+        } catch {
+            std.Malformed { .. } => fail .Protocol("invalid utf-8 in sync fail message"),
+        }
+        fail .ServerFail(msg)
+    }
+    fail .Protocol("unexpected sync response id")
+}
+
+/// Pushes `payload` directly to `remote_path` on `serial` via the ADB `sync:` protocol
+/// (`SEND` + `DATA` chunks <= 64 KiB + `DONE` + `OKAY` + `QUIT`). `mode_octal` is encoded as
+/// the decimal POSIX mode suffix expected by `adbd` (for example `0o644` -> `",420"`).
+pub fn smart_push_bytes(
+    endpoint: Endpoint,
+    serial: str,
+    remote_path: str,
+    mode_octal: u32,
+    payload: [u8],
+) needs { std.sys.Net } fails { AdbSmartError } {
+    validate_non_empty_no_nul(remote_path, "remote_path")?
+    let send_pkt = std.bytes.Bytes.with_capacity(8 + remote_path.len() + 12)
+    try {
+        encode_sync_send_header(remote_path, mode_octal, mut send_pkt)?
+    } catch {
+        AdbWireError.InvalidService => fail .Protocol("empty remote_path"),
+        AdbWireError.PayloadTooLarge => fail .TooLarge,
+        e => fail .Protocol("failed to encode sync SEND header: $e"),
+    }
+
+    let fd = smart_open_transport(endpoint, serial)?
+    defer std.sys.Net.close_quiet(move fd)
+    send_smart_cmd(fd, "sync:")?
+    read_smart_status(fd)?
+    send_all_bytes(fd, send_pkt)?
+
+    let total = payload.len()
+    let max_chunk = if total < SYNC_DATA_MAX { total } else { SYNC_DATA_MAX }
+    let chunk_buf = std.bytes.Bytes.with_capacity(8 + max_chunk)
+    loop (off: u64 = 0) {
+        if off >= total {
+            break
+        }
+        let rem = total - off
+        let take = if rem < SYNC_DATA_MAX { rem } else { SYNC_DATA_MAX }
+        chunk_buf.clear()
+        try {
+            encode_sync_data_chunk(payload[off..off + take], mut chunk_buf)?
+        } catch {
+            AdbWireError.SyncDataTooLarge => fail .TooLarge,
+            e => fail .Protocol("failed to encode sync DATA chunk: $e"),
+        }
+        send_all_bytes(fd, chunk_buf)?
+        continue(off + take)
+    }
+
+    let done_pkt = std.bytes.Bytes.with_capacity(8)
+    encode_sync_done(0u32, mut done_pkt)
+    send_all_bytes(fd, done_pkt)?
+
+    read_sync_response(fd)?
+
+    let quit_pkt = std.bytes.Bytes.with_capacity(8)
+    encode_sync_quit(mut quit_pkt)
+    send_all_bytes(fd, quit_pkt)?
+}

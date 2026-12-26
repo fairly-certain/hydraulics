@@ -1,0 +1,964 @@
+namespace hydraulics.core
+
+priv fn write_u32_le_bytes(mut dst: [u8], at: u64, v: u32) {
+    dst[at] = (v & 0xFF).to_u8()
+    dst[at + 1] = ((v >> 8) & 0xFF).to_u8()
+    dst[at + 2] = ((v >> 16) & 0xFF).to_u8()
+    dst[at + 3] = ((v >> 24) & 0xFF).to_u8()
+}
+
+priv fn pack_u32s(vals: [u32]) -> Vec<u8> {
+    let out = Vec.filled<u8>(vals.len() * 4, 0)
+    let dst = out.slice_mut(0, vals.len() * 4)
+    for i in 0..vals.len() {
+        write_u32_le_bytes(mut dst, i * 4, vals[i])
+    }
+    out
+}
+
+priv fn read_u32_le_bytes(src: [u8], at: u64) -> u32 {
+    src[at].to_u32()
+        | (src[at + 1].to_u32() << 8)
+        | (src[at + 2].to_u32() << 16)
+        | (src[at + 3].to_u32() << 24)
+}
+
+priv fn assert_u32_prefix(bytes: [u8], expected: [u32]) {
+    assert bytes.len() >= expected.len() * 4
+    for i in 0..expected.len() {
+        assert read_u32_le_bytes(bytes, i * 4) == expected[i]
+    }
+}
+
+test "audiobuf simple matches upstream test_audiobuf.c" {
+    let rb = AudioBuf.new(4, 20)
+    assert rb.capacity() == 20
+    assert rb.sample_size() == 4
+    assert rb.to_bytes(5) == 20
+    assert rb.to_samples(20) == 5
+    assert rb.can_read() == 0
+    assert rb.can_write() == 20
+
+    let data = Vec.filled<u8>(20 * 4, 0)
+    let samples = pack_u32s([1, 2, 3, 4, 5])
+    assert rb.write(samples, 5) == 5
+    assert rb.can_read() == 5
+    assert rb.can_write() == 15
+
+    let out0 = data.slice_mut(0, 16)
+    assert rb.read(mut out0, 4) == 4
+    assert_u32_prefix(data.view_of()[0..16], [1, 2, 3, 4])
+
+    let samples2 = pack_u32s([6, 7, 8])
+    assert rb.write(samples2, 3) == 3
+
+    let single = pack_u32s([9])
+    assert rb.write(single, 1) == 1
+
+    let out1 = data.slice_mut(16, 16 + 32)
+    assert rb.read(mut out1, 8) == 5
+    assert_u32_prefix(data.view_of()[0..36], [1, 2, 3, 4, 5, 6, 7, 8, 9])
+    assert rb.can_read() == 0
+    assert rb.can_write() == 20
+}
+
+test "audiobuf boundaries and skip match upstream test_audiobuf.c" {
+    let rb = AudioBuf.new(4, 20)
+    let data = Vec.filled<u8>(20 * 4, 0)
+
+    let samples = pack_u32s([1, 2, 3, 4, 5, 6])
+    assert rb.write(samples, 6) == 6
+    assert rb.write(samples, 6) == 6
+    assert rb.write(samples, 6) == 6
+
+    let out0 = data.slice_mut(0, 36)
+    assert rb.read(mut out0, 9) == 9
+    assert_u32_prefix(data.view_of()[0..36], [1, 2, 3, 4, 5, 6, 1, 2, 3])
+
+    let samples2 = pack_u32s([7, 8, 9, 10, 11])
+    assert rb.write(samples2, 5) == 5
+
+    let single = pack_u32s([12])
+    assert rb.write(single, 1) == 1
+
+    assert rb.skip(3) == 3
+    assert rb.can_read() == 12
+
+    let out1 = data.slice_mut(0, 48)
+    assert rb.read(mut out1, 12) == 12
+    assert_u32_prefix(data.view_of()[0..48], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+}
+
+test "audiobuf partial read write silence and clear match upstream test_audiobuf.c" {
+    let rb = AudioBuf.new(4, 10)
+    let data = Vec.filled<u8>(15 * 4, 0)
+
+    let samples = pack_u32s([1, 2, 3, 4, 5, 6])
+    assert rb.write(samples, 6) == 6
+    assert rb.write(samples, 6) == 4
+    assert rb.write(samples, 6) == 0
+
+    let out0 = data.slice_mut(0, 12)
+    assert rb.read(mut out0, 3) == 3
+    assert_u32_prefix(data.view_of()[0..12], [1, 2, 3])
+
+    assert rb.write(samples, 6) == 3
+
+    let out1 = data.slice_mut(0, 60)
+    assert rb.read(mut out1, 15) == 10
+    assert_u32_prefix(data.view_of()[0..40], [4, 5, 6, 1, 2, 3, 4, 1, 2, 3])
+
+    assert rb.write_silence(4) == 4
+    let out2 = data.slice_mut(0, 16)
+    assert rb.read(mut out2, 4) == 4
+    assert rb.read(mut out2, 0) == 0
+    assert_u32_prefix(data.view_of()[0..16], [0, 0, 0, 0])
+
+    assert rb.write(samples, 6) == 6
+    assert rb.can_read() == 6
+    rb.clear()
+    assert rb.can_read() == 0
+    assert rb.can_write() == 10
+    assert rb.write(samples, 0) == 0
+    assert rb.skip(0) == 0
+}
+
+test "audiobuf clamps short slices without trapping or corrupting ring" {
+    let rb = AudioBuf.new(4, 10)
+    let short_src: [u8; 7] = [1, 2, 3, 4, 5, 6, 7]
+    assert rb.write(short_src, 5) == 1
+    assert rb.can_read() == 1
+
+    let tiny_src: [u8; 3] = [9, 9, 9]
+    assert rb.write(tiny_src, 1) == 0
+    assert rb.can_read() == 1
+
+    let tiny_dst: [u8; 3] = [0; 3]
+    assert rb.read(mut tiny_dst, 1) == 0
+    assert rb.can_read() == 1
+
+    let short_dst: [u8; 7] = [0; 7]
+    assert rb.read(mut short_dst, 4) == 1
+    assert rb.can_read() == 0
+    assert short_dst[0] == 1 && short_dst[1] == 2 && short_dst[2] == 3 && short_dst[3] == 4
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_audiobuf_zero_alloc(mut rb: AudioBuf, src: [u8], mut dst: [u8]) -> u64 {
+    let acc: u64 = 0
+    for i in 0..64 {
+        let w = rb.write(src, 12)
+        let s = rb.write_silence(4)
+        let k = rb.skip(3)
+        let r = rb.read(mut dst, 10)
+        acc += w + s + k + r + rb.can_read() + rb.can_write() + (i % 2)
+    }
+    rb.clear()
+    acc + rb.can_write()
+}
+
+test "audiobuf hot path allocates zero heap memory after init" {
+    let rb = AudioBuf.new(4, 32)
+    let src = Vec.filled<u8>(16 * 4, 0x5a)
+    let dst = Vec.filled<u8>(16 * 4, 0)
+    let dst_slice = dst.slice_mut(0, 16 * 4)
+    let total = run_audiobuf_zero_alloc(mut rb, src, mut dst_slice)
+    assert total > 0
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct FifoState {
+    items: [u8; 4]
+    len: u64
+}
+
+priv fn fifo_push(mut s: FifoState, b: u8) -> bool {
+    if s.len >= 4 {
+        return false
+    }
+    s.items[s.len] = b
+    s.len += 1
+    true
+}
+
+priv fn fifo_pop(mut s: FifoState) -> Option<u8> {
+    if s.len == 0 {
+        return .None
+    }
+    let head = s.items[0]
+    for i in 1..s.len {
+        s.items[i - 1] = s.items[i]
+    }
+    s.len -= 1
+    s.items[s.len] = 0
+    .Some(head)
+}
+
+@derive(Copy, Eq, Show)
+priv enum RbOp {
+    Write(u8)
+    WriteSilence
+    Read
+    Skip
+    Clear
+}
+
+@derive(Copy)
+priv struct FifoModel {}
+
+impl verify.Model<FifoState, RbOp> for FifoModel {
+    fn init(_m: Self, mut out: Vec<FifoState>) {
+        out.clear()
+        out.push(FifoState { items: [0; 4], len: 0 })
+    }
+
+    fn actions(_m: Self, _s: FifoState, mut out: Vec<RbOp>) {
+        out.clear()
+        out.push(.Write(1))
+        out.push(.Write(7))
+        out.push(.WriteSilence)
+        out.push(.Read)
+        out.push(.Skip)
+        out.push(.Clear)
+    }
+
+    fn step(_m: Self, s: FifoState, a: RbOp) -> Option<FifoState> {
+        let next = s
+        match a {
+            .Write(b) => {
+                let _ = fifo_push(mut next, b)
+            }
+            .WriteSilence => {
+                let _ = fifo_push(mut next, 0)
+            }
+            .Read => {
+                let _ = fifo_pop(mut next)
+            }
+            .Skip => {
+                let _ = fifo_pop(mut next)
+            }
+            .Clear => {
+                next = FifoState { items: [0; 4], len: 0 }
+            }
+        }
+        .Some(next)
+    }
+}
+
+impl verify.Named<RbOp> for FifoModel {
+    fn action_name(_m: Self, a: RbOp) -> str {
+        match a {
+            .Write(_) => "write"
+            .WriteSilence => "write_silence"
+            .Read => "read"
+            .Skip => "skip"
+            .Clear => "clear"
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum RbMutant {
+    Clean
+    SkipNoAdvance
+    ClearNoReset
+    SilenceWritesNonZero
+    OffByOneDrop
+}
+
+priv struct RbSut {
+    rb: AudioBuf
+    mutant: RbMutant
+    scratch: [u8; 1]
+}
+
+priv fn RbSut.new(mutant: RbMutant) -> RbSut {
+    RbSut {
+        rb: AudioBuf.new(1, 4)
+        mutant
+        scratch: [0; 1]
+    }
+}
+
+impl verify.Sut<FifoState, RbOp> for RbSut {
+    fn reset(mut sut: Self) {
+        sut.rb.clear()
+    }
+
+    fn apply(mut sut: Self, a: RbOp) fails { verify.Refused } {
+        match a {
+            .Write(b) => {
+                if sut.mutant is .OffByOneDrop && sut.rb.can_read() == 3 {
+                    return
+                }
+                let src: [u8; 1] = [b]
+                let _ = sut.rb.write(src, 1)
+            }
+            .WriteSilence => {
+                if sut.mutant is .SilenceWritesNonZero {
+                    let src: [u8; 1] = [9]
+                    let _ = sut.rb.write(src, 1)
+                } else {
+                    let _ = sut.rb.write_silence(1)
+                }
+            }
+            .Read => {
+                let _ = sut.rb.read(mut sut.scratch, 1)
+            }
+            .Skip => {
+                if !(sut.mutant is .SkipNoAdvance) {
+                    let _ = sut.rb.skip(1)
+                }
+            }
+            .Clear => {
+                if !(sut.mutant is .ClearNoReset) {
+                    sut.rb.clear()
+                }
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> FifoState {
+        // Snapshot without disturbing the live ring by reading into a local copy.
+        let copy = sut.rb.clone()
+        let out = FifoState { items: [0; 4], len: 0 }
+        let n = copy.can_read()
+        assert n <= 4
+        if n > 0 {
+            let tmp: [u8; 4] = [0; 4]
+            let got = copy.read(mut tmp, n)
+            out.len = got
+            for i in 0..got {
+                out.items[i] = tmp[i]
+            }
+        }
+        out
+    }
+}
+
+test "audiobuf exhaustively conforms to fifo model and catches mutants" {
+    let spec = verify.spec(FifoModel {})
+    let space = spec.explore(verify.ExploreOptions { name: "audiobuf_fifo", max_states: .Some(1024) })
+    assert space.is_exhausted()
+
+    let s_clean = RbSut.new(.Clean)
+    let clean = spec.try_conform(space, mut s_clean, verify.ConformOptions { name: "audiobuf_clean" })
+    clean.assert_ok()
+
+    let s_skip = RbSut.new(.SkipNoAdvance)
+    let s_clear = RbSut.new(.ClearNoReset)
+    let s_sil = RbSut.new(.SilenceWritesNonZero)
+    let s_cap = RbSut.new(.OffByOneDrop)
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks(
+            "skip_no_advance"
+            spec.try_conform(space, mut s_skip, verify.ConformOptions { name: "m_skip" })
+            verify.BreakOptions {}
+        ),
+        verify.breaks(
+            "clear_no_reset"
+            spec.try_conform(space, mut s_clear, verify.ConformOptions { name: "m_clear" })
+            verify.BreakOptions {}
+        ),
+        verify.breaks(
+            "silence_nonzero"
+            spec.try_conform(space, mut s_sil, verify.ConformOptions { name: "m_sil" })
+            verify.BreakOptions {}
+        ),
+        verify.breaks(
+            "off_by_one_drop"
+            spec.try_conform(space, mut s_cap, verify.ConformOptions { name: "m_cap" })
+            verify.BreakOptions {}
+        ),
+    ]
+    verify.assert_all_break(checks)
+}
+
+priv fn run_audiobuf_model_prop(move suite: str, mutant: RbMutant) -> verify.Proof<()> {
+    verify.check(verify.TrialOptions { name: move suite, seed: 101, trials: 128 }) { mut t =>
+        let cap: u64 = 17
+        let ss: u64 = 4
+        let rb = AudioBuf.new(ss, cap)
+        let model = Vec.new<u8>()
+        let src = Vec.filled<u8>(16 * ss, 0)
+        let dst = Vec.filled<u8>(16 * ss, 0)
+        let ok = true
+
+        for step in 0..48 {
+            let op = t.pick(5)
+            let count = t.uint_span(0, 12)
+            if op == 0 {
+                // write
+                let src_mut = src.slice_mut(0, count * ss)
+                for k in 0..(count * ss) {
+                    src_mut[k] = ((step * 29 + k * 7 + 3) & 0xFF).to_u8()
+                }
+                let room = cap - (model.len() / ss)
+                let want_w = if count > room { room } else { count }
+                let actual_w = if mutant is .OffByOneDrop && want_w > 0 && room == 1 {
+                    0
+                } else {
+                    rb.write(src.view_of()[0..count * ss], count)
+                }
+                if actual_w != want_w {
+                    ok = false
+                    break
+                }
+                for k in 0..(want_w * ss) {
+                    model.push(src[k])
+                }
+            } else if op == 1 {
+                // read
+                let avail = model.len() / ss
+                let want_r = if count > avail { avail } else { count }
+                let dst_mut = dst.slice_mut(0, count * ss)
+                let got_r = rb.read(mut dst_mut, count)
+                if got_r != want_r {
+                    ok = false
+                    break
+                }
+                for k in 0..(want_r * ss) {
+                    if dst[k] != model[k] {
+                        ok = false
+                        break
+                    }
+                }
+                if !ok {
+                    break
+                }
+                let rem = model.len() - want_r * ss
+                let shifted = Vec.with_capacity<u8>(rem)
+                for k in 0..rem {
+                    shifted.push(model[want_r * ss + k])
+                }
+                model = move shifted
+            } else if op == 2 {
+                // skip
+                let avail = model.len() / ss
+                let want_s = if count > avail { avail } else { count }
+                let got_s = if mutant is .SkipNoAdvance {
+                    want_s
+                } else {
+                    rb.skip(count)
+                }
+                if got_s != want_s {
+                    ok = false
+                    break
+                }
+                let rem = model.len() - want_s * ss
+                let shifted = Vec.with_capacity<u8>(rem)
+                for k in 0..rem {
+                    shifted.push(model[want_s * ss + k])
+                }
+                model = move shifted
+            } else if op == 3 {
+                // write_silence
+                let room = cap - (model.len() / ss)
+                let want_z = if count > room { room } else { count }
+                let got_z = if mutant is .SilenceWritesNonZero && want_z > 0 {
+                    let bad = Vec.filled<u8>(count * ss, 1)
+                    rb.write(bad, count)
+                } else {
+                    rb.write_silence(count)
+                }
+                if got_z != want_z {
+                    ok = false
+                    break
+                }
+                for _k in 0..(want_z * ss) {
+                    model.push(0)
+                }
+            } else {
+                // clear
+                if !(mutant is .ClearNoReset) {
+                    rb.clear()
+                }
+                model.clear()
+            }
+            if rb.can_read() != model.len() / ss || rb.can_write() != cap - (model.len() / ss) {
+                ok = false
+                break
+            }
+        }
+        ok
+    }
+}
+
+test "audiobuf randomized fifo property test catches mutants" {
+    run_audiobuf_model_prop("rb_prop_clean", .Clean).assert_ok()
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("prop_skip", run_audiobuf_model_prop("rb_p_skip", .SkipNoAdvance), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("prop_clear", run_audiobuf_model_prop("rb_p_clear", .ClearNoReset), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("prop_sil", run_audiobuf_model_prop("rb_p_sil", .SilenceWritesNonZero), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("prop_cap", run_audiobuf_model_prop("rb_p_cap", .OffByOneDrop), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+    ]
+    verify.assert_all_break(checks)
+}
+
+@overflow(wrap)
+priv fn rt_fnv1a_u64(h: u64, v: u64) -> u64 {
+    (h ^ v) * 0x100000001b3
+}
+
+@overflow(wrap)
+priv fn rt_fnv1a_byte(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * 0x100000001b3
+}
+
+priv fn run_audiobuf_checksum(iters: u64) -> u64 {
+    let rb = AudioBuf.new(4, 256)
+    let src: [u8; 512] = [0; 512]
+    let dst: [u8; 512] = [0; 512]
+    for k in 0..512 {
+        src[k] = ((k * 37 + 13) & 0xFF).to_u8()
+    }
+    let seed = rb.write(src, 128)
+    assert seed == 128
+
+    let h: u64 = 0xcbf29ce484222325
+    for i in 0..iters {
+        let write_n = 19 + (i % 37)
+        let read_n = 19 + ((i * 11) % 37)
+        let src_off = (i & 31) * 4
+        let w = rb.write(src[src_off..src_off + write_n * 4], write_n)
+        let r = rb.read(mut dst, read_n)
+        h = rt_fnv1a_u64(h, w)
+        h = rt_fnv1a_u64(h, r)
+        if r > 0 {
+            h = rt_fnv1a_byte(h, dst[0])
+            h = rt_fnv1a_byte(h, dst[(r >> 1) * 4])
+            h = rt_fnv1a_byte(h, dst[r * 4 - 1])
+        }
+    }
+    h
+}
+
+test "audiobuf benchmark checksum matches bench_scrcpy_c oracle" {
+    assert run_audiobuf_checksum(10_000) == 14031752859000604392
+    assert run_audiobuf_checksum(100_000) == 16983590978518352453
+    assert run_audiobuf_checksum(1_000_000) == 11827953513647997525
+}
+
+pub fn bench_audiobuf(mut b: std.perf.Bencher) -> u64 {
+    let rb = AudioBuf.new(4, 256)
+    let src: [u8; 512] = [0; 512]
+    let dst: [u8; 512] = [0; 512]
+    for k in 0..512 {
+        src[k] = ((k * 37 + 13) & 0xFF).to_u8()
+    }
+    let _ = rb.write(src, 128)
+    let h: u64 = 0xcbf29ce484222325
+    let i: u64 = 0
+    while b.step() {
+        let write_n = 19 + (i % 37)
+        let read_n = 19 + ((i * 11) % 37)
+        let src_off = (i & 31) * 4
+        let w = rb.write(src[src_off..src_off + write_n * 4], write_n)
+        let r = rb.read(mut dst, read_n)
+        h = rt_fnv1a_u64(h, w)
+        h = rt_fnv1a_u64(h, r)
+        if r > 0 {
+            h = rt_fnv1a_byte(h, dst[0])
+            h = rt_fnv1a_byte(h, dst[(r >> 1) * 4])
+            h = rt_fnv1a_byte(h, dst[r * 4 - 1])
+        }
+        i = i.wrapping_add(1)
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_hid_zero_alloc() -> bool {
+    let kb = HidKeyboardState.new()
+    if !kb.press(0x04) { return false }
+    if !kb.press(0x1A) { return false }
+    if !kb.press(0xE0) { return false }
+    let r = kb.to_report()
+    if r[0] != HID_MOD_LEFT_CONTROL || r[1] != 0 || r[2] != 0x04 || r[3] != 0x1A || r[4] != 0 {
+        return false
+    }
+    let m = HidMouseReport.motion(HID_MOUSE_BUTTON_LEFT | 0xE0, 500, -500).to_bytes()
+    if m[0] != 0x01 || m[1] != 127 || m[2] != 0x81 || m[3] != 0 || m[4] != 0 {
+        return false
+    }
+    let gp = HidGamepadState.new()
+    gp.set_button(.South, true)
+    gp.set_button(.DpadUp, true)
+    gp.set_button(.DpadRight, true)
+    gp.set_axis(.LeftX, -32768)
+    gp.set_axis(.RightTrigger, 12345)
+    let gr = gp.to_report()
+    gr[0] == 0 && gr[1] == 0 && gr[10] == 0x39 && gr[11] == 0x30 && gr[12] == 1 && gr[14] == 2
+}
+
+priv fn hash_bytes_fnv1a(bytes: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for i in 0..bytes.len() {
+        h = rt_fnv1a_byte(h, bytes[i])
+    }
+    h
+}
+
+test "hid descriptors match upstream byte lengths and full fnv1a hashes" {
+    assert HID_KEYBOARD_REPORT_DESC.len() == 63
+    assert HID_MOUSE_REPORT_DESC.len() == 67
+    assert HID_GAMEPAD_REPORT_DESC.len() == 80
+
+    assert hash_bytes_fnv1a(HID_KEYBOARD_REPORT_DESC) == 17987934268739236024
+    assert hash_bytes_fnv1a(HID_MOUSE_REPORT_DESC) == 17641795055767444936
+    assert hash_bytes_fnv1a(HID_GAMEPAD_REPORT_DESC) == 6782649945094886709
+}
+
+test "hid keyboard 6kro rollover modifiers and leds" {
+    assert run_hid_zero_alloc()
+
+    let kb = HidKeyboardState.new()
+    assert !kb.press(0x00)
+    assert !kb.release(0x00)
+    assert !kb.is_pressed(0x00)
+    assert !kb.press(0x66)
+    assert !kb.release(0xFF)
+    assert kb.press(0xE1)
+    assert kb.press(0xE7)
+    assert kb.is_pressed(0xE1)
+    assert kb.is_pressed(0xE7)
+
+    for code in 0x04u8..0x0Au8 {
+        assert kb.press(code)
+    }
+    let six = kb.to_report()
+    assert six[0] == (HID_MOD_LEFT_SHIFT | HID_MOD_RIGHT_GUI)
+    assert six[1] == 0
+    assert six[2] == 0x04
+    assert six[7] == 0x09
+
+    // 7th non-modifier triggers phantom rollover across all 6 key slots while keeping modifiers.
+    assert kb.press(0x0A)
+    let phantom = kb.to_report()
+    assert phantom[0] == (HID_MOD_LEFT_SHIFT | HID_MOD_RIGHT_GUI)
+    for j in 2..8 {
+        assert phantom[j] == HID_ERROR_ROLL_OVER
+    }
+
+    assert kb.release(0x04)
+    assert kb.release(0xE1)
+    let recovered = kb.to_report()
+    assert recovered[0] == HID_MOD_RIGHT_GUI
+    assert recovered[2] == 0x05
+    assert recovered[7] == 0x0A
+
+    let leds = HidKeyboardLeds.from_byte(0b0001_0111)
+    assert leds.num_lock && leds.caps_lock && leds.scroll_lock && !leds.compose && leds.kana
+    assert leds.to_byte() == 0b0001_0111
+}
+
+test "hid mouse scroll accumulator and gamepad hat encoding" {
+    let ms = HidMouseState.new()
+    assert ms.apply_scroll(0.4, -0.6) is .None
+    let .Some(r1) = ms.apply_scroll(0.7, -0.5) else {
+        assert false
+        return
+    }
+    assert r1.hwheel == 1 && r1.vwheel == -1
+    let b1 = r1.to_bytes()
+    assert b1[3] == 0xFF && b1[4] == 1
+
+    // NaN / Infinity scroll resets residual cleanly and recovers on subsequent finite deltas
+    assert ms.apply_scroll(std.f32.NAN, std.f32.INFINITY) is .None
+    assert ms.apply_scroll(0.6, 0.0) is .None
+    let .Some(rec) = ms.apply_scroll(0.5, 0.0) else {
+        assert false
+        return
+    }
+    assert rec.hwheel == 1 && rec.vwheel == 0
+
+    let gp = HidGamepadState.new()
+    let neutral = gp.to_report()
+    assert neutral[0] == 0x00 && neutral[1] == 0x80
+    assert neutral[12] == 0 && neutral[13] == 0 && neutral[14] == 0
+
+    gp.set_button(.DpadUp, true)
+    assert gp.dpad_hat() == 1
+    gp.set_button(.DpadRight, true)
+    assert gp.dpad_hat() == 2
+    gp.set_button(.DpadUp, false)
+    assert gp.dpad_hat() == 3
+    gp.set_button(.DpadDown, true)
+    assert gp.dpad_hat() == 4
+    gp.set_button(.DpadRight, false)
+    assert gp.dpad_hat() == 5
+    gp.set_button(.DpadLeft, true)
+    assert gp.dpad_hat() == 6
+    gp.set_button(.DpadDown, false)
+    assert gp.dpad_hat() == 7
+    gp.set_button(.DpadUp, true)
+    assert gp.dpad_hat() == 8
+
+    gp.set_axis(.LeftY, 32767)
+    gp.set_axis(.LeftTrigger, -50)
+    gp.set_button(.Start, true)
+    let rep = gp.to_report()
+    assert rep[2] == 0xFF && rep[3] == 0xFF
+    assert rep[8] == 0 && rep[9] == 0
+    assert rep[12] == 0x00 && rep[13] == 0x08
+}
+
+test "rolling average matches upstream average.c" {
+    let avg = RollingAverage.new(4)
+    assert avg.try_get() is .None
+    assert avg.range() == 4
+    assert avg.count() == 0
+
+    avg.push(10.0)
+    assert avg.get() == 10.0
+    assert avg.count() == 1
+
+    avg.push(20.0)
+    assert avg.get() == 15.0
+    assert avg.count() == 2
+
+    avg.push(30.0)
+    assert avg.get() == 20.0
+    avg.push(40.0)
+    assert avg.get() == 25.0
+    assert avg.count() == 4
+
+    // Steady window: ((4 - 1) * 25 + 65) / 4 = 35
+    avg.push(65.0)
+    assert avg.get() == 35.0
+    assert avg.count() == 4
+
+    avg.add_instant_clamped(-100.0)
+    assert avg.get() == 0.0
+
+    avg.push(std.f64.NAN)
+    avg.push(std.f64.INFINITY)
+    assert avg.get() == 0.0
+}
+
+test "adaptive jitter stays pinned at zero on usb and expands on wifi variance" {
+    let usb = AdaptiveJitter.default_usb_wifi()
+    for i in 0..60 {
+        let pts = (i * 16_667).to_i64()
+        let noise: i64 = if (i & 1) == 0 { 400 } else { -400 }
+        let recv = pts + 1_500 + noise
+        assert usb.observe(recv, pts) == 0
+    }
+    assert usb.extra_delay_us() == 0
+
+    let wifi = AdaptiveJitter.default_usb_wifi()
+    let prev = wifi.extra_delay_us()
+    for i in 0..40 {
+        let pts = (i * 16_667).to_i64()
+        let swing: i64 = if (i & 1) == 0 { 15_000 } else { -15_000 }
+        let recv = pts + 20_000 + swing
+        let cur = wifi.observe(recv, pts)
+        assert cur >= prev
+        prev = cur
+    }
+    assert wifi.extra_delay_us() > 20_000
+    assert wifi.extra_delay_us() <= ADAPTIVE_JITTER_MAX_EXTRA_US
+
+    // Clean frames smoothly decay extra delay back down.
+    let peak = wifi.extra_delay_us()
+    for i in 40..200 {
+        let pts = (i * 16_667).to_i64()
+        let _ = wifi.observe(pts + 20_000, pts)
+    }
+    assert wifi.extra_delay_us() < peak
+}
+
+test "video pacer first_frame_asap deadlines and backpressure" {
+    let pacer = VideoPacer.new(30_000, true)
+    assert pacer.backpressure_threshold == 8
+    assert !pacer.should_backpressure()
+    assert pacer.next_deadline_us() is .None
+
+    let f0 = PendingFrame { pts_us: 1000, recv_us: 10_000, slot_id: 0 }
+    assert pacer.push(f0) is .EmitNow
+    assert pacer.queued_len() == 0
+
+    let f1 = PendingFrame { pts_us: 17_667, recv_us: 26_667, slot_id: 1 }
+    assert pacer.push(f1) is .Queued
+    assert pacer.next_deadline_us() == .Some(56_667)
+    assert pacer.pop_ready(56_666) is .None
+    assert pacer.pop_ready(56_667) == .Some(f1)
+
+    for i in 0..8 {
+        let ii = i.to_i64()
+        let _ = pacer.push(PendingFrame { pts_us: 50_000 + ii * 16_667, recv_us: 60_000 + ii * 16_667, slot_id: i })
+    }
+    assert !pacer.should_backpressure()
+    let _ = pacer.push(PendingFrame { pts_us: 250_000, recv_us: 260_000, slot_id: 99 })
+    assert pacer.should_backpressure()
+
+    let adaptive = VideoPacer.with_options(VideoPacerOptions {
+        target_buffering_us: 10_000
+        first_frame_asap: false
+        backpressure_threshold: 0
+        mode: .Adaptive
+    })
+    assert !adaptive.should_backpressure()
+    assert adaptive.effective_delay_us() == 10_000
+    for i in 0..30 {
+        let ii = i.to_i64()
+        let swing: i64 = if (i & 1) == 0 { 15_000 } else { -15_000 }
+        let _ = adaptive.push(PendingFrame { pts_us: ii * 16_667, recv_us: ii * 16_667 + 20_000 + swing, slot_id: i })
+    }
+    assert adaptive.extra_jitter_us() > 0
+    assert adaptive.effective_delay_us() > 10_000
+    assert !adaptive.should_backpressure()
+}
+
+test "audio drift controller prebuffers underflows disconnects and compensates" {
+    let ctrl = AudioDriftController.new(48_000, 2_400)
+    let p0 = ctrl.on_pull(1_200, 512)
+    assert !p0.started_playback && p0.read_samples == 0 && p0.silence_samples == 512
+
+    // Push first packet (received=true), start playback once target buffering is reached, then trigger underflow.
+    let pre0 = ctrl.on_before_push(0, 960, 1_440)
+    assert !pre0.discontinuity && pre0.silence_pad_samples == 0
+    let post0 = ctrl.on_after_push(960, 0, 2_400)
+    assert post0.drop_samples == 0 && !post0.compensation_updated
+
+    let p_start = ctrl.on_pull(2_400, 512)
+    assert p_start.started_playback && p_start.read_samples == 512 && p_start.silence_samples == 0
+
+    let p1 = ctrl.on_pull(200, 512)
+    assert p1.started_playback && p1.read_samples == 200 && p1.silence_samples == 312
+    assert ctrl.underflow_total() == 312
+
+    // Push 50 packets of 960 samples (48000 samples = 1s) with excess buffering to trigger negative compensation.
+    let got_update = false
+    let comp_diff: i64 = 0
+    for i in 1..=50 {
+        let pts = (i * 20_000).to_i64()
+        let pre = ctrl.on_before_push(pts, 960, 3_040)
+        assert !pre.discontinuity && pre.silence_pad_samples == 0
+        let plan = ctrl.on_after_push(960, 0, 4_000)
+        if plan.compensation_updated {
+            got_update = true
+            comp_diff = plan.compensation_diff
+        }
+    }
+    assert got_update
+    assert comp_diff < 0
+    assert ctrl.compensation_active()
+    assert ctrl.last_distance() == 4 * 48_000
+
+    // Overflow above target*11/10 + 60ms (= 2640 + 2880 = 5520) drops excess.
+    let ov_pre = ctrl.on_before_push(1_020_000, 960, 5_040)
+    assert !ov_pre.discontinuity
+    let ov = ctrl.on_after_push(960, 10, 6_000)
+    assert ov.drop_samples == 480
+    assert ctrl.overflow_dropped_total() == 490
+
+    // PTS jump > 100ms triggers discontinuity reset; silence padding is written to AudioBuf
+    // BEFORE the post-gap frame so (500 + 940 + 960 == target_buffering 2400).
+    let rb = AudioBuf.new(1, 4_096)
+    let old_bytes = Vec.filled<u8>(500, 0x11)
+    assert rb.write(old_bytes, 500) == 500
+    let disc_pre = ctrl.on_before_push(1_500_000, 960, rb.can_read())
+    assert disc_pre.discontinuity
+    assert disc_pre.silence_pad_samples == 940
+    assert !ctrl.compensation_active()
+
+    assert rb.write_silence(disc_pre.silence_pad_samples) == 940
+    let new_bytes = Vec.filled<u8>(960, 0x77)
+    let written = rb.write(new_bytes, 960)
+    assert written == 960
+    assert rb.can_read() == 2_400
+    let disc_post = ctrl.on_after_push(written, 0, rb.can_read())
+    assert disc_post.drop_samples == 0
+
+    // Verify ordering inside the ring: old (0x11), then silence (0x00), then post-gap (0x77).
+    let out = Vec.filled<u8>(2_400, 0xFF)
+    let out_mut = out.slice_mut(0, 2_400)
+    assert rb.read(mut out_mut, 2_400) == 2_400
+    assert out[0] == 0x11 && out[499] == 0x11
+    assert out[500] == 0x00 && out[1_439] == 0x00
+    assert out[1_440] == 0x77 && out[2_399] == 0x77
+}
+
+test "android keys constants and autocomplete metastate" {
+    assert AKEY_EVENT_ACTION_DOWN == 0
+    assert AKEY_EVENT_ACTION_UP == 1
+    assert AMOTION_EVENT_ACTION_POINTER_DOWN == 5
+    assert AMOTION_EVENT_ACTION_POINTER_UP == 6
+    assert AMOTION_EVENT_BUTTON_PRIMARY == 1
+    assert AMOTION_EVENT_BUTTON_SECONDARY == 2
+    assert AKEYCODE_HOME == 3
+    assert AKEYCODE_BACK == 4
+    assert AKEYCODE_A == 29
+    assert AKEYCODE_ENTER == 66
+    assert AKEYCODE_APP_SWITCH == 187
+    assert SC_POINTER_ID_MOUSE == 0xFFFF_FFFF_FFFF_FFFF
+
+    let meta = autocomplete_metastate(AMETA_SHIFT_LEFT_ON | AMETA_CTRL_RIGHT_ON | AMETA_ALT_LEFT_ON | AMETA_META_RIGHT_ON)
+    assert (meta & AMETA_SHIFT_ON) != 0
+    assert (meta & AMETA_CTRL_ON) != 0
+    assert (meta & AMETA_ALT_ON) != 0
+    assert (meta & AMETA_META_ON) != 0
+}
+
+test "pointers state tracks up to 10 pointers reuses local ids and preserves order" {
+    let ps = PointersState.new()
+    assert ps.count() == 0
+
+    for i in 0..10 {
+        assert ps.get_pointer_index(100 + i.to_i64()) == .Some(i)
+        assert ps.set_pointer(i, i.to_f32() * 10.0, i.to_f32() * 20.0, 1.0, false)
+    }
+    assert ps.count() == MAX_POINTERS
+    assert ps.get_pointer_index(999) is .None
+
+    // Mark pointer 3 (local_id=3) and pointer 1 (local_id=1) as up.
+    assert ps.set_pointer(1, 10.0, 20.0, 0.0, true)
+    assert ps.set_pointer(3, 30.0, 60.0, 0.0, true)
+
+    let samples: [PointerSample; 10] = [PointerSample { local_id: 0, x: 0.0, y: 0.0, pressure: 0.0 }; 10]
+    assert ps.update(mut samples) == 10
+    assert ps.count() == 8
+
+    // Lowest freed local id (1) should be reassigned first.
+    let .Some(new_idx) = ps.get_pointer_index(200) else {
+        assert false
+        return
+    }
+    assert new_idx == 8
+    let .Some(np) = ps.get(new_idx) else {
+        assert false
+        return
+    }
+    assert np.local_id == 1
+
+    // Order of surviving pointers stays intact (100, 102, 104, ...).
+    let .Some(p0) = ps.get(0) else { assert false; return }
+    let .Some(p1) = ps.get(1) else { assert false; return }
+    let .Some(p2) = ps.get(2) else { assert false; return }
+    assert p0.id == 100 && p1.id == 102 && p2.id == 104
+}
+
+test "resize debouncer anchors 300ms window and handles cancel" {
+    let d = ResizeDebouncer.new()
+    assert d.pending() is .None
+    assert d.poll_due(1000) is .None
+
+    let s1 = Size { width: 800, height: 600 }
+    let s2 = Size { width: 1080, height: 2400 }
+    d.request(s1, 1000)
+    assert d.deadline_ms() == .Some(1300)
+
+    // Subsequent resize replaces target without extending the initial 300ms deadline.
+    d.request(s2, 1150)
+    assert d.deadline_ms() == .Some(1300)
+    assert d.pending() == .Some(s2)
+    assert d.poll_due(1299) is .None
+    assert d.poll_due(1300) == .Some(s2)
+    assert d.pending() is .None
+
+    d.request(s1, 2000)
+    d.cancel()
+    assert d.pending() is .None
+    assert d.poll_due(5000) is .None
+}

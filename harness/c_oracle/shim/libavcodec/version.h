@@ -1,0 +1,8 @@
+#ifndef HYDRAULICS_C_ORACLE_AVCODEC_VERSION_H
+#define HYDRAULICS_C_ORACLE_AVCODEC_VERSION_H
+
+#include <libavutil/version.h>
+
+#define LIBAVCODEC_VERSION_INT 0
+
+#endif

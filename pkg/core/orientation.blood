@@ -1,0 +1,213 @@
+namespace hydraulics.core
+
+/// Display, capture, and record orientation transform (exact D4 group encoding of `sc_orientation`).
+/// Bit 2 (`0x4`) applies a horizontal flip before rotation; bits 0..1 encode clockwise 90-degree steps.
+@derive(Copy, Eq, Show)
+pub enum Orientation {
+    Orient0
+    Orient90
+    Orient180
+    Orient270
+    Flip0
+    Flip90
+    Flip180
+    Flip270
+}
+
+/// Converts a raw `0..=7` `sc_orientation` ordinal to an `Orientation`.
+pub fn Orientation.from_u8(raw: u8) -> Option<Orientation> {
+    match raw {
+        0 => .Some(.Orient0)
+        1 => .Some(.Orient90)
+        2 => .Some(.Orient180)
+        3 => .Some(.Orient270)
+        4 => .Some(.Flip0)
+        5 => .Some(.Flip90)
+        6 => .Some(.Flip180)
+        7 => .Some(.Flip270)
+        _ => .None
+    }
+}
+
+/// Returns the `0..=7` `sc_orientation` ordinal for `o`.
+pub fn Orientation.to_u8(o: Orientation) -> u8 {
+    match o {
+        .Orient0 => 0
+        .Orient90 => 1
+        .Orient180 => 2
+        .Orient270 => 3
+        .Flip0 => 4
+        .Flip90 => 5
+        .Flip180 => 6
+        .Flip270 => 7
+    }
+}
+
+/// Reports whether `o` includes a horizontal mirror before rotation.
+pub fn Orientation.is_mirror(o: Orientation) -> bool {
+    (o.to_u8() & 4) != 0
+}
+
+/// Reports whether `o` swaps width and height (90 or 270 degree rotation).
+pub fn Orientation.is_swap(o: Orientation) -> bool {
+    (o.to_u8() & 1) != 0
+}
+
+/// Returns the pure rotation component (`Orient0..Orient270`) of `o`.
+pub fn Orientation.rotation(o: Orientation) -> Orientation {
+    match o.to_u8() & 3 {
+        0 => .Orient0
+        1 => .Orient90
+        2 => .Orient180
+        _ => .Orient270
+    }
+}
+
+/// Composes `src` followed by `transform` (exact match to `sc_orientation_apply`).
+pub fn Orientation.apply(src: Orientation, transform: Orientation) -> Orientation {
+    let src_bits = src.to_u8()
+    let tr_bits = transform.to_u8()
+    let tr_hflip = tr_bits & 4
+    let tr_rot = tr_bits & 3
+    let src_hflip = src_bits & 4
+    let src_rot = src_bits & 3
+    // Moving hflip2 left across a 90°/270° rotation adds 180° to src_rot.
+    let adj_rot = if (src_bits & 1) != 0 && tr_hflip != 0 {
+        src_rot + 2
+    } else {
+        src_rot
+    }
+    let res_bits = (src_hflip ^ tr_hflip) | ((tr_rot + adj_rot) & 3)
+    match res_bits {
+        0 => .Orient0
+        1 => .Orient90
+        2 => .Orient180
+        3 => .Orient270
+        4 => .Flip0
+        5 => .Flip90
+        6 => .Flip180
+        _ => .Flip270
+    }
+}
+
+/// Returns the D4 group inverse such that `o.apply(o.invert()) == .Orient0`.
+pub fn Orientation.invert(o: Orientation) -> Orientation {
+    let bits = o.to_u8()
+    if (bits & 4) != 0 {
+        // Every reflection in D4 is an involution.
+        return o
+    }
+    match (4 - (bits & 3)) & 3 {
+        0 => .Orient0
+        1 => .Orient90
+        2 => .Orient180
+        _ => .Orient270
+    }
+}
+
+/// Returns the canonical scrcpy CLI/server name for `o`.
+pub fn Orientation.to_name(o: Orientation) -> str {
+    match o {
+        .Orient0 => "0"
+        .Orient90 => "90"
+        .Orient180 => "180"
+        .Orient270 => "270"
+        .Flip0 => "flip0"
+        .Flip90 => "flip90"
+        .Flip180 => "flip180"
+        .Flip270 => "flip270"
+    }
+}
+
+/// Parses an orientation string (`0`, `90`, `180`, `270`, `-90`, `-180`, `-270`,
+/// `flip0`, `flip90`, `flip180`, `flip270`, `flip-90`, `flip-180`, `flip-270`).
+pub fn Orientation.parse(s: str) -> Option<Orientation> {
+    match s {
+        "0" => .Some(.Orient0)
+        "90" => .Some(.Orient90)
+        "180" => .Some(.Orient180)
+        "270" => .Some(.Orient270)
+        "-90" => .Some(.Orient270)
+        "-180" => .Some(.Orient180)
+        "-270" => .Some(.Orient90)
+        "flip0" => .Some(.Flip0)
+        "flip90" => .Some(.Flip90)
+        "flip180" => .Some(.Flip180)
+        "flip270" => .Some(.Flip270)
+        "flip-90" => .Some(.Flip270)
+        "flip-180" => .Some(.Flip180)
+        "flip-270" => .Some(.Flip90)
+        _ => .None
+    }
+}
+
+/// Strict scrcpy v5.2 CLI orientation parser (accepts only the 8 canonical names).
+pub fn Orientation.parse_strict(s: str) -> Option<Orientation> {
+    match s {
+        "0" => .Some(.Orient0)
+        "90" => .Some(.Orient90)
+        "180" => .Some(.Orient180)
+        "270" => .Some(.Orient270)
+        "flip0" => .Some(.Flip0)
+        "flip90" => .Some(.Flip90)
+        "flip180" => .Some(.Flip180)
+        "flip270" => .Some(.Flip270)
+        _ => .None
+    }
+}
+
+/// Capture orientation setting matching scrcpy v5.2 `--capture-orientation`.
+@derive(Copy, Eq, Show)
+pub enum CaptureOrientation {
+    None
+    LockedInitial
+    Exact {
+        orientation: Orientation
+        locked: bool
+    }
+}
+
+/// Parses `--capture-orientation` (`@`, `@90`, `flip180`, etc.).
+pub fn CaptureOrientation.parse(s: str) -> Option<CaptureOrientation> {
+    if s.is_empty() {
+        return .None
+    }
+    if s.byte(0) == '@' {
+        if s.len() == 1 {
+            return .Some(.LockedInitial)
+        }
+        let rest: view str = s[1..]
+        let orient = Orientation.parse_strict(rest)?
+        return .Some(.Exact { orientation: orient, locked: true })
+    }
+    let orient = Orientation.parse_strict(s)?
+    .Some(.Exact { orientation: orient, locked: false })
+}
+
+/// Reports whether `c` represents the default unlocked `0` capture orientation.
+pub fn CaptureOrientation.is_default(c: CaptureOrientation) -> bool {
+    match c {
+        .None => true
+        .LockedInitial => false
+        .Exact { orientation, locked } => !locked && orientation == .Orient0
+    }
+}
+
+/// Formats `c` for the scrcpy v5.2 `capture_orientation=` server argument, or `.None` if default.
+pub fn CaptureOrientation.to_server_value(c: CaptureOrientation) -> Option<str> {
+    match c {
+        .None => .None
+        .LockedInitial => .Some("@")
+        .Exact { orientation, locked } => {
+            if !locked && orientation == .Orient0 {
+                return .None
+            }
+            let name = orientation.to_name()
+            if locked {
+                .Some("@$name")
+            } else {
+                .Some(name)
+            }
+        }
+    }
+}

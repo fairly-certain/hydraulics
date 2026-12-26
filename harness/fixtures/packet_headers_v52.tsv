@@ -1,0 +1,20 @@
+case_id	origin	header_hex	expected_status	kind	client_resized	width	height	config	key_frame	pts_us	size	error_variant	source_ref
+session_normal_1080x1920	derived	800000000000043800000780	ok	session	false	1080	1920						app/src/demuxer.c+server/Streamer.java
+session_client_resized_1080x2400	derived	800000010000043800000960	ok	session	true	1080	2400						app/src/demuxer.c+server/Streamer.java
+session_normal_1920x1080	derived	800000000000078000000438	ok	session	false	1920	1080						app/src/demuxer.c+server/Streamer.java
+session_client_resized_4k	derived	8000000100000f0000000870	ok	session	true	3840	2160						app/src/demuxer.c+server/Streamer.java
+media_config	derived	40000000000000000000001c	ok	media				true	false	0	28		app/src/demuxer.c+server/Streamer.java
+media_keyframe_100ms	derived	20000000000186a000001000	ok	media				false	true	100000	4096		app/src/demuxer.c+server/Streamer.java
+media_normal_pts_100ms	derived	00000000000186a000000200	ok	media				false	false	100000	512		app/src/demuxer.c+server/Streamer.java
+media_normal_pts_zero_min_size	derived	000000000000000000000001	ok	media				false	false	0	1		app/src/demuxer.c+server/Streamer.java
+media_normal_max_pts	derived	1fffffffffffffff00000004	ok	media				false	false	2305843009213693951	4		app/src/demuxer.c+server/Streamer.java
+media_keyframe_max_pts	derived	3fffffffffffffff00000004	ok	media				false	true	2305843009213693951	4		app/src/demuxer.c+server/Streamer.java
+media_max_size_64mib	derived	000000000000000104000000	ok	media				false	false	1	67108864		app/src/demuxer.c+server/Streamer.java
+err_truncated_empty	derived		error									Truncated	app/src/demuxer.c+server/Streamer.java
+err_truncated_11bytes	derived	0000000000000001000000	error									Truncated	app/src/demuxer.c+server/Streamer.java
+err_empty_packet_size_zero	derived	000000000000000100000000	error									EmptyPacket	app/src/demuxer.c+server/Streamer.java
+err_packet_too_large_64mib_plus_1	derived	000000000000000104000001	error									PacketTooLarge	app/src/demuxer.c+server/Streamer.java
+err_packet_too_large_u32_max	derived	0000000000000001ffffffff	error									PacketTooLarge	app/src/demuxer.c+server/Streamer.java
+err_invalid_config_with_keyframe	derived	600000000000000000000010	error									InvalidConfigFlags	pkg/proto/proto.blood+server/Streamer.java
+err_invalid_config_with_pts	derived	400000000000000100000010	error									InvalidConfigFlags	pkg/proto/proto.blood+server/Streamer.java
+err_invalid_config_with_keyframe_and_pts	derived	600000000000000100000010	error									InvalidConfigFlags	pkg/proto/proto.blood+server/Streamer.java

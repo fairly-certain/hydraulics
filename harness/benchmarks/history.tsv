@@ -1,0 +1,87 @@
+timestamp	phase	subject	version_or_commit	metric	value	unit	baseline_ref	delta_pct	notes
+2026-12-26T03:06:00Z	0	scrcpy-c-oracle	v5.2@ac19d5fc	packet_header_ns_per_iter	8.31	ns/iter	-	0.0	clang-21 -O3 -DNDEBUG -march=native 1M iters checksum=5171814478923914677
+2026-12-26T03:06:00Z	0	scrcpy-c-oracle	v5.2@ac19d5fc	control_msg_ns_per_iter	59.34	ns/iter	-	0.0	clang-21 -O3 -DNDEBUG -march=native 1M iters checksum=9975687338030371626
+2026-12-26T03:06:00Z	0	scrcpy-c-oracle	v5.2@ac19d5fc	device_msg_ns_per_iter	25.59	ns/iter	-	0.0	clang-21 -O3 -DNDEBUG -march=native 1M iters checksum=9007222709958624672
+2026-12-26T03:06:00Z	0	scrcpy-c-oracle	v5.2@ac19d5fc	orientation_ns_per_iter	1.55	ns/iter	-	0.0	clang-21 -O3 -DNDEBUG -march=native 1M iters checksum=11639757814129330549
+2026-12-26T03:06:00Z	0	scrcpy-c-oracle	v5.2@ac19d5fc	adb_parse_ns_per_iter	1361.77	ns/iter	-	0.0	clang-21 -O3 -DNDEBUG -march=native 1M iters checksum=4676859270750982501
+2026-12-26T03:06:00Z	0	scrcpy-c-oracle	v5.2@ac19d5fc	utf8_trunc_ns_per_iter	6.99	ns/iter	-	0.0	clang-21 -O3 -DNDEBUG -march=native 1M iters checksum=452632062394226688
+2026-12-26T03:06:00Z	0	scrcpy-c-oracle	v5.2@ac19d5fc	audiobuf_ns_per_iter	24.01	ns/iter	-	0.0	clang-21 -O3 -DNDEBUG -march=native 1M iters checksum=11827953513647997525
+2026-12-26T03:06:00Z	0	hydraulics-proto	phase0	packet_header_roundtrip_ns_per_iter	4.64	ns/iter	scrcpy-c-oracle:packet_header_ns_per_iter	-44.2	blood bench -O3 median (p95=6.22, peak_rss=2.1MiB, varying 4-kind loop)
+2026-12-26T03:07:05Z	0	scrcpy-v3.3.4	3.3.4	binary_size_bytes	24511992	bytes	-	0.0	host ~/.local/bin/scrcpy
+2026-12-26T03:07:05Z	0	scrcpy-v3.3.4	3.3.4	headless_record_device_ready_ms	391.79	ms	-	0.0	Pixel_5_API_35 1w+3r 3s PTY --no-audio
+2026-12-26T03:07:05Z	0	scrcpy-v3.3.4	3.3.4	headless_record_started_ms	456.25	ms	-	0.0	Pixel_5_API_35 1w+3r 3s PTY --no-audio
+2026-12-26T03:07:05Z	0	scrcpy-v3.3.4	3.3.4	headless_record_cpu_ms	152.32	ms	-	0.0	Pixel_5_API_35 1w+3r 3s PTY --no-audio
+2026-12-26T03:07:05Z	0	scrcpy-v3.3.4	3.3.4	headless_record_peak_rss_mib	14.86	MiB	-	0.0	Pixel_5_API_35 1w+3r 3s PTY --no-audio
+2026-12-26T03:07:05Z	0	scrcpy-v3.3.4	3.3.4	windowed_device_ready_ms	380.90	ms	-	0.0	Pixel_5_API_35 1080x2340 1w+3r 3s PTY SW decode
+2026-12-26T03:07:05Z	0	scrcpy-v3.3.4	3.3.4	windowed_renderer_ready_ms	711.63	ms	-	0.0	Pixel_5_API_35 1080x2340 1w+3r 3s PTY SW decode
+2026-12-26T03:07:05Z	0	scrcpy-v3.3.4	3.3.4	windowed_first_texture_ms	716.50	ms	-	0.0	Pixel_5_API_35 1080x2340 1w+3r 3s PTY SW decode
+2026-12-26T03:07:05Z	0	scrcpy-v3.3.4	3.3.4	windowed_cpu_ms	229.85	ms	-	0.0	Pixel_5_API_35 1080x2340 1w+3r 3s PTY SW decode
+2026-12-26T03:07:05Z	0	scrcpy-v3.3.4	3.3.4	windowed_peak_rss_mib	108.32	MiB	-	0.0	Pixel_5_API_35 1080x2340 1w+3r 3s PTY SW decode
+2026-12-26T03:07:05Z	0	scrcpy-v5.2	5.2	binary_size_bytes	34577656	bytes	scrcpy-v3.3.4:binary_size_bytes	+41.1	upstream prebuilt static linux-x86_64 v5.2
+2026-12-26T03:07:05Z	0	scrcpy-v5.2	5.2	headless_record_device_ready_ms	614.34	ms	scrcpy-v3.3.4:headless_record_device_ready_ms	+56.8	Pixel_5_API_35 1w+3r 3s PTY --no-audio
+2026-12-26T03:07:05Z	0	scrcpy-v5.2	5.2	headless_record_started_ms	694.49	ms	scrcpy-v3.3.4:headless_record_started_ms	+52.2	Pixel_5_API_35 1w+3r 3s PTY --no-audio
+2026-12-26T03:07:05Z	0	scrcpy-v5.2	5.2	headless_record_cpu_ms	302.68	ms	scrcpy-v3.3.4:headless_record_cpu_ms	+98.7	Pixel_5_API_35 1w+3r 3s PTY --no-audio
+2026-12-26T03:07:05Z	0	scrcpy-v5.2	5.2	headless_record_peak_rss_mib	31.89	MiB	scrcpy-v3.3.4:headless_record_peak_rss_mib	+114.6	Pixel_5_API_35 1w+3r 3s PTY --no-audio
+2026-12-26T03:07:05Z	0	scrcpy-v5.2	5.2	windowed_device_ready_ms	329.21	ms	scrcpy-v3.3.4:windowed_device_ready_ms	-13.6	Pixel_5_API_35 1080x2340 1w+3r 3s PTY VA-API
+2026-12-26T03:07:05Z	0	scrcpy-v5.2	5.2	windowed_renderer_ready_ms	497.00	ms	scrcpy-v3.3.4:windowed_renderer_ready_ms	-30.2	Pixel_5_API_35 1080x2340 1w+3r 3s PTY VA-API
+2026-12-26T03:07:05Z	0	scrcpy-v5.2	5.2	windowed_first_texture_ms	801.46	ms	scrcpy-v3.3.4:windowed_first_texture_ms	+11.9	Pixel_5_API_35 1080x2340 1w+3r 3s PTY VA-API
+2026-12-26T03:07:05Z	0	scrcpy-v5.2	5.2	windowed_cpu_ms	459.85	ms	scrcpy-v3.3.4:windowed_cpu_ms	+100.1	Pixel_5_API_35 1080x2340 1w+3r 3s PTY VA-API
+2026-12-26T03:07:05Z	0	scrcpy-v5.2	5.2	windowed_peak_rss_mib	131.95	MiB	scrcpy-v3.3.4:windowed_peak_rss_mib	+21.8	Pixel_5_API_35 1080x2340 1w+3r 3s PTY VA-API
+2026-12-26T03:37:56Z	1	hydraulics-proto	phase1-neon-approved	packet_header_ns_per_iter	3.86	ns/iter	scrcpy-c-oracle:packet_header_ns_per_iter	-53.5	blood bench -O3 median (p95=5.97, fence+black_box, 1M checksum=5171814478923914677)
+2026-12-26T03:37:56Z	1	hydraulics-proto	phase1-neon-approved	control_msg_ns_per_iter	48.92	ns/iter	scrcpy-c-oracle:control_msg_ns_per_iter	-17.6	blood bench -O3 median (p95=55.64, real public serialize_* APIs, 1M checksum=9975687338030371626)
+2026-12-26T03:37:56Z	1	hydraulics-proto	phase1-neon-approved	device_msg_ns_per_iter	18.27	ns/iter	scrcpy-c-oracle:device_msg_ns_per_iter	-28.6	blood bench -O3 median (p95=19.12, 1M checksum=9007222709958624672)
+2026-12-26T03:37:56Z	1	hydraulics-proto	phase1-neon-approved	utf8_trunc_ns_per_iter	3.13	ns/iter	scrcpy-c-oracle:utf8_trunc_ns_per_iter	-55.2	blood bench -O3 median (p95=3.33, 1M checksum=452632062394226688)
+2026-12-26T03:37:56Z	1	hydraulics-core	phase1-neon-approved	orientation_ns_per_iter	1.20	ns/iter	scrcpy-c-oracle:orientation_ns_per_iter	-22.6	blood bench -O3 median (p95=1.93, 1M checksum=11639757814129330549)
+2026-12-26T03:37:56Z	1	hydraulics-core	phase1-neon-approved	audiobuf_ns_per_iter	15.77	ns/iter	scrcpy-c-oracle:audiobuf_ns_per_iter	-34.3	blood bench -O3 median (p95=22.46, 1M checksum=11827953513647997525)
+2026-12-26T04:07:03Z	2	hydraulics-adb	phase2-neon-approved	adb_parse_ns_per_iter	587.3	ns/iter	scrcpy-c-oracle:adb_parse_ns_per_iter	-56.9	blood bench -O3 median (p95=814.6, 1M checksum=4676859270750982501)
+2026-12-26T04:07:03Z	2	hydraulics-p2-poll	phase2-neon-approved	binary_size_bytes	981328	bytes	scrcpy-v5.2:binary_size_bytes	-97.2	release stripped hydraulics binary (vs 34.6 MB scrcpy v5.2)
+2026-12-26T04:07:03Z	2	hydraulics-p2-poll	phase2-neon-approved	loopback_device_ready_ms	183.81	ms	scrcpy-v5.2:headless_record_device_ready_ms	-70.1	Pixel_5_API_35 1w+3r 3s PTY zero-subprocess ADB Smart-Socket + Poll
+2026-12-26T04:07:03Z	2	hydraulics-p2-poll	phase2-neon-approved	loopback_first_frame_ms	418.44	ms	scrcpy-v5.2:headless_record_started_ms	-39.7	Pixel_5_API_35 first H.264 keyframe arrived (zero-subprocess Smart-Socket)
+2026-12-26T04:07:03Z	2	hydraulics-p2-poll	phase2-neon-approved	loopback_cpu_ms	5.17	ms	scrcpy-v5.2:headless_record_cpu_ms	-98.3	Pixel_5_API_35 3s Poll-multiplexed demux (down from 28.94ms pre-Poll)
+2026-12-26T04:07:03Z	2	hydraulics-p2-poll	phase2-neon-approved	loopback_peak_rss_mib	15.31	MiB	scrcpy-v5.2:headless_record_peak_rss_mib	-52.0	Pixel_5_API_35 3s Poll-multiplexed demux (steady_allocs=0)
+2026-12-26T04:36:44Z	3	hydraulics-p3-vk-wl	phase3-neon-approved	binary_size_bytes	1448792	bytes	scrcpy-v5.2:binary_size_bytes	-95.8	release hydraulics with Vulkan Video + Wayland + SDL3 + pkg/image (vs 34.6 MB scrcpy v5.2)
+2026-12-26T04:36:44Z	3	hydraulics-p3-vk-wl	phase3-neon-approved	windowed_device_ready_ms	185.22	ms	scrcpy-v5.2:windowed_device_ready_ms	-43.7	Pixel_5_API_35 1080x2340 1w+3r 3s PTY Vulkan-Video + Vulkan-Wayland
+2026-12-26T04:36:44Z	3	hydraulics-p3-vk-wl	phase3-neon-approved	windowed_renderer_ready_ms	346.09	ms	scrcpy-v5.2:windowed_renderer_ready_ms	-30.4	Pixel_5_API_35 1080x2340 1w+3r 3s PTY Vulkan-Video + Vulkan-Wayland
+2026-12-26T04:36:44Z	3	hydraulics-p3-vk-wl	phase3-neon-approved	windowed_first_texture_ms	437.41	ms	scrcpy-v5.2:windowed_first_texture_ms	-45.4	Pixel_5_API_35 1080x2340 1w+3r 3s PTY Vulkan-Video + Vulkan-Wayland (dropped=0, steady_allocs=0)
+2026-12-26T04:36:44Z	3	hydraulics-p3-vk-wl	phase3-neon-approved	windowed_cpu_ms	182.59	ms	scrcpy-v5.2:windowed_cpu_ms	-60.3	Pixel_5_API_35 1080x2340 1w+3r 3s PTY Vulkan-Video + Vulkan-Wayland
+2026-12-26T04:36:44Z	3	hydraulics-p3-vk-wl	phase3-neon-approved	windowed_peak_rss_mib	99.00	MiB	scrcpy-v5.2:windowed_peak_rss_mib	-25.0	Pixel_5_API_35 1080x2340 1w+3r 3s PTY Vulkan-Video + Vulkan-Wayland
+2026-12-26T04:36:44Z	3	hydraulics-p3-sdl3	phase3-neon-approved	windowed_first_texture_ms	768.46	ms	scrcpy-v5.2:windowed_first_texture_ms	-4.1	Pixel_5_API_35 1080x2340 1w+3r 3s PTY Vulkan-Video + SDL3 fallback
+2026-12-26T04:36:44Z	3	hydraulics-p3-sdl3	phase3-neon-approved	windowed_cpu_ms	480.52	ms	scrcpy-v5.2:windowed_cpu_ms	+4.5	Pixel_5_API_35 1080x2340 1w+3r 3s PTY Vulkan-Video + SDL3 fallback
+2026-12-26T04:36:44Z	3	hydraulics-p3-sdl3	phase3-neon-approved	windowed_peak_rss_mib	171.32	MiB	scrcpy-v5.2:windowed_peak_rss_mib	+29.8	Pixel_5_API_35 1080x2340 1w+3r 3s PTY Vulkan-Video + SDL3 fallback
+2026-12-26T05:37:00Z	4	hydraulics-p4-record	phase4-neon-approved	binary_size_bytes	1702760	bytes	scrcpy-v5.2:binary_size_bytes	-95.1	release hydraulics with PipeWire, pure-Blood FLAC/WAV, MKV/MP4 muxer, V4L2, libusb AOA2, focus IPC
+2026-12-26T05:37:00Z	4	hydraulics-p4-record	phase4-neon-approved	headless_record_device_ready_ms	186.79	ms	scrcpy-v5.2:headless_record_device_ready_ms	-69.6	Pixel_5_API_35 1w+3r 3s PTY --no-audio --no-window --record=*.mkv (-52.3% vs v3.3.4)
+2026-12-26T05:37:00Z	4	hydraulics-p4-record	phase4-neon-approved	headless_record_started_ms	427.18	ms	scrcpy-v5.2:headless_record_started_ms	-38.5	Pixel_5_API_35 1w+3r 3s PTY --no-audio --no-window --record=*.mkv (-6.4% vs v3.3.4, steady_allocs=0)
+2026-12-26T05:37:00Z	4	hydraulics-p4-record	phase4-neon-approved	headless_record_cpu_ms	25.09	ms	scrcpy-v5.2:headless_record_cpu_ms	-91.7	Pixel_5_API_35 1w+3r 3s PTY --no-audio --no-window --record=*.mkv (-83.5% vs v3.3.4)
+2026-12-26T05:37:00Z	4	hydraulics-p4-record	phase4-neon-approved	headless_record_peak_rss_mib	35.55	MiB	scrcpy-v5.2:headless_record_peak_rss_mib	+11.5	Pixel_5_API_35 1w+3r 3s PTY --no-audio --no-window --record=*.mkv
+2026-12-26T05:37:00Z	4	hydraulics-p4-vk-wl	phase4-neon-approved	windowed_device_ready_ms	174.00	ms	scrcpy-v5.2:windowed_device_ready_ms	-47.1	Pixel_5_API_35 1080x2340 1w+3r 3s PTY Vulkan-Video + Vulkan-Wayland (--no-audio, -6.1% vs p3)
+2026-12-26T05:37:00Z	4	hydraulics-p4-vk-wl	phase4-neon-approved	windowed_renderer_ready_ms	346.36	ms	scrcpy-v5.2:windowed_renderer_ready_ms	-30.3	Pixel_5_API_35 1080x2340 1w+3r 3s PTY Vulkan-Video + Vulkan-Wayland
+2026-12-26T05:37:00Z	4	hydraulics-p4-vk-wl	phase4-neon-approved	windowed_first_texture_ms	431.44	ms	scrcpy-v5.2:windowed_first_texture_ms	-46.2	Pixel_5_API_35 1080x2340 1w+3r 3s PTY Vulkan-Video + Vulkan-Wayland (dropped=0, steady_allocs=0)
+2026-12-26T05:37:00Z	4	hydraulics-p4-vk-wl	phase4-neon-approved	windowed_cpu_ms	182.59	ms	scrcpy-v5.2:windowed_cpu_ms	-60.3	Pixel_5_API_35 1080x2340 1w+3r 3s PTY Vulkan-Video + Vulkan-Wayland
+2026-12-26T05:37:00Z	4	hydraulics-p4-vk-wl	phase4-neon-approved	windowed_peak_rss_mib	99.91	MiB	scrcpy-v5.2:windowed_peak_rss_mib	-24.3	Pixel_5_API_35 1080x2340 1w+3r 3s PTY Vulkan-Video + Vulkan-Wayland
+2026-12-26T05:37:00Z	4	hydraulics-jitter	phase4-neon-approved	wifi_drops_per_500	9	drops	static_0ms:462	-98.1	std.sim.NetEnv HomeWifi seed=202 (4..12 across 5 seeds; causal 22; mean playout 21.6ms vs 50ms static)
+2026-12-26T05:37:00Z	4	hydraulics-jitter	phase4-neon-approved	congested_drops_per_500	1	drops	static_0ms:81	-98.8	std.sim.NetEnv CongestedBurstRecovery seed=303 (1 across all 5 seeds; playout 10.4ms; recovers to 0us)
+2026-12-26T06:14:00Z	5	arm64-java-v52-m1280	scrcpy-server-v5.2	arm64_device_ready_ms	376.32	ms	-	0.0	real ARM64 Android 14 USB phone 576x1280 1w+3r 3s PTY (--no-audio --no-control) via hydraulics client
+2026-12-26T06:14:00Z	5	arm64-java-v52-m1280	scrcpy-server-v5.2	arm64_first_texture_ms	733.60	ms	-	0.0	real ARM64 Android 14 USB phone 576x1280 1w+3r 3s PTY (max=947.4ms, 12274 LOC Java)
+2026-12-26T06:14:00Z	5	arm64-blood-m1280	phase5-neon-approved	arm64_device_ready_ms	333.67	ms	arm64-java-v52-m1280:arm64_device_ready_ms	-11.3	real ARM64 Android 14 USB phone 576x1280 1w+3r 3s PTY (max=345.8ms vs 577.4ms, 270KB Blood cdylib + 2386 LOC Java)
+2026-12-26T06:14:00Z	5	arm64-blood-m1280	phase5-neon-approved	arm64_first_texture_ms	712.02	ms	arm64-java-v52-m1280:arm64_first_texture_ms	-2.9	real ARM64 Android 14 USB phone 576x1280 1w+3r 3s PTY (max=727.9ms -23.2%, frames=17-18 vs 15-17, dropped=0, steady_allocs=0)
+2026-12-26T06:46:00Z	6	hydraulics-p6-opt3	phase6-neon-approved	packet_header_ns_per_iter	3.57	ns/iter	scrcpy-c-oracle:packet_header_ns_per_iter	-48.0	--release --opt 3 1M iters vs paired C 6.86ns (1.92x faster, checksum=5171814478923914677)
+2026-12-26T06:46:00Z	6	hydraulics-p6-opt3	phase6-neon-approved	control_msg_ns_per_iter	40.60	ns/iter	scrcpy-c-oracle:control_msg_ns_per_iter	-2.7	--release --opt 3 1M iters vs paired C 41.74ns (1.03x faster, flipped from 0.94x, checksum=9975687338030371626)
+2026-12-26T06:46:00Z	6	hydraulics-p6-opt3	phase6-neon-approved	device_msg_ns_per_iter	16.55	ns/iter	scrcpy-c-oracle:device_msg_ns_per_iter	-19.3	--release --opt 3 1M iters vs paired C 20.52ns (1.24x faster, checksum=9007222709958624672)
+2026-12-26T06:46:00Z	6	hydraulics-p6-opt3	phase6-neon-approved	orientation_ns_per_iter	0.81	ns/iter	scrcpy-c-oracle:orientation_ns_per_iter	-30.2	--release --opt 3 1M iters vs paired C 1.16ns (1.43x faster, checksum=11639757814129330549)
+2026-12-26T06:46:00Z	6	hydraulics-p6-opt3	phase6-neon-approved	adb_parse_ns_per_iter	531.10	ns/iter	scrcpy-c-oracle:adb_parse_ns_per_iter	-39.5	--release --opt 3 100k iters vs paired C 877.69ns (1.65x faster, checksum=4934950849882861061)
+2026-12-26T06:46:00Z	6	hydraulics-p6-opt3	phase6-neon-approved	utf8_trunc_ns_per_iter	1.79	ns/iter	scrcpy-c-oracle:utf8_trunc_ns_per_iter	-55.1	--release --opt 3 1M iters vs paired C 3.99ns (2.23x faster, checksum=452632062394226688)
+2026-12-26T06:46:00Z	6	hydraulics-p6-opt3	phase6-neon-approved	audiobuf_ns_per_iter	12.46	ns/iter	scrcpy-c-oracle:audiobuf_ns_per_iter	-28.5	--release --opt 3 1M iters vs paired C 17.42ns (1.40x faster, checksum=11827953513647997525)
+2026-12-26T06:46:00Z	6	hydraulics-p6-vk-wl	phase6-neon-approved	binary_size_bytes	1743728	bytes	scrcpy-v5.2:binary_size_bytes	-95.0	--release --opt 3 shared-VkDevice zero-copy NV12 shader + AVX2 + PipeWire + muxer + V4L2 + OTG
+2026-12-26T06:46:00Z	6	hydraulics-p6-vk-wl	phase6-neon-approved	windowed_device_ready_ms	183.80	ms	scrcpy-v5.2:windowed_device_ready_ms	-44.2	Pixel_5_API_35 1080x2340 1w+3r 3s PTY --no-audio (-51.7% vs v3.3.4)
+2026-12-26T06:46:00Z	6	hydraulics-p6-vk-wl	phase6-neon-approved	windowed_renderer_ready_ms	291.50	ms	scrcpy-v5.2:windowed_renderer_ready_ms	-41.3	Pixel_5_API_35 1080x2340 1w+3r 3s PTY (-15.8% vs p4, -59.0% vs v3.3.4, overlapped vdec + shared VkDevice)
+2026-12-26T06:46:00Z	6	hydraulics-p6-vk-wl	phase6-neon-approved	windowed_first_texture_ms	414.01	ms	scrcpy-v5.2:windowed_first_texture_ms	-48.3	Pixel_5_API_35 1080x2340 1w+3r 3s PTY (-4.0% vs p4, -42.2% vs v3.3.4, dropped=0, steady_allocs=0)
+2026-12-26T06:46:00Z	6	hydraulics-p6-vk-wl	phase6-neon-approved	windowed_cpu_ms	71.15	ms	scrcpy-v5.2:windowed_cpu_ms	-84.5	Pixel_5_API_35 1080x2340 1w+3r 3s PTY (-61.0% vs p4 182.6ms, -69.0% vs v3.3.4 229.9ms, 6.46x less CPU than v5.2)
+2026-12-26T06:46:00Z	6	hydraulics-p6-vk-wl	phase6-neon-approved	windowed_peak_rss_mib	91.37	MiB	scrcpy-v5.2:windowed_peak_rss_mib	-30.8	Pixel_5_API_35 1080x2340 1w+3r 3s PTY (-8.5% vs p4 99.9MiB, -15.6% vs v3.3.4 108.3MiB)
+2026-12-26T06:46:00Z	6	hydraulics-p6-vk-wl	phase6-neon-approved	host_decode_p50_us	202	us	hydraulics-p5-vk-wl:2324	-91.3	Zero-copy shared-VkDevice AVVkFrame (1080x2340 H.264 on Radeon 780M; 192us with live PipeWire)
+2026-12-26T06:46:00Z	6	hydraulics-p6-vk-wl	phase6-neon-approved	host_present_p50_us	162	us	hydraulics-p5-vk-wl:6674	-97.6	Zero-copy GPU NV12->RGB shader + timeline semaphore (163us with live PipeWire; 41.2x faster than p4)
+2026-12-26T06:46:00Z	6	hydraulics-p6-vk-wl	phase6-neon-approved	host_total_p50_us	391	us	hydraulics-p5-vk-wl:8881	-95.6	0.39ms median host decode+present (371us with live PipeWire, dropped=0, steady_allocs=0)
+2026-12-26T06:46:00Z	6	hydraulics-p6-sdl3	phase6-neon-approved	windowed_first_texture_ms	704.33	ms	scrcpy-v5.2:windowed_first_texture_ms	-12.1	Pixel_5_API_35 1080x2340 1w+3r 3s PTY SDL3 fallback (-8.3% vs p3 768.5ms)
+2026-12-26T06:46:00Z	6	hydraulics-p6-sdl3	phase6-neon-approved	windowed_cpu_ms	419.65	ms	scrcpy-v5.2:windowed_cpu_ms	-8.7	Pixel_5_API_35 1080x2340 1w+3r 3s PTY SDL3 fallback (-12.7% vs p3 480.5ms via AVX2 SIMD)
+2026-12-26T06:46:00Z	6	hydraulics-p6-record	phase6-neon-approved	headless_record_device_ready_ms	176.59	ms	scrcpy-v5.2:headless_record_device_ready_ms	-71.3	Pixel_5_API_35 1w+3r 3s PTY --no-audio --no-window --record=*.mkv (-54.9% vs v3.3.4)
+2026-12-26T06:46:00Z	6	hydraulics-p6-record	phase6-neon-approved	headless_record_started_ms	405.79	ms	scrcpy-v5.2:headless_record_started_ms	-41.6	Pixel_5_API_35 1w+3r 3s PTY (-5.0% vs p4 427.2ms, -11.1% vs v3.3.4 456.3ms, steady_allocs=0)
+2026-12-26T06:46:00Z	6	hydraulics-p6-record	phase6-neon-approved	headless_record_cpu_ms	25.80	ms	scrcpy-v5.2:headless_record_cpu_ms	-91.5	Pixel_5_API_35 1w+3r 3s PTY (-83.1% vs v3.3.4 152.3ms)

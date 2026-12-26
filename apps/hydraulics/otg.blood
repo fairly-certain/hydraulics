@@ -1,0 +1,419 @@
+namespace hydraulics
+
+const OTG_POLL_INTERVAL_NS: u64 = 8_000_000
+const OTG_EVENT_BATCH: u64 = 32
+const OTG_WIN_W: u32 = 320
+const OTG_WIN_H: u32 = 240
+
+priv fn host_key_to_hid_scancode(key: hydraulics.core.HostKeyCode) -> u8 {
+    match key {
+        .A => 0x04
+        .B => 0x05
+        .C => 0x06
+        .D => 0x07
+        .E => 0x08
+        .F => 0x09
+        .G => 0x0A
+        .H => 0x0B
+        .I => 0x0C
+        .J => 0x0D
+        .K => 0x0E
+        .L => 0x0F
+        .M => 0x10
+        .N => 0x11
+        .O => 0x12
+        .P => 0x13
+        .Q => 0x14
+        .R => 0x15
+        .S => 0x16
+        .T => 0x17
+        .U => 0x18
+        .V => 0x19
+        .W => 0x1A
+        .X => 0x1B
+        .Y => 0x1C
+        .Z => 0x1D
+        .Digit1 => 0x1E
+        .Digit2 => 0x1F
+        .Digit3 => 0x20
+        .Digit4 => 0x21
+        .Digit5 => 0x22
+        .Digit6 => 0x23
+        .Digit7 => 0x24
+        .Digit8 => 0x25
+        .Digit9 => 0x26
+        .Digit0 => 0x27
+        .Return => 0x28
+        .Escape => 0x29
+        .Backspace => 0x2A
+        .Tab => 0x2B
+        .Space => 0x2C
+        .Minus => 0x2D
+        .Equals => 0x2E
+        .LeftBracket => 0x2F
+        .RightBracket => 0x30
+        .Backslash => 0x31
+        .Semicolon => 0x33
+        .Quote => 0x34
+        .Backquote => 0x35
+        .Comma => 0x36
+        .Period => 0x37
+        .Slash => 0x38
+        .CapsLock => 0x39
+        .F1 => 0x3A
+        .F2 => 0x3B
+        .F3 => 0x3C
+        .F4 => 0x3D
+        .F5 => 0x3E
+        .F6 => 0x3F
+        .F7 => 0x40
+        .F8 => 0x41
+        .F9 => 0x42
+        .F10 => 0x43
+        .F11 => 0x44
+        .F12 => 0x45
+        .Insert => 0x49
+        .Home => 0x4A
+        .PageUp => 0x4B
+        .Delete => 0x4C
+        .End => 0x4D
+        .PageDown => 0x4E
+        .Right => 0x4F
+        .Left => 0x50
+        .Down => 0x51
+        .Up => 0x52
+        .NumLock => 0x53
+        .KpDivide => 0x54
+        .KpMultiply => 0x55
+        .KpMinus => 0x56
+        .KpPlus => 0x57
+        .KpEnter => 0x58
+        .Kp1 => 0x59
+        .Kp2 => 0x5A
+        .Kp3 => 0x5B
+        .Kp4 => 0x5C
+        .Kp5 => 0x5D
+        .Kp6 => 0x5E
+        .Kp7 => 0x5F
+        .Kp8 => 0x60
+        .Kp9 => 0x61
+        .Kp0 => 0x62
+        .KpPeriod => 0x63
+        .KpEquals => 0x67
+        .LCtrl => 0xE0
+        .LShift => 0xE1
+        .LAlt => 0xE2
+        .LSuper => 0xE3
+        .RCtrl => 0xE4
+        .RShift => 0xE5
+        .RAlt => 0xE6
+        .RSuper => 0xE7
+        _ => 0x00
+    }
+}
+
+priv fn hid_mouse_button_bit(btn: hydraulics.core.HostMouseButton) -> u8 {
+    match btn {
+        .Left => hydraulics.core.HID_MOUSE_BUTTON_LEFT
+        .Right => hydraulics.core.HID_MOUSE_BUTTON_RIGHT
+        .Middle => hydraulics.core.HID_MOUSE_BUTTON_MIDDLE
+        .X1 => hydraulics.core.HID_MOUSE_BUTTON_X1
+        .X2 => hydraulics.core.HID_MOUSE_BUTTON_X2
+        .Unknown => 0
+    }
+}
+
+/// Probes direct USB availability when `--direct-usb` is requested, logging diagnostics
+/// before falling back to ADB Smart-Socket when exclusive USB access is unavailable.
+pub fn probe_direct_usb_fallback(
+    options: hydraulics.core.Options,
+) needs { std.sys.Stdio, hydraulics.media.native.IoSinkSys } {
+    if !options.direct_usb {
+        return
+    }
+    let usb_ver = hydraulics.media.native.probe_usb_version()
+    if usb_ver == 0 {
+        std.sys.Stdio.eprintln("[hydraulics] warn: --direct-usb requested but libusb-1.0.so.0 is unavailable; falling back to ADB smart-socket")
+        return
+    }
+    let adb_count = hydraulics.media.native.count_adb_devices() catch {
+        e => {
+            std.sys.Stdio.eprintln("[hydraulics] warn: --direct-usb enumeration failed (${e}); falling back to ADB smart-socket")
+            return
+        }
+    }
+    if adb_count <= 0 {
+        write_line("INFO: Direct USB probe: libusb=$usb_ver adb_usb_devices=$adb_count (using ADB smart-socket)")
+        return
+    }
+    match try hydraulics.media.native.UsbDevice.open_adb(options.serial) {
+        .Ok(usb) => {
+            let mps = usb.max_packet_size()
+            hydraulics.media.native.UsbDevice.close(move usb)
+            write_line("INFO: Direct USB probe: claimed ADB interface (wMaxPacketSize=$mps); continuing over ADB smart-socket for scrcpy server transport")
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("[hydraulics] warn: --direct-usb found $adb_count USB ADB device(s) but could not claim exclusively (${e}); falling back to ADB smart-socket")
+        }
+    }
+}
+
+/// Runs pure AOA2 HID over direct USB (`--otg`), bypassing the ADB server entirely.
+pub fn run_otg(
+    options: hydraulics.core.Options,
+) -> u8 needs {
+    std.sys.Poll,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.Sdl3Sys,
+    hydraulics.media.native.IoSinkSys,
+} {
+    if options.no_window {
+        std.sys.Stdio.eprintln("[hydraulics] error: --otg requires an input window unless interactive")
+        return 2
+    }
+
+    let want_kb = !(options.keyboard_mode is .Disabled)
+    let want_mouse = !(options.mouse_mode is .Disabled)
+    let serial: Option<str> = match options.serial {
+        .Some(s) => .Some(s.clone())
+        .None => std.sys.Env.var_non_empty("ANDROID_SERIAL")
+    }
+
+    let usb = hydraulics.media.native.UsbDevice.open_aoa(serial) catch {
+        e => {
+            std.sys.Stdio.eprintln("[hydraulics] error: failed opening direct USB AOA device for --otg: ${e}")
+            return 1
+        }
+    }
+    let kb_registered = false
+    let mouse_registered = false
+    defer {
+        if kb_registered {
+            let _ = try usb.aoa_unregister_hid(hydraulics.core.HID_ID_KEYBOARD)
+        }
+        if mouse_registered {
+            let _ = try usb.aoa_unregister_hid(hydraulics.core.HID_ID_MOUSE)
+        }
+        hydraulics.media.native.UsbDevice.close(move usb)
+    }
+
+    if want_kb {
+        let kb_desc = hydraulics.core.HID_KEYBOARD_REPORT_DESC
+        if (try usb.aoa_register_hid(hydraulics.core.HID_ID_KEYBOARD, kb_desc.len().to_u16())) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] error: AOA2 register keyboard HID failed: ${e}")
+            return 1
+        }
+        kb_registered = true
+        if (try usb.aoa_set_hid_report_desc(hydraulics.core.HID_ID_KEYBOARD, kb_desc)) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] error: AOA2 keyboard report desc failed: ${e}")
+            return 1
+        }
+    }
+
+    if want_mouse {
+        let m_desc = hydraulics.core.HID_MOUSE_REPORT_DESC
+        if (try usb.aoa_register_hid(hydraulics.core.HID_ID_MOUSE, m_desc.len().to_u16())) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] error: AOA2 register mouse HID failed: ${e}")
+            return 1
+        }
+        mouse_registered = true
+        if (try usb.aoa_set_hid_report_desc(hydraulics.core.HID_ID_MOUSE, m_desc)) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] error: AOA2 mouse report desc failed: ${e}")
+            return 1
+        }
+    }
+
+    write_line("INFO: OTG mode active (wMaxPacketSize=${usb.max_packet_size()}, keyboard=$kb_registered, mouse=$mouse_registered)")
+
+    let start_ns = std.sys.Clock.now()
+    let has_limit = options.time_limit_ms > 0
+    let limit_deadline_ns: u64 = if has_limit {
+        start_ns.saturating_add(options.time_limit_ms.saturating_mul(1_000_000))
+    } else {
+        0
+    }
+
+    let poller = std.sys.Poll.open() catch {
+        e => {
+            std.sys.Stdio.eprintln("[hydraulics] error: failed opening poller for --otg: ${e}")
+            return 1
+        }
+    }
+    defer {
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+
+    let title = match options.window_title {
+        .Some(t) => if !t.is_empty() { t.clone() } else { "hydraulics (OTG)" }
+        .None => "hydraulics (OTG)"
+    }
+    let window: ActiveWindow = .None
+    let wl_fd: i32 = -1
+    defer {
+        if wl_fd >= 0 {
+            let _ = try std.sys.Poll.deregister(mut poller, wl_fd)
+        }
+        window.close()
+    }
+    match open_window_for_session(options, title, OTG_WIN_W, OTG_WIN_H, mut poller) {
+        .Ok((opened_win, opened_fd)) => {
+            ActiveWindow.close(std.mem.replace(mut window, move opened_win))
+            wl_fd = opened_fd
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+            return 1
+        }
+    }
+
+    let is_wayland = window is .Wayland(_)
+    if mouse_registered {
+        match move std.mem.replace(mut window, .None) {
+            .Wayland(win) => {
+                if (try win.set_relative_pointer(true)) is .Err(e) {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: failed enabling Wayland relative pointer for --otg: ${e}")
+                }
+                ActiveWindow.close(std.mem.replace(mut window, .Wayland(move win)))
+            }
+            .Sdl3(win) => {
+                if (try win.set_relative_mouse(true)) is .Err(e) {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: failed enabling SDL3 relative mouse for --otg: ${e}")
+                }
+                ActiveWindow.close(std.mem.replace(mut window, .Sdl3(move win)))
+            }
+            .None => ()
+        }
+    }
+    let ev_buf: Vec<hydraulics.media.native.InputEvent> = Vec.filled(
+        OTG_EVENT_BATCH,
+        hydraulics.media.native.empty_input_event(),
+    )
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let kb_state = hydraulics.core.HidKeyboardState.new()
+    let mouse_state = hydraulics.core.HidMouseState.new()
+    let mouse_buttons: u8 = 0
+    let stop_loop = false
+    let exit_code: u8 = 0
+
+    while !stop_loop {
+        let now_ns = std.sys.Clock.now()
+        if has_limit && now_ns >= limit_deadline_ns {
+            break
+        }
+        let timeout_opt: Option<u64> = if window is .Sdl3(_) {
+            if has_limit {
+                .Some(std.num.min(remaining_ns(limit_deadline_ns, now_ns), OTG_POLL_INTERVAL_NS))
+            } else {
+                .Some(OTG_POLL_INTERVAL_NS)
+            }
+        } else if has_limit {
+            .Some(remaining_ns(limit_deadline_ns, now_ns))
+        } else {
+            .None
+        }
+        events.clear()
+        let _n = std.sys.Poll.wait(mut poller, mut events, timeout_opt) catch {
+            e => {
+                std.sys.Stdio.eprintln("[hydraulics] error: OTG poll failed: ${e}")
+                exit_code = 1
+                break
+            }
+        }
+        loop {
+            let count: u64 = match move std.mem.replace(mut window, .None) {
+                .None => 0
+                .Wayland(win) => {
+                    let c: u64 = match try win.poll_events(mut ev_buf.items.slice_mut(0, OTG_EVENT_BATCH)) {
+                        .Ok(n) => n.to_u64()
+                        .Err(e) => {
+                            std.sys.Stdio.eprintln("[hydraulics] warn: OTG wayland poll_events failed: ${e}")
+                            stop_loop = true
+                            0
+                        }
+                    }
+                    ActiveWindow.close(std.mem.replace(mut window, .Wayland(move win)))
+                    c
+                }
+                .Sdl3(win) => {
+                    let c: u64 = match try win.poll_events(mut ev_buf.items.slice_mut(0, OTG_EVENT_BATCH)) {
+                        .Ok(n) => n
+                        .Err(e) => {
+                            std.sys.Stdio.eprintln("[hydraulics] warn: OTG sdl3 poll_events failed: ${e}")
+                            stop_loop = true
+                            0
+                        }
+                    }
+                    ActiveWindow.close(std.mem.replace(mut window, .Sdl3(move win)))
+                    c
+                }
+            }
+            if count == 0 {
+                break
+            }
+            for i in 0..count {
+                let ev = ev_buf[i]
+                if ev.kind == hydraulics.media.native.EV_QUIT {
+                    stop_loop = true
+                    break
+                }
+                if kb_registered && (ev.kind == hydraulics.media.native.EV_KEY_DOWN || ev.kind == hydraulics.media.native.EV_KEY_UP) {
+                    let host_key = if is_wayland {
+                        evdev_to_host_key(ev.code)
+                    } else {
+                        sdl_scancode_to_host_key(ev.code)
+                    }
+                    let sc = host_key_to_hid_scancode(host_key)
+                    let changed = if ev.kind == hydraulics.media.native.EV_KEY_DOWN {
+                        kb_state.press(sc)
+                    } else {
+                        kb_state.release(sc)
+                    }
+                    if changed {
+                        let report = kb_state.to_report()
+                        if (try usb.aoa_send_hid_event(hydraulics.core.HID_ID_KEYBOARD, report)) is .Err(e) {
+                            std.sys.Stdio.eprintln("[hydraulics] warn: OTG keyboard HID send failed: ${e}")
+                        }
+                    }
+                } else if mouse_registered && (ev.kind == hydraulics.media.native.EV_MOUSE_DOWN || ev.kind == hydraulics.media.native.EV_MOUSE_UP) {
+                    let bit = hid_mouse_button_bit(mouse_button_from_event(ev.code, is_wayland))
+                    if ev.kind == hydraulics.media.native.EV_MOUSE_DOWN {
+                        mouse_buttons |= bit
+                    } else {
+                        mouse_buttons &= ~bit
+                    }
+                    let report = hydraulics.core.HidMouseReport.click(mouse_buttons).to_bytes()
+                    if (try usb.aoa_send_hid_event(hydraulics.core.HID_ID_MOUSE, report)) is .Err(e) {
+                        std.sys.Stdio.eprintln("[hydraulics] warn: OTG mouse button HID send failed: ${e}")
+                    }
+                } else if mouse_registered && ev.kind == hydraulics.media.native.EV_MOUSE_MOVE {
+                    let report = hydraulics.core.HidMouseReport.motion(mouse_buttons, ev.dx, ev.dy).to_bytes()
+                    if (try usb.aoa_send_hid_event(hydraulics.core.HID_ID_MOUSE, report)) is .Err(e) {
+                        std.sys.Stdio.eprintln("[hydraulics] warn: OTG mouse move HID send failed: ${e}")
+                    }
+                } else if mouse_registered && ev.kind == hydraulics.media.native.EV_MOUSE_WHEEL {
+                    if mouse_state.apply_scroll(ev.dx.to_f32() / 120.0, ev.dy.to_f32() / 120.0) is .Some(wrep) {
+                        let report_with_btns = hydraulics.core.HidMouseReport {
+                            buttons: mouse_buttons & 0x1F
+                            dx: 0
+                            dy: 0
+                            vwheel: wrep.vwheel
+                            hwheel: wrep.hwheel
+                        }
+                        let report = report_with_btns.to_bytes()
+                        if (try usb.aoa_send_hid_event(hydraulics.core.HID_ID_MOUSE, report)) is .Err(e) {
+                            std.sys.Stdio.eprintln("[hydraulics] warn: OTG mouse wheel HID send failed: ${e}")
+                        }
+                    }
+                }
+            }
+            if stop_loop || count < OTG_EVENT_BATCH {
+                break
+            }
+        }
+    }
+    exit_code
+}

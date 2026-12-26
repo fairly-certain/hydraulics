@@ -1,0 +1,155 @@
+namespace hydraulics.server
+
+/// Computes the inverse 2D affine transform matching `com.genymobile.scrcpy.video.VideoFilter`
+/// (crop, orientation/flip, arbitrary angle around center with aspect ratio), returning `.None`
+/// if dimensions or crop bounds are invalid.
+@budget(max_heap_allocs: 0)
+pub fn compute_video_filter_inverse(
+    display_w: i32,
+    display_h: i32,
+    orient_ord: i32,
+    flip: bool,
+    angle_deg: f32,
+    crop_x: i32,
+    crop_y: i32,
+    crop_w: i32,
+    crop_h: i32,
+) -> Option<hydraulics.core.AffineMatrix> {
+    if display_w <= 0 || display_h <= 0 {
+        return .None
+    }
+    if orient_ord < 0 || orient_ord > 7 {
+        return .None
+    }
+    let cur_w = display_w.to_f64()
+    let cur_h = display_h.to_f64()
+    let transform = hydraulics.core.AffineMatrix.identity()
+
+    // 1. Optional crop (OpenGL origin is bottom-left, matching VideoFilter.addCrop).
+    if crop_w > 0 && crop_h > 0 {
+        if crop_x < 0 || crop_y < 0 || crop_w <= 0 || crop_h <= 0
+            || crop_x > display_w || crop_y > display_h
+            || crop_w > display_w - crop_x || crop_h > display_h - crop_y
+        {
+            return .None
+        }
+        let x = crop_x.to_f64() / cur_w
+        let y = 1.0 - ((crop_y + crop_h).to_f64() / cur_h)
+        let w = crop_w.to_f64() / cur_w
+        let h = crop_h.to_f64() / cur_h
+        let .Some(reframe) = hydraulics.core.AffineMatrix.crop(x, y, w, h) else {
+            return .None
+        }
+        transform = reframe.multiply(transform)
+        cur_w = crop_w.to_f64()
+        cur_h = crop_h.to_f64()
+    } else if crop_w < 0 || crop_h < 0 {
+        return .None
+    }
+
+    // 2. Orientation (bit 2 = hflip, bits 0..1 = CW quarter turns; matches VideoFilter.addOrientation).
+    let eff_ord = if flip { orient_ord ^ 4 } else { orient_ord }
+    let flipped = (eff_ord & 4) != 0
+    if flipped {
+        transform = hydraulics.core.AffineMatrix.hflip().multiply(transform)
+    }
+    let cw_rot = eff_ord & 3
+    let ccw_rot = ((4 - cw_rot) & 3).to_u8()
+    if ccw_rot != 0 {
+        transform = hydraulics.core.AffineMatrix.rotate_ortho(ccw_rot).multiply(transform)
+        if (ccw_rot & 1) != 0 {
+            let tmp = cur_w
+            cur_w = cur_h
+            cur_h = tmp
+        }
+    }
+
+    // 3. Arbitrary CW angle in degrees around center with aspect ratio (VideoFilter.addAngle).
+    let angle = angle_deg.to_f64()
+    if !angle.is_finite() {
+        return .None
+    }
+    if angle != 0.0 {
+        let ar = cur_w / cur_h
+        let rot = hydraulics.core.AffineMatrix.rotate(-angle)
+            .with_aspect_ratio(ar)
+            .from_center()
+        transform = rot.multiply(transform)
+    }
+
+    transform.invert()
+}
+
+/// Computes the 4x4 column-major OpenGL texture matrix into `out16` using `hydraulics.core.AffineMatrix`.
+@budget(max_heap_allocs: 0)
+pub fn compute_gl_tex_matrix(
+    display_w: i32,
+    display_h: i32,
+    orient_ord: i32,
+    flip: bool,
+    angle_deg: f32,
+    crop_x: i32,
+    crop_y: i32,
+    crop_w: i32,
+    crop_h: i32,
+    mut out16: [f32],
+) -> bool {
+    if out16.len() < 16 {
+        return false
+    }
+    let .Some(inv) = compute_video_filter_inverse(
+        display_w, display_h, orient_ord, flip, angle_deg,
+        crop_x, crop_y, crop_w, crop_h,
+    ) else {
+        return false
+    }
+    let m4 = inv.to_gl_mat4()
+    for i in 0..16 {
+        out16[i] = m4[i]
+    }
+    true
+}
+
+/// Linear owner of the native Android EGL 1.4 / GLES 2.0 `GL_TEXTURE_EXTERNAL_OES` affine filter.
+pub linear struct GlFilter {
+    priv handle: u64
+}
+
+/// Opens a native EGL/GLES2 affine filter targeting `native_window`.
+/// Fails with `.OpenFailed` on host Linux where Android EGL/GLES2 is unavailable.
+pub fn GlFilter.open(
+    native_window: Option<std.ffi.MutPtr<u8>>,
+    input_w: i32,
+    input_h: i32,
+    output_w: i32,
+    output_h: i32,
+    user_matrix16: [f32],
+) -> GlFilter needs { Sys } fails { TransportError } {
+    if user_matrix16.len() < 16 || output_w <= 0 || output_h <= 0 {
+        fail .InvalidArg
+    }
+    let handle = Sys.gl_open(native_window, input_w, input_h, output_w, output_h, user_matrix16)
+    if handle == 0 {
+        fail .OpenFailed
+    }
+    GlFilter { handle }
+}
+
+/// Draws one affine-transformed frame with presentation timestamp `timestamp_ns`.
+pub fn GlFilter.draw_frame(f: GlFilter, timestamp_ns: i64) needs { Sys } fails { TransportError } {
+    if f.handle == 0 {
+        fail .InvalidHandle
+    }
+    let rc = Sys.gl_draw_frame(f.handle, timestamp_ns)
+    if rc < 0 {
+        fail .Syscall { errno: -rc }
+    }
+}
+
+/// Releases all EGL/GLES2 resources associated with `f`.
+pub fn GlFilter.close(move f: GlFilter) needs { Sys } {
+    let GlFilter { handle } = f
+    if handle != 0 {
+        Sys.gl_close(handle)
+    }
+}

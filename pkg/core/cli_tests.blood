@@ -1,0 +1,392 @@
+namespace hydraulics.core
+
+priv fn expect_ok(move res: CliResult) -> Options fails { std.NotFound } {
+    match move res {
+        .Ok { options, .. } => options
+        .Help | .Version | .Err(_) => fail NotFound {}
+    }
+}
+
+priv fn expect_err(res: CliResult) -> bool {
+    res is .Err(_)
+}
+
+test "cli flag version and help" {
+    assert parse_argv(["-v"]) is .Version
+    assert parse_argv(["--version"]) is .Version
+    assert parse_argv(["-h"]) is .Help
+    assert parse_argv(["--help"]) is .Help
+}
+
+test "cli ported test_cli options" {
+    let opts = expect_ok(parse_argv([
+        "--always-on-top",
+        "--video-bit-rate", "5M",
+        "--crop", "100:200:300:400",
+        "--fullscreen",
+        "--max-fps", "30",
+        "--max-size", "1024",
+        "--port", "1234:1236",
+        "--push-target", "/sdcard/Movies",
+        "--record", "file",
+        "--record-format", "mkv",
+        "--serial", "0123456789abcdef",
+        "--show-touches",
+        "--turn-screen-off",
+        "--prefer-text",
+        "--window-title", "my device",
+        "--window-x", "100",
+        "--window-y", "-1",
+        "--window-width", "600",
+        "--window-height", "0",
+        "--window-borderless",
+    ]))?
+
+    assert opts.always_on_top
+    assert opts.video_bit_rate == 5_000_000
+    assert opts.crop == .Some("100:200:300:400")
+    assert opts.fullscreen
+    assert opts.max_fps == .Some("30")
+    assert opts.max_size == 1024
+    assert opts.port_range == PortRange { first: 1234, last: 1236 }
+    assert opts.push_target == .Some("/sdcard/Movies")
+    assert opts.record_filename == .Some("file")
+    assert opts.record_format == .Mkv
+    assert opts.serial == .Some("0123456789abcdef")
+    assert opts.show_touches
+    assert opts.turn_screen_off
+    assert opts.key_inject_mode == .Text
+    assert opts.window_title == .Some("my device")
+    assert opts.window_x == 100
+    assert opts.window_y == -1
+    assert opts.window_w == 600
+    assert opts.window_h == 0
+    assert opts.window_borderless
+    assert opts.audio_buffer_ms == DEFAULT_AUDIO_BUFFER_MS
+    assert opts.render_fit == .Letterbox
+}
+
+test "cli ported test_cli options2 and list flags" {
+    let opts = expect_ok(parse_argv([
+        "--no-control",
+        "--no-playback",
+        "--record", "file.mp4",
+    ]))?
+    assert opts.no_control
+    assert opts.no_playback
+    assert opts.no_video_playback
+    assert opts.no_audio_playback
+    assert opts.record_filename == .Some("file.mp4")
+    assert opts.record_format == .Mp4
+
+    let list_opts = expect_ok(parse_argv([
+        "--list-encoders",
+        "--list-displays",
+        "--list-cameras",
+        "--list-camera-sizes",
+        "--list-apps",
+    ]))?
+    assert list_opts.list_flags() == (
+        OPTION_LIST_ENCODERS
+        | OPTION_LIST_DISPLAYS
+        | OPTION_LIST_CAMERAS
+        | OPTION_LIST_CAMERA_SIZES
+        | OPTION_LIST_APPS
+    )
+}
+
+test "cli shortcut modifier parser matches test_cli.c" {
+    assert parse_shortcut_mods("lctrl") == .Ok(SHORTCUT_MOD_LCTRL)
+    assert parse_shortcut_mods("rctrl,lalt") == .Ok(SHORTCUT_MOD_RCTRL | SHORTCUT_MOD_LALT)
+    assert parse_shortcut_mods("lsuper,rsuper,lctrl") == .Ok(
+        SHORTCUT_MOD_LSUPER | SHORTCUT_MOD_RSUPER | SHORTCUT_MOD_LCTRL
+    )
+    assert parse_shortcut_mods("") is .Err(_)
+    assert parse_shortcut_mods("lctrl+") is .Err(_)
+    assert parse_shortcut_mods("lctrl,") is .Err(_)
+    assert parse_shortcut_mods(",lctrl") is .Err(_)
+    assert parse_shortcut_mods("lctrl,,rctrl") is .Err(_)
+    assert parse_shortcut_mods("shift") is .Err(_)
+}
+
+test "cli integer suffix parser matches test_str.c plus G suffix" {
+    assert parse_integer_with_suffix("1234") == .Ok(1234)
+    assert parse_integer_with_suffix("-1234") == .Ok(-1234)
+    assert parse_integer_with_suffix("1234k") == .Ok(1_234_000)
+    assert parse_integer_with_suffix("128K") == .Ok(128_000)
+    assert parse_integer_with_suffix("8M") == .Ok(8_000_000)
+    assert parse_integer_with_suffix("1234m") == .Ok(1_234_000_000)
+    assert parse_integer_with_suffix("1G") == .Ok(1_000_000_000)
+    assert parse_integer_with_suffix("-1234k") == .Ok(-1_234_000)
+    assert parse_integer_with_suffix("-1234m") == .Ok(-1_234_000_000)
+    assert parse_integer_with_suffix("0x10") == .Ok(16)
+    assert parse_integer_with_suffix("010") == .Ok(8)
+    assert parse_integer_with_suffix("123456789876543212345678987654321") is .Err(_)
+    assert parse_integer_with_suffix("9223372036854775807k") is .Err(_)
+    assert parse_integer_with_suffix("-9223372036854775808k") is .Err(_)
+    assert parse_integer_with_suffix("10000000000G") is .Err(_)
+    assert parse_integer_with_suffix("") is .Err(_)
+    assert parse_integer_with_suffix("M") is .Err(_)
+}
+
+test "cli short flags and bundled flags" {
+    let opts = expect_ok(parse_argv([
+        "-fSwt",
+        "-s", "ABC123",
+        "-m1024",
+        "-b8M",
+        "-p5000:4000",
+        "-KMG",
+        "-Vdebug",
+    ]))?
+    assert opts.fullscreen
+    assert opts.turn_screen_off
+    assert opts.stay_awake
+    assert opts.show_touches
+    assert opts.serial == .Some("ABC123")
+    assert opts.max_size == 1024
+    assert opts.video_bit_rate == 8_000_000
+    assert opts.port_range == PortRange { first: 4000, last: 5000 }
+    assert opts.keyboard_mode == .Uhid
+    assert opts.mouse_mode == .Uhid
+    assert opts.gamepad_mode == .Uhid
+    assert opts.log_level == .Debug
+}
+
+test "cli conflict validation matches cli.c" {
+    assert expect_err(parse_argv(["-s", "a", "-d"]))
+    assert expect_err(parse_argv(["--no-control", "--turn-screen-off"]))
+    assert expect_err(parse_argv(["--no-video", "--no-audio", "--no-control"]))
+    assert expect_err(parse_argv(["--keyboard=uhid", "--prefer-text"]))
+    assert expect_err(parse_argv(["--prefer-text", "--raw-key-events"]))
+    assert expect_err(parse_argv(["--mouse=uhid", "--no-mouse-hover"]))
+    assert expect_err(parse_argv(["--new-display", "--vd-desktop-mode", "--no-vd-system-decorations"]))
+    assert expect_err(parse_argv(["--flex-display"]))
+    assert expect_err(parse_argv(["--record=out.mp4", "--record-orientation=flip90"]))
+    assert expect_err(parse_argv(["--audio-dup", "--audio-source=mic"]))
+    assert expect_err(parse_argv(["--video-source=camera", "--camera-id=0", "--camera-facing=front"]))
+    assert expect_err(parse_argv(["--camera-id=0"]))
+    assert expect_err(parse_argv(["--display-id=1", "--new-display"]))
+    assert expect_err(parse_argv(["--min-size-alignment=3"]))
+    assert expect_err(parse_argv(["--unknown-flag"]))
+    assert expect_err(parse_argv(["extra-arg"]))
+}
+
+test "cli v5.2 and hydraulics flags plus build_server_args" {
+    let opts = expect_ok(parse_argv([
+        "--vd-name=WorkDesk",
+        "--vd-desktop-mode",
+        "--new-display=1920x1080/240",
+        "--flex-display",
+        "--hwdec=vulkan-video",
+        "--audio-dup",
+        "--audio-codec=flac",
+        "--video-codec=h265",
+        "--capture-orientation=@90",
+        "--min-size-alignment=16",
+        "--background-color=#abc",
+        "--tunnel-host=127.0.0.1",
+        "--video-backend=vulkan",
+        "--audio-backend=pipewire",
+        "--direct-usb",
+        "--telemetry",
+        "--focus-serial=pixel9",
+    ]))?
+
+    assert opts.vd_name == .Some("WorkDesk")
+    assert opts.vd_desktop_mode
+    assert opts.new_display == .Some("1920x1080/240")
+    assert opts.flex_display
+    assert opts.render_fit == .Unscaled
+    assert !opts.window_aspect_ratio_lock
+    assert opts.hwdec == .VulkanVideo
+    assert opts.audio_dup
+    assert opts.audio_source == .Playback
+    assert opts.audio_buffer_ms == DEFAULT_FLAC_AUDIO_BUFFER_MS
+    assert opts.background_color == 0xAABBCC
+    assert opts.force_adb_forward
+    assert opts.video_backend == .Vulkan
+    assert opts.audio_backend == .PipeWire
+    assert opts.direct_usb
+    assert opts.telemetry
+    assert opts.focus_serial == .Some("pixel9")
+
+    let server_args = match build_server_args(opts, 0x0123abcd, .Forward) {
+        .Ok(args) => args
+        .Err(_) => fail NotFound {}
+    }
+    assert server_args[0] == "5.2"
+    assert server_args[1] == "scid=0123abcd"
+    assert server_args[2] == "log_level=info"
+    assert server_args.contains("video_codec=h265")
+    assert server_args.contains("audio_codec=flac")
+    assert server_args.contains("audio_source=playback")
+    assert server_args.contains("audio_dup=true")
+    assert server_args.contains("min_size_alignment=16")
+    assert server_args.contains("capture_orientation=@90")
+    assert server_args.contains("tunnel_forward=true")
+    assert server_args.contains("new_display=1920x1080/240")
+    assert server_args.contains("flex_display=true")
+    assert server_args.contains("vd_desktop_mode=true")
+    assert server_args.contains("vd_name=WorkDesk")
+
+    // Reverse TunnelMode omits tunnel_forward even when force_adb_forward is true
+    let rev_args = match build_server_args(opts, 0x8123abcd, .Reverse) {
+        .Ok(args) => args
+        .Err(_) => fail NotFound {}
+    }
+    assert rev_args[1] == "scid=0123abcd"
+    assert !rev_args.contains("tunnel_forward=true")
+
+    // Standalone hydraulics --list-sessions --json succeeds even with streams disabled
+    let ls = expect_ok(parse_argv([
+        "--list-sessions",
+        "--json",
+        "--no-video",
+        "--no-audio",
+        "--no-control",
+    ]))?
+    assert ls.list_sessions
+    assert ls.json_output
+
+    // --raw-stream clears metadata flags and emits raw_stream=true
+    let raw = expect_ok(parse_argv(["--raw-stream"]))?
+    assert raw.raw_stream
+    assert !raw.send_device_meta
+    assert !raw.send_frame_meta
+    assert !raw.send_dummy_byte
+    assert !raw.send_stream_meta
+    let raw_args = match build_server_args(raw, 1, .Reverse) {
+        .Ok(args) => args
+        .Err(_) => fail NotFound {}
+    }
+    assert raw_args.contains("raw_stream=true")
+}
+
+test "cli scid bit-31 masking unsafe param rejection and leading-zero ipv4" {
+    let base = Options.default()
+    let masked = match build_server_args(base, 0xFFFF_FFFF, .Forward) {
+        .Ok(args) => args
+        .Err(_) => fail NotFound {}
+    }
+    assert masked[1] == "scid=7fffffff"
+    assert masked.contains("tunnel_forward=true")
+
+    // Decoupled Forward mode emits tunnel_forward=true even when force_adb_forward is false
+    assert !base.force_adb_forward
+
+    // Unsafe params rejected by both parse_argv and build_server_args (including \t, \x7f, and ;)
+    assert expect_err(parse_argv(["--vd-name=bad;cmd"]))
+    assert expect_err(parse_argv(["--max-fps=30\t"]))
+    assert expect_err(parse_argv(["--window-title=ok", "--crop=1:2\x7f:3:4"]))
+
+    let bad_semi = Options.default()
+    bad_semi.vd_name = .Some("bad;name")
+    assert build_server_args(bad_semi, 1, .Reverse) is .Err(_)
+
+    let bad_tab = Options.default()
+    bad_tab.max_fps = .Some("30\t")
+    assert build_server_args(bad_tab, 1, .Reverse) is .Err(_)
+
+    let bad_del = Options.default()
+    bad_del.video_encoder = .Some("enc\x7f")
+    assert build_server_args(bad_del, 1, .Reverse) is .Err(_)
+
+    // Leading-zero IPv4 octets rejected while 0.0.0.0 and 127.0.0.1 succeed
+    assert expect_ok(parse_argv(["--tunnel-host=0.0.0.0"]))?.tunnel_host == .Some("0.0.0.0")
+    assert expect_err(parse_argv(["--tunnel-host=01.2.3.4"]))
+    assert expect_err(parse_argv(["--tunnel-host=127.00.0.1"]))
+    assert expect_err(parse_argv(["--tunnel-host=192.168.01.10"]))
+}
+
+test "cli otg v4l2 pause-on-exit tcpip mouse-bind screen-off-timeout and time-limit" {
+    // --otg defaults inputs to AOA and allows --no-video --no-audio
+    let otg = expect_ok(parse_argv(["--otg", "--no-video", "--no-audio"]))?
+    assert otg.otg
+    assert otg.keyboard_mode == .Aoa
+    assert otg.mouse_mode == .Aoa
+    assert otg.gamepad_mode == .Disabled
+    assert expect_err(parse_argv(["--otg", "--no-control"]))
+    assert expect_err(parse_argv(["--otg", "--keyboard=sdk"]))
+    assert expect_err(parse_argv(["--otg", "--record=out.mp4"]))
+    assert expect_err(parse_argv(["--otg", "--keyboard=disabled", "--mouse=disabled", "--gamepad=disabled"]))
+
+    // --v4l2-sink and --v4l2-buffer
+    let v4l2 = expect_ok(parse_argv(["--v4l2-sink=/dev/video2", "--v4l2-buffer=50"]))?
+    assert v4l2.v4l2_sink == .Some("/dev/video2")
+    assert v4l2.v4l2_buffer_ms == 50
+    assert !v4l2.downsize_on_error
+    assert v4l2.hwdec == .Disabled
+    assert expect_err(parse_argv(["--v4l2-buffer=10"]))
+    assert expect_err(parse_argv(["--v4l2-sink=/dev/video2", "--no-video"]))
+    assert expect_err(parse_argv(["--v4l2-sink=/dev/video2", "--hwdec=vaapi"]))
+    assert expect_err(parse_argv(["--v4l2-sink=/dev/video2", "--new-display", "--flex-display"]))
+
+    // --pause-on-exit
+    match parse_argv(["--pause-on-exit"]) {
+        .Ok { pause_on_exit, .. } => assert pause_on_exit == .True
+        _ => fail NotFound {}
+    }
+    match parse_argv(["--pause-on-exit=false"]) {
+        .Ok { pause_on_exit, .. } => assert pause_on_exit == .False
+        _ => fail NotFound {}
+    }
+    match parse_argv(["--pause-on-exit=if-error"]) {
+        .Ok { pause_on_exit, .. } => assert pause_on_exit == .IfError
+        _ => fail NotFound {}
+    }
+    assert expect_err(parse_argv(["--pause-on-exit=maybe"]))
+
+    // --tcpip
+    let tcp_bare = expect_ok(parse_argv(["--tcpip"]))?
+    assert tcp_bare.tcpip && tcp_bare.tcpip_dst == .None
+    let tcp_dst = expect_ok(parse_argv(["--tcpip=192.168.1.5:5555"]))?
+    assert tcp_dst.tcpip && tcp_dst.tcpip_dst == .Some("192.168.1.5:5555")
+    assert expect_err(parse_argv(["--tcpip=192.168.1.5:5555", "-s", "abc"]))
+
+    // --mouse-bind
+    let mb4 = expect_ok(parse_argv(["--mouse-bind=bhsn"]))?
+    assert mb4.mouse_bindings.pri == MouseBindingSet {
+        right_click: .Back
+        middle_click: .Home
+        click4: .AppSwitch
+        click5: .ExpandNotificationPanel
+    }
+    assert mb4.mouse_bindings.sec == mb4.mouse_bindings.pri
+    let mb9 = expect_ok(parse_argv(["--mouse-bind=++++:bh-n"]))?
+    assert mb9.mouse_bindings.pri.right_click == .Click
+    assert mb9.mouse_bindings.sec.click4 == .Disabled
+    assert mb9.mouse_bindings.sec.click5 == .ExpandNotificationPanel
+    assert expect_err(parse_argv(["--mouse-bind=abc"]))
+    assert expect_err(parse_argv(["--mouse-bind=+++z"]))
+
+    // --screen-off-timeout and --time-limit (seconds converted to ms)
+    let timers = expect_ok(parse_argv(["--screen-off-timeout=30", "--time-limit=120"]))?
+    assert timers.screen_off_timeout_ms == 30_000
+    assert timers.time_limit_ms == 120_000
+    assert expect_err(parse_argv(["--screen-off-timeout=-1"]))
+    assert expect_err(parse_argv(["--time-limit=-5"]))
+}
+
+test "cli headless loopback allows --no-window and --probe-stream while keeping upstream rejections" {
+    let nw = expect_ok(parse_argv(["--no-window", "--no-audio", "--no-control", "--print-fps"]))?
+    assert nw.no_window
+    assert nw.no_video_playback
+    assert !nw.no_video
+    assert nw.no_audio
+    assert nw.no_control
+    assert nw.print_fps
+
+    let probe = expect_ok(parse_argv(["--probe-stream", "--no-audio", "--no-control", "--print-fps"]))?
+    assert probe.headless_probe
+    assert !probe.no_video
+    assert probe.no_audio
+    assert probe.no_control
+    assert probe.print_fps
+
+    // Upstream expectations stay intact when neither --no-window nor --probe-stream opts in,
+    // or when --no-video / --no-playback is passed explicitly.
+    assert expect_err(parse_argv(["--no-video-playback", "--no-audio", "--no-control"]))
+    assert expect_err(parse_argv(["--no-window", "--no-video", "--no-audio", "--no-control"]))
+    assert expect_err(parse_argv(["--no-window", "--no-playback", "--no-control"]))
+}

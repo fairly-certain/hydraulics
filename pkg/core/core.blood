@@ -1,0 +1,13 @@
+namespace hydraulics.core
+
+/// 2D integer dimensions shared across display, video, crop, and window geometry.
+@derive(Copy, Eq, Show)
+pub struct Size {
+    pub width: u32
+    pub height: u32
+}
+
+/// Returns the target protocol version supported by hydraulics core.
+pub fn protocol_version() -> str {
+    hydraulics.proto.PROTOCOL_VERSION
+}

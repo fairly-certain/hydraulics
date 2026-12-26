@@ -1,0 +1,2080 @@
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#  define _DARWIN_C_SOURCE
+#elif !defined(_GNU_SOURCE)
+#  define _GNU_SOURCE
+#endif
+
+#include "hydraulics_io.h"
+
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#if defined(__linux__)
+#  include <linux/videodev2.h>
+#  include <sys/ioctl.h>
+#  include "hydraulics_vk_wl.h"
+#endif
+
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/avutil.h>
+#include <libavutil/channel_layout.h>
+#include <libavutil/dict.h>
+#include <libavutil/macros.h>
+#include <libavutil/mem.h>
+#include <libavutil/samplefmt.h>
+#include <libusb-1.0/libusb.h>
+
+#define HYD_IO_MAX_SLOTS      64u
+#define HYD_IO_MAX_DIM        16384u
+#define HYD_IO_DEFAULT_SR     48000
+#define HYD_IO_DEFAULT_CH     2
+
+#define HYD_ADB_CLASS         0xFFu
+#define HYD_ADB_SUBCLASS      0x42u
+#define HYD_ADB_PROTOCOL      0x01u
+
+#define HYD_AOA_REGISTER_HID        54u
+#define HYD_AOA_UNREGISTER_HID      55u
+#define HYD_AOA_SET_HID_REPORT_DESC 56u
+#define HYD_AOA_SEND_HID_EVENT      57u
+#define HYD_AOA_DEFAULT_TIMEOUT_MS  1000u
+#define HYD_AOA_DESC_CHUNK_BYTES    4096u
+
+static uint64_t hyd_make_handle(uint32_t *gen_counter, uint32_t idx) {
+    uint32_t gen = ++(*gen_counter);
+    if (gen == 0) {
+        gen = ++(*gen_counter);
+    }
+    return ((uint64_t)gen << 16) | (uint64_t)(idx + 1u);
+}
+
+static int hyd_handle_index(uint64_t handle, uint32_t *out_idx) {
+    uint32_t low = (uint32_t)(handle & 0xFFFFu);
+    if (handle == 0 || low == 0 || low > HYD_IO_MAX_SLOTS) {
+        return 0;
+    }
+    *out_idx = low - 1u;
+    return 1;
+}
+
+static int hyd_token_list_contains(const char *list, char sep, const char *target) {
+    if (!list || !target || target[0] == '\0') {
+        return 0;
+    }
+    size_t target_len = strlen(target);
+    const char *p = list;
+    while (*p != '\0') {
+        const char *end = strchr(p, sep);
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        if (len == target_len && memcmp(p, target, target_len) == 0) {
+            return 1;
+        }
+        if (!end) {
+            break;
+        }
+        p = end + 1;
+    }
+    return 0;
+}
+
+/* ==========================================================================
+ * 1. Container Recorder / Muxer (FFmpeg via dlopen)
+ * ========================================================================== */
+
+typedef struct HydAvMuxApi {
+    pthread_mutex_t mu;
+    int tried;
+    int ok;
+    void *lib_util;
+    void *lib_codec;
+    void *lib_format;
+
+    void *(*av_malloc)(size_t size);
+    void (*av_free)(void *ptr);
+    void (*av_channel_layout_default)(AVChannelLayout *ch_layout, int nb_channels);
+    int (*av_dict_set)(AVDictionary **pm, const char *key, const char *value, int flags);
+
+    AVPacket *(*av_packet_alloc)(void);
+    void (*av_packet_free)(AVPacket **pkt);
+    void (*av_packet_unref)(AVPacket *pkt);
+    int (*av_new_packet)(AVPacket *pkt, int size);
+    void (*av_packet_rescale_ts)(AVPacket *pkt, AVRational tb_src, AVRational tb_dst);
+
+    const AVOutputFormat *(*av_muxer_iterate)(void **opaque);
+    AVFormatContext *(*avformat_alloc_context)(void);
+    void (*avformat_free_context)(AVFormatContext *s);
+    AVStream *(*avformat_new_stream)(AVFormatContext *s, const struct AVCodec *c);
+    int (*avformat_write_header)(AVFormatContext *s, AVDictionary **options);
+    int (*av_interleaved_write_frame)(AVFormatContext *s, AVPacket *pkt);
+    int (*av_write_trailer)(AVFormatContext *s);
+    int (*avio_open)(AVIOContext **s, const char *url, int flags);
+    int (*avio_closep)(AVIOContext **s);
+} HydAvMuxApi;
+
+static HydAvMuxApi g_av = {
+    .mu = PTHREAD_MUTEX_INITIALIZER,
+};
+
+#if defined(__APPLE__)
+static void *hyd_dlopen_first(const char *const *candidates) {
+    for (size_t i = 0; candidates[i] != NULL; i++) {
+        void *lib = dlopen(candidates[i], RTLD_LAZY | RTLD_LOCAL);
+        if (lib != NULL) {
+            return lib;
+        }
+    }
+    return NULL;
+}
+
+static void *hyd_dlopen_av_checked(const char *const *candidates,
+                                   const char *ver_sym,
+                                   unsigned expected_major) {
+    for (size_t i = 0; candidates[i] != NULL; i++) {
+        void *lib = dlopen(candidates[i], RTLD_LAZY | RTLD_LOCAL);
+        if (lib == NULL) {
+            continue;
+        }
+        void *sym = dlsym(lib, ver_sym);
+        unsigned (*ver_fn)(void) = NULL;
+        if (sym != NULL) {
+            memcpy(&ver_fn, &sym, sizeof(sym));
+            if ((ver_fn() >> 16) == expected_major) {
+                return lib;
+            }
+        }
+        dlclose(lib);
+    }
+    return NULL;
+}
+#endif
+
+static int hyd_av_mux_load(void) {
+    pthread_mutex_lock(&g_av.mu);
+    if (g_av.tried) {
+        int ok = g_av.ok;
+        pthread_mutex_unlock(&g_av.mu);
+        return ok;
+    }
+    g_av.tried = 1;
+
+#if defined(__APPLE__)
+    static const char *const k_avutil_candidates[] = {
+        "/opt/homebrew/lib/libavutil." AV_STRINGIFY(LIBAVUTIL_VERSION_MAJOR) ".dylib",
+        "/usr/local/lib/libavutil." AV_STRINGIFY(LIBAVUTIL_VERSION_MAJOR) ".dylib",
+        "libavutil." AV_STRINGIFY(LIBAVUTIL_VERSION_MAJOR) ".dylib",
+        "/opt/homebrew/lib/libavutil.dylib",
+        "/usr/local/lib/libavutil.dylib",
+        "libavutil.dylib",
+        NULL,
+    };
+    static const char *const k_avcodec_candidates[] = {
+        "/opt/homebrew/lib/libavcodec." AV_STRINGIFY(LIBAVCODEC_VERSION_MAJOR) ".dylib",
+        "/usr/local/lib/libavcodec." AV_STRINGIFY(LIBAVCODEC_VERSION_MAJOR) ".dylib",
+        "libavcodec." AV_STRINGIFY(LIBAVCODEC_VERSION_MAJOR) ".dylib",
+        "/opt/homebrew/lib/libavcodec.dylib",
+        "/usr/local/lib/libavcodec.dylib",
+        "libavcodec.dylib",
+        NULL,
+    };
+    static const char *const k_avformat_candidates[] = {
+        "/opt/homebrew/lib/libavformat." AV_STRINGIFY(LIBAVFORMAT_VERSION_MAJOR) ".dylib",
+        "/usr/local/lib/libavformat." AV_STRINGIFY(LIBAVFORMAT_VERSION_MAJOR) ".dylib",
+        "libavformat." AV_STRINGIFY(LIBAVFORMAT_VERSION_MAJOR) ".dylib",
+        "/opt/homebrew/lib/libavformat.dylib",
+        "/usr/local/lib/libavformat.dylib",
+        "libavformat.dylib",
+        NULL,
+    };
+    void *lu = hyd_dlopen_av_checked(
+        k_avutil_candidates, "avutil_version", LIBAVUTIL_VERSION_MAJOR);
+    if (!lu) {
+        pthread_mutex_unlock(&g_av.mu);
+        return 0;
+    }
+    void *lc = hyd_dlopen_av_checked(
+        k_avcodec_candidates, "avcodec_version", LIBAVCODEC_VERSION_MAJOR);
+    if (!lc) {
+        dlclose(lu);
+        pthread_mutex_unlock(&g_av.mu);
+        return 0;
+    }
+    void *lf = hyd_dlopen_av_checked(
+        k_avformat_candidates, "avformat_version", LIBAVFORMAT_VERSION_MAJOR);
+#else
+    void *lu = dlopen("libavutil.so." AV_STRINGIFY(LIBAVUTIL_VERSION_MAJOR), RTLD_LAZY | RTLD_LOCAL);
+    if (!lu) {
+        pthread_mutex_unlock(&g_av.mu);
+        return 0;
+    }
+    void *lc = dlopen("libavcodec.so." AV_STRINGIFY(LIBAVCODEC_VERSION_MAJOR), RTLD_LAZY | RTLD_LOCAL);
+    if (!lc) {
+        dlclose(lu);
+        pthread_mutex_unlock(&g_av.mu);
+        return 0;
+    }
+    void *lf = dlopen("libavformat.so." AV_STRINGIFY(LIBAVFORMAT_VERSION_MAJOR), RTLD_LAZY | RTLD_LOCAL);
+#endif
+    if (!lf) {
+        dlclose(lc);
+        dlclose(lu);
+        pthread_mutex_unlock(&g_av.mu);
+        return 0;
+    }
+
+    g_av.lib_util = lu;
+    g_av.lib_codec = lc;
+    g_av.lib_format = lf;
+
+#define HYD_LOAD_SYM(lib_ptr, field) \
+    do { \
+        void *hyd_sym_ = dlsym((lib_ptr), #field); \
+        if (!hyd_sym_) { \
+            goto fail; \
+        } \
+        memcpy(&g_av.field, &hyd_sym_, sizeof(hyd_sym_)); \
+    } while (0)
+
+    HYD_LOAD_SYM(lu, av_malloc);
+    HYD_LOAD_SYM(lu, av_free);
+    HYD_LOAD_SYM(lu, av_channel_layout_default);
+    HYD_LOAD_SYM(lu, av_dict_set);
+
+    HYD_LOAD_SYM(lc, av_packet_alloc);
+    HYD_LOAD_SYM(lc, av_packet_free);
+    HYD_LOAD_SYM(lc, av_packet_unref);
+    HYD_LOAD_SYM(lc, av_new_packet);
+    HYD_LOAD_SYM(lc, av_packet_rescale_ts);
+
+    HYD_LOAD_SYM(lf, av_muxer_iterate);
+    HYD_LOAD_SYM(lf, avformat_alloc_context);
+    HYD_LOAD_SYM(lf, avformat_free_context);
+    HYD_LOAD_SYM(lf, avformat_new_stream);
+    HYD_LOAD_SYM(lf, avformat_write_header);
+    HYD_LOAD_SYM(lf, av_interleaved_write_frame);
+    HYD_LOAD_SYM(lf, av_write_trailer);
+    HYD_LOAD_SYM(lf, avio_open);
+    HYD_LOAD_SYM(lf, avio_closep);
+
+#undef HYD_LOAD_SYM
+
+    g_av.ok = 1;
+    pthread_mutex_unlock(&g_av.mu);
+    return 1;
+
+fail:
+    dlclose(lf);
+    dlclose(lc);
+    dlclose(lu);
+    g_av.lib_format = NULL;
+    g_av.lib_codec = NULL;
+    g_av.lib_util = NULL;
+    pthread_mutex_unlock(&g_av.mu);
+    return 0;
+}
+
+typedef struct HydRec {
+    AVFormatContext *ctx;
+    AVPacket *pkt;
+    AVPacket *prev_video_pkt;
+    int64_t prev_video_pts_us;
+    uint32_t format;
+    uint32_t audio_codec_id;
+    int video_stream_idx;
+    int audio_stream_idx;
+    int video_expects_config;
+    int audio_expects_config;
+    int video_config_set;
+    int audio_config_set;
+    int header_written;
+    int has_pts_origin;
+    int64_t pts_origin;
+    int64_t last_video_pts;
+    int64_t last_audio_pts;
+} HydRec;
+
+typedef struct HydRecSlot {
+    uint64_t handle;
+    int in_use;
+    int closing;
+    uint32_t refs;
+    pthread_mutex_t op_mu;
+    HydRec *rec;
+} HydRecSlot;
+
+static pthread_mutex_t g_rec_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_rec_cond = PTHREAD_COND_INITIALIZER;
+static uint32_t g_rec_gen = 0;
+static HydRecSlot g_rec_slots[HYD_IO_MAX_SLOTS];
+
+static HydRecSlot *hyd_rec_acquire(uint64_t handle) {
+    uint32_t idx = 0;
+    if (!hyd_handle_index(handle, &idx)) {
+        return NULL;
+    }
+    pthread_mutex_lock(&g_rec_mu);
+    HydRecSlot *slot = &g_rec_slots[idx];
+    if (!slot->in_use || slot->closing || slot->handle != handle || !slot->rec) {
+        pthread_mutex_unlock(&g_rec_mu);
+        return NULL;
+    }
+    slot->refs++;
+    pthread_mutex_unlock(&g_rec_mu);
+    return slot;
+}
+
+static void hyd_rec_release(HydRecSlot *slot) {
+    pthread_mutex_lock(&g_rec_mu);
+    slot->refs--;
+    if (slot->closing && slot->refs == 0) {
+        pthread_cond_broadcast(&g_rec_cond);
+    }
+    pthread_mutex_unlock(&g_rec_mu);
+}
+
+static const char *hyd_rec_format_name(uint32_t format) {
+    switch (format) {
+        case HYD_REC_FMT_MKV:
+            return "matroska";
+        case HYD_REC_FMT_MP4:
+            return "mp4";
+        case HYD_REC_FMT_OPUS:
+            return "opus";
+        case HYD_REC_FMT_FLAC:
+            return "flac";
+        case HYD_REC_FMT_WAV:
+            return "wav";
+        default:
+            return NULL;
+    }
+}
+
+static enum AVCodecID hyd_map_video_codec(uint32_t codec_id) {
+    switch (codec_id) {
+        case 0u:
+            return AV_CODEC_ID_NONE;
+        case HYD_CODEC_H264:
+            return AV_CODEC_ID_H264;
+        case HYD_CODEC_H265:
+            return AV_CODEC_ID_HEVC;
+        case HYD_CODEC_AV1:
+            return AV_CODEC_ID_AV1;
+        case HYD_CODEC_VP8:
+            return AV_CODEC_ID_VP8;
+        case HYD_CODEC_VP9:
+            return AV_CODEC_ID_VP9;
+        default:
+            return AV_CODEC_ID_PROBE;
+    }
+}
+
+static enum AVCodecID hyd_map_audio_codec(uint32_t codec_id) {
+    switch (codec_id) {
+        case 0u:
+            return AV_CODEC_ID_NONE;
+        case HYD_CODEC_OPUS:
+            return AV_CODEC_ID_OPUS;
+        case HYD_CODEC_AAC:
+            return AV_CODEC_ID_AAC;
+        case HYD_CODEC_FLAC:
+            return AV_CODEC_ID_FLAC;
+        case HYD_CODEC_RAW:
+            return AV_CODEC_ID_PCM_S16LE;
+        default:
+            return AV_CODEC_ID_PROBE;
+    }
+}
+
+static const AVOutputFormat *hyd_find_muxer(const char *name) {
+    void *opaque = NULL;
+    const AVOutputFormat *ofmt = NULL;
+    while ((ofmt = g_av.av_muxer_iterate(&opaque)) != NULL) {
+        if (hyd_token_list_contains(ofmt->name, ',', name)) {
+            return ofmt;
+        }
+    }
+    return NULL;
+}
+
+static int32_t hyd_rec_ensure_header_locked(HydRec *rec) {
+    if (rec->header_written) {
+        return 0;
+    }
+    int ret = g_av.avformat_write_header(rec->ctx, NULL);
+    if (ret < 0) {
+        return HYD_IO_ERR_FAILED;
+    }
+    rec->header_written = 1;
+    return 0;
+}
+
+static int32_t hyd_rec_maybe_write_header_locked(HydRec *rec) {
+    if (rec->header_written) {
+        return 0;
+    }
+    if (rec->video_expects_config && !rec->video_config_set) {
+        return 0;
+    }
+    if (rec->audio_expects_config && !rec->audio_config_set) {
+        return 0;
+    }
+    return hyd_rec_ensure_header_locked(rec);
+}
+
+static int32_t hyd_rec_set_extradata_locked(AVStream *stream, const uint8_t *data, size_t len) {
+    if (len == 0 || len > (size_t)INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    uint8_t *buf = g_av.av_malloc(len + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (!buf) {
+        return HYD_IO_ERR_FAILED;
+    }
+    memcpy(buf, data, len);
+    memset(buf + len, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+    if (stream->codecpar->extradata) {
+        g_av.av_free(stream->codecpar->extradata);
+    }
+    stream->codecpar->extradata = buf;
+    stream->codecpar->extradata_size = (int)len;
+    return 0;
+}
+
+uint64_t hyd_rec_open(const char *path, uint32_t format,
+                      uint32_t video_codec_id, uint32_t width, uint32_t height,
+                      uint32_t audio_codec_id) {
+    if (!path || path[0] == '\0') {
+        return 0;
+    }
+    const char *format_name = hyd_rec_format_name(format);
+    if (!format_name) {
+        return 0;
+    }
+    if (video_codec_id == 0u && audio_codec_id == 0u) {
+        return 0;
+    }
+    if (format == HYD_REC_FMT_OPUS &&
+        (video_codec_id != 0u || audio_codec_id != HYD_CODEC_OPUS)) {
+        return 0;
+    }
+    if (format == HYD_REC_FMT_FLAC &&
+        (video_codec_id != 0u || audio_codec_id != HYD_CODEC_FLAC)) {
+        return 0;
+    }
+    if (format == HYD_REC_FMT_WAV &&
+        (video_codec_id != 0u || audio_codec_id != HYD_CODEC_RAW)) {
+        return 0;
+    }
+
+    enum AVCodecID vcodec = hyd_map_video_codec(video_codec_id);
+    enum AVCodecID acodec = hyd_map_audio_codec(audio_codec_id);
+    if (vcodec == AV_CODEC_ID_PROBE || acodec == AV_CODEC_ID_PROBE) {
+        return 0;
+    }
+    if (vcodec != AV_CODEC_ID_NONE &&
+        (width == 0u || height == 0u || width > HYD_IO_MAX_DIM || height > HYD_IO_MAX_DIM)) {
+        return 0;
+    }
+
+    if (!hyd_av_mux_load()) {
+        return 0;
+    }
+
+    const AVOutputFormat *ofmt = hyd_find_muxer(format_name);
+    if (!ofmt) {
+        return 0;
+    }
+
+    AVFormatContext *ctx = g_av.avformat_alloc_context();
+    if (!ctx) {
+        return 0;
+    }
+    ctx->oformat = ofmt;
+
+    int video_stream_idx = -1;
+    if (vcodec != AV_CODEC_ID_NONE) {
+        AVStream *vs = g_av.avformat_new_stream(ctx, NULL);
+        if (!vs) {
+            goto fail_ctx;
+        }
+        vs->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
+        vs->codecpar->codec_id = vcodec;
+        vs->codecpar->width = (int)width;
+        vs->codecpar->height = (int)height;
+        vs->codecpar->format = AV_PIX_FMT_YUV420P;
+        vs->time_base.num = 1;
+        vs->time_base.den = 1000000;
+        video_stream_idx = vs->index;
+    }
+
+    int audio_stream_idx = -1;
+    if (acodec != AV_CODEC_ID_NONE) {
+        AVStream *as = g_av.avformat_new_stream(ctx, NULL);
+        if (!as) {
+            goto fail_ctx;
+        }
+        as->codecpar->codec_type = AVMEDIA_TYPE_AUDIO;
+        as->codecpar->codec_id = acodec;
+        as->codecpar->sample_rate = HYD_IO_DEFAULT_SR;
+        g_av.av_channel_layout_default(&as->codecpar->ch_layout, HYD_IO_DEFAULT_CH);
+        if (acodec == AV_CODEC_ID_PCM_S16LE) {
+            as->codecpar->format = AV_SAMPLE_FMT_S16;
+            as->codecpar->bits_per_coded_sample = 16;
+            as->codecpar->block_align = HYD_IO_DEFAULT_CH * 2;
+        } else if (acodec == AV_CODEC_ID_OPUS) {
+            as->codecpar->frame_size = 960;
+        } else if (acodec == AV_CODEC_ID_AAC) {
+            as->codecpar->frame_size = 1024;
+        }
+        as->time_base.num = 1;
+        as->time_base.den = 1000000;
+        audio_stream_idx = as->index;
+    }
+
+    if (!(ofmt->flags & AVFMT_NOFILE)) {
+        size_t path_len = strlen(path);
+        const char *prefix = "file:";
+        size_t prefix_len = 5u;
+        char *url = malloc(prefix_len + path_len + 1u);
+        if (!url) {
+            goto fail_ctx;
+        }
+        memcpy(url, prefix, prefix_len);
+        memcpy(url + prefix_len, path, path_len + 1u);
+        int open_rc = g_av.avio_open(&ctx->pb, url, AVIO_FLAG_WRITE);
+        free(url);
+        if (open_rc < 0) {
+            goto fail_ctx;
+        }
+    }
+
+    g_av.av_dict_set(&ctx->metadata, "comment", "Recorded by hydraulics", 0);
+
+    AVPacket *pkt = g_av.av_packet_alloc();
+    if (!pkt) {
+        goto fail_io;
+    }
+
+    HydRec *rec = calloc(1, sizeof(*rec));
+    if (!rec) {
+        g_av.av_packet_free(&pkt);
+        goto fail_io;
+    }
+    rec->ctx = ctx;
+    rec->pkt = pkt;
+    rec->format = format;
+    rec->audio_codec_id = audio_codec_id;
+    rec->video_stream_idx = video_stream_idx;
+    rec->audio_stream_idx = audio_stream_idx;
+    rec->video_expects_config = (video_codec_id != 0u &&
+                                 video_codec_id != HYD_CODEC_VP8 &&
+                                 video_codec_id != HYD_CODEC_VP9);
+    rec->audio_expects_config = (audio_codec_id != 0u &&
+                                 audio_codec_id != HYD_CODEC_RAW);
+    rec->last_video_pts = AV_NOPTS_VALUE;
+    rec->last_audio_pts = AV_NOPTS_VALUE;
+
+    pthread_mutex_lock(&g_rec_mu);
+    uint32_t free_idx = HYD_IO_MAX_SLOTS;
+    for (uint32_t i = 0; i < HYD_IO_MAX_SLOTS; i++) {
+        if (!g_rec_slots[i].in_use) {
+            free_idx = i;
+            break;
+        }
+    }
+    if (free_idx == HYD_IO_MAX_SLOTS) {
+        pthread_mutex_unlock(&g_rec_mu);
+        free(rec);
+        g_av.av_packet_free(&pkt);
+        goto fail_io;
+    }
+    HydRecSlot *slot = &g_rec_slots[free_idx];
+    uint64_t handle = hyd_make_handle(&g_rec_gen, free_idx);
+    pthread_mutex_init(&slot->op_mu, NULL);
+    slot->handle = handle;
+    slot->in_use = 1;
+    slot->closing = 0;
+    slot->refs = 0;
+    slot->rec = rec;
+    pthread_mutex_unlock(&g_rec_mu);
+    return handle;
+
+fail_io:
+    if (ctx->pb) {
+        g_av.avio_closep(&ctx->pb);
+    }
+fail_ctx:
+    g_av.avformat_free_context(ctx);
+    return 0;
+}
+
+int32_t hyd_rec_set_video_config(uint64_t handle, const uint8_t *extradata,
+                                 size_t len) {
+    if (!extradata || len == 0) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    HydRecSlot *slot = hyd_rec_acquire(handle);
+    if (!slot) {
+        return HYD_IO_ERR_INVALID_HANDLE;
+    }
+    pthread_mutex_lock(&slot->op_mu);
+    HydRec *rec = slot->rec;
+    int32_t rc = 0;
+    if (rec->video_stream_idx < 0) {
+        rc = HYD_IO_ERR_INVALID_ARG;
+    } else if (rec->header_written) {
+        rc = 0;
+    } else {
+        AVStream *vs = rec->ctx->streams[rec->video_stream_idx];
+        rc = hyd_rec_set_extradata_locked(vs, extradata, len);
+        if (rc == 0) {
+            rec->video_config_set = 1;
+            rc = hyd_rec_maybe_write_header_locked(rec);
+        }
+    }
+    pthread_mutex_unlock(&slot->op_mu);
+    hyd_rec_release(slot);
+    return rc;
+}
+
+int32_t hyd_rec_set_audio_config(uint64_t handle, const uint8_t *extradata,
+                                 size_t len) {
+    if (!extradata || len == 0) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    HydRecSlot *slot = hyd_rec_acquire(handle);
+    if (!slot) {
+        return HYD_IO_ERR_INVALID_HANDLE;
+    }
+    pthread_mutex_lock(&slot->op_mu);
+    HydRec *rec = slot->rec;
+    int32_t rc = 0;
+    if (rec->audio_stream_idx < 0) {
+        rc = HYD_IO_ERR_INVALID_ARG;
+    } else if (rec->header_written) {
+        rc = 0;
+    } else {
+        AVStream *as = rec->ctx->streams[rec->audio_stream_idx];
+        if (rec->audio_codec_id == HYD_CODEC_OPUS && len >= 19u &&
+            memcmp(extradata, "OpusHead", 8) == 0) {
+            uint8_t channels = extradata[9];
+            if (channels >= 1u && channels <= 8u) {
+                g_av.av_channel_layout_default(&as->codecpar->ch_layout, (int)channels);
+            }
+            uint16_t pre_skip = (uint16_t)((uint16_t)extradata[10] |
+                                           ((uint16_t)extradata[11] << 8));
+            as->codecpar->initial_padding = (int)pre_skip;
+        }
+        rc = hyd_rec_set_extradata_locked(as, extradata, len);
+        if (rc == 0) {
+            rec->audio_config_set = 1;
+            rc = hyd_rec_maybe_write_header_locked(rec);
+        }
+    }
+    pthread_mutex_unlock(&slot->op_mu);
+    hyd_rec_release(slot);
+    return rc;
+}
+
+static int32_t hyd_rec_flush_prev_video_locked(HydRec *rec, int64_t duration_us) {
+    AVPacket *prev = rec->prev_video_pkt;
+    if (!prev) {
+        return 0;
+    }
+    rec->prev_video_pkt = NULL;
+
+    prev->duration = (duration_us > 0) ? duration_us : 1;
+    AVStream *stream = rec->ctx->streams[rec->video_stream_idx];
+    AVRational src_tb = {1, 1000000};
+    g_av.av_packet_rescale_ts(prev, src_tb, stream->time_base);
+
+    if (rec->last_video_pts != AV_NOPTS_VALUE && prev->pts <= rec->last_video_pts) {
+        if (rec->last_video_pts == INT64_MAX) {
+            g_av.av_packet_free(&prev);
+            return HYD_IO_ERR_FAILED;
+        }
+        prev->pts = rec->last_video_pts + 1;
+        prev->dts = prev->pts;
+    }
+    rec->last_video_pts = prev->pts;
+
+    int write_rc = g_av.av_interleaved_write_frame(rec->ctx, prev);
+    g_av.av_packet_free(&prev);
+    return (write_rc < 0) ? HYD_IO_ERR_FAILED : 0;
+}
+
+int32_t hyd_rec_set_pts_origin(uint64_t handle, int64_t origin_us) {
+    HydRecSlot *slot = hyd_rec_acquire(handle);
+    if (!slot) {
+        return HYD_IO_ERR_INVALID_HANDLE;
+    }
+    pthread_mutex_lock(&slot->op_mu);
+    HydRec *rec = slot->rec;
+    rec->pts_origin = origin_us;
+    rec->has_pts_origin = 1;
+    pthread_mutex_unlock(&slot->op_mu);
+    hyd_rec_release(slot);
+    return 0;
+}
+
+int32_t hyd_rec_write_packet(uint64_t handle, int32_t is_audio,
+                             const uint8_t *data, size_t len, int64_t pts_us,
+                             int32_t is_keyframe) {
+    if (!data || len == 0 || len > (size_t)INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    HydRecSlot *slot = hyd_rec_acquire(handle);
+    if (!slot) {
+        return HYD_IO_ERR_INVALID_HANDLE;
+    }
+    pthread_mutex_lock(&slot->op_mu);
+    HydRec *rec = slot->rec;
+    int stream_idx = is_audio ? rec->audio_stream_idx : rec->video_stream_idx;
+    if (stream_idx < 0) {
+        pthread_mutex_unlock(&slot->op_mu);
+        hyd_rec_release(slot);
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+
+    int32_t rc = hyd_rec_ensure_header_locked(rec);
+    if (rc != 0) {
+        pthread_mutex_unlock(&slot->op_mu);
+        hyd_rec_release(slot);
+        return rc;
+    }
+
+    if (!rec->has_pts_origin) {
+        rec->pts_origin = pts_us;
+        rec->has_pts_origin = 1;
+    }
+
+    int64_t rel_us = 0;
+    if (pts_us >= rec->pts_origin) {
+        uint64_t diff = (uint64_t)pts_us - (uint64_t)rec->pts_origin;
+        rel_us = diff > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)diff;
+    }
+
+    if (!is_audio) {
+        /* Buffer the newest video packet so each written frame carries exact
+         * duration derived from the next frame's timestamp (matching scrcpy). */
+        AVPacket *next_pkt = g_av.av_packet_alloc();
+        if (!next_pkt) {
+            pthread_mutex_unlock(&slot->op_mu);
+            hyd_rec_release(slot);
+            return HYD_IO_ERR_FAILED;
+        }
+        if (g_av.av_new_packet(next_pkt, (int)len) < 0) {
+            g_av.av_packet_free(&next_pkt);
+            pthread_mutex_unlock(&slot->op_mu);
+            hyd_rec_release(slot);
+            return HYD_IO_ERR_FAILED;
+        }
+        memcpy(next_pkt->data, data, len);
+        next_pkt->stream_index = stream_idx;
+        next_pkt->pts = rel_us;
+        next_pkt->dts = rel_us;
+        next_pkt->flags = is_keyframe ? AV_PKT_FLAG_KEY : 0;
+
+        if (rec->prev_video_pkt != NULL) {
+            int64_t dur_us = (rel_us > rec->prev_video_pts_us)
+                                 ? (rel_us - rec->prev_video_pts_us)
+                                 : 1;
+            rc = hyd_rec_flush_prev_video_locked(rec, dur_us);
+            if (rc != 0) {
+                g_av.av_packet_free(&next_pkt);
+                pthread_mutex_unlock(&slot->op_mu);
+                hyd_rec_release(slot);
+                return rc;
+            }
+        }
+        rec->prev_video_pkt = next_pkt;
+        rec->prev_video_pts_us = rel_us;
+        pthread_mutex_unlock(&slot->op_mu);
+        hyd_rec_release(slot);
+        return 0;
+    }
+
+    AVPacket *pkt = rec->pkt;
+    g_av.av_packet_unref(pkt);
+    if (g_av.av_new_packet(pkt, (int)len) < 0) {
+        pthread_mutex_unlock(&slot->op_mu);
+        hyd_rec_release(slot);
+        return HYD_IO_ERR_FAILED;
+    }
+    memcpy(pkt->data, data, len);
+    pkt->stream_index = stream_idx;
+    pkt->pts = rel_us;
+    pkt->dts = rel_us;
+    pkt->flags = 0;
+
+    AVStream *stream = rec->ctx->streams[stream_idx];
+    AVRational src_tb = {1, 1000000};
+    g_av.av_packet_rescale_ts(pkt, src_tb, stream->time_base);
+
+    if (rec->last_audio_pts != AV_NOPTS_VALUE && pkt->pts <= rec->last_audio_pts) {
+        if (rec->last_audio_pts == INT64_MAX) {
+            g_av.av_packet_unref(pkt);
+            pthread_mutex_unlock(&slot->op_mu);
+            hyd_rec_release(slot);
+            return HYD_IO_ERR_FAILED;
+        }
+        pkt->pts = rec->last_audio_pts + 1;
+        pkt->dts = pkt->pts;
+    }
+    rec->last_audio_pts = pkt->pts;
+
+    int write_rc = g_av.av_interleaved_write_frame(rec->ctx, pkt);
+    g_av.av_packet_unref(pkt);
+    rc = (write_rc < 0) ? HYD_IO_ERR_FAILED : 0;
+
+    pthread_mutex_unlock(&slot->op_mu);
+    hyd_rec_release(slot);
+    return rc;
+}
+
+int32_t hyd_rec_close(uint64_t handle) {
+    uint32_t idx = 0;
+    if (!hyd_handle_index(handle, &idx)) {
+        return HYD_IO_ERR_INVALID_HANDLE;
+    }
+    pthread_mutex_lock(&g_rec_mu);
+    HydRecSlot *slot = &g_rec_slots[idx];
+    if (!slot->in_use || slot->closing || slot->handle != handle || !slot->rec) {
+        pthread_mutex_unlock(&g_rec_mu);
+        return HYD_IO_ERR_INVALID_HANDLE;
+    }
+    slot->closing = 1;
+    slot->handle = 0;
+    while (slot->refs > 0) {
+        pthread_cond_wait(&g_rec_cond, &g_rec_mu);
+    }
+    HydRec *rec = slot->rec;
+    slot->rec = NULL;
+    pthread_mutex_unlock(&g_rec_mu);
+
+    int32_t rc = 0;
+    if (rec->header_written) {
+        if (rec->prev_video_pkt != NULL) {
+            rc = hyd_rec_flush_prev_video_locked(rec, 100000);
+        }
+        if (g_av.av_write_trailer(rec->ctx) < 0 && rc == 0) {
+            rc = HYD_IO_ERR_FAILED;
+        }
+    }
+    if (rec->prev_video_pkt) {
+        g_av.av_packet_free(&rec->prev_video_pkt);
+    }
+    if (rec->pkt) {
+        g_av.av_packet_free(&rec->pkt);
+    }
+    if (rec->ctx) {
+        if (rec->ctx->pb) {
+            g_av.avio_closep(&rec->ctx->pb);
+        }
+        g_av.avformat_free_context(rec->ctx);
+    }
+    free(rec);
+
+    pthread_mutex_lock(&g_rec_mu);
+    pthread_mutex_destroy(&slot->op_mu);
+    slot->in_use = 0;
+    slot->closing = 0;
+    pthread_mutex_unlock(&g_rec_mu);
+    return rc;
+}
+
+/* ==========================================================================
+ * 2. Linux V4L2 Loopback Sink
+ * ========================================================================== */
+
+#if defined(__linux__)
+
+typedef struct HydV4l2 {
+    int fd;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pix_fmt;
+    uint32_t bytes_per_line;
+    size_t frame_size;
+    uint8_t *conv_buf;
+} HydV4l2;
+
+typedef struct HydV4l2Slot {
+    uint64_t handle;
+    int in_use;
+    int closing;
+    uint32_t refs;
+    pthread_mutex_t op_mu;
+    HydV4l2 *sink;
+} HydV4l2Slot;
+
+static pthread_mutex_t g_v4l2_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_v4l2_cond = PTHREAD_COND_INITIALIZER;
+static uint32_t g_v4l2_gen = 0;
+static HydV4l2Slot g_v4l2_slots[HYD_IO_MAX_SLOTS];
+
+static int hyd_xioctl(int fd, unsigned long request, void *arg) {
+    int rc;
+    do {
+        rc = ioctl(fd, request, arg);
+    } while (rc == -1 && errno == EINTR);
+    return rc;
+}
+
+static HydV4l2Slot *hyd_v4l2_acquire(uint64_t handle) {
+    uint32_t idx = 0;
+    if (!hyd_handle_index(handle, &idx)) {
+        return NULL;
+    }
+    pthread_mutex_lock(&g_v4l2_mu);
+    HydV4l2Slot *slot = &g_v4l2_slots[idx];
+    if (!slot->in_use || slot->closing || slot->handle != handle || !slot->sink) {
+        pthread_mutex_unlock(&g_v4l2_mu);
+        return NULL;
+    }
+    slot->refs++;
+    pthread_mutex_unlock(&g_v4l2_mu);
+    return slot;
+}
+
+static void hyd_v4l2_release(HydV4l2Slot *slot) {
+    pthread_mutex_lock(&g_v4l2_mu);
+    slot->refs--;
+    if (slot->closing && slot->refs == 0) {
+        pthread_cond_broadcast(&g_v4l2_cond);
+    }
+    pthread_mutex_unlock(&g_v4l2_mu);
+}
+
+static int hyd_v4l2_try_fmt(int fd, uint32_t width, uint32_t height,
+                            uint32_t pix_fmt, uint32_t min_bpl,
+                            uint32_t min_size_image, uint32_t *out_bpl,
+                            size_t *out_frame_size) {
+    struct v4l2_format fmt;
+    memset(&fmt, 0, sizeof(fmt));
+    fmt.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+    fmt.fmt.pix.width = width;
+    fmt.fmt.pix.height = height;
+    fmt.fmt.pix.pixelformat = pix_fmt;
+    fmt.fmt.pix.field = V4L2_FIELD_NONE;
+    fmt.fmt.pix.bytesperline = min_bpl;
+    fmt.fmt.pix.sizeimage = min_size_image;
+    fmt.fmt.pix.colorspace = (pix_fmt == V4L2_PIX_FMT_YUV420)
+                                 ? V4L2_COLORSPACE_SMPTE170M
+                                 : V4L2_COLORSPACE_SRGB;
+
+    if (hyd_xioctl(fd, VIDIOC_S_FMT, &fmt) < 0) {
+        return 0;
+    }
+    if (fmt.fmt.pix.pixelformat != pix_fmt ||
+        fmt.fmt.pix.width != width ||
+        fmt.fmt.pix.height != height) {
+        return 0;
+    }
+
+    uint32_t bpl = fmt.fmt.pix.bytesperline;
+    if (bpl < min_bpl) {
+        return 0;
+    }
+    uint64_t required_size = 0u;
+    if (pix_fmt == V4L2_PIX_FMT_BGR32) {
+        required_size = (uint64_t)bpl * (uint64_t)height;
+    } else if (pix_fmt == V4L2_PIX_FMT_YUV420) {
+        if ((bpl & 1u) != 0u) {
+            return 0;
+        }
+        required_size = (uint64_t)bpl * (uint64_t)height +
+                        2u * (uint64_t)(bpl / 2u) * (uint64_t)(height / 2u);
+    } else {
+        return 0;
+    }
+    if (required_size == 0u || required_size > (uint64_t)UINT32_MAX ||
+        required_size > (uint64_t)SIZE_MAX) {
+        return 0;
+    }
+    uint64_t chosen = (uint64_t)fmt.fmt.pix.sizeimage;
+    if (chosen < required_size) {
+        chosen = required_size;
+    }
+    if (chosen < (uint64_t)min_size_image || chosen > (uint64_t)SIZE_MAX) {
+        return 0;
+    }
+    *out_bpl = bpl;
+    *out_frame_size = (size_t)chosen;
+    return 1;
+}
+
+static uint8_t hyd_clamp_u8(int v, int lo, int hi) {
+    if (v < lo) return (uint8_t)lo;
+    if (v > hi) return (uint8_t)hi;
+    return (uint8_t)v;
+}
+
+/* Converts BGRA8 (`bgra`, row pitch `src_stride`) to BT.601 limited-range
+ * planar YUV420P (`dst`, luma pitch `dst_bpl`, chroma pitch `dst_bpl / 2`). */
+static void hyd_bgra_to_yuv420p(const uint8_t *bgra, uint32_t src_stride,
+                                uint32_t width, uint32_t height,
+                                uint8_t *dst, uint32_t dst_bpl) {
+    uint32_t uv_bpl = dst_bpl / 2u;
+    uint8_t *y_plane = dst;
+    uint8_t *u_plane = y_plane + (size_t)dst_bpl * (size_t)height;
+    uint8_t *v_plane = u_plane + (size_t)uv_bpl * (size_t)(height / 2u);
+
+    for (uint32_t y = 0u; y < height; y++) {
+        const uint8_t *src_row = bgra + (size_t)y * (size_t)src_stride;
+        uint8_t *y_row = y_plane + (size_t)y * (size_t)dst_bpl;
+        for (uint32_t x = 0u; x < width; x++) {
+            int b = (int)src_row[(size_t)x * 4u + 0u];
+            int g = (int)src_row[(size_t)x * 4u + 1u];
+            int r = (int)src_row[(size_t)x * 4u + 2u];
+            int y_val = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+            y_row[x] = hyd_clamp_u8(y_val, 16, 235);
+        }
+    }
+
+    uint32_t half_h = height / 2u;
+    uint32_t half_w = width / 2u;
+    for (uint32_t cy = 0u; cy < half_h; cy++) {
+        const uint8_t *row0 = bgra + (size_t)(cy * 2u) * (size_t)src_stride;
+        const uint8_t *row1 = bgra + (size_t)(cy * 2u + 1u) * (size_t)src_stride;
+        uint8_t *u_row = u_plane + (size_t)cy * (size_t)uv_bpl;
+        uint8_t *v_row = v_plane + (size_t)cy * (size_t)uv_bpl;
+        for (uint32_t cx = 0u; cx < half_w; cx++) {
+            size_t x0 = (size_t)(cx * 2u) * 4u;
+            size_t x1 = x0 + 4u;
+            int b = ((int)row0[x0 + 0u] + (int)row0[x1 + 0u] +
+                     (int)row1[x0 + 0u] + (int)row1[x1 + 0u] + 2) >> 2;
+            int g = ((int)row0[x0 + 1u] + (int)row0[x1 + 1u] +
+                     (int)row1[x0 + 1u] + (int)row1[x1 + 1u] + 2) >> 2;
+            int r = ((int)row0[x0 + 2u] + (int)row0[x1 + 2u] +
+                     (int)row1[x0 + 2u] + (int)row1[x1 + 2u] + 2) >> 2;
+            int u_val = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+            int v_val = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+            u_row[cx] = hyd_clamp_u8(u_val, 16, 240);
+            v_row[cx] = hyd_clamp_u8(v_val, 16, 240);
+        }
+    }
+}
+
+uint64_t hyd_v4l2_open(const char *dev_path, uint32_t width, uint32_t height) {
+    if (!dev_path || dev_path[0] == '\0') {
+        return 0;
+    }
+    if (width == 0u || height == 0u || width > HYD_IO_MAX_DIM || height > HYD_IO_MAX_DIM) {
+        return 0;
+    }
+
+    int fd = open(dev_path, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        return 0;
+    }
+
+    struct v4l2_capability cap;
+    memset(&cap, 0, sizeof(cap));
+    if (hyd_xioctl(fd, VIDIOC_QUERYCAP, &cap) < 0) {
+        close(fd);
+        return 0;
+    }
+    uint32_t caps = (cap.capabilities & V4L2_CAP_DEVICE_CAPS)
+                        ? cap.device_caps
+                        : cap.capabilities;
+    if (!(caps & V4L2_CAP_VIDEO_OUTPUT) || !(caps & V4L2_CAP_READWRITE)) {
+        close(fd);
+        return 0;
+    }
+
+    uint32_t pix_fmt = 0u;
+    uint32_t bytes_per_line = 0u;
+    size_t frame_size = 0u;
+    uint64_t bgr_bpl64 = (uint64_t)width * 4u;
+    uint64_t bgr_size64 = bgr_bpl64 * (uint64_t)height;
+    if (bgr_bpl64 <= (uint64_t)UINT32_MAX && bgr_size64 <= (uint64_t)UINT32_MAX) {
+        if (hyd_v4l2_try_fmt(fd, width, height, V4L2_PIX_FMT_BGR32,
+                             (uint32_t)bgr_bpl64, (uint32_t)bgr_size64,
+                             &bytes_per_line, &frame_size)) {
+            pix_fmt = V4L2_PIX_FMT_BGR32;
+        }
+    }
+    if (pix_fmt == 0u && ((width & 1u) == 0u) && ((height & 1u) == 0u)) {
+        uint64_t yuv_size64 = ((uint64_t)width * (uint64_t)height * 3u) / 2u;
+        if (yuv_size64 <= (uint64_t)UINT32_MAX) {
+            if (hyd_v4l2_try_fmt(fd, width, height, V4L2_PIX_FMT_YUV420,
+                                 width, (uint32_t)yuv_size64,
+                                 &bytes_per_line, &frame_size)) {
+                pix_fmt = V4L2_PIX_FMT_YUV420;
+            }
+        }
+    }
+
+    if (pix_fmt == 0u || frame_size == 0u) {
+        close(fd);
+        return 0;
+    }
+
+    uint8_t *conv_buf = NULL;
+    if (pix_fmt == V4L2_PIX_FMT_YUV420 ||
+        (pix_fmt == V4L2_PIX_FMT_BGR32 && (uint64_t)bytes_per_line != bgr_bpl64)) {
+        conv_buf = calloc(1u, frame_size);
+        if (!conv_buf) {
+            close(fd);
+            return 0;
+        }
+    }
+
+    HydV4l2 *sink = calloc(1, sizeof(*sink));
+    if (!sink) {
+        free(conv_buf);
+        close(fd);
+        return 0;
+    }
+    sink->fd = fd;
+    sink->width = width;
+    sink->height = height;
+    sink->pix_fmt = pix_fmt;
+    sink->bytes_per_line = bytes_per_line;
+    sink->frame_size = frame_size;
+    sink->conv_buf = conv_buf;
+
+    pthread_mutex_lock(&g_v4l2_mu);
+    uint32_t free_idx = HYD_IO_MAX_SLOTS;
+    for (uint32_t i = 0; i < HYD_IO_MAX_SLOTS; i++) {
+        if (!g_v4l2_slots[i].in_use) {
+            free_idx = i;
+            break;
+        }
+    }
+    if (free_idx == HYD_IO_MAX_SLOTS) {
+        pthread_mutex_unlock(&g_v4l2_mu);
+        free(conv_buf);
+        free(sink);
+        close(fd);
+        return 0;
+    }
+    HydV4l2Slot *slot = &g_v4l2_slots[free_idx];
+    uint64_t handle = hyd_make_handle(&g_v4l2_gen, free_idx);
+    pthread_mutex_init(&slot->op_mu, NULL);
+    slot->handle = handle;
+    slot->in_use = 1;
+    slot->closing = 0;
+    slot->refs = 0;
+    slot->sink = sink;
+    pthread_mutex_unlock(&g_v4l2_mu);
+    return handle;
+}
+
+static int32_t hyd_v4l2_write_once_locked(HydV4l2 *sink, const uint8_t *data, size_t len) {
+    if (len < sink->frame_size) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    ssize_t n;
+    do {
+        n = write(sink->fd, data, sink->frame_size);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return HYD_IO_ERR_TIMEOUT;
+        }
+        if (errno == ENODEV || errno == EPIPE) {
+            return HYD_IO_ERR_DISCONNECTED;
+        }
+        return HYD_IO_ERR_FAILED;
+    }
+    if ((size_t)n != sink->frame_size) {
+        return HYD_IO_ERR_FAILED;
+    }
+    return 0;
+}
+
+int32_t hyd_v4l2_write_frame(uint64_t handle, const uint8_t *data, size_t len) {
+    if (!data || len == 0) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    HydV4l2Slot *slot = hyd_v4l2_acquire(handle);
+    if (!slot) {
+        return HYD_IO_ERR_INVALID_HANDLE;
+    }
+    pthread_mutex_lock(&slot->op_mu);
+    int32_t rc = hyd_v4l2_write_once_locked(slot->sink, data, len);
+    pthread_mutex_unlock(&slot->op_mu);
+    hyd_v4l2_release(slot);
+    return rc;
+}
+
+int32_t hyd_v4l2_write_decoder_frame(uint64_t v4l2_handle, uint64_t vdec_handle) {
+    if (v4l2_handle == 0u || vdec_handle == 0u) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    uint8_t *bgra = NULL;
+    uint32_t w = 0u;
+    uint32_t h = 0u;
+    uint32_t stride = 0u;
+    if (hyd_vdec_get_bgra(vdec_handle, &bgra, &w, &h, &stride) < 0 ||
+        bgra == NULL || w == 0u || h == 0u || stride == 0u) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    uint64_t min_bgra_stride = (uint64_t)w * 4u;
+    if ((uint64_t)stride < min_bgra_stride || (size_t)h > SIZE_MAX / (size_t)stride) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+
+    HydV4l2Slot *slot = hyd_v4l2_acquire(v4l2_handle);
+    if (!slot) {
+        return HYD_IO_ERR_INVALID_HANDLE;
+    }
+    pthread_mutex_lock(&slot->op_mu);
+    HydV4l2 *sink = slot->sink;
+    int32_t rc = HYD_IO_ERR_INVALID_ARG;
+    if (w != sink->width || h != sink->height) {
+        rc = HYD_IO_ERR_INVALID_ARG;
+    } else if (sink->pix_fmt == V4L2_PIX_FMT_YUV420) {
+        if (!sink->conv_buf) {
+            rc = HYD_IO_ERR_FAILED;
+        } else {
+            hyd_bgra_to_yuv420p(bgra, stride, w, h, sink->conv_buf, sink->bytes_per_line);
+            rc = hyd_v4l2_write_once_locked(sink, sink->conv_buf, sink->frame_size);
+        }
+    } else if (sink->pix_fmt == V4L2_PIX_FMT_BGR32) {
+        size_t src_bytes = (size_t)stride * (size_t)h;
+        if (stride == sink->bytes_per_line && src_bytes >= sink->frame_size) {
+            rc = hyd_v4l2_write_once_locked(sink, bgra, src_bytes);
+        } else {
+            if (!sink->conv_buf) {
+                sink->conv_buf = calloc(1u, sink->frame_size);
+            }
+            if (!sink->conv_buf) {
+                rc = HYD_IO_ERR_FAILED;
+            } else {
+                for (uint32_t y = 0u; y < h; y++) {
+                    memcpy(sink->conv_buf + (size_t)y * (size_t)sink->bytes_per_line,
+                           bgra + (size_t)y * (size_t)stride,
+                           (size_t)min_bgra_stride);
+                }
+                rc = hyd_v4l2_write_once_locked(sink, sink->conv_buf, sink->frame_size);
+            }
+        }
+    }
+    pthread_mutex_unlock(&slot->op_mu);
+    hyd_v4l2_release(slot);
+    return rc;
+}
+
+void hyd_v4l2_close(uint64_t handle) {
+    uint32_t idx = 0;
+    if (!hyd_handle_index(handle, &idx)) {
+        return;
+    }
+    pthread_mutex_lock(&g_v4l2_mu);
+    HydV4l2Slot *slot = &g_v4l2_slots[idx];
+    if (!slot->in_use || slot->closing || slot->handle != handle || !slot->sink) {
+        pthread_mutex_unlock(&g_v4l2_mu);
+        return;
+    }
+    slot->closing = 1;
+    slot->handle = 0;
+    while (slot->refs > 0) {
+        pthread_cond_wait(&g_v4l2_cond, &g_v4l2_mu);
+    }
+    HydV4l2 *sink = slot->sink;
+    slot->sink = NULL;
+    pthread_mutex_unlock(&g_v4l2_mu);
+
+    free(sink->conv_buf);
+    close(sink->fd);
+    free(sink);
+
+    pthread_mutex_lock(&g_v4l2_mu);
+    pthread_mutex_destroy(&slot->op_mu);
+    slot->in_use = 0;
+    slot->closing = 0;
+    pthread_mutex_unlock(&g_v4l2_mu);
+}
+
+#else
+
+uint64_t hyd_v4l2_open(const char *dev_path, uint32_t width, uint32_t height) {
+    (void)dev_path;
+    (void)width;
+    (void)height;
+    return 0;
+}
+
+int32_t hyd_v4l2_write_frame(uint64_t handle, const uint8_t *data, size_t len) {
+    (void)handle;
+    (void)data;
+    (void)len;
+    return HYD_IO_ERR_UNAVAILABLE;
+}
+
+int32_t hyd_v4l2_write_decoder_frame(uint64_t v4l2_handle, uint64_t vdec_handle) {
+    (void)v4l2_handle;
+    (void)vdec_handle;
+    return HYD_IO_ERR_UNAVAILABLE;
+}
+
+void hyd_v4l2_close(uint64_t handle) {
+    (void)handle;
+}
+
+#endif
+
+/* ==========================================================================
+ * 3. Direct USB / ADB Bulk Transport & AOA2 HID (libusb-1.0.so.0 via dlopen)
+ * ========================================================================== */
+
+typedef struct HydUsbApi {
+    pthread_mutex_t mu;
+    int tried;
+    int ok;
+    void *lib;
+
+    const struct libusb_version *(LIBUSB_CALL *libusb_get_version)(void);
+    int (LIBUSB_CALL *libusb_init)(libusb_context **ctx);
+    void (LIBUSB_CALL *libusb_exit)(libusb_context *ctx);
+    ssize_t (LIBUSB_CALL *libusb_get_device_list)(libusb_context *ctx, libusb_device ***list);
+    void (LIBUSB_CALL *libusb_free_device_list)(libusb_device **list, int unref_devices);
+    int (LIBUSB_CALL *libusb_get_device_descriptor)(libusb_device *dev, struct libusb_device_descriptor *desc);
+    int (LIBUSB_CALL *libusb_get_active_config_descriptor)(libusb_device *dev, struct libusb_config_descriptor **config);
+    void (LIBUSB_CALL *libusb_free_config_descriptor)(struct libusb_config_descriptor *config);
+    int (LIBUSB_CALL *libusb_open)(libusb_device *dev, libusb_device_handle **dev_handle);
+    void (LIBUSB_CALL *libusb_close)(libusb_device_handle *dev_handle);
+    int (LIBUSB_CALL *libusb_claim_interface)(libusb_device_handle *dev_handle, int interface_number);
+    int (LIBUSB_CALL *libusb_release_interface)(libusb_device_handle *dev_handle, int interface_number);
+    int (LIBUSB_CALL *libusb_bulk_transfer)(libusb_device_handle *dev_handle, unsigned char endpoint, unsigned char *data, int length, int *actual_length, unsigned int timeout);
+    int (LIBUSB_CALL *libusb_control_transfer)(libusb_device_handle *dev_handle, uint8_t bmRequestType, uint8_t bRequest, uint16_t wValue, uint16_t wIndex, unsigned char *data, uint16_t wLength, unsigned int timeout);
+    int (LIBUSB_CALL *libusb_get_string_descriptor_ascii)(libusb_device_handle *dev_handle, uint8_t desc_index, unsigned char *data, int length);
+    int (LIBUSB_CALL *libusb_get_max_packet_size)(libusb_device *dev, unsigned char endpoint);
+} HydUsbApi;
+
+static HydUsbApi g_usb = {
+    .mu = PTHREAD_MUTEX_INITIALIZER,
+};
+
+static int hyd_usb_load(void) {
+    pthread_mutex_lock(&g_usb.mu);
+    if (g_usb.tried) {
+        int ok = g_usb.ok;
+        pthread_mutex_unlock(&g_usb.mu);
+        return ok;
+    }
+    g_usb.tried = 1;
+
+#if defined(__APPLE__)
+    static const char *const k_libusb_candidates[] = {
+        "/opt/homebrew/lib/libusb-1.0.0.dylib",
+        "/opt/homebrew/lib/libusb-1.0.dylib",
+        "/usr/local/lib/libusb-1.0.0.dylib",
+        "/usr/local/lib/libusb-1.0.dylib",
+        "libusb-1.0.0.dylib",
+        "libusb-1.0.dylib",
+        NULL,
+    };
+    void *lib = hyd_dlopen_first(k_libusb_candidates);
+#else
+    void *lib = dlopen("libusb-1.0.so.0", RTLD_LAZY | RTLD_LOCAL);
+#endif
+    if (!lib) {
+        pthread_mutex_unlock(&g_usb.mu);
+        return 0;
+    }
+    g_usb.lib = lib;
+
+#define HYD_LOAD_USB(field) \
+    do { \
+        void *hyd_sym_ = dlsym(lib, #field); \
+        if (!hyd_sym_) { \
+            goto fail; \
+        } \
+        memcpy(&g_usb.field, &hyd_sym_, sizeof(hyd_sym_)); \
+    } while (0)
+
+    HYD_LOAD_USB(libusb_get_version);
+    HYD_LOAD_USB(libusb_init);
+    HYD_LOAD_USB(libusb_exit);
+    HYD_LOAD_USB(libusb_get_device_list);
+    HYD_LOAD_USB(libusb_free_device_list);
+    HYD_LOAD_USB(libusb_get_device_descriptor);
+    HYD_LOAD_USB(libusb_get_active_config_descriptor);
+    HYD_LOAD_USB(libusb_free_config_descriptor);
+    HYD_LOAD_USB(libusb_open);
+    HYD_LOAD_USB(libusb_close);
+    HYD_LOAD_USB(libusb_claim_interface);
+    HYD_LOAD_USB(libusb_release_interface);
+    HYD_LOAD_USB(libusb_bulk_transfer);
+    HYD_LOAD_USB(libusb_control_transfer);
+    HYD_LOAD_USB(libusb_get_string_descriptor_ascii);
+    HYD_LOAD_USB(libusb_get_max_packet_size);
+
+#undef HYD_LOAD_USB
+
+    g_usb.ok = 1;
+    pthread_mutex_unlock(&g_usb.mu);
+    return 1;
+
+fail:
+    dlclose(lib);
+    g_usb.lib = NULL;
+    pthread_mutex_unlock(&g_usb.mu);
+    return 0;
+}
+
+typedef struct HydUsb {
+    libusb_context *ctx;
+    libusb_device_handle *dev_handle;
+    uint8_t iface_num;
+    uint8_t ep_in;
+    uint8_t ep_out;
+    uint16_t max_packet_size;
+    int claimed_iface;
+} HydUsb;
+
+typedef struct HydUsbSlot {
+    uint64_t handle;
+    int in_use;
+    int closing;
+    uint32_t refs;
+    HydUsb *usb;
+} HydUsbSlot;
+
+static pthread_mutex_t g_usb_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_usb_cond = PTHREAD_COND_INITIALIZER;
+static uint32_t g_usb_gen = 0;
+static HydUsbSlot g_usb_slots[HYD_IO_MAX_SLOTS];
+
+static HydUsbSlot *hyd_usb_acquire(uint64_t handle) {
+    uint32_t idx = 0;
+    if (!hyd_handle_index(handle, &idx)) {
+        return NULL;
+    }
+    pthread_mutex_lock(&g_usb_mu);
+    HydUsbSlot *slot = &g_usb_slots[idx];
+    if (!slot->in_use || slot->closing || slot->handle != handle || !slot->usb) {
+        pthread_mutex_unlock(&g_usb_mu);
+        return NULL;
+    }
+    slot->refs++;
+    pthread_mutex_unlock(&g_usb_mu);
+    return slot;
+}
+
+static void hyd_usb_release(HydUsbSlot *slot) {
+    pthread_mutex_lock(&g_usb_mu);
+    slot->refs--;
+    if (slot->closing && slot->refs == 0) {
+        pthread_cond_broadcast(&g_usb_cond);
+    }
+    pthread_mutex_unlock(&g_usb_mu);
+}
+
+static int32_t hyd_usb_map_error(int rc) {
+    if (rc == LIBUSB_ERROR_TIMEOUT) {
+        return HYD_IO_ERR_TIMEOUT;
+    }
+    if (rc == LIBUSB_ERROR_NO_DEVICE || rc == LIBUSB_ERROR_NOT_FOUND) {
+        return HYD_IO_ERR_DISCONNECTED;
+    }
+    return HYD_IO_ERR_FAILED;
+}
+
+static int hyd_usb_find_adb_interface(libusb_device *dev, uint8_t *out_iface,
+                                      uint8_t *out_ep_in, uint8_t *out_ep_out,
+                                      uint16_t *out_max_pkt) {
+    struct libusb_config_descriptor *cfg = NULL;
+    if (g_usb.libusb_get_active_config_descriptor(dev, &cfg) < 0 || !cfg) {
+        return 0;
+    }
+
+    int found = 0;
+    for (uint8_t i = 0; i < cfg->bNumInterfaces && !found; i++) {
+        const struct libusb_interface *iface = &cfg->interface[i];
+        for (int a = 0; a < iface->num_altsetting && !found; a++) {
+            const struct libusb_interface_descriptor *alt = &iface->altsetting[a];
+            if (alt->bInterfaceClass != HYD_ADB_CLASS ||
+                alt->bInterfaceSubClass != HYD_ADB_SUBCLASS ||
+                alt->bInterfaceProtocol != HYD_ADB_PROTOCOL) {
+                continue;
+            }
+            uint8_t ep_in = 0;
+            uint8_t ep_out = 0;
+            uint16_t in_max = 0;
+            uint16_t out_max = 0;
+            for (uint8_t e = 0; e < alt->bNumEndpoints; e++) {
+                const struct libusb_endpoint_descriptor *ep = &alt->endpoint[e];
+                if ((ep->bmAttributes & 0x03u) != LIBUSB_TRANSFER_TYPE_BULK) {
+                    continue;
+                }
+                uint16_t pkt = ep->wMaxPacketSize & 0x07FFu;
+                if ((ep->bEndpointAddress & 0x80u) == LIBUSB_ENDPOINT_IN) {
+                    if (ep_in == 0u) {
+                        ep_in = ep->bEndpointAddress;
+                        in_max = pkt;
+                    }
+                } else if (ep_out == 0u) {
+                    ep_out = ep->bEndpointAddress;
+                    out_max = pkt;
+                }
+            }
+            if (ep_in != 0u && ep_out != 0u) {
+                uint16_t max_pkt = out_max != 0u ? out_max : in_max;
+                if (max_pkt == 0u) {
+                    int probed = g_usb.libusb_get_max_packet_size(dev, ep_out);
+                    max_pkt = (probed > 0 && probed <= 0xFFFF) ? (uint16_t)probed : 512u;
+                }
+                if (out_iface) {
+                    *out_iface = alt->bInterfaceNumber;
+                }
+                if (out_ep_in) {
+                    *out_ep_in = ep_in;
+                }
+                if (out_ep_out) {
+                    *out_ep_out = ep_out;
+                }
+                if (out_max_pkt) {
+                    *out_max_pkt = max_pkt;
+                }
+                found = 1;
+            }
+        }
+    }
+
+    g_usb.libusb_free_config_descriptor(cfg);
+    return found;
+}
+
+int32_t hyd_usb_probe_version(void) {
+    if (!hyd_usb_load()) {
+        return 0;
+    }
+    const struct libusb_version *v = g_usb.libusb_get_version();
+    if (!v) {
+        return 0;
+    }
+    return (int32_t)v->major * 10000 + (int32_t)v->minor * 100 + (int32_t)v->micro;
+}
+
+int32_t hyd_usb_count_adb_devices(void) {
+    if (!hyd_usb_load()) {
+        return HYD_IO_ERR_UNAVAILABLE;
+    }
+    libusb_context *ctx = NULL;
+    if (g_usb.libusb_init(&ctx) != LIBUSB_SUCCESS || !ctx) {
+        return HYD_IO_ERR_FAILED;
+    }
+    libusb_device **list = NULL;
+    ssize_t n = g_usb.libusb_get_device_list(ctx, &list);
+    if (n < 0) {
+        g_usb.libusb_exit(ctx);
+        return HYD_IO_ERR_FAILED;
+    }
+
+    int32_t count = 0;
+    for (ssize_t i = 0; i < n; i++) {
+        if (hyd_usb_find_adb_interface(list[i], NULL, NULL, NULL, NULL)) {
+            if (count < INT32_MAX) {
+                count++;
+            }
+        }
+    }
+    g_usb.libusb_free_device_list(list, 1);
+    g_usb.libusb_exit(ctx);
+    return count;
+}
+
+static uint64_t hyd_usb_register_slot(HydUsb *usb) {
+    pthread_mutex_lock(&g_usb_mu);
+    uint32_t free_idx = HYD_IO_MAX_SLOTS;
+    for (uint32_t i = 0; i < HYD_IO_MAX_SLOTS; i++) {
+        if (!g_usb_slots[i].in_use) {
+            free_idx = i;
+            break;
+        }
+    }
+    if (free_idx == HYD_IO_MAX_SLOTS) {
+        pthread_mutex_unlock(&g_usb_mu);
+        return 0;
+    }
+    HydUsbSlot *slot = &g_usb_slots[free_idx];
+    uint64_t handle = hyd_make_handle(&g_usb_gen, free_idx);
+    slot->handle = handle;
+    slot->in_use = 1;
+    slot->closing = 0;
+    slot->refs = 0;
+    slot->usb = usb;
+    pthread_mutex_unlock(&g_usb_mu);
+    return handle;
+}
+
+uint64_t hyd_usb_open_adb(const char *serial_or_null,
+                          uint16_t *out_max_packet_size) {
+    if (out_max_packet_size) {
+        *out_max_packet_size = 0;
+    }
+    if (!hyd_usb_load()) {
+        return 0;
+    }
+
+    libusb_context *ctx = NULL;
+    if (g_usb.libusb_init(&ctx) != LIBUSB_SUCCESS || !ctx) {
+        return 0;
+    }
+    libusb_device **list = NULL;
+    ssize_t n = g_usb.libusb_get_device_list(ctx, &list);
+    if (n < 0) {
+        g_usb.libusb_exit(ctx);
+        return 0;
+    }
+
+    int filter_serial = (serial_or_null != NULL && serial_or_null[0] != '\0');
+    libusb_device_handle *matched_handle = NULL;
+    uint8_t matched_iface = 0;
+    uint8_t matched_ep_in = 0;
+    uint8_t matched_ep_out = 0;
+    uint16_t matched_max_pkt = 0;
+
+    if (!filter_serial) {
+        libusb_device *sole_dev = NULL;
+        size_t adb_count = 0u;
+        for (ssize_t i = 0; i < n; i++) {
+            uint8_t iface_num = 0;
+            uint8_t ep_in = 0;
+            uint8_t ep_out = 0;
+            uint16_t max_pkt = 0;
+            if (!hyd_usb_find_adb_interface(list[i], &iface_num, &ep_in, &ep_out, &max_pkt)) {
+                continue;
+            }
+            adb_count++;
+            if (adb_count == 1u) {
+                sole_dev = list[i];
+                matched_iface = iface_num;
+                matched_ep_in = ep_in;
+                matched_ep_out = ep_out;
+                matched_max_pkt = max_pkt;
+            } else {
+                sole_dev = NULL;
+                break;
+            }
+        }
+        if (adb_count == 1u && sole_dev != NULL) {
+            libusb_device_handle *dh = NULL;
+            if (g_usb.libusb_open(sole_dev, &dh) >= 0 && dh != NULL) {
+                if (g_usb.libusb_claim_interface(dh, (int)matched_iface) >= 0) {
+                    matched_handle = dh;
+                } else {
+                    g_usb.libusb_close(dh);
+                }
+            }
+        }
+    } else {
+        for (ssize_t i = 0; i < n; i++) {
+            uint8_t iface_num = 0;
+            uint8_t ep_in = 0;
+            uint8_t ep_out = 0;
+            uint16_t max_pkt = 0;
+            if (!hyd_usb_find_adb_interface(list[i], &iface_num, &ep_in, &ep_out, &max_pkt)) {
+                continue;
+            }
+            struct libusb_device_descriptor desc;
+            if (g_usb.libusb_get_device_descriptor(list[i], &desc) < 0) {
+                continue;
+            }
+            libusb_device_handle *dh = NULL;
+            if (g_usb.libusb_open(list[i], &dh) < 0 || !dh) {
+                continue;
+            }
+            if (desc.iSerialNumber == 0u) {
+                g_usb.libusb_close(dh);
+                continue;
+            }
+            unsigned char serial_buf[256];
+            int slen = g_usb.libusb_get_string_descriptor_ascii(
+                dh, desc.iSerialNumber, serial_buf, (int)(sizeof(serial_buf) - 1u));
+            if (slen < 0) {
+                g_usb.libusb_close(dh);
+                continue;
+            }
+            serial_buf[slen] = '\0';
+            if (strcmp((const char *)serial_buf, serial_or_null) != 0) {
+                g_usb.libusb_close(dh);
+                continue;
+            }
+            if (g_usb.libusb_claim_interface(dh, (int)iface_num) < 0) {
+                g_usb.libusb_close(dh);
+                continue;
+            }
+            matched_handle = dh;
+            matched_iface = iface_num;
+            matched_ep_in = ep_in;
+            matched_ep_out = ep_out;
+            matched_max_pkt = max_pkt;
+            break;
+        }
+    }
+
+    g_usb.libusb_free_device_list(list, 1);
+
+    if (!matched_handle) {
+        g_usb.libusb_exit(ctx);
+        return 0;
+    }
+
+    HydUsb *usb = calloc(1, sizeof(*usb));
+    if (!usb) {
+        g_usb.libusb_release_interface(matched_handle, (int)matched_iface);
+        g_usb.libusb_close(matched_handle);
+        g_usb.libusb_exit(ctx);
+        return 0;
+    }
+    usb->ctx = ctx;
+    usb->dev_handle = matched_handle;
+    usb->iface_num = matched_iface;
+    usb->ep_in = matched_ep_in;
+    usb->ep_out = matched_ep_out;
+    usb->max_packet_size = matched_max_pkt;
+    usb->claimed_iface = 1;
+
+    uint64_t handle = hyd_usb_register_slot(usb);
+    if (handle == 0u) {
+        free(usb);
+        g_usb.libusb_release_interface(matched_handle, (int)matched_iface);
+        g_usb.libusb_close(matched_handle);
+        g_usb.libusb_exit(ctx);
+        return 0;
+    }
+
+    if (out_max_packet_size) {
+        *out_max_packet_size = matched_max_pkt;
+    }
+    return handle;
+}
+
+uint64_t hyd_usb_open_aoa(const char *serial_or_null) {
+    if (!hyd_usb_load()) {
+        return 0;
+    }
+
+    libusb_context *ctx = NULL;
+    if (g_usb.libusb_init(&ctx) != LIBUSB_SUCCESS || !ctx) {
+        return 0;
+    }
+    libusb_device **list = NULL;
+    ssize_t n = g_usb.libusb_get_device_list(ctx, &list);
+    if (n < 0) {
+        g_usb.libusb_exit(ctx);
+        return 0;
+    }
+
+    int filter_serial = (serial_or_null != NULL && serial_or_null[0] != '\0');
+    libusb_device_handle *matched_handle = NULL;
+    size_t match_count = 0u;
+
+    for (ssize_t i = 0; i < n; i++) {
+        struct libusb_device_descriptor desc;
+        if (g_usb.libusb_get_device_descriptor(list[i], &desc) < 0) {
+            continue;
+        }
+        if (desc.bDeviceClass == 9u || desc.iSerialNumber == 0u) {
+            continue;
+        }
+        libusb_device_handle *dh = NULL;
+        if (g_usb.libusb_open(list[i], &dh) < 0 || !dh) {
+            continue;
+        }
+        unsigned char serial_buf[256];
+        int slen = g_usb.libusb_get_string_descriptor_ascii(
+            dh, desc.iSerialNumber, serial_buf, (int)(sizeof(serial_buf) - 1u));
+        if (slen <= 0) {
+            g_usb.libusb_close(dh);
+            continue;
+        }
+        serial_buf[slen] = '\0';
+        if (filter_serial && strcmp((const char *)serial_buf, serial_or_null) != 0) {
+            g_usb.libusb_close(dh);
+            continue;
+        }
+        match_count++;
+        if (match_count == 1u) {
+            matched_handle = dh;
+        } else {
+            g_usb.libusb_close(dh);
+            if (matched_handle) {
+                g_usb.libusb_close(matched_handle);
+                matched_handle = NULL;
+            }
+            break;
+        }
+    }
+
+    g_usb.libusb_free_device_list(list, 1);
+
+    if (match_count != 1u || !matched_handle) {
+        g_usb.libusb_exit(ctx);
+        return 0;
+    }
+
+    HydUsb *usb = calloc(1, sizeof(*usb));
+    if (!usb) {
+        g_usb.libusb_close(matched_handle);
+        g_usb.libusb_exit(ctx);
+        return 0;
+    }
+    usb->ctx = ctx;
+    usb->dev_handle = matched_handle;
+    usb->claimed_iface = 0;
+
+    uint64_t handle = hyd_usb_register_slot(usb);
+    if (handle == 0u) {
+        free(usb);
+        g_usb.libusb_close(matched_handle);
+        g_usb.libusb_exit(ctx);
+        return 0;
+    }
+    return handle;
+}
+
+int32_t hyd_usb_bulk_write(uint64_t handle, const uint8_t *data, uint32_t len,
+                           int32_t send_zlp, uint32_t timeout_ms) {
+    if ((len > 0u && !data) || len > (uint32_t)INT_MAX) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    HydUsbSlot *slot = hyd_usb_acquire(handle);
+    if (!slot) {
+        return HYD_IO_ERR_INVALID_HANDLE;
+    }
+    HydUsb *usb = slot->usb;
+    if (!usb->claimed_iface || usb->ep_out == 0u) {
+        hyd_usb_release(slot);
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+
+    uint32_t sent = 0;
+    while (sent < len) {
+        int transferred = 0;
+        unsigned char *ptr = (unsigned char *)(data + sent);
+        int rc = g_usb.libusb_bulk_transfer(usb->dev_handle, usb->ep_out, ptr,
+                                            (int)(len - sent), &transferred,
+                                            timeout_ms);
+        if (transferred > 0) {
+            sent += (uint32_t)transferred;
+        }
+        if (rc != LIBUSB_SUCCESS) {
+            hyd_usb_release(slot);
+            return hyd_usb_map_error(rc);
+        }
+        if (transferred == 0) {
+            hyd_usb_release(slot);
+            return HYD_IO_ERR_FAILED;
+        }
+    }
+
+    if (send_zlp != 0) {
+        int zlp_transferred = 0;
+        int rc = g_usb.libusb_bulk_transfer(usb->dev_handle, usb->ep_out, NULL, 0,
+                                            &zlp_transferred, timeout_ms);
+        if (rc != LIBUSB_SUCCESS) {
+            hyd_usb_release(slot);
+            return hyd_usb_map_error(rc);
+        }
+    }
+
+    hyd_usb_release(slot);
+    return (int32_t)sent;
+}
+
+int32_t hyd_usb_bulk_read(uint64_t handle, uint8_t *out_buf, uint32_t cap,
+                          uint32_t timeout_ms) {
+    if (!out_buf || cap == 0u || cap > (uint32_t)INT_MAX) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    HydUsbSlot *slot = hyd_usb_acquire(handle);
+    if (!slot) {
+        return HYD_IO_ERR_INVALID_HANDLE;
+    }
+    HydUsb *usb = slot->usb;
+    if (!usb->claimed_iface || usb->ep_in == 0u) {
+        hyd_usb_release(slot);
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+
+    int transferred = 0;
+    int rc = g_usb.libusb_bulk_transfer(usb->dev_handle, usb->ep_in,
+                                        (unsigned char *)out_buf, (int)cap,
+                                        &transferred, timeout_ms);
+    hyd_usb_release(slot);
+
+    if (rc == LIBUSB_SUCCESS) {
+        return (transferred >= 0) ? (int32_t)transferred : HYD_IO_ERR_FAILED;
+    }
+    if (rc == LIBUSB_ERROR_TIMEOUT && transferred > 0) {
+        return (int32_t)transferred;
+    }
+    return hyd_usb_map_error(rc);
+}
+
+int32_t hyd_usb_aoa_register_hid(uint64_t handle, uint16_t accessory_id,
+                                 uint16_t desc_len) {
+    HydUsbSlot *slot = hyd_usb_acquire(handle);
+    if (!slot) {
+        return HYD_IO_ERR_INVALID_HANDLE;
+    }
+    HydUsb *usb = slot->usb;
+    uint8_t req_type = (uint8_t)(LIBUSB_ENDPOINT_OUT | LIBUSB_REQUEST_TYPE_VENDOR);
+    int rc = g_usb.libusb_control_transfer(usb->dev_handle, req_type,
+                                           HYD_AOA_REGISTER_HID, accessory_id,
+                                           desc_len, NULL, 0,
+                                           HYD_AOA_DEFAULT_TIMEOUT_MS);
+    hyd_usb_release(slot);
+    return (rc < 0) ? hyd_usb_map_error(rc) : 0;
+}
+
+int32_t hyd_usb_aoa_set_hid_report_desc(uint64_t handle, uint16_t accessory_id,
+                                        const uint8_t *desc, uint16_t desc_len) {
+    if (!desc || desc_len == 0u) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    HydUsbSlot *slot = hyd_usb_acquire(handle);
+    if (!slot) {
+        return HYD_IO_ERR_INVALID_HANDLE;
+    }
+    HydUsb *usb = slot->usb;
+    uint8_t req_type = (uint8_t)(LIBUSB_ENDPOINT_OUT | LIBUSB_REQUEST_TYPE_VENDOR);
+
+    uint32_t offset = 0u;
+    int32_t out_rc = 0;
+    while (offset < (uint32_t)desc_len) {
+        uint32_t remain = (uint32_t)desc_len - offset;
+        uint16_t chunk = (remain > HYD_AOA_DESC_CHUNK_BYTES)
+                             ? (uint16_t)HYD_AOA_DESC_CHUNK_BYTES
+                             : (uint16_t)remain;
+        int rc = g_usb.libusb_control_transfer(
+            usb->dev_handle, req_type, HYD_AOA_SET_HID_REPORT_DESC,
+            accessory_id, (uint16_t)offset, (unsigned char *)(desc + offset),
+            chunk, HYD_AOA_DEFAULT_TIMEOUT_MS);
+        if (rc < 0) {
+            out_rc = hyd_usb_map_error(rc);
+            break;
+        }
+        if (rc == 0) {
+            out_rc = HYD_IO_ERR_FAILED;
+            break;
+        }
+        offset += (uint32_t)rc;
+    }
+
+    hyd_usb_release(slot);
+    return out_rc;
+}
+
+int32_t hyd_usb_aoa_send_hid_event(uint64_t handle, uint16_t accessory_id,
+                                   const uint8_t *report, uint16_t report_len) {
+    if (!report || report_len == 0u) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    HydUsbSlot *slot = hyd_usb_acquire(handle);
+    if (!slot) {
+        return HYD_IO_ERR_INVALID_HANDLE;
+    }
+    HydUsb *usb = slot->usb;
+    uint8_t req_type = (uint8_t)(LIBUSB_ENDPOINT_OUT | LIBUSB_REQUEST_TYPE_VENDOR);
+    int rc = g_usb.libusb_control_transfer(
+        usb->dev_handle, req_type, HYD_AOA_SEND_HID_EVENT, accessory_id, 0u,
+        (unsigned char *)report, report_len, HYD_AOA_DEFAULT_TIMEOUT_MS);
+    hyd_usb_release(slot);
+    if (rc < 0) {
+        return hyd_usb_map_error(rc);
+    }
+    return (rc == (int)report_len) ? 0 : HYD_IO_ERR_FAILED;
+}
+
+int32_t hyd_usb_aoa_unregister_hid(uint64_t handle, uint16_t accessory_id) {
+    HydUsbSlot *slot = hyd_usb_acquire(handle);
+    if (!slot) {
+        return HYD_IO_ERR_INVALID_HANDLE;
+    }
+    HydUsb *usb = slot->usb;
+    uint8_t req_type = (uint8_t)(LIBUSB_ENDPOINT_OUT | LIBUSB_REQUEST_TYPE_VENDOR);
+    int rc = g_usb.libusb_control_transfer(usb->dev_handle, req_type,
+                                           HYD_AOA_UNREGISTER_HID, accessory_id,
+                                           0u, NULL, 0,
+                                           HYD_AOA_DEFAULT_TIMEOUT_MS);
+    hyd_usb_release(slot);
+    return (rc < 0) ? hyd_usb_map_error(rc) : 0;
+}
+
+void hyd_usb_close(uint64_t handle) {
+    uint32_t idx = 0;
+    if (!hyd_handle_index(handle, &idx)) {
+        return;
+    }
+    pthread_mutex_lock(&g_usb_mu);
+    HydUsbSlot *slot = &g_usb_slots[idx];
+    if (!slot->in_use || slot->closing || slot->handle != handle || !slot->usb) {
+        pthread_mutex_unlock(&g_usb_mu);
+        return;
+    }
+    slot->closing = 1;
+    slot->handle = 0;
+    while (slot->refs > 0) {
+        pthread_cond_wait(&g_usb_cond, &g_usb_mu);
+    }
+    HydUsb *usb = slot->usb;
+    slot->usb = NULL;
+    pthread_mutex_unlock(&g_usb_mu);
+
+    if (usb->claimed_iface) {
+        g_usb.libusb_release_interface(usb->dev_handle, (int)usb->iface_num);
+    }
+    g_usb.libusb_close(usb->dev_handle);
+    g_usb.libusb_exit(usb->ctx);
+    free(usb);
+
+    pthread_mutex_lock(&g_usb_mu);
+    slot->in_use = 0;
+    slot->closing = 0;
+    pthread_mutex_unlock(&g_usb_mu);
+}
+
+/* ==========================================================================
+ * 4. POSIX IPC Directory & Socket Permission Hardening
+ * ========================================================================== */
+
+int32_t hyd_ipc_harden_dir(const char *path) {
+    if (!path || path[0] == '\0') {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        return HYD_IO_ERR_FAILED;
+    }
+    if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid()) {
+        return HYD_IO_ERR_FAILED;
+    }
+    if (chmod(path, 0700) != 0) {
+        return HYD_IO_ERR_FAILED;
+    }
+    return 0;
+}
+
+int32_t hyd_ipc_chmod_0600(const char *path) {
+    if (!path || path[0] == '\0') {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        return HYD_IO_ERR_FAILED;
+    }
+    if (S_ISLNK(st.st_mode) || st.st_uid != geteuid()) {
+        return HYD_IO_ERR_FAILED;
+    }
+    if (chmod(path, 0600) != 0) {
+        return HYD_IO_ERR_FAILED;
+    }
+    return 0;
+}

@@ -1,0 +1,66 @@
+namespace hydraulics.core
+
+/// Averaging window matching `SC_CLOCK_RANGE` in upstream `app/src/clock.c`.
+pub const CLOCK_RANGE: u32 = 32
+
+/// Estimates the constant offset between device stream PTS and host system time (both in microseconds).
+/// Exact port of `struct sc_clock` in `app/src/clock.c` (assumes slope == 1, integer weighted average).
+@derive(Copy, Eq, Show)
+pub struct Clock {
+    priv range: u32
+    priv offset: i64
+}
+
+/// Returns an uninitialized clock (`range == 0`, `offset == 0`).
+pub fn Clock.new() -> Clock {
+    Clock { range: 0, offset: 0 }
+}
+
+/// Returns the number of samples incorporated into the estimate (capped at `CLOCK_RANGE`).
+pub fn Clock.range(c: Clock) -> u32 {
+    c.range
+}
+
+/// Returns the current estimated offset (`system_us - stream_us`) in microseconds.
+pub fn Clock.offset(c: Clock) -> i64 {
+    c.offset
+}
+
+/// Computes `(a * w1 + b * w2) / 32` truncated toward zero without overflow for all `i64`
+/// values when `w1 >= 0`, `w2 >= 1`, and `w1 + w2 == 32`.
+priv fn weighted_avg_32(a: i64, w1: i64, b: i64, w2: i64) -> i64 {
+    let qa = a / 32
+    let ra = a % 32
+    let qb = b / 32
+    let rb = b % 32
+    let q_sum = qa * w1 + qb * w2
+    let r_sum = ra * w1 + rb * w2
+    let q_tot = q_sum + r_sum / 32
+    let r_rem = r_sum % 32
+    if q_tot > 0 && r_rem < 0 {
+        q_tot - 1
+    } else if q_tot < 0 && r_rem > 0 {
+        q_tot + 1
+    } else {
+        q_tot
+    }
+}
+
+/// Incorporates a `(system_us, stream_us)` sample into the rolling offset estimate.
+pub fn Clock.update(mut c: Clock, system_us: i64, stream_us: i64) {
+    if c.range < CLOCK_RANGE {
+        c.range += 1
+    }
+    let sample_offset = system_us.wrapping_sub(stream_us)
+    let clock_weight = (c.range - 1).to_i64()
+    let value_weight = (CLOCK_RANGE - c.range + 1).to_i64()
+    c.offset = weighted_avg_32(c.offset, clock_weight, sample_offset, value_weight)
+}
+
+/// Converts a device stream timestamp to estimated host system time.
+/// Requires at least one prior `update()` call (`c.range > 0`).
+pub fn Clock.to_system_time(c: Clock, stream_pts_us: i64) -> i64
+    requires c.range > 0
+{
+    stream_pts_us.wrapping_add(c.offset)
+}

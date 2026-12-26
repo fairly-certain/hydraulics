@@ -1,0 +1,416 @@
+namespace hydraulics.adb
+
+const DEVICES_HEADER: [u8; 24] = b"List of devices attached"
+const ADB_SERVER_PREFIX: [u8; 10] = b"adb server"
+const MODEL_PREFIX: [u8; 6] = b"model:"
+const PERMISSIONS_WORD: [u8; 11] = b"permissions"
+const TLS_CONNECT_NEEDLE: [u8; 15] = b"adb-tls-connect"
+const EMULATOR_PREFIX: [u8; 9] = b"emulator-"
+const WLAN_PREFIX: [u8; 4] = b"wlan"
+
+/// Byte range `[start, end)` within an input buffer.
+@derive(Copy, Eq, Show)
+pub struct ByteSpan {
+    pub start: u64
+    pub end: u64
+}
+
+/// Transport classification deduced from an ADB device serial, matching
+/// `sc_adb_device_get_type` with a dedicated `.Emulator` variant for `emulator-*`
+/// (so `-e`/TCP-IP selection matches `.TcpIp || .Mdns || .Emulator` while `-d`
+/// selects `.Usb`).
+@derive(Copy, Eq, Show)
+pub enum DeviceType {
+    Usb
+    TcpIp
+    Mdns
+    Emulator
+}
+
+/// Zero-copy parsed device entry referencing byte ranges inside the source buffer.
+@derive(Copy, Eq, Show)
+pub struct DeviceSpan {
+    pub serial: ByteSpan
+    pub state: ByteSpan
+    pub model: Option<ByteSpan>
+    pub device_type: DeviceType
+}
+
+/// Owned parsed entry from `adb devices -l` / `adb devices`.
+@derive(Eq, Show)
+pub struct Device {
+    pub serial: str
+    pub state: str
+    pub model: Option<str>
+    pub device_type: DeviceType
+}
+
+@inline
+priv fn bytes_eq_at(data: [u8], start: u64, end: u64, needle: [u8]) -> bool {
+    let n = needle.len()
+    if end - start != n {
+        return false
+    }
+    for i in 0..n {
+        if data[start + i] != needle[i] {
+            return false
+        }
+    }
+    true
+}
+
+@inline
+priv fn bytes_starts_with_at(data: [u8], start: u64, end: u64, prefix: [u8]) -> bool {
+    let n = prefix.len()
+    if end - start < n {
+        return false
+    }
+    for i in 0..n {
+        if data[start + i] != prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_contains_byte_at(data: [u8], start: u64, end: u64, target: u8) -> bool {
+    for i in start..end {
+        if data[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bytes_contains_at(data: [u8], start: u64, end: u64, needle: [u8]) -> bool {
+    let n = needle.len()
+    if end - start < n {
+        return false
+    }
+    let last = end - n
+    let first = needle[0]
+    loop (i: u64 = start) {
+        if i > last {
+            break false
+        }
+        if data[i] == first && bytes_starts_with_at(data, i, end, needle) {
+            break true
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn classify_serial_at(data: [u8], start: u64, end: u64) -> DeviceType {
+    if bytes_starts_with_at(data, start, end, EMULATOR_PREFIX) {
+        return .Emulator
+    }
+    if bytes_contains_at(data, start, end, TLS_CONNECT_NEEDLE) {
+        return .Mdns
+    }
+    if bytes_contains_byte_at(data, start, end, ':') {
+        return .TcpIp
+    }
+    .Usb
+}
+
+/// Classifies an ADB serial as USB, TCP/IP, mDNS, or emulator.
+/// Matches `sc_adb_device_get_type`: `emulator-` maps to `.Emulator`,
+/// `adb-tls-connect` maps to `.Mdns`, and serials containing `:` map to `.TcpIp`.
+pub fn classify_serial(serial: str) -> DeviceType {
+    classify_serial_at(serial, 0, serial.len())
+}
+
+@inline
+priv fn find_line_end(data: [u8], start: u64) -> u64 {
+    let total = data.len()
+    loop (i: u64 = start) {
+        if i >= total || data[i] == '\n' {
+            break i
+        }
+        continue(i + 1)
+    }
+}
+
+@inline
+priv fn strip_trailing_cr(data: [u8], start: u64, end: u64) -> u64 {
+    loop (i: u64 = end) {
+        if i <= start || data[i - 1] != '\r' {
+            break i
+        }
+        continue(i - 1)
+    }
+}
+
+@inline
+priv fn rstrip_ws(data: [u8], start: u64, end: u64) -> u64 {
+    loop (i: u64 = end) {
+        if i <= start {
+            break i
+        }
+        let b = data[i - 1]
+        if b != ' ' && b != '\t' {
+            break i
+        }
+        continue(i - 1)
+    }
+}
+
+@inline
+priv fn locate_last_token(data: [u8], line_start: u64, cur_end: u64) -> ByteSpan {
+    let tok_end = rstrip_ws(data, line_start, cur_end)
+    let tok_start = loop (i: u64 = tok_end) {
+        if i <= line_start {
+            break i
+        }
+        let b = data[i - 1]
+        if b == ' ' || b == '\t' {
+            break i
+        }
+        continue(i - 1)
+    }
+    ByteSpan { start: tok_start, end: tok_end }
+}
+
+priv fn is_device_state(data: [u8], start: u64, end: u64) -> bool {
+    let n = end - start
+    if n < 4 || n > 12 {
+        return false
+    }
+    // Dispatch on length and first byte to match all 11 AOSP states with minimal comparisons.
+    let c0 = data[start]
+    match n {
+        6 => c0 == 'd' && bytes_eq_at(data, start, end, b"device")
+            || c0 == 'r' && bytes_eq_at(data, start, end, b"rescue"),
+        12 => c0 == 'u' && bytes_eq_at(data, start, end, b"unauthorized"),
+        7 => c0 == 'o' && bytes_eq_at(data, start, end, b"offline"),
+        10 => c0 == 'b' && bytes_eq_at(data, start, end, b"bootloader")
+            || c0 == 'c' && bytes_eq_at(data, start, end, b"connecting"),
+        4 => c0 == 'h' && bytes_eq_at(data, start, end, b"host"),
+        8 => c0 == 'r' && bytes_eq_at(data, start, end, b"recovery")
+            || c0 == 's' && bytes_eq_at(data, start, end, b"sideload")
+            || c0 == 'd' && bytes_eq_at(data, start, end, b"detached"),
+        11 => c0 == 'a' && bytes_eq_at(data, start, end, b"authorizing"),
+        _ => false,
+    }
+}
+
+priv fn is_permissions_token(data: [u8], start: u64, end: u64) -> bool {
+    let n = end - start
+    if n == 11 {
+        return bytes_eq_at(data, start, end, PERMISSIONS_WORD)
+    }
+    if n == 12 && data[end - 1] == ';' {
+        return bytes_eq_at(data, start, end - 1, PERMISSIONS_WORD)
+    }
+    false
+}
+
+priv fn parse_device_line(data: [u8], line_start: u64, line_end: u64) -> Option<DeviceSpan> {
+    if line_start >= line_end {
+        return .None
+    }
+    // Skip adb daemon startup noise lines.
+    if data[line_start] == '*' {
+        return .None
+    }
+    if bytes_starts_with_at(data, line_start, line_end, ADB_SERVER_PREFIX) {
+        return .None
+    }
+
+    // Parse backwards so serials containing spaces remain unambiguous.
+    let model: Option<ByteSpan> = .None
+    let state_start: u64 = 0
+    let state_end: u64 = 0
+    let found = loop (cur_end: u64 = line_end) {
+        let tok = locate_last_token(data, line_start, cur_end)
+        if tok.start == tok.end {
+            break false
+        }
+        if bytes_starts_with_at(data, tok.start, tok.end, MODEL_PREFIX) {
+            model = .Some(ByteSpan { start: tok.start + 6, end: tok.end })
+        } else if is_device_state(data, tok.start, tok.end) {
+            state_start = tok.start
+            state_end = tok.end
+            break true
+        } else if is_permissions_token(data, tok.start, tok.end) {
+            let eff_end = if data[tok.end - 1] == ';' { tok.end - 1 } else { tok.end }
+            if tok.start - line_start >= 4
+                && data[tok.start - 3] == 'n'
+                && data[tok.start - 2] == 'o'
+                && data[tok.start - 1] == ' '
+                && (data[tok.start - 4] == ' ' || data[tok.start - 4] == '\t')
+            {
+                state_start = tok.start - 3
+                state_end = eff_end
+                break true
+            }
+        }
+        continue(tok.start)
+    }
+    if !found {
+        return .None
+    }
+
+    let serial_end = rstrip_ws(data, line_start, state_start)
+    if serial_end <= line_start {
+        return .None
+    }
+
+    .Some(DeviceSpan {
+        serial: ByteSpan { start: line_start, end: serial_end }
+        state: ByteSpan { start: state_start, end: state_end }
+        model
+        device_type: classify_serial_at(data, line_start, serial_end)
+    })
+}
+
+/// Zero-copy parser for `adb devices` / `adb devices -l` output.
+/// Appends parsed `DeviceSpan` entries to `out` and returns `true` iff the
+/// `"List of devices attached"` header line was found.
+pub fn parse_devices_spans(raw: [u8], mut out: Vec<DeviceSpan>) -> bool {
+    let total = raw.len()
+    let header_found = false
+    let pos: u64 = 0
+    while pos < total {
+        let nl = find_line_end(raw, pos)
+        let line_start = pos
+        pos = if nl < total { nl + 1 } else { total }
+
+        if !header_found {
+            if bytes_starts_with_at(raw, line_start, nl, DEVICES_HEADER) {
+                header_found = true
+            }
+            continue
+        }
+
+        let line_end = strip_trailing_cr(raw, line_start, nl)
+        if parse_device_line(raw, line_start, line_end) is .Some(span) {
+            out.push(span)
+        }
+    }
+    header_found
+}
+
+priv fn owned_slice(raw: str, start: u64, end: u64) -> str {
+    let v: view str = raw[start..end]
+    v.to_owned()
+}
+
+/// Parses the output of `adb devices` / `adb devices -l`, matching `sc_adb_parse_devices`.
+/// Returns `.None` when the `"List of devices attached"` header is missing.
+pub fn parse_devices(raw: str) -> Option<Vec<Device>> {
+    let total = raw.len()
+    let header_found = false
+    let devices: Vec<Device> = []
+    let pos: u64 = 0
+    while pos < total {
+        let nl = find_line_end(raw, pos)
+        let line_start = pos
+        pos = if nl < total { nl + 1 } else { total }
+
+        if !header_found {
+            if bytes_starts_with_at(raw, line_start, nl, DEVICES_HEADER) {
+                header_found = true
+                devices = Vec.with_capacity(4)
+            }
+            continue
+        }
+
+        let line_end = strip_trailing_cr(raw, line_start, nl)
+        if parse_device_line(raw, line_start, line_end) is .Some(span) {
+            let model: Option<str> = match span.model {
+                .Some(m) => .Some(owned_slice(raw, m.start, m.end)),
+                .None => .None,
+            }
+            devices.push(Device {
+                serial: owned_slice(raw, span.serial.start, span.serial.end)
+                state: owned_slice(raw, span.state.start, span.state.end)
+                model
+                device_type: span.device_type
+            })
+        }
+    }
+    if header_found {
+        .Some(move devices)
+    } else {
+        .None
+    }
+}
+
+/// Matches `sc_str_index_of_column(line, col, " ")` within `[start, end)`.
+@inline
+priv fn index_of_space_column(data: [u8], start: u64, end: u64, col: u64) -> Option<u64> {
+    let colidx: u64 = 0
+    loop (idx: u64 = start) {
+        if idx >= end || colidx == col {
+            break if colidx == col { .Some(idx) } else { .None }
+        }
+        let non_space_end = loop (j: u64 = idx) {
+            if j >= end || data[j] == ' ' {
+                break j
+            }
+            continue(j + 1)
+        }
+        if non_space_end >= end {
+            break .None
+        }
+        let next_idx = loop (j: u64 = non_space_end) {
+            if j >= end || data[j] != ' ' {
+                break j
+            }
+            continue(j + 1)
+        }
+        if next_idx < end {
+            colidx += 1
+        }
+        continue(next_idx)
+    }
+}
+
+@inline
+priv fn token_end_ws(data: [u8], start: u64, end: u64) -> u64 {
+    loop (i: u64 = start) {
+        if i >= end || data[i] == ' ' || data[i] == '\t' {
+            break i
+        }
+        continue(i + 1)
+    }
+}
+
+/// Zero-alloc span parser for `adb shell ip route` output, matching `sc_adb_parse_device_ip`.
+pub fn parse_device_ip_span(raw: [u8]) -> Option<ByteSpan> {
+    let total = raw.len()
+    let pos: u64 = 0
+    while pos < total {
+        let nl = find_line_end(raw, pos)
+        let line_start = pos
+        pos = if nl < total { nl + 1 } else { total }
+        let line_end = strip_trailing_cr(raw, line_start, nl)
+
+        let .Some(dev_start) = index_of_space_column(raw, line_start, line_end, 2) else { continue }
+        let .Some(ip_start) = index_of_space_column(raw, dev_start, line_end, 6) else { continue }
+
+        let dev_end = token_end_ws(raw, dev_start, line_end)
+        if !bytes_starts_with_at(raw, dev_start, dev_end, WLAN_PREFIX) {
+            continue
+        }
+        let ip_end = token_end_ws(raw, ip_start, line_end)
+        if ip_end > ip_start {
+            return .Some(ByteSpan { start: ip_start, end: ip_end })
+        }
+    }
+    .None
+}
+
+/// Zero-alloc borrowed view parser for `adb shell ip route` output.
+pub fn parse_device_ip_view(raw: str) -> Option<view str> from { raw } {
+    let span = parse_device_ip_span(raw)?
+    let ip: view str = raw[span.start..span.end]
+    .Some(ip)
+}
+
+/// Parses the `wlan*` source IP from `adb shell ip route` output, matching `sc_adb_parse_device_ip`.
+pub fn parse_device_ip(raw: str) -> Option<str> {
+    let span = parse_device_ip_span(raw)?
+    .Some(owned_slice(raw, span.start, span.end))
+}

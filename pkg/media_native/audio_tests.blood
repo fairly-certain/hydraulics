@@ -1,0 +1,264 @@
+namespace hydraulics.media.native
+
+test "opus decoder decodes real 20ms CELT frame to 960 stereo frames" {
+    provide { AudioSys } {
+        let empty: Vec<u8> = []
+        let dec = AudioDecoder.open(AUDIO_CODEC_OPUS, empty.view_of())?
+        defer AudioDecoder.close(move dec)
+        assert dec.is_open()
+        assert dec.codec_id() == AUDIO_CODEC_OPUS
+
+        let packet: Vec<u8> = [0xf8, 0xff, 0xfe]
+        let pcm: Vec<i16> = Vec.filled(AUDIO_OPUS_MAX_FRAME_SAMPLES.to_u64() * 2, 0)
+        let frames = dec.decode(packet.view_of(), mut pcm.items.slice_mut(0, pcm.len()))?
+        assert frames == 960
+
+        // Tiny output buffer rejects packet with BufferTooSmall instead of overflowing.
+        let tiny: Vec<i16> = Vec.filled(64, 0)
+        let too_small = try {
+            let _ = dec.decode(packet.view_of(), mut tiny.items.slice_mut(0, tiny.len()))?
+            false
+        } catch {
+            AudioError.BufferTooSmall => true
+            AudioError.Unavailable => false
+            AudioError.InvalidArg => false
+            AudioError.InvalidHandle => false
+            AudioError.InteriorNul => false
+            AudioError.Failed { code: _ } => false
+        }
+        assert too_small
+    }
+}
+
+test "raw audio decoder passes stereo S16LE PCM through verbatim" {
+    provide { AudioSys } {
+        let empty: Vec<u8> = []
+        let dec = AudioDecoder.open(AUDIO_CODEC_RAW, empty.view_of())?
+        defer AudioDecoder.close(move dec)
+
+        // Two stereo frames: (1, -1) and (1000, -2000) in little-endian S16.
+        let raw_bytes: Vec<u8> = [
+            0x01, 0x00, 0xff, 0xff,
+            0xe8, 0x03, 0x30, 0xf8,
+        ]
+        let pcm: Vec<i16> = Vec.filled(8, 0)
+        let frames = dec.decode(raw_bytes.view_of(), mut pcm.items.slice_mut(0, pcm.len()))?
+        assert frames == 2
+        assert pcm[0] == 1
+        assert pcm[1] == -1
+        assert pcm[2] == 1000
+        assert pcm[3] == -2000
+
+        // Misaligned byte count (not a multiple of 4) fails cleanly.
+        let bad_len: Vec<u8> = [0x01, 0x02, 0x03]
+        let bad_rejected = try {
+            let _ = dec.decode(bad_len.view_of(), mut pcm.items.slice_mut(0, pcm.len()))?
+            false
+        } catch {
+            AudioError.InvalidArg => true
+            AudioError.Unavailable => false
+            AudioError.InvalidHandle => false
+            AudioError.BufferTooSmall => false
+            AudioError.InteriorNul => false
+            AudioError.Failed { code: _ } => false
+        }
+        assert bad_rejected
+    }
+}
+
+test "aac and flac decoders open via pinned ffmpeg and close cleanly" {
+    provide { AudioSys } {
+        let empty: Vec<u8> = []
+        let aac = AudioDecoder.open(AUDIO_CODEC_AAC, empty.view_of())?
+        defer AudioDecoder.close(move aac)
+        let aac_asc: Vec<u8> = [0x11, 0x90]
+        aac.set_extradata(aac_asc.view_of())?
+
+        let flac = AudioDecoder.open(AUDIO_CODEC_FLAC, empty.view_of())?
+        defer AudioDecoder.close(move flac)
+    }
+}
+
+test "audio output probes PipeWire, opens live stream, pushes PCM, and closes cleanly" {
+    provide { AudioSys } {
+        let pw_avail = probe_pipewire()
+        let opened: Result<AudioOutput, AudioError> = try {
+            .Ok(AudioOutput.open("hydraulics-audio-test", AOUT_AUTO, 20)?)
+        } catch {
+            e => .Err(e),
+        }
+        let out = match move opened {
+            .Ok(o) => move o
+            .Err(e) => {
+                if (!pw_avail || !(std.os.target() is .Linux)) && e is .Unavailable {
+                    return ()
+                }
+                fail e
+            }
+        }
+        defer AudioOutput.close(move out)
+        assert out.is_open()
+        let backend = out.active_backend()
+        if pw_avail {
+            assert backend == AOUT_PIPEWIRE || backend == AOUT_SDL3
+        } else {
+            assert backend == AOUT_SDL3
+        }
+
+        let silence: Vec<i16> = Vec.filled(960 * 2, 0)
+        let pushed = out.push_pcm(silence.view_of())?
+        assert pushed == 960
+        let _ = out.queued_frames()?
+        let st = out.stats()?
+        assert st.frames_pushed == 960
+        assert st.ring_capacity_frames >= 4096
+    }
+}
+
+test "null audio sink tracks ring queue and overflow drops" {
+    provide { AudioSys } {
+        let sink = AudioOutput.open("hydraulics-ring-test", AOUT_NULL, 20)?
+        defer AudioOutput.close(move sink)
+        assert sink.active_backend() == AOUT_NULL
+
+        let st0 = sink.stats()?
+        let cap = st0.ring_capacity_frames
+        assert cap >= 4096
+
+        let burst_frames = cap + 512
+        let pcm: Vec<i16> = Vec.filled(burst_frames.to_u64() * 2, 0)
+        let accepted = sink.push_pcm(pcm.view_of())?
+        assert accepted == cap
+        assert sink.queued_frames()? == cap
+
+        let st1 = sink.stats()?
+        assert st1.frames_pushed == cap.to_u64()
+        assert st1.frames_dropped == 512
+        assert st1.queued_frames == cap
+    }
+}
+
+test "audio invalid handles and arguments fail safely without crashing" {
+    provide { AudioSys } {
+        let data: Vec<u8> = [0xf8, 0xff, 0xfe]
+        let pcm: Vec<i16> = Vec.filled(1920, 0)
+        assert AudioSys.adec_decode(0, data, mut pcm, 960) == -1
+        assert AudioSys.adec_decode(0xDEAD_BEEF, data, mut pcm, 960) == -1
+        assert AudioSys.adec_set_extradata(0, data) == -1
+        assert AudioSys.adec_open(0x1234_5678, data) == 0
+        AudioSys.adec_close(0)
+        AudioSys.adec_close(0xDEAD_BEEF)
+
+        assert AudioSys.aout_push_pcm(0, pcm, 960) == -1
+        assert AudioSys.aout_push_pcm(0xDEAD_BEEF, pcm, 960) == -1
+        assert AudioSys.aout_queued_frames(0) == -1
+        assert AudioSys.aout_queued_frames(0xDEAD_BEEF) == -1
+        let st = empty_audio_stats()
+        assert AudioSys.aout_get_stats(0, mut st) == -1
+        AudioSys.aout_close(0)
+        AudioSys.aout_close(0xDEAD_BEEF)
+
+        let nul_rejected = try {
+            let o = AudioOutput.open("bad\0name", AOUT_NULL, 20)?
+            AudioOutput.close(move o)
+            false
+        } catch {
+            AudioError.InteriorNul => true
+            AudioError.Unavailable => false
+            AudioError.InvalidArg => false
+            AudioError.InvalidHandle => false
+            AudioError.BufferTooSmall => false
+            AudioError.Failed { code: _ } => false
+        }
+        assert nul_rejected
+
+        let odd_pcm: Vec<i16> = [1, 2, 3]
+        let sink = AudioOutput.open("odd-test", AOUT_NULL, 20)?
+        let odd_rejected = try {
+            let _ = sink.push_pcm(odd_pcm.view_of())?
+            false
+        } catch {
+            AudioError.InvalidArg => true
+            AudioError.Unavailable => false
+            AudioError.InvalidHandle => false
+            AudioError.BufferTooSmall => false
+            AudioError.InteriorNul => false
+            AudioError.Failed { code: _ } => false
+        }
+        assert odd_rejected
+        AudioOutput.close(move sink)
+    }
+}
+
+test "sdl3 audio and video teardown in either order does not crash" {
+    provide { AudioSys, Sdl3Sys } {
+        let silence: Vec<i16> = Vec.filled(480 * 2, 0)
+
+        // Open and close SDL3 audio standalone (skip gracefully if no audio device exists).
+        let a_only: Result<AudioOutput, AudioError> = try {
+            .Ok(AudioOutput.open("hyd-sdl3-audio-only", AOUT_SDL3, 20)?)
+        } catch {
+            e => .Err(e),
+        }
+        match move a_only {
+            .Ok(out) => {
+                defer AudioOutput.close(move out)
+                assert out.active_backend() == AOUT_SDL3
+                let _ = out.push_pcm(silence.view_of())?
+            }
+            .Err(e) => assert e is .Unavailable
+        }
+
+        // Open SDL3 video + SDL3 audio; close video first, keep pushing audio, then close audio.
+        let win1: Result<Sdl3Window, Sdl3Error> = try {
+            .Ok(Sdl3Window.open("hyd-close-video-first", 64, 64)?)
+        } catch {
+            e => .Err(e),
+        }
+        match move win1 {
+            .Ok(w1) => {
+                let a1: Result<AudioOutput, AudioError> = try {
+                    .Ok(AudioOutput.open("hyd-close-video-first", AOUT_SDL3, 20)?)
+                } catch {
+                    e => .Err(e),
+                }
+                Sdl3Window.close(move w1)
+                match move a1 {
+                    .Ok(out1) => {
+                        defer AudioOutput.close(move out1)
+                        let _ = out1.push_pcm(silence.view_of())?
+                    }
+                    .Err(e) => assert e is .Unavailable
+                }
+            }
+            .Err(e) => assert e is .Unavailable
+        }
+
+        // Reverse order: close audio first, continue polling video, then close video.
+        let win2: Result<Sdl3Window, Sdl3Error> = try {
+            .Ok(Sdl3Window.open("hyd-close-audio-first", 64, 64)?)
+        } catch {
+            e => .Err(e),
+        }
+        match move win2 {
+            .Ok(w2) => {
+                defer Sdl3Window.close(move w2)
+                let a2: Result<AudioOutput, AudioError> = try {
+                    .Ok(AudioOutput.open("hyd-close-audio-first", AOUT_SDL3, 20)?)
+                } catch {
+                    e => .Err(e),
+                }
+                match move a2 {
+                    .Ok(out2) => {
+                        defer AudioOutput.close(move out2)
+                        let _ = out2.push_pcm(silence.view_of())?
+                    }
+                    .Err(e) => assert e is .Unavailable
+                }
+                let evs: Vec<InputEvent> = Vec.filled(4, empty_input_event())
+                let _ = w2.poll_events(mut evs)?
+            }
+            .Err(e) => assert e is .Unavailable
+        }
+    }
+}

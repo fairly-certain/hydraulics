@@ -1,0 +1,1689 @@
+namespace hydraulics.core
+
+/// ADB tunnel direction passed to `scrcpy-server` (`tunnel_forward=true` when `Forward`).
+@derive(Copy, Eq, Show)
+pub enum TunnelMode {
+    Reverse
+    Forward
+}
+
+/// Result of parsing command-line arguments (excluding the program name, matching `std.os.args()`).
+@derive(Eq, Show)
+pub enum CliResult {
+    Ok {
+        options: Options
+        pause_on_exit: PauseOnExit
+    }
+    Help
+    Version
+    Err(str)
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn digit_value_radix(b: u8, radix: u64) -> Option<u64> {
+    let v: u64 = if b >= '0' && b <= '9' {
+        (b - '0').to_u64()
+    } else if b >= 'a' && b <= 'f' {
+        (b - 'a').to_u64() + 10
+    } else if b >= 'A' && b <= 'F' {
+        (b - 'A').to_u64() + 10
+    } else {
+        return .None
+    }
+    if v < radix { .Some(v) } else { .None }
+}
+
+/// Parses an integer with optional unit suffix (`K`/`k` = 1e3, `M`/`m` = 1e6, `G`/`g` = 1e9),
+/// supporting decimal, `0x` hex, and `0`-prefixed octal literals (matching `sc_str_parse_integer_with_suffix`).
+pub fn parse_integer_with_suffix(s: str) -> Result<i64, str> {
+    if s.is_empty() {
+        return .Err("empty integer")
+    }
+    let n = s.len()
+    let pos: u64 = 0
+    let neg = false
+    if s.byte(0) == '-' {
+        neg = true
+        pos = 1
+    } else if s.byte(0) == '+' {
+        pos = 1
+    }
+    if pos >= n {
+        return .Err("invalid integer: $s")
+    }
+
+    // Determine optional unit suffix at the final byte.
+    let end = n
+    let mul: i64 = 1
+    let last = ascii_lower_byte(s.byte(n - 1))
+    if last == 'k' {
+        mul = 1_000
+        end = n - 1
+    } else if last == 'm' {
+        mul = 1_000_000
+        end = n - 1
+    } else if last == 'g' {
+        mul = 1_000_000_000
+        end = n - 1
+    }
+    if pos >= end {
+        return .Err("invalid integer: $s")
+    }
+
+    // Detect base matching strtol(..., 0).
+    let radix: u64 = 10
+    if s.byte(pos) == '0' && pos + 1 < end {
+        let next = ascii_lower_byte(s.byte(pos + 1))
+        if next == 'x' {
+            radix = 16
+            pos += 2
+        } else {
+            radix = 8
+        }
+    }
+    if pos >= end {
+        return .Err("invalid integer: $s")
+    }
+
+    // Accumulate magnitude in u64 to allow i64.MIN (-2^63) cleanly without overflow.
+    let limit: u64 = if neg { 9_223_372_036_854_775_808 } else { 9_223_372_036_854_775_807 }
+    let mag: u64 = 0
+    loop (i: u64 = pos, acc: u64 = 0) {
+        if i >= end {
+            mag = acc
+            break
+        }
+        let .Some(d) = digit_value_radix(s.byte(i), radix) else {
+            return .Err("invalid integer: $s")
+        }
+        if acc > (limit - d) / radix {
+            return .Err("integer out of range: $s")
+        }
+        continue(i + 1, acc * radix + d)
+    }
+
+    if neg {
+        let base: i64 = if mag == 9_223_372_036_854_775_808 {
+            std.i64.MIN
+        } else {
+            0 - mag.to_i64()
+        }
+        if std.i64.MIN / mul > base {
+            return .Err("integer out of range: $s")
+        }
+        return .Ok(base * mul)
+    }
+    let base = mag.to_i64()
+    if std.i64.MAX / mul < base {
+        return .Err("integer out of range: $s")
+    }
+    .Ok(base * mul)
+}
+
+priv fn parse_integer_plain(s: str) -> Result<i64, str> {
+    if s.is_empty() {
+        return .Err("empty integer")
+    }
+    let last = ascii_lower_byte(s.byte(s.len() - 1))
+    if last == 'k' || last == 'm' || last == 'g' {
+        return .Err("unexpected unit suffix in integer: $s")
+    }
+    parse_integer_with_suffix(s)
+}
+
+priv fn parse_integer_arg(s: str, accept_suffix: bool, min_val: i64, max_val: i64, name: str) -> Result<i64, str> {
+    let parsed = if accept_suffix {
+        parse_integer_with_suffix(s)
+    } else {
+        parse_integer_plain(s)
+    }
+    let v = parsed?
+    if v < min_val || v > max_val {
+        return .Err("invalid $name: value ($v) out of range [$min_val, $max_val]")
+    }
+    .Ok(v)
+}
+
+priv fn parse_shortcut_mod_item(item: view str) -> Result<u8, str> {
+    match item {
+        "lctrl" => .Ok(SHORTCUT_MOD_LCTRL)
+        "rctrl" => .Ok(SHORTCUT_MOD_RCTRL)
+        "lalt" => .Ok(SHORTCUT_MOD_LALT)
+        "ralt" => .Ok(SHORTCUT_MOD_RALT)
+        "lsuper" => .Ok(SHORTCUT_MOD_LSUPER)
+        "rsuper" => .Ok(SHORTCUT_MOD_RSUPER)
+        _ => {
+            if item.contains("+") {
+                return .Err("shortcut mod combination with '+' is not supported: $item")
+            }
+            .Err("unknown modifier key: $item")
+        }
+    }
+}
+
+/// Parses comma-separated shortcut modifier names (`lctrl,rctrl,lalt,ralt,lsuper,rsuper`).
+pub fn parse_shortcut_mods(s: str) -> Result<u8, str> {
+    if s.is_empty() {
+        return .Err("shortcut modifier list must not be empty")
+    }
+    let n = s.len()
+    let mods: u8 = 0
+    loop (start: u64 = 0, acc: u8 = 0) {
+        let comma = try s.find_from(",", start)
+        match comma {
+            .Ok(idx) => {
+                let item: view str = s[start..idx]
+                let bit = parse_shortcut_mod_item(item)?
+                continue(idx + 1, acc | bit)
+            }
+            .Err(_) => {
+                let item: view str = s[start..n]
+                let bit = parse_shortcut_mod_item(item)?
+                mods = acc | bit
+                break
+            }
+        }
+    }
+    .Ok(mods)
+}
+
+priv fn parse_bit_rate(s: str) -> Result<u32, str> {
+    .Ok(parse_integer_arg(s, true, 0, 0x7FFF_FFFF, "bit-rate")?.to_u32())
+}
+
+priv fn parse_max_size(s: str) -> Result<u16, str> {
+    .Ok(parse_integer_arg(s, false, 0, 0xFFFF, "max-size")?.to_u16())
+}
+
+priv fn parse_min_size_alignment(s: str) -> Result<u8, str> {
+    let v = parse_integer_arg(s, false, 1, 16, "min-size-alignment")?
+    if (v & (v - 1)) != 0 {
+        return .Err("min-size-alignment ($v) must be a power of 2")
+    }
+    .Ok(v.to_u8())
+}
+
+priv fn parse_buffering_ms(s: str) -> Result<u64, str> {
+    .Ok(parse_integer_arg(s, false, 0, 3_600_000, "buffering time")?.to_u64())
+}
+
+priv fn parse_audio_output_buffer_ms(s: str) -> Result<u64, str> {
+    .Ok(parse_integer_arg(s, false, 0, 1_000, "audio output buffer")?.to_u64())
+}
+
+priv fn parse_window_position(s: str) -> Result<i16, str> {
+    if s == "auto" {
+        return .Ok(WINDOW_POSITION_UNDEFINED)
+    }
+    .Ok(parse_integer_arg(s, false, -0x7FFF, 0x7FFF, "window position")?.to_i16())
+}
+
+priv fn parse_window_dimension(s: str) -> Result<u16, str> {
+    .Ok(parse_integer_arg(s, false, 0, 0xFFFF, "window dimension")?.to_u16())
+}
+
+priv fn parse_port_range(s: str) -> Result<PortRange, str> {
+    match try s.find(":") {
+        .Err(_) => {
+            let p = parse_integer_arg(s, false, 0, 0xFFFF, "port")?.to_u16()
+            .Ok(PortRange { first: p, last: p })
+        }
+        .Ok(idx) => {
+            let first_s: view str = s[..idx]
+            let rest: view str = s[idx + 1..]
+            if rest.contains(":") {
+                return .Err("invalid port range: $s")
+            }
+            let v0 = parse_integer_arg(first_s, false, 0, 0xFFFF, "port")?.to_u16()
+            let v1 = parse_integer_arg(rest, false, 0, 0xFFFF, "port")?.to_u16()
+            if v0 < v1 {
+                .Ok(PortRange { first: v0, last: v1 })
+            } else {
+                .Ok(PortRange { first: v1, last: v0 })
+            }
+        }
+    }
+}
+
+priv fn parse_ipv4(move s: str) -> Result<str, str> {
+    let parts = s.split(".")
+    if parts.len() != 4 {
+        return .Err("invalid IPv4 address: $s")
+    }
+    for part in parts {
+        if part.is_empty() || part.len() > 3 {
+            return .Err("invalid IPv4 address: $s")
+        }
+        if part.len() > 1 && part.byte(0) == '0' {
+            return .Err("invalid IPv4 address: $s")
+        }
+        let val: u64 = 0
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if b < '0' || b > '9' {
+                return .Err("invalid IPv4 address: $s")
+            }
+            val = val * 10 + (b - '0').to_u64()
+        }
+        if val > 255 {
+            return .Err("invalid IPv4 address: $s")
+        }
+    }
+    .Ok(s)
+}
+
+priv fn parse_hex_char(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+priv fn parse_hex_color(s: str) -> Result<u32, str> {
+    let body: view str = if s.starts_with("#") { s[1..] } else { s[..] }
+    if body.len() == 3 {
+        let .Some(r0) = parse_hex_char(body.byte(0)) else { return .Err("invalid color: $s") }
+        let .Some(g0) = parse_hex_char(body.byte(1)) else { return .Err("invalid color: $s") }
+        let .Some(b0) = parse_hex_char(body.byte(2)) else { return .Err("invalid color: $s") }
+        let r = (r0 * 0x11).to_u32()
+        let g = (g0 * 0x11).to_u32()
+        let b = (b0 * 0x11).to_u32()
+        return .Ok((r << 16) | (g << 8) | b)
+    }
+    if body.len() == 6 {
+        let .Some(r0) = parse_hex_char(body.byte(0)) else { return .Err("invalid color: $s") }
+        let .Some(r1) = parse_hex_char(body.byte(1)) else { return .Err("invalid color: $s") }
+        let .Some(g0) = parse_hex_char(body.byte(2)) else { return .Err("invalid color: $s") }
+        let .Some(g1) = parse_hex_char(body.byte(3)) else { return .Err("invalid color: $s") }
+        let .Some(b0) = parse_hex_char(body.byte(4)) else { return .Err("invalid color: $s") }
+        let .Some(b1) = parse_hex_char(body.byte(5)) else { return .Err("invalid color: $s") }
+        let r = ((r0 << 4) | r1).to_u32()
+        let g = ((g0 << 4) | g1).to_u32()
+        let b = ((b0 << 4) | b1).to_u32()
+        return .Ok((r << 16) | (g << 8) | b)
+    }
+    .Err("invalid hexadecimal color (expected #RGB or #RRGGBB): $s")
+}
+
+priv fn parse_mouse_binding_char(b: u8) -> Result<MouseBinding, str> {
+    match b {
+        '+' => .Ok(.Click)
+        '-' => .Ok(.Disabled)
+        'b' => .Ok(.Back)
+        'h' => .Ok(.Home)
+        's' => .Ok(.AppSwitch)
+        'n' => .Ok(.ExpandNotificationPanel)
+        _ => .Err("invalid mouse binding character")
+    }
+}
+
+priv fn parse_mouse_binding_set(s: view str) -> Result<MouseBindingSet, str> {
+    let rc = parse_mouse_binding_char(s.byte(0))?
+    let mc = parse_mouse_binding_char(s.byte(1))?
+    let c4 = parse_mouse_binding_char(s.byte(2))?
+    let c5 = parse_mouse_binding_char(s.byte(3))?
+    .Ok(MouseBindingSet { right_click: rc, middle_click: mc, click4: c4, click5: c5 })
+}
+
+priv fn parse_mouse_bindings(s: str) -> Result<MouseBindings, str> {
+    let len = s.len()
+    if len != 4 && (len != 9 || s.byte(4) != ':') {
+        return .Err("invalid mouse bindings: $s (expected xxxx or xxxx:xxxx)")
+    }
+    let pri = parse_mouse_binding_set(s[..4])?
+    let sec = if len == 9 {
+        parse_mouse_binding_set(s[5..9])?
+    } else {
+        pri
+    }
+    .Ok(MouseBindings { pri, sec })
+}
+
+priv fn record_format_by_name(name: view str) -> RecordFormat {
+    match name {
+        "mp4" => .Mp4
+        "mkv" => .Mkv
+        "m4a" => .M4a
+        "mka" => .Mka
+        "opus" => .Opus
+        "aac" => .Aac
+        "flac" => .Flac
+        "wav" => .Wav
+        _ => .Auto
+    }
+}
+
+priv fn guess_record_format(filename: str) -> RecordFormat {
+    match try filename.rfind(".") {
+        .Ok(dot) => record_format_by_name(filename[dot + 1..])
+        .Err(_) => .Auto
+    }
+}
+
+priv fn parse_log_level(s: str) -> Result<LogLevel, str> {
+    match s {
+        "verbose" => .Ok(.Verbose)
+        "debug" => .Ok(.Debug)
+        "info" => .Ok(.Info)
+        "warn" => .Ok(.Warn)
+        "error" => .Ok(.Error)
+        _ => .Err("unsupported log level: $s")
+    }
+}
+
+priv fn parse_video_codec(s: str) -> Result<VideoCodec, str> {
+    match s {
+        "h264" => .Ok(.H264)
+        "h265" => .Ok(.H265)
+        "av1" => .Ok(.Av1)
+        "vp8" => .Ok(.Vp8)
+        "vp9" => .Ok(.Vp9)
+        _ => .Err("unsupported video codec: $s")
+    }
+}
+
+priv fn parse_audio_codec(s: str) -> Result<AudioCodec, str> {
+    match s {
+        "opus" => .Ok(.Opus)
+        "aac" => .Ok(.Aac)
+        "flac" => .Ok(.Flac)
+        "raw" => .Ok(.Raw)
+        _ => .Err("unsupported audio codec: $s")
+    }
+}
+
+priv fn parse_video_source(s: str) -> Result<VideoSource, str> {
+    match s {
+        "display" => .Ok(.Display)
+        "camera" => .Ok(.Camera)
+        _ => .Err("unsupported video source: $s")
+    }
+}
+
+priv fn parse_audio_source(s: str) -> Result<AudioSource, str> {
+    match s {
+        "output" => .Ok(.Output)
+        "mic" => .Ok(.Mic)
+        "playback" => .Ok(.Playback)
+        "mic-unprocessed" => .Ok(.MicUnprocessed)
+        "mic-camcorder" => .Ok(.MicCamcorder)
+        "mic-voice-recognition" => .Ok(.MicVoiceRecognition)
+        "mic-voice-communication" => .Ok(.MicVoiceCommunication)
+        "voice-call" => .Ok(.VoiceCall)
+        "voice-call-uplink" => .Ok(.VoiceCallUplink)
+        "voice-call-downlink" => .Ok(.VoiceCallDownlink)
+        "voice-performance" => .Ok(.VoicePerformance)
+        _ => .Err("unsupported audio source: $s")
+    }
+}
+
+priv fn parse_camera_facing(s: str) -> Result<CameraFacing, str> {
+    match s {
+        "" => .Ok(.Any)
+        "front" => .Ok(.Front)
+        "back" => .Ok(.Back)
+        "external" => .Ok(.External)
+        _ => .Err("unsupported camera facing: $s")
+    }
+}
+
+priv fn parse_display_ime_policy(s: str) -> Result<DisplayImePolicy, str> {
+    match s {
+        "local" => .Ok(.Local)
+        "fallback" => .Ok(.Fallback)
+        "hide" => .Ok(.Hide)
+        _ => .Err("unsupported display IME policy: $s")
+    }
+}
+
+priv fn parse_keyboard(s: str) -> Result<KeyboardInputMode, str> {
+    match s {
+        "disabled" => .Ok(.Disabled)
+        "sdk" => .Ok(.Sdk)
+        "uhid" => .Ok(.Uhid)
+        "aoa" => .Ok(.Aoa)
+        _ => .Err("unsupported keyboard mode: $s")
+    }
+}
+
+priv fn parse_mouse(s: str) -> Result<MouseInputMode, str> {
+    match s {
+        "disabled" => .Ok(.Disabled)
+        "sdk" => .Ok(.Sdk)
+        "uhid" => .Ok(.Uhid)
+        "aoa" => .Ok(.Aoa)
+        _ => .Err("unsupported mouse mode: $s")
+    }
+}
+
+priv fn parse_gamepad(s: str) -> Result<GamepadInputMode, str> {
+    match s {
+        "disabled" => .Ok(.Disabled)
+        "uhid" => .Ok(.Uhid)
+        "aoa" => .Ok(.Aoa)
+        _ => .Err("unsupported gamepad mode: $s")
+    }
+}
+
+priv fn parse_render_fit(s: str) -> Result<RenderFit, str> {
+    match s {
+        "letterbox" => .Ok(.Letterbox)
+        "stretched" => .Ok(.Stretched)
+        "unscaled" => .Ok(.Unscaled)
+        _ => .Err("unsupported render-fit mode: $s")
+    }
+}
+
+priv fn parse_hwdec(s: str) -> Result<HwdecMode, str> {
+    match s {
+        "auto" => .Ok(.Auto)
+        "disabled" => .Ok(.Disabled)
+        "vulkan-video" => .Ok(.VulkanVideo)
+        "vaapi" => .Ok(.Vaapi)
+        "d3d11va" => .Ok(.D3d11va)
+        "videotoolbox" => .Ok(.VideoToolbox)
+        _ => .Err("unsupported hwdec mode: $s")
+    }
+}
+
+priv fn parse_video_backend(s: str) -> Result<VideoBackend, str> {
+    match s {
+        "auto" => .Ok(.Auto)
+        "vulkan" => .Ok(.Vulkan)
+        "sdl3" => .Ok(.Sdl3)
+        _ => .Err("unsupported video backend: $s")
+    }
+}
+
+priv fn parse_audio_backend(s: str) -> Result<AudioBackend, str> {
+    match s {
+        "auto" => .Ok(.Auto)
+        "pipewire" => .Ok(.PipeWire)
+        "sdl3" => .Ok(.Sdl3)
+        "null" => .Ok(.Null)
+        _ => .Err("unsupported audio backend: $s")
+    }
+}
+
+priv fn parse_pause_on_exit(s: str) -> Result<PauseOnExit, str> {
+    match s {
+        "true" => .Ok(.True)
+        "false" => .Ok(.False)
+        "if-error" => .Ok(.IfError)
+        _ => .Err("unsupported pause-on-exit mode: $s")
+    }
+}
+
+priv fn take_value(args: [str], mut idx: u64, move eq_val: Option<str>, name: str) -> Result<str, str> {
+    if move eq_val is .Some(v) {
+        return .Ok(v)
+    }
+    if idx >= args.len() {
+        return .Err("missing value for $name")
+    }
+    let v = args[idx].clone()
+    idx += 1
+    .Ok(v)
+}
+
+priv fn apply_long_option(
+    name: view str,
+    move eq_val: Option<str>,
+    args: [str],
+    mut idx: u64,
+    mut opts: Options,
+    mut help: bool,
+    mut version: bool,
+    mut pause_on_exit: PauseOnExit,
+) -> Result<(), str> {
+    match name {
+        "help" => {
+            if eq_val is .Some(_) { return .Err("--help does not take a value") }
+            help = true
+        }
+        "version" => {
+            if eq_val is .Some(_) { return .Err("--version does not take a value") }
+            version = true
+        }
+        "always-on-top" => {
+            if eq_val is .Some(_) { return .Err("--always-on-top does not take a value") }
+            opts.always_on_top = true
+        }
+        "angle" => { opts.angle = .Some(take_value(args, mut idx, move eq_val, "--angle")?) }
+        "audio-bit-rate" => {
+            opts.audio_bit_rate = parse_bit_rate(take_value(args, mut idx, move eq_val, "--audio-bit-rate")?)?
+        }
+        "audio-buffer" => {
+            opts.audio_buffer_ms = parse_buffering_ms(take_value(args, mut idx, move eq_val, "--audio-buffer")?)?.to_i64()
+        }
+        "audio-output-buffer" => {
+            opts.audio_output_buffer_ms = parse_audio_output_buffer_ms(take_value(args, mut idx, move eq_val, "--audio-output-buffer")?)?
+        }
+        "audio-codec" => {
+            opts.audio_codec = parse_audio_codec(take_value(args, mut idx, move eq_val, "--audio-codec")?)?
+        }
+        "audio-codec-options" => {
+            opts.audio_codec_options = .Some(take_value(args, mut idx, move eq_val, "--audio-codec-options")?)
+        }
+        "audio-dup" => {
+            if eq_val is .Some(_) { return .Err("--audio-dup does not take a value") }
+            opts.audio_dup = true
+        }
+        "audio-encoder" => {
+            opts.audio_encoder = .Some(take_value(args, mut idx, move eq_val, "--audio-encoder")?)
+        }
+        "audio-source" => {
+            opts.audio_source = parse_audio_source(take_value(args, mut idx, move eq_val, "--audio-source")?)?
+        }
+        "video-bit-rate" => {
+            opts.video_bit_rate = parse_bit_rate(take_value(args, mut idx, move eq_val, "--video-bit-rate")?)?
+        }
+        "background-color" => {
+            opts.background_color = parse_hex_color(take_value(args, mut idx, move eq_val, "--background-color")?)?
+        }
+        "camera-ar" => { opts.camera_ar = .Some(take_value(args, mut idx, move eq_val, "--camera-ar")?) }
+        "camera-facing" => {
+            opts.camera_facing = parse_camera_facing(take_value(args, mut idx, move eq_val, "--camera-facing")?)?
+        }
+        "camera-fps" => {
+            let v = parse_integer_arg(take_value(args, mut idx, move eq_val, "--camera-fps")?, false, 0, 0xFFFF, "camera-fps")?
+            opts.camera_fps = v.to_u16()
+        }
+        "camera-high-speed" => {
+            if eq_val is .Some(_) { return .Err("--camera-high-speed does not take a value") }
+            opts.camera_high_speed = true
+        }
+        "camera-id" => { opts.camera_id = .Some(take_value(args, mut idx, move eq_val, "--camera-id")?) }
+        "camera-size" => { opts.camera_size = .Some(take_value(args, mut idx, move eq_val, "--camera-size")?) }
+        "camera-torch" => {
+            if eq_val is .Some(_) { return .Err("--camera-torch does not take a value") }
+            opts.camera_torch = true
+        }
+        "camera-zoom" => { opts.camera_zoom = .Some(take_value(args, mut idx, move eq_val, "--camera-zoom")?) }
+        "capture-orientation" => {
+            let raw = take_value(args, mut idx, move eq_val, "--capture-orientation")?
+            let .Some(co) = CaptureOrientation.parse(raw) else {
+                return .Err("unsupported capture orientation: $raw")
+            }
+            opts.capture_orientation = co
+        }
+        "crop" => { opts.crop = .Some(take_value(args, mut idx, move eq_val, "--crop")?) }
+        "select-usb" => {
+            if eq_val is .Some(_) { return .Err("--select-usb does not take a value") }
+            opts.select_usb = true
+        }
+        "select-tcpip" => {
+            if eq_val is .Some(_) { return .Err("--select-tcpip does not take a value") }
+            opts.select_tcpip = true
+        }
+        "disable-screensaver" => {
+            if eq_val is .Some(_) { return .Err("--disable-screensaver does not take a value") }
+            opts.disable_screensaver = true
+        }
+        "display-id" => {
+            let v = parse_integer_arg(take_value(args, mut idx, move eq_val, "--display-id")?, false, 0, 0x7FFF_FFFF, "display-id")?
+            opts.display_id = v.to_u32()
+        }
+        "display-ime-policy" => {
+            opts.display_ime_policy = parse_display_ime_policy(take_value(args, mut idx, move eq_val, "--display-ime-policy")?)?
+        }
+        "display-orientation" => {
+            let raw = take_value(args, mut idx, move eq_val, "--display-orientation")?
+            let .Some(o) = Orientation.parse_strict(raw) else {
+                return .Err("unsupported display orientation: $raw")
+            }
+            opts.display_orientation = o
+        }
+        "record-orientation" => {
+            let raw = take_value(args, mut idx, move eq_val, "--record-orientation")?
+            let .Some(o) = Orientation.parse_strict(raw) else {
+                return .Err("unsupported record orientation: $raw")
+            }
+            opts.record_orientation = o
+        }
+        "orientation" => {
+            let raw = take_value(args, mut idx, move eq_val, "--orientation")?
+            let .Some(o) = Orientation.parse_strict(raw) else {
+                return .Err("unsupported orientation: $raw")
+            }
+            opts.display_orientation = o
+            opts.record_orientation = o
+        }
+        "fullscreen" => {
+            if eq_val is .Some(_) { return .Err("--fullscreen does not take a value") }
+            opts.fullscreen = true
+        }
+        "force-adb-forward" => {
+            if eq_val is .Some(_) { return .Err("--force-adb-forward does not take a value") }
+            opts.force_adb_forward = true
+        }
+        "gamepad" => { opts.gamepad_mode = parse_gamepad(take_value(args, mut idx, move eq_val, "--gamepad")?)? }
+        "hwdec" => { opts.hwdec = parse_hwdec(take_value(args, mut idx, move eq_val, "--hwdec")?)? }
+        "ignore-video-encoder-constraints" => {
+            if eq_val is .Some(_) { return .Err("--ignore-video-encoder-constraints does not take a value") }
+            opts.ignore_video_encoder_constraints = true
+        }
+        "keep-active" => {
+            if eq_val is .Some(_) { return .Err("--keep-active does not take a value") }
+            opts.keep_active = true
+        }
+        "keyboard" => { opts.keyboard_mode = parse_keyboard(take_value(args, mut idx, move eq_val, "--keyboard")?)? }
+        "kill-adb-on-close" => {
+            if eq_val is .Some(_) { return .Err("--kill-adb-on-close does not take a value") }
+            opts.kill_adb_on_close = true
+        }
+        "legacy-paste" => {
+            if eq_val is .Some(_) { return .Err("--legacy-paste does not take a value") }
+            opts.legacy_paste = true
+        }
+        "list-apps" => {
+            if eq_val is .Some(_) { return .Err("--list-apps does not take a value") }
+            opts.list_apps = true
+        }
+        "list-cameras" => {
+            if eq_val is .Some(_) { return .Err("--list-cameras does not take a value") }
+            opts.list_cameras = true
+        }
+        "list-camera-sizes" => {
+            if eq_val is .Some(_) { return .Err("--list-camera-sizes does not take a value") }
+            opts.list_camera_sizes = true
+        }
+        "list-displays" => {
+            if eq_val is .Some(_) { return .Err("--list-displays does not take a value") }
+            opts.list_displays = true
+        }
+        "list-encoders" => {
+            if eq_val is .Some(_) { return .Err("--list-encoders does not take a value") }
+            opts.list_encoders = true
+        }
+        "max-size" => { opts.max_size = parse_max_size(take_value(args, mut idx, move eq_val, "--max-size")?)? }
+        "max-fps" => { opts.max_fps = .Some(take_value(args, mut idx, move eq_val, "--max-fps")?) }
+        "min-size-alignment" => {
+            opts.min_size_alignment = parse_min_size_alignment(take_value(args, mut idx, move eq_val, "--min-size-alignment")?)?
+        }
+        "mouse" => { opts.mouse_mode = parse_mouse(take_value(args, mut idx, move eq_val, "--mouse")?)? }
+        "mouse-bind" => {
+            opts.mouse_bindings = parse_mouse_bindings(take_value(args, mut idx, move eq_val, "--mouse-bind")?)?
+        }
+        "no-control" => {
+            if eq_val is .Some(_) { return .Err("--no-control does not take a value") }
+            opts.no_control = true
+        }
+        "no-playback" => {
+            if eq_val is .Some(_) { return .Err("--no-playback does not take a value") }
+            opts.no_playback = true
+            opts.no_video_playback = true
+            opts.no_audio_playback = true
+        }
+        "no-video-playback" => {
+            if eq_val is .Some(_) { return .Err("--no-video-playback does not take a value") }
+            opts.no_video_playback = true
+        }
+        "no-audio-playback" => {
+            if eq_val is .Some(_) { return .Err("--no-audio-playback does not take a value") }
+            opts.no_audio_playback = true
+        }
+        "new-display" => {
+            if move eq_val is .Some(v) {
+                opts.new_display = .Some(v)
+            } else {
+                opts.new_display = .Some("")
+            }
+        }
+        "no-audio" => {
+            if eq_val is .Some(_) { return .Err("--no-audio does not take a value") }
+            opts.no_audio = true
+        }
+        "no-video" => {
+            if eq_val is .Some(_) { return .Err("--no-video does not take a value") }
+            opts.no_video = true
+        }
+        "no-cleanup" => {
+            if eq_val is .Some(_) { return .Err("--no-cleanup does not take a value") }
+            opts.cleanup = false
+        }
+        "no-clipboard-autosync" => {
+            if eq_val is .Some(_) { return .Err("--no-clipboard-autosync does not take a value") }
+            opts.clipboard_autosync = false
+        }
+        "no-downsize-on-error" => {
+            if eq_val is .Some(_) { return .Err("--no-downsize-on-error does not take a value") }
+            opts.downsize_on_error = false
+        }
+        "no-key-repeat" => {
+            if eq_val is .Some(_) { return .Err("--no-key-repeat does not take a value") }
+            opts.forward_key_repeat = false
+        }
+        "no-mipmaps" => {
+            if eq_val is .Some(_) { return .Err("--no-mipmaps does not take a value") }
+            opts.mipmaps = false
+        }
+        "no-mouse-hover" => {
+            if eq_val is .Some(_) { return .Err("--no-mouse-hover does not take a value") }
+            opts.mouse_hover = false
+        }
+        "no-power-on" => {
+            if eq_val is .Some(_) { return .Err("--no-power-on does not take a value") }
+            opts.power_on = false
+        }
+        "no-terminal-title" => {
+            if eq_val is .Some(_) { return .Err("--no-terminal-title does not take a value") }
+            opts.update_terminal_title = false
+        }
+        "no-vd-destroy-content" => {
+            if eq_val is .Some(_) { return .Err("--no-vd-destroy-content does not take a value") }
+            opts.vd_destroy_content = false
+        }
+        "no-vd-system-decorations" => {
+            if eq_val is .Some(_) { return .Err("--no-vd-system-decorations does not take a value") }
+            opts.vd_system_decorations = false
+        }
+        "no-window" => {
+            if eq_val is .Some(_) { return .Err("--no-window does not take a value") }
+            opts.no_window = true
+            opts.no_video_playback = true
+        }
+        "no-window-aspect-ratio-lock" => {
+            if eq_val is .Some(_) { return .Err("--no-window-aspect-ratio-lock does not take a value") }
+            opts.window_aspect_ratio_lock = false
+        }
+        "otg" => {
+            if eq_val is .Some(_) { return .Err("--otg does not take a value") }
+            opts.otg = true
+        }
+        "port" => { opts.port_range = parse_port_range(take_value(args, mut idx, move eq_val, "--port")?)? }
+        "pause-on-exit" => {
+            if move eq_val is .Some(v) {
+                pause_on_exit = parse_pause_on_exit(v)?
+            } else {
+                pause_on_exit = .True
+            }
+        }
+        "power-off-on-close" => {
+            if eq_val is .Some(_) { return .Err("--power-off-on-close does not take a value") }
+            opts.power_off_on_close = true
+        }
+        "prefer-text" => {
+            if eq_val is .Some(_) { return .Err("--prefer-text does not take a value") }
+            if opts.key_inject_mode != .Mixed {
+                return .Err("--prefer-text is incompatible with --raw-key-events")
+            }
+            opts.key_inject_mode = .Text
+        }
+        "raw-key-events" => {
+            if eq_val is .Some(_) { return .Err("--raw-key-events does not take a value") }
+            if opts.key_inject_mode != .Mixed {
+                return .Err("--prefer-text is incompatible with --raw-key-events")
+            }
+            opts.key_inject_mode = .Raw
+        }
+        "print-fps" => {
+            if eq_val is .Some(_) { return .Err("--print-fps does not take a value") }
+            opts.print_fps = true
+        }
+        "push-target" => { opts.push_target = .Some(take_value(args, mut idx, move eq_val, "--push-target")?) }
+        "record" => { opts.record_filename = .Some(take_value(args, mut idx, move eq_val, "--record")?) }
+        "record-format" => {
+            let raw = take_value(args, mut idx, move eq_val, "--record-format")?
+            let fmt = record_format_by_name(raw)
+            if fmt == .Auto {
+                return .Err("unsupported record format: $raw")
+            }
+            opts.record_format = fmt
+        }
+        "render-driver" => { opts.render_driver = .Some(take_value(args, mut idx, move eq_val, "--render-driver")?) }
+        "render-fit" => { opts.render_fit = parse_render_fit(take_value(args, mut idx, move eq_val, "--render-fit")?)? }
+        "require-audio" => {
+            if eq_val is .Some(_) { return .Err("--require-audio does not take a value") }
+            opts.require_audio = true
+        }
+        "serial" => { opts.serial = .Some(take_value(args, mut idx, move eq_val, "--serial")?) }
+        "turn-screen-off" => {
+            if eq_val is .Some(_) { return .Err("--turn-screen-off does not take a value") }
+            opts.turn_screen_off = true
+        }
+        "screen-off-timeout" => {
+            let secs = parse_integer_arg(
+                take_value(args, mut idx, move eq_val, "--screen-off-timeout")?,
+                false,
+                0,
+                0x7FFF_FFFF / 1_000,
+                "screen-off-timeout",
+            )?
+            opts.screen_off_timeout_ms = secs * 1_000
+        }
+        "shortcut-mod" => {
+            opts.shortcut_mods = parse_shortcut_mods(take_value(args, mut idx, move eq_val, "--shortcut-mod")?)?
+        }
+        "start-app" => { opts.start_app = .Some(take_value(args, mut idx, move eq_val, "--start-app")?) }
+        "show-touches" => {
+            if eq_val is .Some(_) { return .Err("--show-touches does not take a value") }
+            opts.show_touches = true
+        }
+        "tcpip" => {
+            opts.tcpip = true
+            if move eq_val is .Some(v) {
+                opts.tcpip_dst = .Some(v)
+            }
+        }
+        "time-limit" => {
+            let secs = parse_integer_arg(
+                take_value(args, mut idx, move eq_val, "--time-limit")?,
+                false,
+                0,
+                0x7FFF_FFFF,
+                "time-limit",
+            )?
+            opts.time_limit_ms = secs.to_u64() * 1_000
+        }
+        "tunnel-host" => {
+            let raw = take_value(args, mut idx, move eq_val, "--tunnel-host")?
+            opts.tunnel_host = .Some(parse_ipv4(move raw)?)
+        }
+        "tunnel-port" => {
+            opts.tunnel_port = parse_integer_arg(
+                take_value(args, mut idx, move eq_val, "--tunnel-port")?,
+                false,
+                0,
+                0xFFFF,
+                "tunnel-port",
+            )?.to_u16()
+        }
+        "verbosity" => { opts.log_level = parse_log_level(take_value(args, mut idx, move eq_val, "--verbosity")?)? }
+        "v4l2-sink" => { opts.v4l2_sink = .Some(take_value(args, mut idx, move eq_val, "--v4l2-sink")?) }
+        "v4l2-buffer" => {
+            opts.v4l2_buffer_ms = parse_buffering_ms(take_value(args, mut idx, move eq_val, "--v4l2-buffer")?)?
+        }
+        "vd-desktop-mode" => {
+            if eq_val is .Some(_) { return .Err("--vd-desktop-mode does not take a value") }
+            opts.vd_desktop_mode = true
+        }
+        "vd-name" => {
+            let v = take_value(args, mut idx, move eq_val, "--vd-name")?
+            if v.is_empty() {
+                return .Err("virtual display name must not be empty")
+            }
+            opts.vd_name = .Some(v)
+        }
+        "video-buffer" => {
+            opts.video_buffer_ms = parse_buffering_ms(take_value(args, mut idx, move eq_val, "--video-buffer")?)?
+        }
+        "video-codec" => {
+            opts.video_codec = parse_video_codec(take_value(args, mut idx, move eq_val, "--video-codec")?)?
+        }
+        "video-codec-options" => {
+            opts.video_codec_options = .Some(take_value(args, mut idx, move eq_val, "--video-codec-options")?)
+        }
+        "video-encoder" => {
+            opts.video_encoder = .Some(take_value(args, mut idx, move eq_val, "--video-encoder")?)
+        }
+        "video-source" => {
+            opts.video_source = parse_video_source(take_value(args, mut idx, move eq_val, "--video-source")?)?
+        }
+        "stay-awake" => {
+            if eq_val is .Some(_) { return .Err("--stay-awake does not take a value") }
+            opts.stay_awake = true
+        }
+        "window-borderless" => {
+            if eq_val is .Some(_) { return .Err("--window-borderless does not take a value") }
+            opts.window_borderless = true
+        }
+        "window-title" => { opts.window_title = .Some(take_value(args, mut idx, move eq_val, "--window-title")?) }
+        "window-x" => { opts.window_x = parse_window_position(take_value(args, mut idx, move eq_val, "--window-x")?)? }
+        "window-y" => { opts.window_y = parse_window_position(take_value(args, mut idx, move eq_val, "--window-y")?)? }
+        "window-width" => {
+            opts.window_w = parse_window_dimension(take_value(args, mut idx, move eq_val, "--window-width")?)?
+        }
+        "window-height" => {
+            opts.window_h = parse_window_dimension(take_value(args, mut idx, move eq_val, "--window-height")?)?
+        }
+        "flex-display" => {
+            if eq_val is .Some(_) { return .Err("--flex-display does not take a value") }
+            opts.flex_display = true
+        }
+        "raw-stream" => {
+            if eq_val is .Some(_) { return .Err("--raw-stream does not take a value") }
+            opts.raw_stream = true
+            opts.send_device_meta = false
+            opts.send_frame_meta = false
+            opts.send_dummy_byte = false
+            opts.send_stream_meta = false
+        }
+        // Hydraulics-specific options
+        "list-sessions" => {
+            if eq_val is .Some(_) { return .Err("--list-sessions does not take a value") }
+            opts.list_sessions = true
+        }
+        "focus-serial" => { opts.focus_serial = .Some(take_value(args, mut idx, move eq_val, "--focus-serial")?) }
+        "json" => {
+            if eq_val is .Some(_) { return .Err("--json does not take a value") }
+            opts.json_output = true
+        }
+        "video-backend" => {
+            opts.video_backend = parse_video_backend(take_value(args, mut idx, move eq_val, "--video-backend")?)?
+        }
+        "audio-backend" => {
+            opts.audio_backend = parse_audio_backend(take_value(args, mut idx, move eq_val, "--audio-backend")?)?
+        }
+        "direct-usb" => {
+            if eq_val is .Some(_) { return .Err("--direct-usb does not take a value") }
+            opts.direct_usb = true
+        }
+        "telemetry" => {
+            if eq_val is .Some(_) { return .Err("--telemetry does not take a value") }
+            opts.telemetry = true
+        }
+        "probe-stream" => {
+            if eq_val is .Some(_) { return .Err("--probe-stream does not take a value") }
+            opts.headless_probe = true
+        }
+        _ => return .Err("unknown option: --$name")
+    }
+    .Ok(())
+}
+
+priv fn take_short_value(arg: str, pos: u64, args: [str], mut idx: u64, flag: str) -> Result<str, str> {
+    if pos + 1 < arg.len() {
+        let tail: view str = arg[pos + 1..]
+        return .Ok(tail.to_owned())
+    }
+    if idx >= args.len() {
+        return .Err("missing value for $flag")
+    }
+    let v = args[idx].clone()
+    idx += 1
+    .Ok(v)
+}
+
+priv fn apply_short_group(
+    arg: str,
+    args: [str],
+    mut idx: u64,
+    mut opts: Options,
+    mut help: bool,
+    mut version: bool,
+) -> Result<(), str> {
+    let n = arg.len()
+    loop (pos: u64 = 1) {
+        if pos >= n {
+            break
+        }
+        let ch = arg.byte(pos)
+        match ch {
+            'h' => { help = true; continue(pos + 1) }
+            'v' => { version = true; continue(pos + 1) }
+            'd' => { opts.select_usb = true; continue(pos + 1) }
+            'e' => { opts.select_tcpip = true; continue(pos + 1) }
+            'f' => { opts.fullscreen = true; continue(pos + 1) }
+            'n' => { opts.no_control = true; continue(pos + 1) }
+            'N' => {
+                opts.no_playback = true
+                opts.no_video_playback = true
+                opts.no_audio_playback = true
+                continue(pos + 1)
+            }
+            'S' => { opts.turn_screen_off = true; continue(pos + 1) }
+            't' => { opts.show_touches = true; continue(pos + 1) }
+            'w' => { opts.stay_awake = true; continue(pos + 1) }
+            'x' => { opts.flex_display = true; continue(pos + 1) }
+            'K' => { opts.keyboard_mode = .UhidOrAoa; continue(pos + 1) }
+            'M' => { opts.mouse_mode = .UhidOrAoa; continue(pos + 1) }
+            'G' => { opts.gamepad_mode = .UhidOrAoa; continue(pos + 1) }
+            's' => {
+                opts.serial = .Some(take_short_value(arg, pos, args, mut idx, "-s")?)
+                break
+            }
+            'm' => {
+                opts.max_size = parse_max_size(take_short_value(arg, pos, args, mut idx, "-m")?)?
+                break
+            }
+            'b' => {
+                opts.video_bit_rate = parse_bit_rate(take_short_value(arg, pos, args, mut idx, "-b")?)?
+                break
+            }
+            'r' => {
+                opts.record_filename = .Some(take_short_value(arg, pos, args, mut idx, "-r")?)
+                break
+            }
+            'p' => {
+                opts.port_range = parse_port_range(take_short_value(arg, pos, args, mut idx, "-p")?)?
+                break
+            }
+            'V' => {
+                opts.log_level = parse_log_level(take_short_value(arg, pos, args, mut idx, "-V")?)?
+                break
+            }
+            _ => return .Err("unknown short option in $arg")
+        }
+    }
+    .Ok(())
+}
+
+priv fn validate_and_resolve(mut opts: Options) -> Result<(), str> {
+    if opts.list_sessions {
+        return .Ok(())
+    }
+
+    let selectors: u32 = 0
+    if opts.serial is .Some(_) { selectors += 1 }
+    if opts.tcpip_dst is .Some(_) { selectors += 1 }
+    if opts.select_tcpip { selectors += 1 }
+    if opts.select_usb { selectors += 1 }
+    if selectors > 1 {
+        return .Err("at most one device selector (-s, -d, -e, --tcpip=<addr>) may be passed")
+    }
+
+    if opts.no_window {
+        opts.no_video_playback = true
+    }
+    if opts.no_video {
+        opts.no_video_playback = true
+        opts.power_on = false
+    }
+    if opts.no_audio {
+        opts.no_audio_playback = true
+    }
+
+    let has_v4l2 = opts.v4l2_sink is .Some(_)
+    let has_record = opts.record_filename is .Some(_)
+    let has_headless_video = opts.headless_probe
+        || (opts.no_window && !opts.no_playback && !opts.no_video && !has_record && !has_v4l2)
+
+    if !opts.no_video && opts.no_video_playback && !has_record && !has_v4l2 && !has_headless_video {
+        opts.no_video = true
+    }
+    if !opts.no_audio && opts.no_audio_playback && !has_record {
+        opts.no_audio = true
+    }
+    if opts.no_video && opts.no_audio && opts.no_control && !opts.otg {
+        return .Err("no video, no audio, no control, no OTG: nothing to do")
+    }
+    if opts.no_video && !opts.otg {
+        opts.require_audio = true
+    }
+
+    let video_on = !opts.no_video
+    let audio_on = !opts.no_audio
+    let control_on = !opts.no_control
+    let video_playback = video_on && !opts.no_video_playback
+    let audio_playback = audio_on && !opts.no_audio_playback
+
+    if audio_playback && opts.audio_buffer_ms == -1 {
+        opts.audio_buffer_ms = if opts.audio_codec == .Flac {
+            DEFAULT_FLAC_AUDIO_BUFFER_MS
+        } else {
+            DEFAULT_AUDIO_BUFFER_MS
+        }
+    }
+
+    if opts.hwdec != .Disabled {
+        if !video_playback {
+            if opts.hwdec != .Auto {
+                return .Err("hardware decoding requires video playback")
+            }
+            opts.hwdec = .Disabled
+        } else if has_v4l2 {
+            if opts.hwdec != .Auto {
+                return .Err("hardware decoding is not compatible with V4L2")
+            }
+            opts.hwdec = .Disabled
+        }
+    }
+
+    if has_v4l2 {
+        if !video_on {
+            return .Err("V4L2 sink requires video capture")
+        }
+        if opts.flex_display {
+            return .Err("V4L2 is incompatible with -x/--flex-display")
+        }
+        opts.downsize_on_error = false
+    } else if opts.v4l2_buffer_ms > 0 {
+        return .Err("V4L2 buffer value without V4L2 sink")
+    }
+
+    if control_on && opts.video_source == .Display {
+        if opts.keyboard_mode == .Auto {
+            opts.keyboard_mode = if opts.otg { .Aoa } else { .Sdk }
+        } else if opts.keyboard_mode == .UhidOrAoa {
+            opts.keyboard_mode = if opts.otg { .Aoa } else { .Uhid }
+        }
+
+        if opts.mouse_mode == .Auto {
+            if opts.otg {
+                opts.mouse_mode = .Aoa
+            } else if !video_playback {
+                opts.mouse_mode = .Disabled
+            } else {
+                opts.mouse_mode = .Sdk
+            }
+        } else if opts.mouse_mode == .UhidOrAoa {
+            opts.mouse_mode = if opts.otg { .Aoa } else { .Uhid }
+        } else if opts.mouse_mode == .Sdk && !video_playback {
+            return .Err("SDK mouse mode requires video playback")
+        }
+
+        if opts.gamepad_mode == .UhidOrAoa {
+            opts.gamepad_mode = if opts.otg { .Aoa } else { .Uhid }
+        }
+    }
+
+    if opts.mouse_bindings.pri.right_click == .Auto {
+        let shortcuts = MouseBindingSet {
+            right_click: .Back
+            middle_click: .Home
+            click4: .AppSwitch
+            click5: .ExpandNotificationPanel
+        }
+        let forward = MouseBindingSet {
+            right_click: .Click
+            middle_click: .Click
+            click4: .Click
+            click5: .Click
+        }
+        if opts.mouse_mode == .Sdk {
+            opts.mouse_bindings = MouseBindings { pri: shortcuts, sec: forward }
+        } else {
+            opts.mouse_bindings = MouseBindings { pri: forward, sec: shortcuts }
+        }
+    }
+
+    if opts.new_display is .Some(_) {
+        if opts.video_source != .Display {
+            return .Err("--new-display is only available with --video-source=display")
+        }
+        if !video_on {
+            return .Err("--new-display is incompatible with --no-video")
+        }
+        if opts.vd_desktop_mode && !opts.vd_system_decorations {
+            return .Err("--vd-desktop-mode is incompatible with --no-vd-system-decorations")
+        }
+    }
+
+    if opts.render_fit == .Auto {
+        opts.render_fit = if opts.flex_display { .Unscaled } else { .Letterbox }
+    }
+
+    if opts.otg {
+        if !control_on {
+            return .Err("--no-control is not allowed in OTG mode")
+        }
+        if opts.keyboard_mode != .Aoa && opts.keyboard_mode != .Disabled {
+            return .Err("in OTG mode, --keyboard only supports aoa or disabled")
+        }
+        if opts.mouse_mode != .Aoa && opts.mouse_mode != .Disabled {
+            return .Err("in OTG mode, --mouse only supports aoa or disabled")
+        }
+        if opts.gamepad_mode != .Aoa && opts.gamepad_mode != .Disabled {
+            return .Err("in OTG mode, --gamepad only supports aoa or disabled")
+        }
+        if opts.keyboard_mode == .Disabled && opts.mouse_mode == .Disabled && opts.gamepad_mode == .Disabled {
+            return .Err("cannot disable all inputs in OTG mode")
+        }
+        if has_record { return .Err("OTG mode: cannot record") }
+        if opts.turn_screen_off { return .Err("OTG mode: cannot turn screen off") }
+        if opts.stay_awake { return .Err("OTG mode: cannot stay awake") }
+        if opts.show_touches { return .Err("OTG mode: cannot show touches") }
+        if opts.power_off_on_close { return .Err("OTG mode: cannot power off on close") }
+        if opts.display_id != 0 { return .Err("OTG mode: cannot select display") }
+        if has_v4l2 { return .Err("OTG mode: cannot sink to V4L2 device") }
+    }
+
+    if opts.keyboard_mode != .Sdk {
+        if opts.key_inject_mode == .Text {
+            return .Err("--prefer-text is specific to --keyboard=sdk")
+        }
+        if opts.key_inject_mode == .Raw {
+            return .Err("--raw-key-events is specific to --keyboard=sdk")
+        }
+        if !opts.forward_key_repeat {
+            return .Err("--no-key-repeat is specific to --keyboard=sdk")
+        }
+    }
+
+    if opts.mouse_mode != .Sdk && !opts.mouse_hover {
+        return .Err("--no-mouse-hover is specific to --mouse=sdk")
+    }
+
+    if (opts.tunnel_host is .Some(_) || opts.tunnel_port != 0) && !opts.force_adb_forward {
+        opts.force_adb_forward = true
+    }
+
+    if opts.video_source == .Camera {
+        if !video_on {
+            return .Err("--video-source=camera not supported if video is disabled")
+        }
+        if opts.display_id != 0 {
+            return .Err("--display-id is only available with --video-source=display")
+        }
+        if opts.display_ime_policy != .Undefined {
+            return .Err("--display-ime-policy is only available with --video-source=display")
+        }
+        if opts.vd_name is .Some(_) {
+            return .Err("--vd-name is only available with --video-source=display")
+        }
+        if opts.camera_id is .Some(_) && opts.camera_facing != .Any {
+            return .Err("cannot specify both --camera-id and --camera-facing")
+        }
+        if opts.camera_size is .Some(_) {
+            if opts.max_size != 0 {
+                return .Err("cannot specify both --camera-size and -m/--max-size")
+            }
+            if opts.camera_ar is .Some(_) {
+                return .Err("cannot specify both --camera-size and --camera-ar")
+            }
+        }
+        if opts.camera_high_speed && opts.camera_fps == 0 {
+            return .Err("--camera-high-speed requires an explicit --camera-fps value")
+        }
+        if control_on {
+            opts.keyboard_mode = .Disabled
+            opts.mouse_mode = .Disabled
+            opts.gamepad_mode = .Disabled
+        }
+    } else if opts.camera_id is .Some(_) ||
+        opts.camera_ar is .Some(_) ||
+        opts.camera_facing != .Any ||
+        opts.camera_fps != 0 ||
+        opts.camera_high_speed ||
+        opts.camera_size is .Some(_) ||
+        opts.camera_torch ||
+        opts.camera_zoom is .Some(_)
+    {
+        return .Err("camera options are only available with --video-source=camera")
+    }
+
+    if opts.display_id != 0 && opts.new_display is .Some(_) {
+        return .Err("cannot specify both --display-id and --new-display")
+    }
+
+    if opts.flex_display {
+        if opts.video_source != .Display || opts.new_display is .None {
+            return .Err("-x/--flex-display requires --new-display")
+        }
+        if !control_on {
+            return .Err("-n/--no-control is not compatible with -x/--flex-display")
+        }
+        if opts.crop is .Some(_) {
+            return .Err("--crop is not compatible with -x/--flex-display")
+        }
+        if opts.window_w != 0 || opts.window_h != 0 {
+            return .Err("--window-width and --window-height are disabled with -x/--flex-display")
+        }
+        opts.window_aspect_ratio_lock = false
+    }
+
+    if opts.display_ime_policy != .Undefined && opts.display_id == 0 && opts.new_display is .None {
+        return .Err("--display-ime-policy is only supported on a secondary display")
+    }
+
+    if audio_on && opts.audio_source == .Auto {
+        opts.audio_source = if opts.video_source == .Display {
+            if opts.audio_dup { .Playback } else { .Output }
+        } else {
+            .Mic
+        }
+    }
+
+    if opts.audio_dup {
+        if !audio_on {
+            return .Err("--audio-dup not supported if audio is disabled")
+        }
+        if opts.audio_source != .Playback {
+            return .Err("--audio-dup is specific to --audio-source=playback")
+        }
+    }
+
+    if opts.record_format != .Auto && !has_record {
+        return .Err("record format specified without recording")
+    }
+    if opts.record_filename is .Some(ref_name) {
+        if !video_on && !audio_on {
+            return .Err("video and audio disabled, nothing to record")
+        }
+        let fmt = if opts.record_format == .Auto {
+            guess_record_format(ref_name)
+        } else {
+            opts.record_format
+        }
+        if fmt == .Auto {
+            return .Err("no format specified for $ref_name")
+        }
+        opts.record_format = fmt
+        if opts.record_orientation != .Orient0 && opts.record_orientation.is_mirror() {
+            return .Err("record orientation only supports rotation, not flipping")
+        }
+        if video_on && opts.record_format.is_audio_only() {
+            return .Err("audio container does not support video stream")
+        }
+        if opts.record_format == .Opus && opts.audio_codec != .Opus {
+            return .Err("recording to OPUS requires --audio-codec=opus")
+        }
+        if opts.record_format == .Aac && opts.audio_codec != .Aac {
+            return .Err("recording to AAC requires --audio-codec=aac")
+        }
+        if opts.record_format == .Flac && opts.audio_codec != .Flac {
+            return .Err("recording to FLAC requires --audio-codec=flac")
+        }
+        if opts.record_format == .Wav && opts.audio_codec != .Raw {
+            return .Err("recording to WAV requires --audio-codec=raw")
+        }
+        if (opts.record_format == .Mp4 || opts.record_format == .M4a) && opts.audio_codec == .Raw {
+            return .Err("recording to MP4 container does not support RAW audio")
+        }
+        if opts.record_format == .Mp4 && opts.video_codec == .Vp8 {
+            return .Err("recording to MP4 container does not support VP8 video")
+        }
+    }
+
+    if !control_on {
+        if opts.turn_screen_off { return .Err("cannot turn screen off if control is disabled") }
+        if opts.stay_awake { return .Err("cannot stay awake if control is disabled") }
+        if opts.show_touches { return .Err("cannot show touches if control is disabled") }
+        if opts.power_off_on_close { return .Err("cannot power off on close if control is disabled") }
+        if opts.start_app is .Some(_) { return .Err("cannot start an Android app if control is disabled") }
+        if opts.keep_active { return .Err("cannot keep device active if control is disabled") }
+    }
+
+    if opts.print_fps && !video_playback && !has_headless_video {
+        opts.print_fps = false
+    }
+
+    check_opt_server_param(opts.max_fps, "max-fps")?
+    check_opt_server_param(opts.angle, "angle")?
+    check_opt_server_param(opts.crop, "crop")?
+    check_opt_server_param(opts.camera_id, "camera-id")?
+    check_opt_server_param(opts.camera_size, "camera-size")?
+    check_opt_server_param(opts.camera_ar, "camera-ar")?
+    check_opt_server_param(opts.camera_zoom, "camera-zoom")?
+    check_opt_server_param(opts.video_codec_options, "video-codec-options")?
+    check_opt_server_param(opts.audio_codec_options, "audio-codec-options")?
+    check_opt_server_param(opts.video_encoder, "video-encoder")?
+    check_opt_server_param(opts.audio_encoder, "audio-encoder")?
+    check_opt_server_param(opts.new_display, "new-display")?
+    check_opt_server_param(opts.vd_name, "vd-name")?
+
+    .Ok(())
+}
+
+priv fn check_opt_server_param(val: Option<str>, name: str) -> Result<(), str> {
+    if val is .Some(s) && !server_param_safe(s) {
+        return .Err("unsafe character in --$name: $s")
+    }
+    .Ok(())
+}
+
+/// Parses scrcpy v5.2 and hydraulics CLI flags from `args` (no program name at index 0).
+pub fn parse_argv(args: [str]) -> CliResult {
+    let opts = Options.default()
+    let help = false
+    let version = false
+    let pause_on_exit: PauseOnExit = .Undefined
+    let idx: u64 = 0
+
+    while idx < args.len() {
+        let arg = args[idx]
+        idx += 1
+        if arg == "--" {
+            if idx < args.len() {
+                return .Err("unexpected additional argument: ${args[idx]}")
+            }
+            break
+        }
+        if arg.starts_with("--") {
+            let body: view str = arg[2..]
+            match try body.find("=") {
+                .Ok(eq) => {
+                    let name: view str = body[..eq]
+                    let val_view: view str = body[eq + 1..]
+                    let eq_val: Option<str> = .Some(val_view.to_owned())
+                    match apply_long_option(name, move eq_val, args, mut idx, mut opts, mut help, mut version, mut pause_on_exit) {
+                        .Ok(()) => ()
+                        .Err(msg) => return .Err(msg)
+                    }
+                }
+                .Err(_) => {
+                    match apply_long_option(body, .None, args, mut idx, mut opts, mut help, mut version, mut pause_on_exit) {
+                        .Ok(()) => ()
+                        .Err(msg) => return .Err(msg)
+                    }
+                }
+            }
+        } else if arg.len() > 1 && arg.byte(0) == '-' {
+            match apply_short_group(arg, args, mut idx, mut opts, mut help, mut version) {
+                .Ok(()) => ()
+                .Err(msg) => return .Err(msg)
+            }
+        } else {
+            return .Err("unexpected additional argument: $arg")
+        }
+    }
+
+    if pause_on_exit == .Undefined {
+        pause_on_exit = .False
+    }
+    if help {
+        return .Help
+    }
+    if version {
+        return .Version
+    }
+    match validate_and_resolve(mut opts) {
+        .Ok(()) => .Ok { options: opts, pause_on_exit }
+        .Err(msg) => .Err(msg)
+    }
+}
+
+priv fn format_hex8(v: u32) -> str {
+    let digits: [u8; 16] = b"0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(8)
+    let i: u32 = 8
+    while i > 0 {
+        i -= 1
+        let shift = i * 4
+        let nib = ((v >> shift) & 0x0f).to_u64()
+        b.push_byte(digits[nib])
+    }
+    b.into_str_lossy()
+}
+
+priv fn server_param_safe(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7F {
+            return false
+        }
+        match b {
+            ' ' | ';' | '\'' | '"' | '*' | '$' | '?' | '&' | '`' | '#' | '\\' | '|' | '<' | '>' | '[' | ']' | '{' | '}' | '(' | ')' | '!' | '~' => return false
+            _ => ()
+        }
+    }
+    true
+}
+
+priv fn push_safe_param(mut out: Vec<str>, key: str, value: str) -> Result<(), str> {
+    if !server_param_safe(value) {
+        return .Err("unsafe character in server parameter $key: $value")
+    }
+    out.push("$key=$value")
+    .Ok(())
+}
+
+/// Builds the exact `scrcpy-server` v5.2 argument vector (version token followed by `key=value` args).
+/// Matches `execute_server()` in `upstream/scrcpy/app/src/server.c`, with `tunnel_forward` driven
+/// explicitly by `tunnel_mode` and bit 31 of `scid` masked for signed Java `Integer.parseInt`.
+pub fn build_server_args(options: Options, scid: u32, tunnel_mode: TunnelMode) -> Result<Vec<str>, str> {
+    let out: Vec<str> = []
+    out.push(hydraulics.proto.PROTOCOL_VERSION.clone())
+    out.push("scid=${format_hex8(scid & 0x7FFF_FFFF)}")
+    out.push("log_level=${options.log_level.to_name()}")
+
+    if options.no_video {
+        out.push("video=false")
+    }
+    if options.video_bit_rate != 0 {
+        out.push("video_bit_rate=${options.video_bit_rate}")
+    }
+    if options.no_audio {
+        out.push("audio=false")
+    }
+    if options.audio_bit_rate != 0 {
+        out.push("audio_bit_rate=${options.audio_bit_rate}")
+    }
+    if options.video_codec != .H264 {
+        out.push("video_codec=${options.video_codec.to_name()}")
+    }
+    if options.audio_codec != .Opus {
+        out.push("audio_codec=${options.audio_codec.to_name()}")
+    }
+    if options.video_source != .Display {
+        out.push("video_source=camera")
+    }
+    if !options.no_audio && options.audio_source != .Output && options.audio_source != .Auto {
+        out.push("audio_source=${options.audio_source.to_name()}")
+    }
+    if options.audio_dup {
+        out.push("audio_dup=true")
+    }
+    if options.max_size != 0 {
+        out.push("max_size=${options.max_size}")
+    }
+    if options.max_fps is .Some(v) {
+        push_safe_param(mut out, "max_fps", v)?
+    }
+    if options.min_size_alignment != 1 {
+        out.push("min_size_alignment=${options.min_size_alignment}")
+    }
+    if options.angle is .Some(v) {
+        push_safe_param(mut out, "angle", v)?
+    }
+    if options.capture_orientation.to_server_value() is .Some(co) {
+        out.push("capture_orientation=$co")
+    }
+    if tunnel_mode is .Forward {
+        out.push("tunnel_forward=true")
+    }
+    if options.crop is .Some(v) {
+        push_safe_param(mut out, "crop", v)?
+    }
+    if options.no_control {
+        out.push("control=false")
+    }
+    if options.display_id != 0 {
+        out.push("display_id=${options.display_id}")
+    }
+    if options.camera_id is .Some(v) {
+        push_safe_param(mut out, "camera_id", v)?
+    }
+    if options.camera_size is .Some(v) {
+        push_safe_param(mut out, "camera_size", v)?
+    }
+    if options.camera_facing != .Any {
+        out.push("camera_facing=${options.camera_facing.to_name()}")
+    }
+    if options.camera_ar is .Some(v) {
+        push_safe_param(mut out, "camera_ar", v)?
+    }
+    if options.camera_fps != 0 {
+        out.push("camera_fps=${options.camera_fps}")
+    }
+    if options.camera_high_speed {
+        out.push("camera_high_speed=true")
+    }
+    if options.camera_torch {
+        out.push("camera_torch=true")
+    }
+    if options.camera_zoom is .Some(v) {
+        push_safe_param(mut out, "camera_zoom", v)?
+    }
+    if options.show_touches {
+        out.push("show_touches=true")
+    }
+    if options.stay_awake {
+        out.push("stay_awake=true")
+    }
+    if options.screen_off_timeout_ms != -1 {
+        out.push("screen_off_timeout=${options.screen_off_timeout_ms}")
+    }
+    if options.video_codec_options is .Some(v) {
+        push_safe_param(mut out, "video_codec_options", v)?
+    }
+    if options.audio_codec_options is .Some(v) {
+        push_safe_param(mut out, "audio_codec_options", v)?
+    }
+    if options.video_encoder is .Some(v) {
+        push_safe_param(mut out, "video_encoder", v)?
+    }
+    if options.audio_encoder is .Some(v) {
+        push_safe_param(mut out, "audio_encoder", v)?
+    }
+    if options.power_off_on_close {
+        out.push("power_off_on_close=true")
+    }
+    if !options.clipboard_autosync {
+        out.push("clipboard_autosync=false")
+    }
+    if !options.downsize_on_error {
+        out.push("downsize_on_error=false")
+    }
+    if !options.cleanup {
+        out.push("cleanup=false")
+    }
+    if !options.power_on {
+        out.push("power_on=false")
+    }
+    if options.new_display is .Some(v) {
+        push_safe_param(mut out, "new_display", v)?
+    }
+    if options.flex_display {
+        out.push("flex_display=true")
+    }
+    if options.ignore_video_encoder_constraints {
+        out.push("ignore_video_encoder_constraints=true")
+    }
+    if options.display_ime_policy != .Undefined {
+        out.push("display_ime_policy=${options.display_ime_policy.to_name()}")
+    }
+    if !options.vd_destroy_content {
+        out.push("vd_destroy_content=false")
+    }
+    if !options.vd_system_decorations {
+        out.push("vd_system_decorations=false")
+    }
+    if options.vd_desktop_mode {
+        out.push("vd_desktop_mode=true")
+    }
+    if options.vd_name is .Some(v) {
+        push_safe_param(mut out, "vd_name", v)?
+    }
+    if options.keep_active {
+        out.push("keep_active=true")
+    }
+    if options.list_encoders {
+        out.push("list_encoders=true")
+    }
+    if options.list_displays {
+        out.push("list_displays=true")
+    }
+    if options.list_cameras {
+        out.push("list_cameras=true")
+    }
+    if options.list_camera_sizes {
+        out.push("list_camera_sizes=true")
+    }
+    if options.list_apps {
+        out.push("list_apps=true")
+    }
+    if options.raw_stream {
+        out.push("raw_stream=true")
+    } else {
+        if !options.send_device_meta { out.push("send_device_meta=false") }
+        if !options.send_frame_meta { out.push("send_frame_meta=false") }
+        if !options.send_dummy_byte { out.push("send_dummy_byte=false") }
+        if !options.send_stream_meta { out.push("send_stream_meta=false") }
+    }
+    .Ok(out)
+}

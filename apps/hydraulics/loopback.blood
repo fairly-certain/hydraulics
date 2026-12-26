@@ -1,0 +1,1587 @@
+namespace hydraulics
+
+pub const REMOTE_SERVER_PATH: str = "/data/local/tmp/scrcpy-server.jar"
+pub const SERVER_PUSH_MODE: u32 = 0o644
+const CONNECT_TIMEOUT_NS: u64 = 10_000_000_000
+pub const HANDSHAKE_TIMEOUT_NS: u64 = 10_000_000_000
+const VIDEO_READ_CHUNK: u64 = 65_536
+const AUDIO_READ_CHUNK: u64 = 16_384
+pub const SHELL_READ_CHUNK: u64 = 4_096
+
+const OPUS_HEADER_MAGIC_BE: u64 = 0x414f_5055_5348_4452
+const FLAC_HEADER_MAGIC_BE: u32 = 0x664c_6143
+
+pub const TOK_SHELL: u64 = 1
+pub const TOK_VIDEO: u64 = 2
+pub const TOK_AUDIO: u64 = 3
+pub const TOK_CONTROL: u64 = 4
+
+/// Resolves the session registry directory:
+/// `$XDG_RUNTIME_DIR/hydraulics/sessions`, falling back to `$HOME/.cache/hydraulics/sessions`,
+/// and finally a per-uid tmp path (or `.cache/hydraulics/sessions`) when both env vars are unset.
+pub fn resolve_sessions_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") is .Some(runtime_dir) {
+        return std.path.join(runtime_dir, "hydraulics/sessions")
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return std.path.join(home, ".cache/hydraulics/sessions")
+    }
+    match std.os.current_euid() {
+        .Some(uid) => "/tmp/hydraulics-sessions-${uid}"
+        .None => ".cache/hydraulics/sessions"
+    }
+}
+
+pub fn resolve_adb_endpoint() -> hydraulics.adb.Endpoint needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("ADB_SERVER_SOCKET") {
+        .Some(val) => hydraulics.adb.parse_adb_server_socket(.Some(val))
+        .None => hydraulics.adb.parse_adb_server_socket(std.sys.Env.var_non_empty("ANDROID_ADB_SERVER_SOCKET"))
+    }
+}
+
+priv fn probe_server_candidate(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch {
+        e => return .Err("failed checking server path '$path': ${e}"),
+    }
+    .Ok(exists)
+}
+
+pub fn resolve_server_path(explicit: Option<str>) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    if explicit is .Some(path) {
+        if path.is_empty() {
+            return .Err("empty --server-path")
+        }
+        return .Ok(path.clone())
+    }
+    if std.sys.Env.var_non_empty("SCRCPY_SERVER_PATH") is .Some(path) {
+        return .Ok(path)
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        let user_candidates: [str; 2] = [
+            std.path.join(home, ".local/share/hydraulics/scrcpy-server"),
+            std.path.join(home, ".local/share/scrcpy/scrcpy-server"),
+        ]
+        for cand in user_candidates {
+            if probe_server_candidate(cand)? {
+                return .Ok(cand.clone())
+            }
+        }
+    }
+    let candidates: [str; 3] = [
+        "upstream/prebuilt/scrcpy-server-v5.2",
+        "/usr/local/share/scrcpy/scrcpy-server",
+        "/usr/share/scrcpy/scrcpy-server",
+    ]
+    for cand in candidates {
+        if probe_server_candidate(cand)? {
+            return .Ok(cand.clone())
+        }
+    }
+    .Err("scrcpy-server not found (checked $$SCRCPY_SERVER_PATH, ~/.local/share/hydraulics/scrcpy-server, upstream/prebuilt/scrcpy-server-v5.2, /usr/local/share/scrcpy/scrcpy-server, /usr/share/scrcpy/scrcpy-server); pass --server-path=<path>")
+}
+
+priv fn matches_device_selector(dev_type: hydraulics.adb.DeviceType, options: hydraulics.core.Options) -> bool {
+    if options.select_usb {
+        dev_type is .Usb
+    } else if options.select_tcpip {
+        match dev_type {
+            .TcpIp | .Mdns | .Emulator => true
+            .Usb => false
+        }
+    } else {
+        true
+    }
+}
+
+pub fn select_device_serial(
+    endpoint: hydraulics.adb.Endpoint,
+    options: hydraulics.core.Options,
+) -> Result<str, str> needs { std.sys.Net } {
+    if options.serial is .Some(serial) {
+        if serial.is_empty() {
+            return .Err("empty device serial")
+        }
+        return .Ok(serial.clone())
+    }
+    let listing = hydraulics.adb.smart_devices_l(endpoint) catch {
+        e => return .Err("adb devices-l failed: ${e}"),
+    }
+    let formatted = if listing.starts_with("List of devices attached") || listing.contains("\nList of devices attached") {
+        listing
+    } else {
+        // ADB smart-socket `host:devices-l` omits the CLI header line that `parse_devices` requires.
+        let with_hdr = "List of devices attached\n"
+        with_hdr.push(listing)
+        with_hdr
+    }
+    let .Some(devices) = hydraulics.adb.parse_devices(formatted) else {
+        return .Err("failed to parse adb devices-l output")
+    }
+    let matches: Vec<str> = []
+    for dev in devices {
+        if dev.state == "device" && matches_device_selector(dev.device_type, options) {
+            matches.push(dev.serial.clone())
+        }
+    }
+    if matches.is_empty() {
+        if options.select_usb {
+            return .Err("no online USB ADB device found")
+        }
+        if options.select_tcpip {
+            return .Err("no online TCP/IP ADB device found")
+        }
+        return .Err("no online ADB device found")
+    }
+    if matches.len() > 1 {
+        let listed = ""
+        for i in 0..matches.len() {
+            if i > 0 {
+                listed.push(", ")
+            }
+            listed.push(matches[i])
+        }
+        return .Err("multiple matching ADB devices (${matches.len()}): $listed; pass -s <serial>")
+    }
+    .Ok(matches[0].clone())
+}
+
+pub fn format_shell_command(args: [str]) -> str {
+    let out = "CLASSPATH=$REMOTE_SERVER_PATH app_process / com.genymobile.scrcpy.Server"
+    for arg in args {
+        out.push(" ")
+        out.push(arg)
+    }
+    out
+}
+
+pub fn new_scid() -> u32 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let pid = std.os.current_pid()
+    let mixed = ((now ^ (now >> 17)).to_u32() ^ (pid << 8)) & hydraulics.adb.SCID_MASK
+    if mixed == 0 { 1 } else { mixed }
+}
+
+pub fn video_codec_id(codec: hydraulics.core.VideoCodec) -> u32 {
+    match codec {
+        .H264 => hydraulics.proto.VIDEO_CODEC_H264
+        .H265 => hydraulics.proto.VIDEO_CODEC_H265
+        .Av1 => hydraulics.proto.VIDEO_CODEC_AV1
+        .Vp8 => hydraulics.proto.VIDEO_CODEC_VP8
+        .Vp9 => hydraulics.proto.VIDEO_CODEC_VP9
+    }
+}
+
+priv fn connect_poll_backoff_ms(attempt: u64) -> u64 {
+    if attempt < 16 {
+        2
+    } else if attempt < 50 {
+        5
+    } else if attempt < 80 {
+        12
+    } else if attempt < 100 {
+        25
+    } else {
+        hydraulics.adb.BACKOFF_MAX_MS
+    }
+}
+
+pub fn codec_label(codec_id: u32) -> str {
+    match codec_id {
+        0x68323634 => "h264"
+        0x68323635 => "h265"
+        0x00617631 => "av1"
+        0x00767038 => "vp8"
+        0x00767039 => "vp9"
+        0x6f707573 => "opus"
+        0x00616163 => "aac"
+        0x666c6163 => "flac"
+        0x00726177 => "raw"
+        _ => "unknown"
+    }
+}
+
+pub fn mono_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}
+
+pub fn wall_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 { 0 } else { (ns / 1_000_000).to_u64() }
+}
+
+pub fn write_out_line(msg: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$msg\n") catch {
+        e => {
+            std.sys.Stdio.eprintln("[hydraulics] error: stdout write failed: ${e}")
+            return false
+        }
+    }
+    true
+}
+
+pub fn write_line(msg: str) needs { std.sys.Stdio } {
+    let _ok = write_out_line(msg)
+}
+
+pub fn remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
+    if deadline_ns > now_ns { deadline_ns - now_ns } else { 0 }
+}
+
+pub fn deregister_quiet(mut poller: std.sys.Poller, fd: std.os.Fd) needs { std.sys.Poll, std.sys.Stdio } {
+    if (try std.sys.Poll.deregister_fd(mut poller, fd.borrow())) is .Err(e) {
+        if !(e.kind is .NotFound) {
+            std.sys.Stdio.eprintln("[hydraulics] warn: failed deregistering fd: ${e}")
+        }
+    }
+}
+
+priv fn extract_tunnel_fd(move tunnel: hydraulics.adb.ActiveTunnel) -> Result<std.os.Fd, str> needs { std.sys.Net } {
+    match move tunnel {
+        .DirectSmartAbstract { stream_fd, .. } => .Ok(move stream_fd)
+        .Reverse { listener_fd, .. } => {
+            std.sys.Net.close_quiet(move listener_fd)
+            .Err("unexpected reverse tunnel for direct abstract connection")
+        }
+        .Forward { .. } => .Err("unexpected forward tunnel for direct abstract connection")
+    }
+}
+
+/// Drains all currently available server stdout/stderr bytes from non-blocking `shell_fd`
+/// and forwards them directly to host stderr. Returns `Ok((still_open, got_bytes))`.
+priv fn drain_shell_output_counted(
+    shell_fd: std.os.Fd,
+    mut shell_buf: std.bytes.Bytes,
+) -> Result<(bool, bool), str> needs { std.sys.Net, std.sys.Stdio } {
+    let got_bytes = false
+    loop {
+        shell_buf.clear()
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(shell_fd, mut shell_buf, SHELL_READ_CHUNK)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0) => break .Ok((false, got_bytes))
+            .Ok(_) => {
+                got_bytes = true
+                if (try std.sys.Stdio.write_err_bytes(shell_buf.view_of())) is .Err(e) {
+                    break .Err("stderr write failed: ${e}")
+                }
+            }
+            .Err(std.sys.IoError { kind, path }) => {
+                if kind is .WouldBlock {
+                    break .Ok((true, got_bytes))
+                }
+                break .Err("shell read failed: ${kind.message()} ($path)")
+            }
+        }
+    }
+}
+
+/// Drains all currently available server stdout/stderr bytes from non-blocking `shell_fd`
+/// and forwards them directly to host stderr. Returns `Ok(true)` if the shell stream is
+/// still open, `Ok(false)` on EOF.
+pub fn drain_shell_output(
+    shell_fd: std.os.Fd,
+    mut shell_buf: std.bytes.Bytes,
+) -> Result<bool, str> needs { std.sys.Net, std.sys.Stdio } {
+    match drain_shell_output_counted(shell_fd, mut shell_buf) {
+        .Ok((still_open, _)) => .Ok(still_open)
+        .Err(msg) => .Err(msg)
+    }
+}
+
+/// Connects to `localabstract:scrcpy_<scid>` with a low-latency poll cadence (2 ms for
+/// attempts 0..15, 5 ms for 16..49, 12 ms for 50..79, 25 ms for 80..99, then 40 ms) up to
+/// `CONNECT_TIMEOUT_NS`, waking immediately out of backoff whenever `shell_fd` emits server
+/// output (such as `[server] INFO: Device:` emitted right before `accept()`).
+pub fn connect_video_polling_shell(
+    endpoint: hydraulics.adb.Endpoint,
+    spec: hydraulics.adb.TunnelSpec,
+    shell_fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    mut shell_buf: std.bytes.Bytes,
+    mut shell_open: bool,
+) -> Result<std.os.Fd, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let connect_deadline_ns = std.sys.Clock.now().saturating_add(CONNECT_TIMEOUT_NS)
+    loop (attempt: u64 = 0, last_err: str = "connect failed") {
+        let now_check_ns = std.sys.Clock.now()
+        if attempt > 0 && now_check_ns >= connect_deadline_ns {
+            break .Err("failed to connect video socket: $last_err")
+        }
+        if shell_open {
+            match drain_shell_output(shell_fd, mut shell_buf) {
+                .Ok(true) => ()
+                .Ok(false) => {
+                    shell_open = false
+                    deregister_quiet(mut poller, shell_fd)
+                    return .Err("scrcpy-server exited before accepting video connection")
+                }
+                .Err(msg) => return .Err(msg.clone()),
+            }
+        }
+        let outcome: Result<hydraulics.adb.ActiveTunnel, hydraulics.adb.AdbSmartError> = try {
+            .Ok(hydraulics.adb.open_direct_smart_abstract(endpoint, spec)?)
+        } catch {
+            e => .Err(e),
+        }
+        match move outcome {
+            .Ok(tunnel) => break extract_tunnel_fd(move tunnel),
+            .Err(err) => {
+                let err_text = "${err}"
+                if err is .Protocol(_) {
+                    break .Err("failed to connect video socket: $err_text")
+                }
+                let now_after_ns = std.sys.Clock.now()
+                if now_after_ns >= connect_deadline_ns {
+                    break .Err("failed to connect video socket: $err_text")
+                }
+                let delay_ns = connect_poll_backoff_ms(attempt).saturating_mul(1_000_000)
+                let step_deadline = std.num.min(
+                    now_after_ns.saturating_add(delay_ns),
+                    connect_deadline_ns,
+                )
+                while shell_open {
+                    let now_ns = std.sys.Clock.now()
+                    if now_ns >= step_deadline {
+                        break
+                    }
+                    events.clear()
+                    let _n = std.sys.Poll.wait(mut poller, mut events, .Some(remaining_ns(step_deadline, now_ns))) catch {
+                        e => return .Err("poll wait failed during connect backoff: ${e}"),
+                    }
+                    let shell_ready = false
+                    for ev in events {
+                        if ev.token.raw == TOK_SHELL && (ev.readable || ev.hangup || ev.error) {
+                            shell_ready = true
+                        }
+                    }
+                    if shell_ready {
+                        match drain_shell_output_counted(shell_fd, mut shell_buf) {
+                            .Ok((true, got_bytes)) => {
+                                if got_bytes {
+                                    break
+                                }
+                            }
+                            .Ok((false, _)) => {
+                                shell_open = false
+                                deregister_quiet(mut poller, shell_fd)
+                                return .Err("scrcpy-server exited before accepting video connection")
+                            }
+                            .Err(msg) => return .Err(msg.clone()),
+                        }
+                    }
+                }
+                if !shell_open {
+                    return .Err("scrcpy-server exited before accepting video connection")
+                }
+                continue(attempt + 1, err_text)
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv enum NbStage {
+    ReadMeta
+    ReadCodec
+    ReadInitialSession
+    ReadHeader
+    ReadPayload { config: bool, key_frame: bool, pts_us: u64, remaining: u64 }
+}
+
+pub enum NbEvent {
+    DeviceMeta(str)
+    CodecReady(u32)
+    CodecDisabled
+    CodecConfigError
+    Session { client_resized: bool, width: u32, height: u32 }
+    Packet { config: bool, key_frame: bool, pts_us: u64, payload_len: u32 }
+}
+
+pub struct NbStream {
+    pub is_video: bool
+    read_chunk: u64
+    pub codec_id: u32
+    stage: NbStage
+    buf: std.bytes.Bytes
+    read_pos: u64
+    merger: hydraulics.core.PacketMerger
+    pub payload: std.bytes.Bytes
+    scratch: std.bytes.Bytes
+    pub open: bool
+}
+
+pub fn NbStream.new_video() -> NbStream {
+    NbStream {
+        is_video: true
+        read_chunk: VIDEO_READ_CHUNK
+        codec_id: 0
+        stage: .ReadMeta
+        buf: std.bytes.Bytes.with_capacity(VIDEO_READ_CHUNK)
+        read_pos: 0
+        merger: hydraulics.core.PacketMerger.new()
+        payload: std.bytes.Bytes.with_capacity(1_048_576)
+        scratch: std.bytes.Bytes.new()
+        open: true
+    }
+}
+
+pub fn NbStream.new_audio() -> NbStream {
+    NbStream {
+        is_video: false
+        read_chunk: AUDIO_READ_CHUNK
+        codec_id: 0
+        stage: .ReadCodec
+        buf: std.bytes.Bytes.with_capacity(AUDIO_READ_CHUNK)
+        read_pos: 0
+        merger: hydraulics.core.PacketMerger.new()
+        payload: std.bytes.Bytes.with_capacity(AUDIO_READ_CHUNK)
+        scratch: std.bytes.Bytes.new()
+        open: true
+    }
+}
+
+/// Constructs an audio stream reader for audio-only sessions (`--no-video`),
+/// where `scrcpy-server` sends the 64-byte `DeviceMeta` header on the audio socket.
+pub fn NbStream.new_audio_primary() -> NbStream {
+    NbStream {
+        is_video: false
+        read_chunk: AUDIO_READ_CHUNK
+        codec_id: 0
+        stage: .ReadMeta
+        buf: std.bytes.Bytes.with_capacity(AUDIO_READ_CHUNK)
+        read_pos: 0
+        merger: hydraulics.core.PacketMerger.new()
+        payload: std.bytes.Bytes.with_capacity(AUDIO_READ_CHUNK)
+        scratch: std.bytes.Bytes.new()
+        open: true
+    }
+}
+
+priv fn NbStream.buffered_len(s: NbStream) -> u64 {
+    s.buf.len() - s.read_pos
+}
+
+priv fn NbStream.reset_if_drained(mut s: NbStream) {
+    if s.read_pos >= s.buf.len() {
+        s.buf.clear()
+        s.read_pos = 0
+    }
+}
+
+priv fn NbStream.compact_if_needed(mut s: NbStream) {
+    if s.read_pos == 0 {
+        return
+    }
+    if s.read_pos >= s.buf.len() {
+        s.buf.clear()
+        s.read_pos = 0
+        return
+    }
+    if s.read_pos >= (s.read_chunk >> 1) || s.buf.cap() - s.buf.len() < 128 {
+        s.buf.consume(s.read_pos)
+        s.read_pos = 0
+    }
+}
+
+/// Attempts one non-blocking chunk read from `fd` into `s.buf`.
+/// Returns `Ok(true)` if bytes were read, `Ok(false)` on `WouldBlock` (wait for poll) or EOF
+/// (check `s.open`).
+pub fn NbStream.read_once(mut s: NbStream, fd: std.os.Fd) -> Result<bool, str> needs { std.sys.Net } {
+    s.compact_if_needed()
+    let step: Result<u64, std.sys.IoError> = try {
+        .Ok(std.sys.Net.recv_upto(fd, mut s.buf, s.read_chunk)?)
+    } catch {
+        e => .Err(e),
+    }
+    match step {
+        .Ok(0) => {
+            s.open = false
+            .Ok(false)
+        }
+        .Ok(_) => .Ok(true)
+        .Err(std.sys.IoError { kind, path }) => {
+            if kind is .WouldBlock {
+                .Ok(false)
+            } else {
+                .Err("stream read failed: ${kind.message()} ($path)")
+            }
+        }
+    }
+}
+
+/// Advances the non-blocking stream decoder by at most one complete event from bytes already
+/// staged in `s.buf`. Returns `Ok(.None)` when more socket bytes are needed.
+pub fn NbStream.poll_event(mut s: NbStream) -> Result<Option<NbEvent>, str> {
+    loop {
+        let avail = s.buffered_len()
+        match s.stage {
+            .ReadMeta => {
+                if avail < hydraulics.proto.DEVICE_NAME_LEN {
+                    return .Ok(.None)
+                }
+                let start = s.read_pos
+                let end = start + hydraulics.proto.DEVICE_NAME_LEN
+                let name = hydraulics.proto.decode_device_meta(s.buf.view_range(start, end)) catch {
+                    e => return .Err("failed decoding device metadata: ${e}"),
+                }
+                s.read_pos = end
+                s.reset_if_drained()
+                s.stage = .ReadCodec
+                return .Ok(.Some(.DeviceMeta(name)))
+            }
+            .ReadCodec => {
+                if avail < 4 {
+                    return .Ok(.None)
+                }
+                let start = s.read_pos
+                let end = start + 4
+                let raw = std.bytes.load_u32_be(s.buf.view_range(start, end), 0)
+                s.read_pos = end
+                s.reset_if_drained()
+                if raw == hydraulics.proto.CODEC_ID_DISABLED {
+                    s.open = false
+                    return .Ok(.Some(.CodecDisabled))
+                }
+                if raw == hydraulics.proto.CODEC_ID_CONFIG_ERROR {
+                    s.open = false
+                    return .Ok(.Some(.CodecConfigError))
+                }
+                let valid = if s.is_video {
+                    hydraulics.client.is_video_codec(raw)
+                } else {
+                    hydraulics.client.is_audio_codec(raw)
+                }
+                if !valid {
+                    return .Err("unsupported codec id: $raw")
+                }
+                s.codec_id = raw
+                s.stage = if s.is_video { .ReadInitialSession } else { .ReadHeader }
+                return .Ok(.Some(.CodecReady(raw)))
+            }
+            .ReadInitialSession => {
+                if avail < hydraulics.proto.PACKET_HEADER_LEN {
+                    return .Ok(.None)
+                }
+                let start = s.read_pos
+                let end = start + hydraulics.proto.PACKET_HEADER_LEN
+                let hdr = hydraulics.proto.decode_packet_header(s.buf.view_range(start, end)) catch {
+                    e => return .Err("failed decoding initial session header: ${e}"),
+                }
+                s.read_pos = end
+                s.reset_if_drained()
+                match hdr {
+                    .Session { client_resized, width, height } => {
+                        if width == 0 || height == 0 {
+                            return .Err("invalid session size: ${width}x${height}")
+                        }
+                        s.stage = .ReadHeader
+                        return .Ok(.Some(.Session { client_resized, width, height }))
+                    }
+                    .Media { .. } => return .Err("unexpected packet before session header"),
+                }
+            }
+            .ReadHeader => {
+                if avail < hydraulics.proto.PACKET_HEADER_LEN {
+                    return .Ok(.None)
+                }
+                let start = s.read_pos
+                let end = start + hydraulics.proto.PACKET_HEADER_LEN
+                let hdr = hydraulics.proto.decode_packet_header(s.buf.view_range(start, end)) catch {
+                    e => return .Err("failed decoding packet header: ${e}"),
+                }
+                s.read_pos = end
+                s.reset_if_drained()
+                match hdr {
+                    .Session { client_resized, width, height } => {
+                        if width == 0 || height == 0 {
+                            return .Err("invalid session size: ${width}x${height}")
+                        }
+                        return .Ok(.Some(.Session { client_resized, width, height }))
+                    }
+                    .Media { config, key_frame, pts_us, size } => {
+                        s.payload.clear()
+                        if !config && key_frame && hydraulics.client.codec_needs_config_merge(s.codec_id) {
+                            s.merger.merge_media_into(true, [], mut s.payload)
+                        }
+                        s.stage = .ReadPayload { config, key_frame, pts_us, remaining: size.to_u64() }
+                        continue
+                    }
+                }
+            }
+            .ReadPayload { config, key_frame, pts_us, remaining } => {
+                if remaining > 0 {
+                    if avail == 0 {
+                        return .Ok(.None)
+                    }
+                    let take = if avail < remaining { avail } else { remaining }
+                    let start = s.read_pos
+                    s.payload.push_bytes(s.buf.view_range(start, start + take))
+                    s.read_pos = start + take
+                    s.reset_if_drained()
+                    let left = remaining - take
+                    if left > 0 {
+                        s.stage = .ReadPayload { config, key_frame, pts_us, remaining: left }
+                        return .Ok(.None)
+                    }
+                }
+                if config {
+                    if hydraulics.client.codec_needs_config_merge(s.codec_id) {
+                        s.merger.on_config(s.payload.view_of())
+                    } else if s.codec_id == hydraulics.proto.AUDIO_CODEC_OPUS {
+                        let raw = s.payload.view_of()
+                        if raw.len() >= 8 && std.bytes.load_u64_be(raw, 0) == OPUS_HEADER_MAGIC_BE {
+                            let stripped = hydraulics.proto.strip_opus_config_header(raw) catch {
+                                e => return .Err("failed stripping Opus config header: ${e}"),
+                            }
+                            s.scratch.clear()
+                            s.scratch.push_bytes(stripped)
+                            s.payload.clear()
+                            s.payload.push_bytes(s.scratch.view_of())
+                        }
+                    } else if s.codec_id == hydraulics.proto.AUDIO_CODEC_FLAC {
+                        let raw = s.payload.view_of()
+                        if raw.len() >= 4 && std.bytes.load_u32_be(raw, 0) == FLAC_HEADER_MAGIC_BE {
+                            let stripped = hydraulics.proto.strip_flac_config_header(raw) catch {
+                                e => return .Err("failed stripping FLAC config header: ${e}"),
+                            }
+                            s.scratch.clear()
+                            s.scratch.push_bytes(stripped)
+                            s.payload.clear()
+                            s.payload.push_bytes(s.scratch.view_of())
+                        }
+                    }
+                }
+                if s.payload.len() > std.u32.MAX.to_u64() {
+                    return .Err("merged packet exceeds u32 max size")
+                }
+                s.stage = .ReadHeader
+                return .Ok(.Some(.Packet {
+                    config
+                    key_frame
+                    pts_us
+                    payload_len: s.payload.len().to_u32()
+                }))
+            }
+        }
+    }
+}
+
+pub fn NbStream.at_clean_eof(s: NbStream) -> bool {
+    s.stage is .ReadHeader && s.buffered_len() == 0
+}
+
+pub fn print_fps_sample(sample: hydraulics.client.FpsSample) needs { std.sys.Stdio } {
+    if sample.skipped > 0 {
+        write_line("INFO: ${sample.rendered_per_second} fps (+${sample.skipped} frames skipped)")
+    } else {
+        write_line("INFO: ${sample.rendered_per_second} fps")
+    }
+}
+
+pub fn drain_control_messages(
+    mut rcv: hydraulics.client.DeviceMsgReceiver,
+    cfd: std.os.Fd,
+    mut control_open: bool,
+    mut poller: std.sys.Poller,
+) -> Result<Option<str>, str> needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let latest_clipboard: Option<str> = .None
+    loop {
+        let step: Result<Option<hydraulics.proto.DeviceMessageView>, hydraulics.client.ReceiverError> = try {
+            .Ok(rcv.recv_view(cfd)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(.Some(view)) => {
+                if view is .Clipboard { raw_start, raw_len } {
+                    let clip_res: Result<str, std.Malformed> = if raw_len == 0 {
+                        .Ok("")
+                    } else {
+                        try std.text.from_utf8_slice(rcv.payload_view(raw_start, raw_len))
+                    }
+                    match clip_res {
+                        .Ok(text) => latest_clipboard = .Some(text)
+                        .Err(_) => std.sys.Stdio.eprintln("[hydraulics] warn: ignoring invalid UTF-8 device clipboard payload")
+                    }
+                }
+                rcv.commit_view()
+            }
+            .Ok(.None) => {
+                control_open = false
+                deregister_quiet(mut poller, cfd)
+                break .Ok(latest_clipboard)
+            }
+            .Err(.Io { kind, path }) => {
+                if kind is .WouldBlock {
+                    break .Ok(latest_clipboard)
+                }
+                break .Err("control receive failed: ${kind.message()} ($path)")
+            }
+            .Err(err) => {
+                break .Err("control receive failed: ${err}")
+            }
+        }
+    }
+}
+
+/// Runs a device query command (`--list-encoders`, `--list-displays`, `--list-cameras`,
+/// `--list-camera-sizes`, `--list-apps`) by launching `scrcpy-server` and streaming its
+/// shell output directly to host stdout without opening video/audio/control sockets.
+pub fn run_device_query(
+    options: hydraulics.core.Options,
+    server_path_arg: Option<str>,
+) -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let endpoint = resolve_adb_endpoint()
+    let serial = match select_device_serial(endpoint, options) {
+        .Ok(s) => s
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+            return 1
+        }
+    }
+
+    let skip_push = std.sys.Env.var_non_empty("HYDRAULICS_SKIP_PUSH") == .Some("1")
+    if !skip_push {
+        let server_path = match resolve_server_path(server_path_arg) {
+            .Ok(p) => p
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                return 1
+            }
+        }
+        let jar_bytes = std.sys.Fs.read(server_path) catch {
+            e => {
+                std.sys.Stdio.eprintln("[hydraulics] error: failed to read server jar '$server_path': ${e}")
+                return 1
+            }
+        }
+        if (try hydraulics.adb.smart_push_bytes(endpoint, serial, REMOTE_SERVER_PATH, SERVER_PUSH_MODE, jar_bytes)) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] error: adb push failed: ${e}")
+            return 1
+        }
+    }
+
+    let scid = new_scid()
+    let server_args = match hydraulics.core.build_server_args(options, scid, .Forward) {
+        .Ok(args) => args
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+            return 2
+        }
+    }
+    let shell_cmd = format_shell_command(server_args)
+    let shell_fd = hydraulics.adb.smart_open_shell(endpoint, serial, shell_cmd) catch {
+        e => {
+            std.sys.Stdio.eprintln("[hydraulics] error: failed to launch scrcpy-server query: ${e}")
+            return 1
+        }
+    }
+    defer std.sys.Net.close_quiet(move shell_fd)
+
+    let buf = std.bytes.Bytes.with_capacity(SHELL_READ_CHUNK)
+    let err_needle: [u8] = b"[server] ERROR:"
+    let carry_len = err_needle.len() - 1
+    let scan_buf = std.bytes.Bytes.with_capacity(SHELL_READ_CHUNK + carry_len)
+    let saw_server_error = false
+    loop {
+        buf.clear()
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(shell_fd, mut buf, SHELL_READ_CHUNK)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0) => break if saw_server_error { 1 } else { 0 }
+            .Ok(_) => {
+                let chunk = buf.view_of()
+                if !saw_server_error {
+                    scan_buf.push_bytes(chunk)
+                    if bytes_contains(scan_buf.view_of(), err_needle) {
+                        saw_server_error = true
+                    } else if scan_buf.len() > carry_len {
+                        scan_buf.consume(scan_buf.len() - carry_len)
+                    }
+                }
+                if (try std.sys.Stdio.write_out(chunk)) is .Err(e) {
+                    std.sys.Stdio.eprintln("[hydraulics] error: stdout write failed: ${e}")
+                    break 1
+                }
+            }
+            .Err(std.sys.IoError { kind, path }) => {
+                std.sys.Stdio.eprintln("[hydraulics] error: shell query read failed: ${kind.message()} ($path)")
+                break 1
+            }
+        }
+    }
+}
+
+/// Runs a live zero-subprocess scrcpy v5.2 loopback stream session against an Android device
+/// over the ADB Smart-Socket (`localabstract:scrcpy_%08x`), multiplexing `shell_fd`, optional
+/// `video_fd`, optional `audio_fd`, and optional `control_fd` through `std.sys.Poll`.
+/// Supports live PipeWire/SDL3 audio playback, recording (`--record`), audio-only recording
+/// (`--no-video --record=...`), screen power toggles, and headless V4L2 sink output (`--v4l2-sink`).
+pub fn run_loopback(
+    options: hydraulics.core.Options,
+    server_path_arg: Option<str>,
+) -> u8 needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.AudioSys,
+    hydraulics.media.native.IoSinkSys,
+} {
+    if options.raw_stream {
+        std.sys.Stdio.eprintln("[hydraulics] error: --raw-stream is not supported in loopback mode")
+        return 2
+    }
+    if options.no_video && options.no_audio {
+        std.sys.Stdio.eprintln("[hydraulics] error: both video and audio are disabled in loopback mode")
+        return 2
+    }
+
+    let recorder = match LiveRecorder.from_options(options) {
+        .Ok(r) => move r
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+            return 2
+        }
+    }
+    defer recorder.close_quiet()
+
+    probe_direct_usb_fallback(options)
+
+    let endpoint = resolve_adb_endpoint()
+    let serial = match select_device_serial(endpoint, options) {
+        .Ok(s) => s
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+            return 1
+        }
+    }
+
+    let skip_push = std.sys.Env.var_non_empty("HYDRAULICS_SKIP_PUSH") == .Some("1")
+    if !skip_push {
+        let server_path = match resolve_server_path(server_path_arg) {
+            .Ok(p) => p
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                return 1
+            }
+        }
+        let jar_bytes = std.sys.Fs.read(server_path) catch {
+            e => {
+                std.sys.Stdio.eprintln("[hydraulics] error: failed to read server jar '$server_path': ${e}")
+                return 1
+            }
+        }
+        if (try hydraulics.adb.smart_push_bytes(endpoint, serial, REMOTE_SERVER_PATH, SERVER_PUSH_MODE, jar_bytes)) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] error: adb push failed: ${e}")
+            return 1
+        }
+    }
+
+    let scid = new_scid()
+    let server_args = match hydraulics.core.build_server_args(options, scid, .Forward) {
+        .Ok(args) => args
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+            return 2
+        }
+    }
+    let shell_cmd = format_shell_command(server_args)
+    let shell_fd = hydraulics.adb.smart_open_shell(endpoint, serial, shell_cmd) catch {
+        e => {
+            std.sys.Stdio.eprintln("[hydraulics] error: failed to launch scrcpy-server: ${e}")
+            return 1
+        }
+    }
+    defer std.sys.Net.close_quiet(move shell_fd)
+
+    if (try std.sys.Net.set_nonblocking(shell_fd, true)) is .Err(e) {
+        std.sys.Stdio.eprintln("[hydraulics] error: failed setting shell socket non-blocking: ${e}")
+        return 1
+    }
+
+    let poller = std.sys.Poll.open() catch {
+        e => {
+            std.sys.Stdio.eprintln("[hydraulics] error: failed opening poller: ${e}")
+            return 1
+        }
+    }
+    defer {
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+
+    let read_interest = std.sys.Interest.of(.Readable)
+    if (try std.sys.Poll.register_fd(mut poller, shell_fd.borrow(), std.sys.Token { raw: TOK_SHELL }, read_interest)) is .Err(e) {
+        std.sys.Stdio.eprintln("[hydraulics] error: failed registering shell socket: ${e}")
+        return 1
+    }
+    let shell_open = true
+    let shell_buf = std.bytes.Bytes.with_capacity(SHELL_READ_CHUNK)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+
+    let decoder: ActiveDecoder = .None
+    defer decoder.close()
+    let preopened_codec_id: u32 = 0
+    let want_v4l2 = !options.no_video && options.v4l2_sink is .Some(_)
+    if want_v4l2 {
+        let expected_cid = video_codec_id(options.video_codec)
+        if (try hydraulics.media.native.VideoDecoder.open(expected_cid, hwdec_to_native(options.hwdec))) is .Ok(pre_dec) {
+            preopened_codec_id = expected_cid
+            ActiveDecoder.close(std.mem.replace(mut decoder, .Open(move pre_dec)))
+        }
+    }
+
+    let primary_spec = hydraulics.adb.TunnelSpec {
+        serial: serial.clone()
+        scid
+        send_dummy_byte: options.send_dummy_byte
+    }
+    let primary_fd = match connect_video_polling_shell(
+        endpoint,
+        primary_spec,
+        shell_fd,
+        mut poller,
+        mut events,
+        mut shell_buf,
+        mut shell_open,
+    ) {
+        .Ok(fd) => move fd
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+            return 1
+        }
+    }
+
+    let socket_name = hydraulics.adb.scrcpy_socket_name(scid)
+    let video_fd_opt: Option<std.os.Fd> = .None
+    defer if move video_fd_opt is .Some(vfd) {
+        std.sys.Net.close_quiet(move vfd)
+    }
+    let audio_fd_opt: Option<std.os.Fd> = .None
+    defer if move audio_fd_opt is .Some(afd) {
+        std.sys.Net.close_quiet(move afd)
+    }
+    if !options.no_video {
+        if move std.mem.replace(mut video_fd_opt, .Some(move primary_fd)) is .Some(old_v) {
+            std.sys.Net.close_quiet(move old_v)
+        }
+        if !options.no_audio {
+            match try hydraulics.adb.smart_open_localabstract(endpoint, serial, socket_name) {
+                .Ok(fd) => {
+                    if move std.mem.replace(mut audio_fd_opt, .Some(move fd)) is .Some(old_a) {
+                        std.sys.Net.close_quiet(move old_a)
+                    }
+                }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("[hydraulics] error: failed to connect audio socket: ${e}")
+                    return 1
+                }
+            }
+        }
+    } else {
+        if move std.mem.replace(mut audio_fd_opt, .Some(move primary_fd)) is .Some(old_a) {
+            std.sys.Net.close_quiet(move old_a)
+        }
+    }
+
+    let control_fd_opt: Option<std.os.Fd> = if !options.no_control {
+        match try hydraulics.adb.smart_open_localabstract(endpoint, serial, socket_name) {
+            .Ok(fd) => .Some(move fd)
+            .Err(e) => {
+                std.sys.Stdio.eprintln("[hydraulics] error: failed to connect control socket: ${e}")
+                return 1
+            }
+        }
+    } else {
+        .None
+    }
+    defer if move control_fd_opt is .Some(cfd) {
+        std.sys.Net.close_quiet(move cfd)
+    }
+
+    let video_open = false
+    if video_fd_opt is .Some(vfd) {
+        if (try std.sys.Net.set_nonblocking(vfd, true)) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] error: failed setting video socket non-blocking: ${e}")
+            return 1
+        }
+        if (try std.sys.Poll.register_fd(mut poller, vfd.borrow(), std.sys.Token { raw: TOK_VIDEO }, read_interest)) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] error: failed registering video socket: ${e}")
+            return 1
+        }
+        video_open = true
+    }
+
+    let audio_open = false
+    if audio_fd_opt is .Some(afd) {
+        if (try std.sys.Net.set_nonblocking(afd, true)) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] error: failed setting audio socket non-blocking: ${e}")
+            return 1
+        }
+        if (try std.sys.Poll.register_fd(mut poller, afd.borrow(), std.sys.Token { raw: TOK_AUDIO }, read_interest)) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] error: failed registering audio socket: ${e}")
+            return 1
+        }
+        audio_open = true
+    }
+
+    let control_open = false
+    if control_fd_opt is .Some(cfd) {
+        if (try std.sys.Net.set_nonblocking(cfd, true)) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] error: failed setting control socket non-blocking: ${e}")
+            return 1
+        }
+        if (try std.sys.Poll.register_fd(mut poller, cfd.borrow(), std.sys.Token { raw: TOK_CONTROL }, read_interest)) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] error: failed registering control socket: ${e}")
+            return 1
+        }
+        control_open = true
+    }
+
+    let v4l2_sink: ActiveV4l2 = .None
+    defer v4l2_sink.close()
+
+    let audio_pipe = AudioPipe.new(options)
+    defer audio_pipe.close()
+
+    let sessions_dir = resolve_sessions_dir()
+    let sessions_dir_ok = match ensure_private_sessions_dir(sessions_dir) {
+        .Ok(()) => {
+            if (try hydraulics.client.prune_stale_sessions(sessions_dir, { p => is_pid_alive(p) })) is .Err(e) {
+                std.sys.Stdio.eprintln("[hydraulics] warn: failed pruning stale sessions: ${e}")
+            }
+            true
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("[hydraulics] warn: $msg")
+            false
+        }
+    }
+    let pid = std.os.current_pid()
+    let session_registered = false
+    defer if session_registered {
+        let rm_res = try hydraulics.client.unregister_session(sessions_dir, serial, pid)
+        if rm_res is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] warn: failed unregistering session: ${e}")
+        }
+    }
+
+    let video_stream = NbStream.new_video()
+    let audio_stream = if options.no_video {
+        NbStream.new_audio_primary()
+    } else {
+        NbStream.new_audio()
+    }
+    let control_rcv = hydraulics.client.DeviceMsgReceiver.with_options(16_384, 0)
+    let sender = hydraulics.client.ControlSender.new()
+
+    let start_ns = std.sys.Clock.now()
+    let has_limit = options.time_limit_ms > 0
+    let limit_deadline_ns: u64 = if has_limit {
+        start_ns.saturating_add(options.time_limit_ms.saturating_mul(1_000_000))
+    } else {
+        0
+    }
+    let handshake_deadline_ns = start_ns.saturating_add(HANDSHAKE_TIMEOUT_NS)
+
+    let fps_counter = hydraulics.client.FpsCounter.new()
+    if options.print_fps {
+        fps_counter.start(start_ns)
+    }
+
+    let session_ready = false
+    let session_w: u32 = 0
+    let session_h: u32 = 0
+    let first_frame_emitted = false
+    let packets: u64 = 0
+    let media_packets: u64 = 0
+    let keyframes: u64 = 0
+    let total_bytes: u64 = 0
+    let audio_packets: u64 = 0
+    let audio_bytes: u64 = 0
+    let steady_alloc_base: u64 = 0
+    let steady_armed = false
+    let exit_code: u8 = 0
+    let stop_loop = false
+
+    while !stop_loop {
+        let now_ns = std.sys.Clock.now()
+        if has_limit && now_ns >= limit_deadline_ns {
+            break
+        }
+        if !session_ready && now_ns >= handshake_deadline_ns {
+            std.sys.Stdio.eprintln("[hydraulics] error: timed out waiting for session header")
+            exit_code = 1
+            break
+        }
+        let timeout_opt: Option<u64> = if !session_ready {
+            let eff_deadline = if has_limit && limit_deadline_ns < handshake_deadline_ns {
+                limit_deadline_ns
+            } else {
+                handshake_deadline_ns
+            }
+            .Some(remaining_ns(eff_deadline, now_ns))
+        } else if has_limit {
+            .Some(remaining_ns(limit_deadline_ns, now_ns))
+        } else {
+            .None
+        }
+
+        events.clear()
+        let _ready_count = std.sys.Poll.wait(mut poller, mut events, timeout_opt) catch {
+            e => {
+                std.sys.Stdio.eprintln("[hydraulics] error: poll wait failed: ${e}")
+                exit_code = 1
+                break
+            }
+        }
+
+        let shell_ready = false
+        let video_ready = false
+        let audio_ready = false
+        let control_ready = false
+        for ev in events {
+            let hit = ev.readable || ev.hangup || ev.error
+            if !hit {
+                continue
+            }
+            match ev.token.raw {
+                TOK_SHELL => shell_ready = true
+                TOK_VIDEO => video_ready = true
+                TOK_AUDIO => audio_ready = true
+                TOK_CONTROL => control_ready = true
+                _ => ()
+            }
+        }
+
+        if shell_ready && shell_open {
+            match drain_shell_output(shell_fd, mut shell_buf) {
+                .Ok(true) => ()
+                .Ok(false) => {
+                    shell_open = false
+                    deregister_quiet(mut poller, shell_fd)
+                    if !has_limit || std.sys.Clock.now() < limit_deadline_ns {
+                        std.sys.Stdio.eprintln("[hydraulics] error: scrcpy-server exited unexpectedly")
+                        exit_code = 1
+                    }
+                    stop_loop = true
+                    continue
+                }
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                    exit_code = 1
+                    stop_loop = true
+                    continue
+                }
+            }
+        }
+
+        if video_ready && video_open && video_stream.open && video_fd_opt is .Some(vfd) {
+            loop {
+                if has_limit && std.sys.Clock.now() >= limit_deadline_ns {
+                    stop_loop = true
+                    break
+                }
+                let got_bytes = match video_stream.read_once(vfd) {
+                    .Ok(b) => b
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln("[hydraulics] error: video $msg")
+                        exit_code = 1
+                        stop_loop = true
+                        break
+                    }
+                }
+                loop {
+                    let ev_opt = match video_stream.poll_event() {
+                        .Ok(opt) => opt
+                        .Err(msg) => {
+                            std.sys.Stdio.eprintln("[hydraulics] error: video demux failed: ${msg}")
+                            exit_code = 1
+                            stop_loop = true
+                            break
+                        }
+                    }
+                    let .Some(ev) = ev_opt else { break }
+                    match ev {
+                        .DeviceMeta(device_name) => {
+                            write_line("[hydraulics] device_ready: $device_name")
+                            if sessions_dir_ok {
+                                let record = hydraulics.client.SessionRecord {
+                                    serial: serial.clone()
+                                    pid
+                                    window_title: device_name
+                                    transport: "smart-abstract"
+                                    started_at_ms: wall_ms()
+                                    backend: "headless"
+                                }
+                                let reg_res = try hydraulics.client.register_session(sessions_dir, record)
+                                match reg_res {
+                                    .Ok(_) => session_registered = true
+                                    .Err(e) => std.sys.Stdio.eprintln("[hydraulics] warn: failed registering session: ${e}")
+                                }
+                            }
+                        }
+                        .CodecReady(cid) => {
+                            if want_v4l2 {
+                                if preopened_codec_id == cid {
+                                    preopened_codec_id = 0
+                                } else {
+                                    preopened_codec_id = 0
+                                    let dec = hydraulics.media.native.VideoDecoder.open(cid, hwdec_to_native(options.hwdec)) catch {
+                                        e => {
+                                            std.sys.Stdio.eprintln("[hydraulics] error: failed opening V4L2 video decoder: ${e}")
+                                            exit_code = 1
+                                            stop_loop = true
+                                            break
+                                        }
+                                    }
+                                    ActiveDecoder.close(std.mem.replace(mut decoder, .Open(move dec)))
+                                }
+                            }
+                            if recorder.on_video_codec(cid) is .Err(msg) {
+                                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                                exit_code = 1
+                                stop_loop = true
+                                break
+                            }
+                        }
+                        .CodecDisabled => {
+                            std.sys.Stdio.eprintln("[hydraulics] error: video stream disabled by server")
+                            exit_code = 1
+                            stop_loop = true
+                            break
+                        }
+                        .CodecConfigError => {
+                            std.sys.Stdio.eprintln("[hydraulics] error: server reported video config error")
+                            exit_code = 1
+                            stop_loop = true
+                            break
+                        }
+                        .Session { width, height, client_resized } => {
+                            let dims_changed = width != session_w || height != session_h
+                            session_w = width
+                            session_h = height
+                            if !session_ready {
+                                session_ready = true
+                                write_line("[hydraulics] session_ready: ${width}x${height} codec=${codec_label(video_stream.codec_id)}")
+                                if options.v4l2_sink is .Some(dev_path) {
+                                    match open_v4l2_sink(dev_path, width, height) {
+                                        .Ok(sink) => {
+                                            write_line("INFO: V4L2 sink opened: $dev_path (${width}x${height})")
+                                            ActiveV4l2.close(std.mem.replace(mut v4l2_sink, .Open(move sink)))
+                                        }
+                                        .Err(msg) => {
+                                            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                                            exit_code = 1
+                                            stop_loop = true
+                                            break
+                                        }
+                                    }
+                                }
+                                if control_open && control_fd_opt is .Some(cfd) {
+                                    let _sent = sender.send_msg(cfd, .GetClipboard { copy_key: .None }) catch {
+                                        e => {
+                                            std.sys.Stdio.eprintln("[hydraulics] warn: failed sending GetClipboard: ${e}")
+                                            0
+                                        }
+                                    }
+                                    if options.turn_screen_off {
+                                        if (try sender.send_msg(cfd, .SetDisplayPower { on: false })) is .Err(e) {
+                                            std.sys.Stdio.eprintln("[hydraulics] warn: failed turning screen off: ${e}")
+                                        }
+                                    }
+                                }
+                            } else {
+                                write_line("[hydraulics] session_resize: ${width}x${height} client_resized=$client_resized")
+                                if want_v4l2 {
+                                    if reset_active_decoder(mut decoder) is .Err(msg) {
+                                        std.sys.Stdio.eprintln("[hydraulics] warn: $msg")
+                                    }
+                                    if dims_changed {
+                                        if options.v4l2_sink is .Some(dev_path) {
+                                            ActiveV4l2.close(std.mem.replace(mut v4l2_sink, .None))
+                                            match open_v4l2_sink(dev_path, width, height) {
+                                                .Ok(sink) => {
+                                                    write_line("INFO: V4L2 sink reopened: $dev_path (${width}x${height})")
+                                                    ActiveV4l2.close(std.mem.replace(mut v4l2_sink, .Open(move sink)))
+                                                }
+                                                .Err(msg) => {
+                                                    std.sys.Stdio.eprintln("[hydraulics] warn: failed reopening V4L2 sink after resize: $msg")
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if recorder.on_video_session(width, height) is .Err(msg) {
+                                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                                exit_code = 1
+                                stop_loop = true
+                                break
+                            }
+                        }
+                        .Packet { config, key_frame, pts_us, payload_len } => {
+                            packets += 1
+                            total_bytes += payload_len.to_u64()
+                            if config {
+                                if recorder.on_video_config(video_stream.payload.view_of()) is .Err(msg) {
+                                    std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                                    exit_code = 1
+                                    stop_loop = true
+                                    break
+                                }
+                                continue
+                            }
+                            media_packets += 1
+                            if !first_frame_emitted {
+                                first_frame_emitted = true
+                                write_line("[hydraulics] first_frame: ${session_w}x${session_h} codec=${codec_label(video_stream.codec_id)}")
+                            }
+                            if key_frame {
+                                keyframes += 1
+                            }
+                            if recorder.is_enabled() {
+                                if recorder.write_video_packet(video_stream.payload.view_of(), pts_us, key_frame) is .Err(msg) {
+                                    std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                                    exit_code = 1
+                                    stop_loop = true
+                                    break
+                                }
+                            }
+                            if want_v4l2 {
+                                if decode_and_write_v4l2(mut decoder, mut v4l2_sink, video_stream.payload.view_of(), pts_us) is .Err(msg) {
+                                    std.sys.Stdio.eprintln("[hydraulics] warn: $msg")
+                                }
+                            }
+                            if !steady_armed && media_packets >= 2 && (!recorder.is_enabled() || recorder.is_started()) {
+                                steady_alloc_base = std.perf.heap_allocs()
+                                steady_armed = true
+                            }
+                            if options.print_fps {
+                                if fps_counter.add_rendered(std.sys.Clock.now()) is .Some(sample) {
+                                    print_fps_sample(sample)
+                                }
+                            }
+                        }
+                    }
+                }
+                if stop_loop {
+                    break
+                }
+                if !video_stream.open {
+                    video_open = false
+                    deregister_quiet(mut poller, vfd)
+                    if !video_stream.at_clean_eof() {
+                        std.sys.Stdio.eprintln("[hydraulics] error: unexpected EOF on video stream")
+                        exit_code = 1
+                    }
+                    stop_loop = true
+                    break
+                }
+                if !got_bytes {
+                    break
+                }
+            }
+        }
+
+        if !stop_loop && audio_ready && audio_open && audio_fd_opt is .Some(afd) {
+            loop {
+                if has_limit && std.sys.Clock.now() >= limit_deadline_ns {
+                    stop_loop = true
+                    break
+                }
+                let got_bytes = match audio_stream.read_once(afd) {
+                    .Ok(b) => b
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln("[hydraulics] error: audio $msg")
+                        exit_code = 1
+                        stop_loop = true
+                        break
+                    }
+                }
+                loop {
+                    let ev_opt = match audio_stream.poll_event() {
+                        .Ok(opt) => opt
+                        .Err(msg) => {
+                            std.sys.Stdio.eprintln("[hydraulics] error: audio demux failed: ${msg}")
+                            exit_code = 1
+                            stop_loop = true
+                            break
+                        }
+                    }
+                    let .Some(ev) = ev_opt else { break }
+                    match ev {
+                        .CodecReady(cid) => {
+                            write_line("[hydraulics] audio_ready: codec=${codec_label(cid)}")
+                            if options.no_video && !session_ready {
+                                session_ready = true
+                                if options.turn_screen_off && control_open && control_fd_opt is .Some(cfd) {
+                                    if (try sender.send_msg(cfd, .SetDisplayPower { on: false })) is .Err(e) {
+                                        std.sys.Stdio.eprintln("[hydraulics] warn: failed turning screen off: ${e}")
+                                    }
+                                }
+                            }
+                            if audio_pipe.is_enabled() {
+                                if audio_pipe.on_codec_ready(options, cid) is .Err(msg) {
+                                    std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                                    exit_code = 1
+                                    stop_loop = true
+                                    break
+                                }
+                            }
+                            if recorder.on_audio_codec(cid) is .Err(msg) {
+                                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                                exit_code = 1
+                                stop_loop = true
+                                break
+                            }
+                        }
+                        .CodecDisabled => {
+                            if options.require_audio || options.no_video {
+                                std.sys.Stdio.eprintln("[hydraulics] error: audio stream disabled by device (--require-audio / --no-video)")
+                                exit_code = 1
+                                stop_loop = true
+                                break
+                            }
+                            std.sys.Stdio.eprintln("[hydraulics] warn: audio stream disabled by server")
+                            audio_open = false
+                            deregister_quiet(mut poller, afd)
+                            if recorder.on_audio_disabled() is .Err(msg) {
+                                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                                exit_code = 1
+                                stop_loop = true
+                            }
+                            break
+                        }
+                        .CodecConfigError => {
+                            std.sys.Stdio.eprintln("[hydraulics] error: server reported audio config error")
+                            exit_code = 1
+                            stop_loop = true
+                            break
+                        }
+                        .Packet { config, pts_us, payload_len, .. } => {
+                            audio_packets += 1
+                            audio_bytes += payload_len.to_u64()
+                            if config {
+                                if audio_pipe.is_enabled() {
+                                    if audio_pipe.on_config(audio_stream.payload.view_of()) is .Err(msg) {
+                                        std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                                        exit_code = 1
+                                        stop_loop = true
+                                        break
+                                    }
+                                }
+                                if recorder.on_audio_config(audio_stream.payload.view_of()) is .Err(msg) {
+                                    std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                                    exit_code = 1
+                                    stop_loop = true
+                                    break
+                                }
+                            } else {
+                                if recorder.is_enabled() {
+                                    if recorder.write_audio_packet(audio_stream.payload.view_of(), pts_us) is .Err(msg) {
+                                        std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                                        exit_code = 1
+                                        stop_loop = true
+                                        break
+                                    }
+                                }
+                                if audio_pipe.is_enabled() {
+                                    if audio_pipe.on_packet(audio_stream.payload.view_of(), pts_us) is .Err(msg) {
+                                        std.sys.Stdio.eprintln("[hydraulics] warn: $msg")
+                                    }
+                                }
+                            }
+                            if options.no_video
+                                && !config
+                                && !steady_armed
+                                && audio_packets >= 2
+                                && (!audio_pipe.is_enabled() || audio_pipe.is_ready())
+                                && (!recorder.is_enabled() || recorder.is_started())
+                            {
+                                steady_alloc_base = std.perf.heap_allocs()
+                                steady_armed = true
+                            }
+                        }
+                        .DeviceMeta(device_name) => {
+                            write_line("[hydraulics] device_ready: $device_name")
+                            if options.no_video && sessions_dir_ok {
+                                let record = hydraulics.client.SessionRecord {
+                                    serial: serial.clone()
+                                    pid
+                                    window_title: device_name
+                                    transport: "smart-abstract"
+                                    started_at_ms: wall_ms()
+                                    backend: "headless-audio"
+                                }
+                                match try hydraulics.client.register_session(sessions_dir, record) {
+                                    .Ok(_) => session_registered = true
+                                    .Err(e) => std.sys.Stdio.eprintln("[hydraulics] warn: failed registering session: ${e}")
+                                }
+                            }
+                        }
+                        .Session { .. } => ()
+                    }
+                }
+                if stop_loop || !audio_open {
+                    break
+                }
+                if !audio_stream.open {
+                    audio_open = false
+                    deregister_quiet(mut poller, afd)
+                    if !audio_stream.at_clean_eof() {
+                        std.sys.Stdio.eprintln("[hydraulics] error: unexpected EOF on audio stream")
+                        exit_code = 1
+                        stop_loop = true
+                    } else if options.no_video {
+                        stop_loop = true
+                    }
+                    break
+                }
+                if !got_bytes {
+                    break
+                }
+            }
+        }
+
+        if !stop_loop && control_ready && control_open && control_fd_opt is .Some(cfd) {
+            if drain_control_messages(mut control_rcv, cfd, mut control_open, mut poller) is .Err(msg) {
+                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                exit_code = 1
+                stop_loop = true
+            }
+        }
+    }
+
+    let steady_allocs: u64 = if steady_armed {
+        let end_allocs = std.perf.heap_allocs()
+        if end_allocs >= steady_alloc_base { end_allocs - steady_alloc_base } else { 0 }
+    } else {
+        0
+    }
+
+    if exit_code == 0 && options.power_off_on_close && control_open && control_fd_opt is .Some(cfd) {
+        if (try sender.send_msg(cfd, .SetDisplayPower { on: false })) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] warn: failed powering off device on close: ${e}")
+        }
+    }
+    if recorder.finish(exit_code == 0) is .Err(msg) {
+        std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+        exit_code = 1
+    }
+
+    if exit_code == 0 {
+        write_line("[hydraulics] summary: packets=$packets keyframes=$keyframes bytes=$total_bytes audio_packets=$audio_packets audio_bytes=$audio_bytes steady_allocs=$steady_allocs")
+    }
+    exit_code
+}

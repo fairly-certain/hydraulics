@@ -1,0 +1,377 @@
+namespace hydraulics.media.native
+
+/// Errors returned by the Vulkan Video + Wayland native backend.
+@derive(Copy, Eq, Show)
+pub enum VkWlError {
+    ProbeFailed
+    InvalidTitle
+    OpenFailed
+    DecodeFailed
+    NoFrame
+    WindowFailed
+    PollFailed
+    PresentFailed
+    ControlFailed
+}
+
+/// Borrowed view metadata for the decoder's pooled BGRA8 pixel buffer.
+@derive(Copy, Eq, Show)
+pub struct BgraFrame {
+    pub addr: u64
+    pub width: u32
+    pub height: u32
+    pub stride: u32
+}
+
+/// C-ABI imports implemented in `c/hydraulics_vk_wl.c`.
+pub extern service VkWlSys {
+    fn vk_probe_caps(mut out_caps: VkCaps) -> i32 = "hyd_vk_probe_caps"
+
+    fn vdec_open(
+        codec_id: u32,
+        requested_hwdec: u32,
+        mut out_active_backend: u32
+    ) -> u64 = "hyd_vdec_open"
+
+    fn vdec_decode_packet(
+        handle: u64,
+        data: [u8],
+        pts_us: i64,
+        is_config: i32,
+        mut out_metrics: FrameMetrics
+    ) -> i32 = "hyd_vdec_decode_packet"
+
+    fn vdec_get_bgra(
+        handle: u64,
+        mut out_ptr: u64,
+        mut out_w: u32,
+        mut out_h: u32,
+        mut out_stride: u32
+    ) -> i32 = "hyd_vdec_get_bgra"
+
+    fn vdec_reset(handle: u64) -> i32 = "hyd_vdec_reset"
+
+    fn vdec_close(handle: u64) = "hyd_vdec_close"
+
+    fn vdec_self_test_simd() -> i32 = "hyd_vdec_self_test_simd"
+
+    fn wl_open(
+        title: std.ffi.CStr,
+        width: u32,
+        height: u32,
+        mut out_present_backend: u32
+    ) -> u64 = "hyd_wl_open"
+
+    fn wl_open_ex(
+        title: std.ffi.CStr,
+        width: u32,
+        height: u32,
+        borderless: i32,
+        mut out_present_backend: u32
+    ) -> u64 = "hyd_wl_open_ex"
+
+    fn wl_get_fd(handle: u64) -> i32 = "hyd_wl_get_fd"
+
+    fn wl_poll_events(
+        handle: u64,
+        @ptr mut out_events: [InputEvent],
+        max_events: u32
+    ) -> i32 = "hyd_wl_poll_events"
+
+    fn wl_present_decoder_frame(
+        handle: u64,
+        vdec_handle: u64,
+        mut out_metrics: FrameMetrics
+    ) -> i32 = "hyd_wl_present_decoder_frame"
+
+    fn wl_set_title(handle: u64, title: std.ffi.CStr) -> i32 = "hyd_wl_set_title"
+    fn wl_set_fullscreen(handle: u64, fullscreen: i32) -> i32 = "hyd_wl_set_fullscreen"
+    fn wl_set_relative_pointer(handle: u64, enabled: i32) -> i32 = "hyd_wl_set_relative_pointer"
+    fn wl_get_clipboard(handle: u64, @ptr mut out_buf: [u8], cap: u32) -> i32 = "hyd_wl_get_clipboard"
+    fn wl_set_clipboard(handle: u64, text: std.ffi.CStr) -> i32 = "hyd_wl_set_clipboard"
+    fn wl_close(handle: u64) = "hyd_wl_close"
+}
+
+priv fn zero_vk_caps() -> VkCaps {
+    VkCaps {
+        available: 0
+        has_video_decode_queue: 0
+        has_h264_decode: 0
+        has_h265_decode: 0
+        has_av1_decode: 0
+        has_vp9_decode: 0
+        has_ycbcr_sampler: 0
+        has_wayland_surface: 0
+        has_dmabuf_ext: 0
+        video_queue_family: 0
+        graphics_queue_family: 0
+    }
+}
+
+priv fn zero_frame_metrics() -> FrameMetrics {
+    FrameMetrics {
+        width: 0
+        height: 0
+        dec_backend: 0
+        present_backend: 0
+        decode_us: 0
+        upload_present_us: 0
+        frame_index: 0
+    }
+}
+
+/// Probes host Vulkan 1.3 loader and device video decode capabilities.
+pub fn probe_vk_caps() -> VkCaps needs { VkWlSys } fails { VkWlError } {
+    let caps = zero_vk_caps()
+    let rc = VkWlSys.vk_probe_caps(mut caps)
+    if rc < 0 {
+        fail .ProbeFailed
+    }
+    caps
+}
+
+/// Owned handle to a native FFmpeg hardware/software video decoder.
+pub linear struct VideoDecoder {
+    priv handle: u64
+    priv backend: u32
+}
+
+/// Opens a decoder for `codec_id` (`hydraulics.proto.VIDEO_CODEC_*`) and `requested_hwdec`.
+/// Priority for `0` (Auto) and `1` (VulkanVideo): Vulkan Video -> VA-API -> Software.
+pub fn VideoDecoder.open(
+    codec_id: u32,
+    requested_hwdec: u32
+) -> VideoDecoder needs { VkWlSys } fails { VkWlError } {
+    let active: u32 = DEC_NONE
+    let h = VkWlSys.vdec_open(codec_id, requested_hwdec, mut active)
+    if h == 0 {
+        fail .OpenFailed
+    }
+    VideoDecoder { handle: h, backend: active }
+}
+
+/// Returns the active decode backend tag (`DEC_*`), updated if HW fell back to SW.
+pub fn VideoDecoder.active_backend(d: VideoDecoder) -> u32 {
+    d.backend
+}
+
+/// Returns the opaque native decoder handle (`0` once closed).
+pub fn VideoDecoder.raw_handle(d: VideoDecoder) -> u64 {
+    d.handle
+}
+
+/// Flushes and resets decoder state for mid-stream resize/rotation.
+pub fn VideoDecoder.reset(d: VideoDecoder) needs { VkWlSys } fails { VkWlError } {
+    if VkWlSys.vdec_reset(d.handle) < 0 {
+        fail .DecodeFailed
+    }
+}
+
+/// Sends one encoded packet; returns `.Some(metrics)` when a frame is ready.
+pub fn VideoDecoder.decode_packet(
+    mut d: VideoDecoder,
+    data: [u8],
+    pts_us: i64,
+    is_config: bool
+) -> Option<FrameMetrics> needs { VkWlSys } fails { VkWlError } {
+    let metrics = zero_frame_metrics()
+    let cfg_flag: i32 = if is_config { 1 } else { 0 }
+    let rc = VkWlSys.vdec_decode_packet(d.handle, data, pts_us, cfg_flag, mut metrics)
+    if metrics.dec_backend != DEC_NONE {
+        d.backend = metrics.dec_backend
+    }
+    if rc < 0 {
+        fail .DecodeFailed
+    }
+    if rc > 0 {
+        return .Some(metrics)
+    }
+    .None
+}
+
+/// Converts the latest decoded frame into the decoder's pooled BGRA8 buffer.
+pub fn VideoDecoder.get_bgra(d: VideoDecoder) -> BgraFrame needs { VkWlSys } fails { VkWlError } {
+    let addr: u64 = 0
+    let w: u32 = 0
+    let h: u32 = 0
+    let stride: u32 = 0
+    let rc = VkWlSys.vdec_get_bgra(d.handle, mut addr, mut w, mut h, mut stride)
+    if rc < 0 || addr == 0 || w == 0 || h == 0 {
+        fail .NoFrame
+    }
+    BgraFrame { addr: addr, width: w, height: h, stride: stride }
+}
+
+/// Releases all native decoder contexts and pooled buffers.
+pub fn VideoDecoder.close(move d: VideoDecoder) needs { VkWlSys } {
+    let VideoDecoder { handle, backend: _ } = d
+    if handle != 0 {
+        VkWlSys.vdec_close(handle)
+    }
+}
+
+/// Owned handle to a native Wayland window with Vulkan swapchain (wl_shm fallback).
+pub linear struct WaylandWindow {
+    priv handle: u64
+    priv backend: u32
+}
+
+/// Connects to Wayland, creates a surface (decorated via libdecor when available
+/// and `!borderless`, or raw xdg_toplevel), and initializes Vulkan swapchain.
+pub fn WaylandWindow.open_with_options(
+    title: str,
+    width: u32,
+    height: u32,
+    borderless: bool
+) -> WaylandWindow needs { VkWlSys } fails { VkWlError } {
+    let active: u32 = PRESENT_NONE
+    let borderless_flag: i32 = if borderless { 1 } else { 0 }
+    let h: u64 = provide { std.mem.Arena } {
+        let ctitle = std.ffi.CStr.from_str(title) catch {
+            std.Malformed => fail .InvalidTitle
+        }
+        VkWlSys.wl_open_ex(ctitle, width, height, borderless_flag, mut active)
+    }
+    if h == 0 {
+        fail .WindowFailed
+    }
+    WaylandWindow { handle: h, backend: active }
+}
+
+/// Connects to Wayland, creates an xdg_toplevel surface, and initializes Vulkan swapchain.
+pub fn WaylandWindow.open(
+    title: str,
+    width: u32,
+    height: u32
+) -> WaylandWindow needs { VkWlSys } fails { VkWlError } {
+    WaylandWindow.open_with_options(title, width, height, false)?
+}
+
+/// Returns the active presentation backend tag (`PRESENT_*`).
+pub fn WaylandWindow.present_backend(w: WaylandWindow) -> u32 {
+    w.backend
+}
+
+/// Returns the Wayland display socket fd for non-blocking `poll` integration.
+pub fn WaylandWindow.fd(w: WaylandWindow) -> i32 needs { VkWlSys } {
+    VkWlSys.wl_get_fd(w.handle)
+}
+
+/// Non-blocking pump draining up to `out_events.len()` input events.
+pub fn WaylandWindow.poll_events(
+    w: WaylandWindow,
+    mut out_events: [InputEvent]
+) -> u32 needs { VkWlSys } fails { VkWlError } {
+    if out_events.len() == 0 {
+        return 0
+    }
+    let max_ev = out_events.len().to_u32()
+    let n = VkWlSys.wl_poll_events(w.handle, mut out_events, max_ev)
+    if n < 0 {
+        fail .PollFailed
+    }
+    n.to_u32()
+}
+
+/// Uploads and presents the decoder's latest frame into the swapchain (or wl_shm).
+pub fn WaylandWindow.present_decoder_frame(
+    mut w: WaylandWindow,
+    dec: VideoDecoder
+) -> FrameMetrics needs { VkWlSys } fails { VkWlError } {
+    let metrics = zero_frame_metrics()
+    let rc = VkWlSys.wl_present_decoder_frame(w.handle, dec.handle, mut metrics)
+    if metrics.present_backend != PRESENT_NONE {
+        w.backend = metrics.present_backend
+    }
+    if rc < 0 {
+        fail .PresentFailed
+    }
+    metrics
+}
+
+/// Updates the xdg_toplevel window title.
+pub fn WaylandWindow.set_title(
+    w: WaylandWindow,
+    title: str
+) needs { VkWlSys } fails { VkWlError } {
+    let rc: i32 = provide { std.mem.Arena } {
+        let ctitle = std.ffi.CStr.from_str(title) catch {
+            std.Malformed => fail .InvalidTitle
+        }
+        VkWlSys.wl_set_title(w.handle, ctitle)
+    }
+    if rc < 0 {
+        fail .ControlFailed
+    }
+}
+
+/// Requests or exits fullscreen mode on the xdg_toplevel.
+pub fn WaylandWindow.set_fullscreen(
+    w: WaylandWindow,
+    fullscreen: bool
+) needs { VkWlSys } fails { VkWlError } {
+    let flag: i32 = if fullscreen { 1 } else { 0 }
+    if VkWlSys.wl_set_fullscreen(w.handle, flag) < 0 {
+        fail .ControlFailed
+    }
+}
+
+/// Enables or disables relative pointer motion and pointer lock.
+pub fn WaylandWindow.set_relative_pointer(
+    w: WaylandWindow,
+    enabled: bool
+) needs { VkWlSys } fails { VkWlError } {
+    let flag: i32 = if enabled { 1 } else { 0 }
+    if VkWlSys.wl_set_relative_pointer(w.handle, flag) < 0 {
+        fail .ControlFailed
+    }
+}
+
+/// Reads UTF-8 text from the Wayland clipboard selection (empty string if none).
+pub fn WaylandWindow.get_clipboard(
+    w: WaylandWindow
+) -> str needs { VkWlSys } fails { VkWlError } {
+    if w.handle == 0 {
+        fail .ControlFailed
+    }
+    let cap: u32 = 65536
+    let buf: Vec<u8> = Vec.filled(cap.to_u64(), 0)
+    let rc = VkWlSys.wl_get_clipboard(w.handle, mut buf, cap)
+    if rc < 0 {
+        fail .ControlFailed
+    }
+    let n = rc.to_u64()
+    if n == 0 {
+        return ""
+    }
+    std.text.from_utf8_slice(buf.view_of()[0..n]) catch {
+        std.Malformed { .. } => fail .ControlFailed
+    }
+}
+
+/// Writes UTF-8 text to the Wayland clipboard selection.
+pub fn WaylandWindow.set_clipboard(
+    w: WaylandWindow,
+    text: str
+) needs { VkWlSys } fails { VkWlError } {
+    if w.handle == 0 {
+        fail .ControlFailed
+    }
+    let rc: i32 = provide { std.mem.Arena } {
+        let ctext = std.ffi.CStr.from_str(text) catch {
+            std.Malformed { .. } => fail .ControlFailed
+        }
+        VkWlSys.wl_set_clipboard(w.handle, ctext)
+    }
+    if rc < 0 {
+        fail .ControlFailed
+    }
+}
+
+/// Destroys the Vulkan swapchain, Wayland surface, xkb state, and display connection.
+pub fn WaylandWindow.close(move w: WaylandWindow) needs { VkWlSys } {
+    let WaylandWindow { handle, backend: _ } = w
+    if handle != 0 {
+        VkWlSys.wl_close(handle)
+    }
+}

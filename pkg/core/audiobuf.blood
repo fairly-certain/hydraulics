@@ -1,0 +1,196 @@
+namespace hydraulics.core
+
+/// Single-producer single-consumer byte ring buffer storing `sample_size` bytes per sample.
+///
+/// Matches upstream `app/src/util/audiobuf.c`: allocates `capacity + 1` sample slots so
+/// `head == tail` unambiguously represents an empty ring. Pure and allocation-free after
+/// construction; thread synchronization lives outside `pkg/core`.
+pub struct AudioBuf {
+    priv data: buf<u8>
+    priv alloc_size: u64
+    priv sample_size: u64
+    priv head: u64
+    priv tail: u64
+}
+
+/// Allocates a new ring buffer able to hold `capacity` samples of `sample_size` bytes each.
+pub fn AudioBuf.new(sample_size: u64, capacity: u64) -> AudioBuf
+    requires sample_size > 0 && capacity > 0 && capacity < std.u64.MAX / sample_size
+{
+    let alloc_size = capacity + 1
+    let total_bytes = alloc_size * sample_size
+    AudioBuf {
+        data: std.buf.filled<u8>(total_bytes, 0)
+        alloc_size
+        sample_size
+        head: 0
+        tail: 0
+    }
+}
+
+/// Returns the maximum number of samples the buffer can hold simultaneously.
+pub fn AudioBuf.capacity(b: AudioBuf) -> u64 {
+    b.alloc_size - 1
+}
+
+/// Returns the byte width of one sample.
+pub fn AudioBuf.sample_size(b: AudioBuf) -> u64 {
+    b.sample_size
+}
+
+/// Converts a byte count aligned to `sample_size` into samples.
+pub fn AudioBuf.to_samples(b: AudioBuf, bytes: u64) -> u64 {
+    assert bytes % b.sample_size == 0
+    bytes / b.sample_size
+}
+
+/// Converts a sample count into bytes.
+pub fn AudioBuf.to_bytes(b: AudioBuf, samples: u64) -> u64 {
+    samples * b.sample_size
+}
+
+/// Returns the number of samples currently available to read.
+@inline(always)
+@overflow(wrap)
+pub fn AudioBuf.can_read(b: AudioBuf) -> u64 {
+    if b.head >= b.tail {
+        b.head - b.tail
+    } else {
+        b.alloc_size - b.tail + b.head
+    }
+}
+
+/// Returns the number of additional samples that can currently be written.
+@inline(always)
+@overflow(wrap)
+pub fn AudioBuf.can_write(b: AudioBuf) -> u64 {
+    (b.alloc_size - 1) - b.can_read()
+}
+
+/// Discards all buffered samples without releasing storage.
+@inline
+pub fn AudioBuf.clear(mut b: AudioBuf) {
+    b.head = 0
+    b.tail = 0
+}
+
+/// Writes up to `samples` samples from `src` into the ring buffer, returning the count written.
+// Safe to wrap: `AudioBuf.new` enforces `capacity < u64.MAX / sample_size`, `head < alloc_size`,
+// and `count <= avail <= capacity`, so all byte offsets and products fit in `u64`.
+@inline(always)
+@overflow(wrap)
+pub fn AudioBuf.write(mut b: AudioBuf, src: [u8], samples: u64) -> u64 {
+    let avail = b.can_write()
+    if avail == 0 || samples == 0 {
+        return 0
+    }
+    let ss = b.sample_size
+    let count = if samples > avail { avail } else { samples }
+    if count * ss > src.len() {
+        count = src.len() / ss
+        if count == 0 {
+            return 0
+        }
+    }
+    let head = b.head
+    let right_cap = b.alloc_size - head
+    let right_count = if right_cap > count { count } else { right_cap }
+    let right_bytes = right_count * ss
+
+    std.buf.copy_from_slice(mut b.data, head * ss, src, 0, right_bytes)
+
+    if count > right_count {
+        let left_bytes = (count - right_count) * ss
+        std.buf.copy_from_slice(mut b.data, 0, src, right_bytes, left_bytes)
+    }
+
+    b.head = if count >= right_cap { count - right_cap } else { head + count }
+    count
+}
+
+@inline
+priv fn zero_slice(mut dst: [u8]) {
+    let n = dst.len()
+    for i in 0..n {
+        dst[i] = 0
+    }
+}
+
+/// Writes up to `samples` zero-filled (silence) samples into the ring buffer.
+@inline
+@overflow(wrap)
+pub fn AudioBuf.write_silence(mut b: AudioBuf, samples: u64) -> u64 {
+    let avail = b.can_write()
+    if avail == 0 || samples == 0 {
+        return 0
+    }
+    let count = if samples > avail { avail } else { samples }
+    let head = b.head
+    let ss = b.sample_size
+    let right_cap = b.alloc_size - head
+    let right_count = if right_cap > count { count } else { right_cap }
+    let head_byte = head * ss
+    let right_bytes = right_count * ss
+
+    let right_dst = std.buf.slice_u8_mut(mut b.data, head_byte, head_byte + right_bytes)
+    zero_slice(mut right_dst)
+
+    if count > right_count {
+        let left_bytes = (count - right_count) * ss
+        let left_dst = std.buf.slice_u8_mut(mut b.data, 0, left_bytes)
+        zero_slice(mut left_dst)
+    }
+
+    b.head = if count >= right_cap { count - right_cap } else { head + count }
+    count
+}
+
+/// Reads up to `samples` samples into `dst`, returning the count read.
+// Safe to wrap: `AudioBuf.new` enforces `capacity < u64.MAX / sample_size`, `tail < alloc_size`,
+// and `count <= avail <= capacity`, so all byte offsets and products fit in `u64`.
+@inline(always)
+@overflow(wrap)
+pub fn AudioBuf.read(mut b: AudioBuf, mut dst: [u8], samples: u64) -> u64 {
+    let avail = b.can_read()
+    if avail == 0 || samples == 0 {
+        return 0
+    }
+    let ss = b.sample_size
+    let count = if samples > avail { avail } else { samples }
+    if count * ss > dst.len() {
+        count = dst.len() / ss
+        if count == 0 {
+            return 0
+        }
+    }
+    let tail = b.tail
+    let right_cap = b.alloc_size - tail
+    let right_count = if right_cap > count { count } else { right_cap }
+    let tail_byte = tail * ss
+    let right_bytes = right_count * ss
+
+    let right_src = std.buf.slice_u8(b.data, tail_byte, tail_byte + right_bytes)
+    let _ = std.slice.copy_bytes(mut dst[0..right_bytes], right_src)
+
+    if count > right_count {
+        let left_bytes = (count - right_count) * ss
+        let left_src = std.buf.slice_u8(b.data, 0, left_bytes)
+        let _ = std.slice.copy_bytes(mut dst[right_bytes..right_bytes + left_bytes], left_src)
+    }
+
+    b.tail = if count >= right_cap { count - right_cap } else { tail + count }
+    count
+}
+
+/// Advances the read cursor past up to `samples` buffered samples without copying.
+@inline
+pub fn AudioBuf.skip(mut b: AudioBuf, samples: u64) -> u64 {
+    let avail = b.can_read()
+    if avail == 0 || samples == 0 {
+        return 0
+    }
+    let count = if samples > avail { avail } else { samples }
+    let next_tail = b.tail + count
+    b.tail = if next_tail >= b.alloc_size { next_tail - b.alloc_size } else { next_tail }
+    count
+}

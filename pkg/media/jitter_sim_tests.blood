@@ -1,0 +1,671 @@
+namespace hydraulics.media
+
+priv const SIM_FRAME_COUNT: u64 = 500
+priv const SIM_FRAME_INTERVAL_US: u64 = 16_667
+priv const SIM_FRAME_INTERVAL_NS: u64 = 16_667_000
+priv const SIM_PACKET_BYTES: u64 = 16
+priv const DISPLAY_SLACK_US: i64 = 1_000
+
+@derive(Copy, Eq, Show)
+priv struct FrameArrival {
+    seq: u64
+    pts_us: i64
+    recv_us: i64
+}
+
+@derive(Copy, Eq, Show)
+priv enum LinkProfile {
+    CleanUsb
+    HomeWifi
+    CongestedBurstRecovery
+}
+
+@derive(Copy, Eq, Show)
+priv struct PolicyMetrics {
+    frames: u64
+    drops: u64
+    causal_drops: u64
+    mean_buffer_us: u64
+    mean_playout_us: u64
+    peak_extra_us: u64
+    final_extra_us: u64
+}
+
+priv fn make_stereo_tone_pcm(samples_per_channel: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(samples_per_channel * SCRCPY_AUDIO_FRAME_BYTES)
+    for i in 0..samples_per_channel {
+        // Distinct asymmetric waveforms on L and R so channel swaps fail immediately.
+        let left_i: i64 = ((i * 521) % 32_000).to_i64() - 16_000
+        let right_i: i64 = 12_000 - ((i * 733) % 24_000).to_i64()
+        let left = left_i.to_i16().to_u16()
+        let right = right_i.to_i16().to_u16()
+        out.push((left & 0xffu16).to_u8())
+        out.push((left >> 8).to_u8())
+        out.push((right & 0xffu16).to_u8())
+        out.push((right >> 8).to_u8())
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn encode_and_patch_wav_zero_alloc(sample_rate: u32, channels: u16, data_len: u32) -> [u8; 44] fails { AudioCodecError } {
+    let hdr = encode_wav_header(sample_rate, channels, 16u16, 0u32)?
+    patch_wav_header_sizes(mut hdr, data_len.to_u64())?
+    hdr
+}
+
+@budget(max_heap_allocs: 0)
+priv fn decode_warm_frame_zero_alloc(
+    mut dec: FlacAudioDecoder
+    packet: [u8]
+    mut out_pcm: Vec<u8>
+    mut out_i16: Vec<i16>
+) -> u64 fails { AudioCodecError } {
+    let n0 = dec.decode_frame_into(packet, mut out_pcm)?
+    let n1 = dec.decode_frame_i16_into(packet, mut out_i16)?
+    assert n0 == n1
+    n0
+}
+
+priv fn build_streamer_flac_envelope(streaminfo: [u8], trailing_meta: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"fLaC")
+    out.push_u32_be(streaminfo.len().to_u32())
+    out.push_bytes(streaminfo)
+    out.push_bytes(trailing_meta)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn link_faults_for_frame(profile: LinkProfile, frame_idx: u64) -> std.sim.NetFaults {
+    match profile {
+        .CleanUsb => std.sim.NetFaults {
+            base_delay_ns: 1_000_000
+            max_jitter_ns: 300_000
+        }
+        .HomeWifi => {
+            // Mean jitter ~6 ms baseline (0..12 ms) with occasional 20 ms burst spikes.
+            let in_burst = frame_idx >= 20 && (frame_idx % 40) < 4
+            if in_burst {
+                std.sim.NetFaults {
+                    base_delay_ns: 21_000_000
+                    max_jitter_ns: 4_000_000
+                }
+            } else {
+                std.sim.NetFaults {
+                    base_delay_ns: 1_000_000
+                    max_jitter_ns: 12_000_000
+                }
+            }
+        }
+        .CongestedBurstRecovery => {
+            if frame_idx >= 100 && frame_idx < 180 {
+                // Sharp 40 ms burst spike alternating high/low so inter-arrival delta hits 40 ms.
+                let spike_ns: u64 = if (frame_idx % 2) == 0 { 41_000_000 } else { 1_000_000 }
+                std.sim.NetFaults {
+                    base_delay_ns: spike_ns
+                    max_jitter_ns: 500_000
+                }
+            } else {
+                std.sim.NetFaults {
+                    base_delay_ns: 1_000_000
+                    max_jitter_ns: 200_000
+                }
+            }
+        }
+    }
+}
+
+priv fn encode_sim_packet(seq: u64, pts_us: i64, mut out: [u8]) {
+    std.bytes.store_u64_le_slice(mut out, 0, seq)
+    std.bytes.store_u64_le_slice(mut out, 8, pts_us.to_u64())
+}
+
+priv fn drain_sim_tcp(
+    rx: std.os.Fd
+    mut rx_buf: std.bytes.Bytes
+    mut rx_pos: u64
+    mut arrivals: Vec<FrameArrival>
+) needs { std.sys.Net, std.sim.ClockCtrl } fails { std.sys.IoError } {
+    let now_us = (std.sim.Env.now_ns() / 1_000).to_i64()
+    loop {
+        let n = std.sys.Net.recv_upto(rx, mut rx_buf, 4096) catch { err =>
+            if err.kind is .WouldBlock { break } else { fail err }
+        }
+        if n == 0 {
+            break
+        }
+    }
+    let avail = rx_buf.len()
+    while avail - rx_pos >= SIM_PACKET_BYTES {
+        let view = rx_buf.view_of()
+        let seq = std.bytes.load_u64_le(view, rx_pos)
+        let pts_us = std.bytes.load_u64_le(view, rx_pos + 8).to_i64()
+        arrivals.push(FrameArrival { seq, pts_us, recv_us: now_us })
+        rx_pos += SIM_PACKET_BYTES
+    }
+}
+
+/// Captures a deterministic 500-frame arrival trace over `std.sim.NetEnv` TCP sockets.
+priv fn simulate_link_trace(profile: LinkProfile, seed: u64) -> Vec<FrameArrival>
+    needs { std.sim.TapeCtrl, std.sim.ClockCtrl, std.sim.NetCtrl, std.sys.Net }
+    fails { std.sys.IoError }
+{
+    std.sim.Env.seed(seed)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+
+    let tx = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move tx)
+    let rx = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move rx)
+    std.sys.Net.set_nonblocking(rx, true)?
+
+    let rx_buf = std.bytes.Bytes.with_capacity(SIM_FRAME_COUNT * SIM_PACKET_BYTES)
+    let rx_pos: u64 = 0
+    let arrivals: Vec<FrameArrival> = Vec.with_capacity<FrameArrival>(SIM_FRAME_COUNT)
+    let pkt: [u8; 16] = [0u8; 16]
+
+    for i in 0..SIM_FRAME_COUNT {
+        let send_ns = i * SIM_FRAME_INTERVAL_NS
+        while (std.sim.NetCtrl.next_delivery_ns()) is .Some(deliv_ns) {
+            if deliv_ns > send_ns {
+                break
+            }
+            let cur_ns = std.sim.Env.now_ns()
+            if deliv_ns > cur_ns {
+                std.sim.Env.advance_ns(deliv_ns - cur_ns)
+            }
+            drain_sim_tcp(rx, mut rx_buf, mut rx_pos, mut arrivals)?
+        }
+        let cur_ns = std.sim.Env.now_ns()
+        if send_ns > cur_ns {
+            std.sim.Env.advance_ns(send_ns - cur_ns)
+        }
+        drain_sim_tcp(rx, mut rx_buf, mut rx_pos, mut arrivals)?
+
+        std.sim.Env.set_net_faults(link_faults_for_frame(profile, i))
+        let pts_us = (i * SIM_FRAME_INTERVAL_US).to_i64()
+        encode_sim_packet(i, pts_us, mut pkt)
+        std.sys.Net.send(tx, pkt)?
+    }
+
+    // Drain every remaining in-flight frame at its exact virtual delivery timestamp.
+    while (std.sim.NetCtrl.next_delivery_ns()) is .Some(deliv_ns) {
+        let cur_ns = std.sim.Env.now_ns()
+        if deliv_ns > cur_ns {
+            std.sim.Env.advance_ns(deliv_ns - cur_ns)
+        }
+        drain_sim_tcp(rx, mut rx_buf, mut rx_pos, mut arrivals)?
+    }
+    drain_sim_tcp(rx, mut rx_buf, mut rx_pos, mut arrivals)?
+    arrivals
+}
+
+/// Evaluates one pacing policy (`Fixed` or `Adaptive`) against a recorded arrival trace.
+priv fn evaluate_policy(
+    arrivals: [FrameArrival]
+    base_delay_us: i64
+    target_buffering_us: u64
+    mode: hydraulics.core.PacingMode
+) -> PolicyMetrics {
+    let pacer = hydraulics.core.VideoPacer.with_options(hydraulics.core.VideoPacerOptions {
+        target_buffering_us
+        first_frame_asap: false
+        backpressure_threshold: 0
+        mode
+    })
+    let drops: u64 = 0
+    let causal_drops: u64 = 0
+    let prev_delay_us: u64 = target_buffering_us
+    let sum_buffer_us: u64 = 0
+    let sum_playout_us: u64 = 0
+    let peak_extra_us: u64 = 0
+
+    for i in 0..arrivals.len() {
+        let a = arrivals[i]
+        let causal_deadline_us = a.pts_us + base_delay_us + prev_delay_us.to_i64() + DISPLAY_SLACK_US
+        if a.recv_us > causal_deadline_us {
+            causal_drops += 1
+        }
+        let frame = hydraulics.core.PendingFrame {
+            pts_us: a.pts_us
+            recv_us: a.recv_us
+            slot_id: a.seq
+        }
+        let _ = pacer.push_with_offset(frame, base_delay_us)
+        let delay_us = pacer.effective_delay_us()
+        prev_delay_us = delay_us
+        let extra_us = pacer.extra_jitter_us()
+        if extra_us > peak_extra_us {
+            peak_extra_us = extra_us
+        }
+        sum_buffer_us += delay_us
+
+        let deadline_us = a.pts_us + base_delay_us + delay_us.to_i64() + DISPLAY_SLACK_US
+        if a.recv_us > deadline_us {
+            drops += 1
+        }
+        let playout_us = if a.recv_us > a.pts_us + base_delay_us + delay_us.to_i64() {
+            (a.recv_us - (a.pts_us + base_delay_us)).to_u64()
+        } else {
+            delay_us
+        }
+        sum_playout_us += playout_us
+        let _ = pacer.pop_ready(deadline_us)
+    }
+
+    let n = arrivals.len()
+    PolicyMetrics {
+        frames: n
+        drops
+        causal_drops
+        mean_buffer_us: if n > 0 { sum_buffer_us / n } else { 0 }
+        mean_playout_us: if n > 0 { sum_playout_us / n } else { 0 }
+        peak_extra_us
+        final_extra_us: pacer.extra_jitter_us()
+    }
+}
+
+priv fn encode_wav_result(
+    sample_rate: u32
+    channels: u16
+    bits_per_sample: u16
+    data_len: u32
+) -> Result<[u8; 44], AudioCodecError> {
+    try { .Ok(encode_wav_header(sample_rate, channels, bits_per_sample, data_len)?) } catch { e => .Err(e) }
+}
+
+priv fn patch_wav_result(mut header: [u8], data_len: u64) -> Result<(), AudioCodecError> {
+    try {
+        patch_wav_header_sizes(mut header, data_len)?
+        .Ok(())
+    } catch { e => .Err(e) }
+}
+
+/// Evaluates Static-0ms, Static-50ms, and AdaptiveJitter concurrently under `Tasks.Deterministic`.
+priv fn run_pareto_comparison(arrivals: Vec<FrameArrival>, base_delay_us: i64) -> (PolicyMetrics, PolicyMetrics, PolicyMetrics)
+    needs { std.tasks.Tasks }
+{
+    let a0 = arrivals.clone()
+    let a1 = arrivals.clone()
+    let a2 = arrivals.clone()
+    scope {
+        let t0 = fork {
+            evaluate_policy(a0, base_delay_us, 0, .Fixed)
+        }
+        let t1 = fork {
+            evaluate_policy(a1, base_delay_us, 50_000, .Fixed)
+        }
+        let t2 = fork {
+            evaluate_policy(a2, base_delay_us, 0, .Adaptive)
+        }
+        (
+            std.tasks.Task.join_ok(move t0),
+            std.tasks.Task.join_ok(move t1),
+            std.tasks.Task.join_ok(move t2),
+        )
+    }
+}
+
+test "pure-Blood FLAC round-trip decodes scrcpy STREAMINFO, envelope, and stream header bit-exact" {
+    let format = flac.Format {
+        sample_rate: SCRCPY_AUDIO_SAMPLE_RATE
+        channels: SCRCPY_AUDIO_CHANNELS
+        bits_per_sample: SCRCPY_AUDIO_BITS_PER_SAMPLE
+    }
+    let full_block = 4096u64
+    let tail_block = 512u64
+    let total_samples = full_block + tail_block
+    let pcm = make_stereo_tone_pcm(total_samples)
+    let pcm0 = pcm.view_of()[0..(full_block * SCRCPY_AUDIO_FRAME_BYTES)]
+    let pcm1 = pcm.view_of()[(full_block * SCRCPY_AUDIO_FRAME_BYTES)..]
+
+    let enc = flac.Encoder.new(format)?
+    let pkt0 = enc.encode_frame(pcm0)?
+    let pkt1 = enc.encode_frame(pcm1)?
+    let streaminfo = enc.streaminfo()
+    let stream_header = enc.stream_header()
+    assert streaminfo.len() == FLAC_STREAMINFO_LEN
+
+    // 1. Raw 34-byte STREAMINFO (scrcpy-server v5.2).
+    let dec = FlacAudioDecoder.from_streaminfo(streaminfo)?
+    assert dec.info().format == format
+    assert dec.info().samples_per_channel == total_samples
+    let out_pcm = Vec.with_capacity<u8>(dec.max_frame_bytes())
+    let out_i16 = Vec.with_capacity<i16>(dec.max_frame_bytes() / 2)
+
+    let got0 = dec.decode_frame_into(pkt0, mut out_pcm)?
+    assert got0 == full_block
+    assert std.bytes.eq(out_pcm.view_of(), pcm0)
+
+    let got0_i16 = dec.decode_frame_i16_into(pkt0, mut out_i16)?
+    assert got0_i16 == full_block
+    assert out_i16.len() == full_block * 2
+    for i in 0..out_i16.len() {
+        assert out_i16[i] == std.bytes.load_i16_le(pcm0, i * 2)
+    }
+
+    // Second frame with warmed buffers runs with zero heap allocations.
+    let got1 = decode_warm_frame_zero_alloc(mut dec, pkt1, mut out_pcm, mut out_i16)?
+    assert got1 == tail_block
+    assert std.bytes.eq(out_pcm.view_of(), pcm1)
+    for i in 0..out_i16.len() {
+        assert out_i16[i] == std.bytes.load_i16_le(pcm1, i * 2)
+    }
+
+    // 2. Streamer.java fLaC + BE length envelope with trailing metadata block.
+    let env = build_streamer_flac_envelope(streaminfo, [0x84u8, 0x00, 0x00, 0x04, 1, 2, 3, 4])
+    let dec_env = FlacAudioDecoder.from_config(env)?
+    let env_pcm0 = dec_env.decode_frame(pkt0)?
+    assert std.bytes.eq(env_pcm0.view_of(), pcm0)
+
+    // 3. Native 42-byte fLaC header + STREAMINFO.
+    let dec_hdr = FlacAudioDecoder.from_config(stream_header)?
+    let hdr_i16 = dec_hdr.decode_frame_i16(pkt1)?
+    assert hdr_i16.len() == tail_block * 2
+    assert hdr_i16[0] == std.bytes.load_i16_le(pcm1, 0)
+    assert hdr_i16[hdr_i16.len() - 1] == std.bytes.load_i16_le(pcm1, pcm1.len() - 2)
+
+    // 4. Full native fLaC stream decode matches input PCM bit-for-bit.
+    let native_flac = flac.encode(format, pcm)?
+    let full_out: Vec<u8> = []
+    let decoded_samples = decode_flac_stream_into(native_flac, pcm.len(), mut full_out)?
+    assert decoded_samples == total_samples
+    assert std.bytes.eq(full_out.view_of(), pcm.view_of())
+}
+
+test "pure-Blood FLAC decoder rejects bad configs, wrong formats, corruption, and odd PCM" {
+    let short_si: [u8; 4] = [1, 2, 3, 4]
+    let r_short: Result<FlacAudioDecoder, AudioCodecError> = try {
+        .Ok(FlacAudioDecoder.from_streaminfo(short_si)?)
+    } catch { err => .Err(err) }
+    assert r_short is .Err(.InvalidConfig(_))
+
+    let r_cfg: Result<FlacAudioDecoder, AudioCodecError> = try {
+        .Ok(FlacAudioDecoder.from_config(b"bad!!")?)
+    } catch { err => .Err(err) }
+    assert r_cfg is .Err(.InvalidConfig(_))
+
+    // Reject mono, 44.1 kHz, and 24-bit streams.
+    let bad_formats: [flac.Format; 3] = [
+        flac.Format { sample_rate: 48_000, channels: 1, bits_per_sample: 16 },
+        flac.Format { sample_rate: 44_100, channels: 2, bits_per_sample: 16 },
+        flac.Format { sample_rate: 48_000, channels: 2, bits_per_sample: 24 },
+    ]
+    for fmt in bad_formats {
+        let enc = flac.Encoder.new(fmt)?
+        let si = enc.streaminfo()
+        let res: Result<FlacAudioDecoder, AudioCodecError> = try {
+            .Ok(FlacAudioDecoder.from_streaminfo(si)?)
+        } catch { err => .Err(err) }
+        assert res is .Err(.UnsupportedFormat(_))
+    }
+
+    // Corrupt a frame byte and expect ChecksumMismatch.
+    let valid_fmt = flac.Format { sample_rate: 48_000, channels: 2, bits_per_sample: 16 }
+    let enc = flac.Encoder.new(valid_fmt)?
+    let pkt = enc.encode_frame(make_stereo_tone_pcm(128))?
+    let dec = FlacAudioDecoder.from_streaminfo(enc.streaminfo())?
+    let bad_pkt = pkt.clone()
+    let last = bad_pkt.len() - 1
+    bad_pkt[last] = bad_pkt[last] ^ 0x01u8
+    let out: Vec<u8> = [9, 9]
+    let r_crc: Result<u64, AudioCodecError> = try {
+        .Ok(dec.decode_frame_into(bad_pkt, mut out)?)
+    } catch { err => .Err(err) }
+    assert r_crc is .Err(.DecodeFailed(.ChecksumMismatch))
+    assert out.is_empty()
+
+    // Odd byte count fails pcm_le_to_i16_into and clears output.
+    let dst_i16: Vec<i16> = [1, 2]
+    let r_odd: Result<(), AudioCodecError> = try {
+        pcm_le_to_i16_into([0u8, 1, 2], mut dst_i16)?
+        .Ok(())
+    } catch { err => .Err(err) }
+    assert r_odd is .Err(.UnalignedPcm(3))
+    assert dst_i16.is_empty()
+}
+
+test "WAV header encoding and patching allocate zero heap bytes and validate layout" {
+    let hdr = encode_and_patch_wav_zero_alloc(48_000u32, 2u16, 4_096u32)?
+    assert std.bytes.eq(hdr[0..4], b"RIFF")
+    assert std.bytes.load_u32_le(hdr, 4) == 36u32 + 4_096u32
+    assert std.bytes.eq(hdr[8..12], b"WAVE")
+    assert std.bytes.eq(hdr[12..16], b"fmt ")
+    assert std.bytes.load_u32_le(hdr, 16) == 16u32
+    assert std.bytes.load_u16_le(hdr, 20) == 1u16
+    assert std.bytes.load_u16_le(hdr, 22) == 2u16
+    assert std.bytes.load_u32_le(hdr, 24) == 48_000u32
+    assert std.bytes.load_u32_le(hdr, 28) == 192_000u32
+    assert std.bytes.load_u16_le(hdr, 32) == 4u16
+    assert std.bytes.load_u16_le(hdr, 34) == 16u16
+    assert std.bytes.eq(hdr[36..40], b"data")
+    assert std.bytes.load_u32_le(hdr, 40) == 4_096u32
+
+    let pcm = make_stereo_tone_pcm(64)
+    let wav = write_wav_bytes(48_000u32, 2u16, pcm)?
+    assert wav.len() == WAV_HEADER_LEN + pcm.len()
+    assert std.bytes.load_u32_le(wav, 4) == 36u32 + pcm.len().to_u32()
+    assert std.bytes.load_u32_le(wav, 40) == pcm.len().to_u32()
+    assert std.bytes.eq(wav.view_of()[WAV_HEADER_LEN..], pcm.view_of())
+
+    // Validation rejections.
+    assert encode_wav_result(0u32, 2u16, 16u16, 0u32) is .Err(.InvalidWavParams(_))
+    assert encode_wav_result(48_000u32, 0u16, 16u16, 0u32) is .Err(.InvalidWavParams(_))
+    assert encode_wav_result(48_000u32, 2u16, 24u16, 0u32) is .Err(.InvalidWavParams(_))
+    assert encode_wav_result(48_000u32, 2u16, 16u16, 6u32) is .Err(.UnalignedPcm(6))
+    assert encode_wav_result(48_000u32, 2u16, 16u16, std.u32.MAX) is .Err(.PayloadTooLarge(_))
+
+    let short_hdr: [u8; 8] = [0u8; 8]
+    assert patch_wav_result(mut short_hdr, 4u64) is .Err(.InvalidWavHeader(_))
+    let bad_hdr = hdr
+    bad_hdr[0] = 0x58u8
+    assert patch_wav_result(mut bad_hdr, 4u64) is .Err(.InvalidWavHeader(_))
+    let zero_align = hdr
+    std.bytes.store_u16_le_slice(mut zero_align, 32, 0u16)
+    assert patch_wav_result(mut zero_align, 4u64) is .Err(.InvalidWavHeader(_))
+    assert patch_wav_result(mut hdr, 6u64) is .Err(.UnalignedPcm(6))
+    assert patch_wav_result(mut hdr, WAV_MAX_DATA_BYTES.to_u64() + 4) is .Err(.PayloadTooLarge(_))
+}
+
+test "adaptive jitter simulation: Clean USB pins extra delay at zero with zero drops" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.tasks.Tasks.Deterministic } {
+        let arrivals = simulate_link_trace(.CleanUsb, 101u64)?
+        assert arrivals.len() == SIM_FRAME_COUNT
+        let (s0, s50, adap) = run_pareto_comparison(arrivals, 1_000)
+
+        assert s0.drops == 0
+        assert adap.drops == 0
+        assert adap.peak_extra_us == 0
+        assert adap.final_extra_us == 0
+        assert adap.mean_buffer_us == 0
+        assert adap.mean_playout_us == s0.mean_playout_us
+        assert s50.drops == 0
+        assert s50.mean_buffer_us == 50_000
+    }
+}
+
+priv fn assert_home_wifi_seed(seed: u64)
+    needs { std.sim.TapeCtrl, std.sim.ClockCtrl, std.sim.NetCtrl, std.sys.Net, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    let arrivals = simulate_link_trace(.HomeWifi, seed)?
+    assert arrivals.len() == SIM_FRAME_COUNT
+    let (s0, s50, adap) = run_pareto_comparison(arrivals, 1_000)
+
+    assert s0.drops > 400
+    assert adap.drops <= 20
+    assert adap.causal_drops <= 35
+    assert adap.peak_extra_us > 20_000
+    assert adap.mean_buffer_us > 0
+    assert adap.mean_buffer_us <= 26_000
+    assert adap.mean_playout_us <= 26_000
+    assert adap.mean_playout_us < s50.mean_playout_us / 2
+    assert s50.drops == 0
+    assert s50.mean_buffer_us == 50_000
+}
+
+priv fn assert_congested_burst_seed(seed: u64)
+    needs { std.sim.TapeCtrl, std.sim.ClockCtrl, std.sim.NetCtrl, std.sys.Net, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    let arrivals = simulate_link_trace(.CongestedBurstRecovery, seed)?
+    assert arrivals.len() == SIM_FRAME_COUNT
+    let (s0, s50, adap) = run_pareto_comparison(arrivals, 1_000)
+
+    assert adap.peak_extra_us >= 40_000
+    assert adap.final_extra_us == 0
+    assert adap.drops <= 5
+    assert adap.causal_drops <= 5
+    assert adap.drops < s0.drops
+    assert adap.mean_buffer_us <= 12_000
+    assert adap.mean_playout_us <= 15_000
+    assert adap.mean_playout_us < s50.mean_playout_us / 4
+    assert s50.drops == 0
+    assert s50.mean_buffer_us == 50_000
+}
+
+test "adaptive jitter simulation: Home Wi-Fi dominates Pareto frontier vs static 0ms and 50ms" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.tasks.Tasks.Deterministic } {
+        assert_home_wifi_seed(202u64)?
+    }
+}
+
+test "adaptive jitter simulation: Home Wi-Fi stays Pareto-dominant across seeds 203-204" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.tasks.Tasks.Deterministic } {
+        assert_home_wifi_seed(203u64)?
+        assert_home_wifi_seed(204u64)?
+    }
+}
+
+test "adaptive jitter simulation: Home Wi-Fi stays Pareto-dominant across seeds 205-206" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.tasks.Tasks.Deterministic } {
+        assert_home_wifi_seed(205u64)?
+        assert_home_wifi_seed(206u64)?
+    }
+}
+
+test "adaptive jitter simulation: Congested burst expands rapidly then recovers cleanly to zero" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.tasks.Tasks.Deterministic } {
+        assert_congested_burst_seed(303u64)?
+    }
+}
+
+test "adaptive jitter simulation: Congested burst recovers cleanly across seeds 304-305" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.tasks.Tasks.Deterministic } {
+        assert_congested_burst_seed(304u64)?
+        assert_congested_burst_seed(305u64)?
+    }
+}
+
+test "adaptive jitter simulation: Congested burst recovers cleanly across seeds 306-307" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.tasks.Tasks.Deterministic } {
+        assert_congested_burst_seed(306u64)?
+        assert_congested_burst_seed(307u64)?
+    }
+}
+
+test "adaptive jitter simulation: Clean USB pins extra delay at zero across seeds" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.tasks.Tasks.Deterministic } {
+        for seed in 102u64..=105u64 {
+            let arrivals = simulate_link_trace(.CleanUsb, seed)?
+            assert arrivals.len() == SIM_FRAME_COUNT
+            let (s0, s50, adap) = run_pareto_comparison(arrivals, 1_000)
+
+            assert s0.drops == 0
+            assert adap.drops == 0
+            assert adap.causal_drops == 0
+            assert adap.peak_extra_us == 0
+            assert adap.final_extra_us == 0
+            assert adap.mean_buffer_us == 0
+            assert adap.mean_playout_us == s0.mean_playout_us
+            assert s50.drops == 0
+            assert s50.mean_buffer_us == 50_000
+        }
+    }
+}
+
+test "AdaptiveJitter caps single stalls and tracks permanent baseline shifts and clock drift" {
+    // Single 500 ms stall is capped below max_extra_us / 3 * (9/8) = 45 ms and drains to zero.
+    let stall = hydraulics.core.AdaptiveJitter.default_usb_wifi()
+    for i in 0..20 {
+        let pts = (i * SIM_FRAME_INTERVAL_US).to_i64()
+        assert stall.observe(pts + 1_000, pts) == 0
+    }
+    let stall_pts = (20 * SIM_FRAME_INTERVAL_US).to_i64()
+    let stall_peak = stall.observe(stall_pts + 501_000, stall_pts)
+    assert stall_peak > 0
+    assert stall_peak <= 45_000
+    for i in 21..121 {
+        let pts = (i * SIM_FRAME_INTERVAL_US).to_i64()
+        let _ = stall.observe(pts + 1_000, pts)
+    }
+    assert stall.extra_delay_us() == 0
+
+    // Permanent +20 ms baseline shift drains cleanly back to zero via min_transit upward drift.
+    let shifted = hydraulics.core.AdaptiveJitter.default_usb_wifi()
+    for i in 0..30 {
+        let pts = (i * SIM_FRAME_INTERVAL_US).to_i64()
+        assert shifted.observe(pts + 1_000, pts) == 0
+    }
+    for i in 30..1030 {
+        let pts = (i * SIM_FRAME_INTERVAL_US).to_i64()
+        let _ = shifted.observe(pts + 21_000, pts)
+    }
+    assert shifted.extra_delay_us() == 0
+
+    // 300 ppm linear clock drift (+5 us/frame) stays pinned at zero extra delay.
+    let drifted = hydraulics.core.AdaptiveJitter.default_usb_wifi()
+    for i in 0..1000 {
+        let pts = (i * SIM_FRAME_INTERVAL_US).to_i64()
+        assert drifted.observe(pts + 1_000 + (i * 5).to_i64(), pts) == 0
+    }
+}
+
+test "AdaptiveJitter stays bounded and trap-free across extreme inter-arrival bursts" (seed: u64) {
+    verify.property(verify.TrialOptions { name: "adaptive_jitter_bounds", seed, trials: 512 }) { mut t =>
+        let floor_kind = t.uint_span(0, 3)
+        let floor_us: u64 = match floor_kind {
+            0 => 0u64
+            1 => 2_000u64
+            2 => t.uint_span(0, 200_000)
+            _ => std.u64.MAX
+        }
+        let max_kind = t.uint_span(0, 4)
+        let max_extra_us: u64 = match max_kind {
+            0 => 0u64
+            1 => 1u64
+            2 => 120_000u64
+            3 => std.u64.MAX / 2
+            _ => std.u64.MAX
+        }
+        let half_max = std.u64.MAX / 2
+        let expected_cap = if max_extra_us > half_max { half_max } else { max_extra_us }
+
+        let j = hydraulics.core.AdaptiveJitter.new(floor_us, max_extra_us)
+        let steps = t.uint_span(1, 64)
+        let ok = true
+        for _ in 0..steps {
+            let pts_us: i64 = match t.uint_span(0, 3) {
+                0 => std.i64.MIN
+                1 => std.i64.MAX
+                2 => 0i64
+                _ => t.pick_any().to_i64()
+            }
+            let recv_us: i64 = match t.uint_span(0, 3) {
+                0 => std.i64.MIN
+                1 => std.i64.MAX
+                2 => 0i64
+                _ => t.pick_any().to_i64()
+            }
+            let extra = j.observe(recv_us, pts_us)
+            let est = j.jitter_us()
+            if extra > expected_cap || j.extra_delay_us() != extra || !est.is_finite() || est < 0.0 {
+                ok = false
+            }
+        }
+        j.reset()
+        ok && j.extra_delay_us() == 0u64 && j.jitter_us() == 0.0
+    }
+}

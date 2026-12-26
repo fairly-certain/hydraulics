@@ -1,0 +1,234 @@
+namespace hydraulics.core
+
+/// Maximum concurrent multitouch pointers tracked by `PointersState` (`PointersState.MAX_POINTERS`).
+pub const MAX_POINTERS: u64 = 10
+
+/// Default display-resize debounce interval in milliseconds (`DisplayResizeDebouncer.DEBOUNCE_DELAY_MS`).
+pub const RESIZE_DEBOUNCE_DELAY_MS: u64 = 300
+
+/// One tracked multitouch pointer slot matching `control/Pointer.java`.
+@derive(Copy, Show)
+pub struct Pointer {
+    pub id: i64
+    pub local_id: u32
+    pub x: f32
+    pub y: f32
+    pub pressure: f32
+    pub up: bool
+}
+
+/// Snapshot of one pointer passed to Android `MotionEvent` construction.
+@derive(Copy, Show)
+pub struct PointerSample {
+    pub local_id: u32
+    pub x: f32
+    pub y: f32
+    pub pressure: f32
+}
+
+priv fn empty_pointer() -> Pointer {
+    Pointer {
+        id: 0
+        local_id: 0
+        x: 0.0
+        y: 0.0
+        pressure: 0.0
+        up: false
+    }
+}
+
+/// Fixed-capacity multitouch pointer table ported from `control/PointersState.java`.
+pub struct PointersState {
+    priv pointers: [Pointer; 10]
+    priv len: u64
+}
+
+/// Creates an empty pointer table with zero active pointers.
+pub fn PointersState.new() -> PointersState {
+    PointersState {
+        pointers: [empty_pointer(); 10]
+        len: 0
+    }
+}
+
+/// Returns the number of currently tracked pointers (including any marked `up` before `update`/`clean_up`).
+pub fn PointersState.count(s: PointersState) -> u64 {
+    s.len
+}
+
+/// Returns the pointer stored at `index`, or `.None` if out of bounds.
+pub fn PointersState.get(s: PointersState, index: u64) -> Option<Pointer> {
+    if index < s.len {
+        .Some(s.pointers[index])
+    } else {
+        .None
+    }
+}
+
+priv fn index_of_pointer(s: PointersState, id: i64) -> Option<u64> {
+    for i in 0..s.len {
+        if s.pointers[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn is_local_id_available(s: PointersState, local_id: u32) -> bool {
+    for i in 0..s.len {
+        if s.pointers[i].local_id == local_id {
+            return false
+        }
+    }
+    true
+}
+
+priv fn next_unused_local_id(s: PointersState) -> Option<u32> {
+    for local_id in 0..MAX_POINTERS {
+        let lid = local_id.to_u32()
+        if is_local_id_available(s, lid) {
+            return .Some(lid)
+        }
+    }
+    .None
+}
+
+/// Looks up `id`, inserting a new pointer with the lowest free local ID if fewer than
+/// `MAX_POINTERS` are tracked. Returns `.None` when the table is full.
+pub fn PointersState.get_pointer_index(mut s: PointersState, id: i64) -> Option<u64> {
+    if index_of_pointer(s, id) is .Some(idx) {
+        return .Some(idx)
+    }
+    if s.len >= MAX_POINTERS {
+        return .None
+    }
+    let .Some(local_id) = next_unused_local_id(s) else {
+        return .None
+    }
+    let idx = s.len
+    s.pointers[idx] = Pointer {
+        id
+        local_id
+        x: 0.0
+        y: 0.0
+        pressure: 0.0
+        up: false
+    }
+    s.len = idx + 1
+    .Some(idx)
+}
+
+/// Updates coordinates, pressure, and `up` flag for the pointer at `index`.
+/// Returns `false` if `index` is out of bounds.
+pub fn PointersState.set_pointer(
+    mut s: PointersState
+    index: u64
+    x: f32
+    y: f32
+    pressure: f32
+    up: bool
+) -> bool {
+    if index >= s.len {
+        return false
+    }
+    let p = s.pointers[index]
+    s.pointers[index] = Pointer {
+        id: p.id
+        local_id: p.local_id
+        x
+        y
+        pressure
+        up
+    }
+    true
+}
+
+/// Copies all active pointer samples into `out`, removes pointers marked `up`, and returns
+/// the number of samples written (matching `PointersState.update`).
+pub fn PointersState.update(mut s: PointersState, mut out: [PointerSample]) -> u64 {
+    let count = s.len
+    assert out.len() >= count
+    for i in 0..count {
+        let p = s.pointers[i]
+        out[i] = PointerSample {
+            local_id: p.local_id
+            x: p.x
+            y: p.y
+            pressure: p.pressure
+        }
+    }
+    s.clean_up()
+    count
+}
+
+/// Removes all pointers marked `up`, preserving the relative order of remaining pointers.
+pub fn PointersState.clean_up(mut s: PointersState) {
+    let dst: u64 = 0
+    for src in 0..s.len {
+        if !s.pointers[src].up {
+            if dst != src {
+                s.pointers[dst] = s.pointers[src]
+            }
+            dst += 1
+        }
+    }
+    s.len = dst
+}
+
+/// Pure display-resize debouncer ported from `display/DisplayResizeDebouncer.java`.
+///
+/// Anchors the 300 ms deadline on the first pending request so continuous drags still emit
+/// updates periodically instead of starving indefinitely.
+@derive(Copy, Eq, Show)
+pub struct ResizeDebouncer {
+    priv pending: Option<Size>
+    priv deadline_ms: u64
+}
+
+/// Creates a debouncer with no pending resize request.
+pub fn ResizeDebouncer.new() -> ResizeDebouncer {
+    ResizeDebouncer {
+        pending: .None
+        deadline_ms: 0
+    }
+}
+
+/// Records a requested display `size` at `now_ms`.
+/// Starts the 300 ms deadline only when no resize is currently pending.
+pub fn ResizeDebouncer.request(mut d: ResizeDebouncer, size: Size, now_ms: u64) {
+    if d.pending is .None {
+        d.deadline_ms = now_ms + RESIZE_DEBOUNCE_DELAY_MS
+    }
+    d.pending = .Some(size)
+}
+
+/// Cancels any pending resize request.
+pub fn ResizeDebouncer.cancel(mut d: ResizeDebouncer) {
+    d.pending = .None
+    d.deadline_ms = 0
+}
+
+/// Returns the currently queued target size, if any.
+pub fn ResizeDebouncer.pending(d: ResizeDebouncer) -> Option<Size> {
+    d.pending
+}
+
+/// Returns the active debounce deadline in milliseconds, if a request is pending.
+pub fn ResizeDebouncer.deadline_ms(d: ResizeDebouncer) -> Option<u64> {
+    if d.pending is .Some(_) {
+        .Some(d.deadline_ms)
+    } else {
+        .None
+    }
+}
+
+/// Returns and clears the pending target size once `now_ms >= deadline_ms`.
+pub fn ResizeDebouncer.poll_due(mut d: ResizeDebouncer, now_ms: u64) -> Option<Size> {
+    if d.pending is .Some(size) && now_ms >= d.deadline_ms {
+        d.pending = .None
+        d.deadline_ms = 0
+        .Some(size)
+    } else {
+        .None
+    }
+}

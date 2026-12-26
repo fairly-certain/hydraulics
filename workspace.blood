@@ -1,0 +1,13 @@
+Workspace {
+    toolchain: "0.0.23"
+    members: [
+        "pkg/proto",
+        "pkg/core",
+        "pkg/adb",
+        "pkg/media",
+        "pkg/media_native",
+        "pkg/client",
+        "apps/hydraulics",
+        "android/server",
+    ]
+}

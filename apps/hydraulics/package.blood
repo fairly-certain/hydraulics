@@ -1,0 +1,15 @@
+/// `hydraulics` desktop CLI entrypoint.
+Package {
+    name: "hydraulics"
+    src: "."
+    entry: "hydraulics.main"
+    caps: [.Net, .Process, .Env, .Fs, .Clock, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "hydraulics.proto" },
+        Dep { name: "hydraulics.core" },
+        Dep { name: "hydraulics.adb", caps: [.Net, .Process, .Env, .Fs, .Clock] },
+        Dep { name: "hydraulics.media" },
+        Dep { name: "hydraulics.media.native", allow_ffi: true },
+        Dep { name: "hydraulics.client", caps: [.Net, .Process, .Env, .Fs, .Clock, .Scheduler] },
+    ]
+}

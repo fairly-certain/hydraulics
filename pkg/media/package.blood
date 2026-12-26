@@ -1,0 +1,18 @@
+/// Media, GPU presentation, input host, and audio output service contracts.
+/// Concrete FFI backends (Vulkan Video / VA-API / FFmpeg / SDL3 / PipeWire / `pkg/ui`)
+/// sit behind these typed Blood services so the pipeline stays testable via `std.sim`.
+Package {
+    name: "hydraulics.media"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "hydraulics.proto" },
+        Dep { name: "hydraulics.core" },
+        Dep { name: "image", source: .Blood },
+        Dep { name: "flac", source: .Blood },
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood },
+    ]
+}

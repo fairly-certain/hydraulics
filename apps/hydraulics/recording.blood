@@ -1,0 +1,604 @@
+namespace hydraulics
+
+const MAX_PENDING_VIDEO_PACKETS: u64 = 128
+const MAX_PENDING_AUDIO_PACKETS: u64 = 256
+
+priv struct PendingPacket {
+    data: Vec<u8>
+    pts_us: u64
+    key_frame: bool
+}
+
+priv fn clone_slice_to_vec(payload: [u8]) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(payload.len())
+    buf.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv linear enum ActiveRecorder {
+    None
+    Open(hydraulics.media.native.Recorder)
+}
+
+priv fn ActiveRecorder.close_quiet(move r: ActiveRecorder) needs { hydraulics.media.native.IoSinkSys, std.sys.Stdio } {
+    match move r {
+        .None => ()
+        .Open(rec) => {
+            if (try hydraulics.media.native.Recorder.close(move rec)) is .Err(e) {
+                std.sys.Stdio.eprintln("[hydraulics] warn: failed closing recorder: ${e}")
+            }
+        }
+    }
+}
+
+priv fn lower_ext_matches(path: str, ext: str) -> bool {
+    if path.len() < ext.len() {
+        return false
+    }
+    let start = path.len() - ext.len()
+    let raw_path: [u8] = path
+    let raw_ext: [u8] = ext
+    for i in 0..raw_ext.len() {
+        let b = raw_path[start + i]
+        if b >= 'A' && b <= 'Z' {
+            b += 32
+        }
+        if b != raw_ext[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn format_from_extension(path: str) -> Option<hydraulics.core.RecordFormat> {
+    if lower_ext_matches(path, ".mkv") {
+        .Some(.Mkv)
+    } else if lower_ext_matches(path, ".mka") {
+        .Some(.Mka)
+    } else if lower_ext_matches(path, ".mp4") {
+        .Some(.Mp4)
+    } else if lower_ext_matches(path, ".m4a") {
+        .Some(.M4a)
+    } else if lower_ext_matches(path, ".opus") {
+        .Some(.Opus)
+    } else if lower_ext_matches(path, ".flac") {
+        .Some(.Flac)
+    } else if lower_ext_matches(path, ".wav") {
+        .Some(.Wav)
+    } else if lower_ext_matches(path, ".aac") {
+        .Some(.Aac)
+    } else {
+        .None
+    }
+}
+
+/// Resolves and validates the native `REC_FMT_*` tag for `options`.
+pub fn resolve_record_format(options: hydraulics.core.Options, path: str) -> Result<u32, str> {
+    let fmt = match options.record_format {
+        .Auto => match format_from_extension(path) {
+            .Some(f) => f
+            .None => return .Err("unknown recording extension for '$path'; pass --record-format=mkv|mp4|mka|m4a|opus|flac|wav|aac"),
+        }
+        other => other,
+    }
+    let video_on = !options.no_video
+    let audio_on = !options.no_audio
+    if video_on && fmt.is_audio_only() {
+        return .Err("audio-only recording format '${fmt}' is incompatible with video capture; pass --no-video")
+    }
+    if fmt is .Opus && (!audio_on || !(options.audio_codec is .Opus)) {
+        return .Err("recording to OPUS requires audio enabled with --audio-codec=opus")
+    }
+    if fmt is .Flac && (!audio_on || !(options.audio_codec is .Flac)) {
+        return .Err("recording to FLAC requires audio enabled with --audio-codec=flac")
+    }
+    if fmt is .Wav && (!audio_on || !(options.audio_codec is .Raw)) {
+        return .Err("recording to WAV requires audio enabled with --audio-codec=raw")
+    }
+    if (fmt is .Mp4 || fmt is .M4a || fmt is .Aac) && audio_on && options.audio_codec is .Raw {
+        return .Err("recording to MP4 container does not support RAW audio")
+    }
+    if fmt is .Mp4 && video_on && options.video_codec is .Vp8 {
+        return .Err("recording to MP4 container does not support VP8 video")
+    }
+    match fmt {
+        .Mkv | .Mka => .Ok(hydraulics.media.native.REC_FMT_MKV)
+        .Mp4 | .M4a | .Aac => .Ok(hydraulics.media.native.REC_FMT_MP4)
+        .Opus => .Ok(hydraulics.media.native.REC_FMT_OPUS)
+        .Flac => .Ok(hydraulics.media.native.REC_FMT_FLAC)
+        .Wav => .Ok(hydraulics.media.native.REC_FMT_WAV)
+        .Auto => .Err("unknown recording format for '$path'")
+    }
+}
+
+priv fn video_expects_extradata(codec_id: u32) -> bool {
+    codec_id != 0
+        && codec_id != hydraulics.proto.VIDEO_CODEC_VP8
+        && codec_id != hydraulics.proto.VIDEO_CODEC_VP9
+}
+
+priv fn audio_expects_extradata(codec_id: u32) -> bool {
+    codec_id != 0 && codec_id != hydraulics.proto.AUDIO_CODEC_RAW
+}
+
+/// Race-free live container recorder shared by `mirror.blood` and `loopback.blood`.
+/// Caches video/audio config payloads and pre-start packets (keyframe-aligned video plus audio)
+/// in bounded `VecDeque` queues until required headers and initial stream packets arrive,
+/// sets `pts_origin = min(first_video_pts, first_audio_pts)`, flushes in timestamp order,
+/// and then streams subsequent packets directly with zero Blood heap allocations.
+pub linear struct LiveRecorder {
+    enabled: bool
+    path: str
+    format: u32
+    expect_video: bool
+    expect_audio: bool
+    video_codec_id: u32
+    video_w: u32
+    video_h: u32
+    audio_codec_id: u32
+    audio_disabled: bool
+    video_cfg: std.bytes.Bytes
+    audio_cfg: std.bytes.Bytes
+    has_video_cfg: bool
+    has_audio_cfg: bool
+    pending_video: std.VecDeque<PendingPacket>
+    pending_audio: std.VecDeque<PendingPacket>
+    warned_video_overflow: bool
+    warned_audio_overflow: bool
+    started: bool
+    rec: ActiveRecorder
+}
+
+pub fn LiveRecorder.disabled() -> LiveRecorder {
+    LiveRecorder {
+        enabled: false
+        path: ""
+        format: 0
+        expect_video: false
+        expect_audio: false
+        video_codec_id: 0
+        video_w: 0
+        video_h: 0
+        audio_codec_id: 0
+        audio_disabled: false
+        video_cfg: std.bytes.Bytes.new()
+        audio_cfg: std.bytes.Bytes.new()
+        has_video_cfg: false
+        has_audio_cfg: false
+        pending_video: std.VecDeque.new<PendingPacket>()
+        pending_audio: std.VecDeque.new<PendingPacket>()
+        warned_video_overflow: false
+        warned_audio_overflow: false
+        started: false
+        rec: .None
+    }
+}
+
+pub fn LiveRecorder.from_options(options: hydraulics.core.Options) -> Result<LiveRecorder, str> {
+    let .Some(path) = options.record_filename else {
+        return .Ok(LiveRecorder.disabled())
+    }
+    if path.is_empty() {
+        return .Err("empty --record path")
+    }
+    let format = resolve_record_format(options, path)?
+    .Ok(LiveRecorder {
+        enabled: true
+        path: path.clone()
+        format
+        expect_video: !options.no_video
+        expect_audio: !options.no_audio
+        video_codec_id: 0
+        video_w: 0
+        video_h: 0
+        audio_codec_id: 0
+        audio_disabled: options.no_audio
+        video_cfg: std.bytes.Bytes.with_capacity(256)
+        audio_cfg: std.bytes.Bytes.with_capacity(64)
+        has_video_cfg: false
+        has_audio_cfg: false
+        pending_video: std.VecDeque.new<PendingPacket>()
+        pending_audio: std.VecDeque.new<PendingPacket>()
+        warned_video_overflow: false
+        warned_audio_overflow: false
+        started: false
+        rec: .None
+    })
+}
+
+pub fn LiveRecorder.is_enabled(r: LiveRecorder) -> bool {
+    r.enabled
+}
+
+pub fn LiveRecorder.is_started(r: LiveRecorder) -> bool {
+    r.started
+}
+
+priv fn LiveRecorder.headers_ready(r: LiveRecorder) -> bool {
+    let v_ready = !r.expect_video
+        || (r.video_codec_id != 0
+            && r.video_w > 0
+            && r.video_h > 0
+            && (!video_expects_extradata(r.video_codec_id) || r.has_video_cfg))
+    let a_ready = !r.expect_audio
+        || r.audio_disabled
+        || (r.audio_codec_id != 0
+            && (!audio_expects_extradata(r.audio_codec_id) || r.has_audio_cfg))
+    v_ready && a_ready
+}
+
+priv fn LiveRecorder.try_start(
+    mut r: LiveRecorder,
+    force_flush: bool,
+) -> Result<(), str> needs { std.sys.Stdio, hydraulics.media.native.IoSinkSys } {
+    if !r.enabled || r.started {
+        return .Ok(())
+    }
+    if !r.headers_ready() {
+        return .Ok(())
+    }
+    if r.pending_video.is_empty() && r.pending_audio.is_empty() {
+        return .Ok(())
+    }
+    if !force_flush {
+        let v_has = !r.expect_video || !r.pending_video.is_empty()
+        let a_has = !r.expect_audio || r.audio_disabled || !r.pending_audio.is_empty()
+        if !v_has || !a_has {
+            return .Ok(())
+        }
+    }
+    let v_cid = if r.expect_video { r.video_codec_id } else { 0 }
+    let v_w = if r.expect_video { r.video_w } else { 0 }
+    let v_h = if r.expect_video { r.video_h } else { 0 }
+    let a_cid = if r.expect_audio && !r.audio_disabled { r.audio_codec_id } else { 0 }
+    if v_cid == 0 && a_cid == 0 {
+        return .Err("cannot start recording: both video and audio streams are disabled")
+    }
+    let v_pts: Option<u64> = match r.pending_video.front() {
+        .Some(p) => .Some(p.pts_us)
+        .None => .None
+    }
+    let a_pts: Option<u64> = match r.pending_audio.front() {
+        .Some(p) => .Some(p.pts_us)
+        .None => .None
+    }
+    let origin_us: i64 = match (v_pts, a_pts) {
+        (.Some(vp), .Some(ap)) => (if vp < ap { vp } else { ap }).to_i64()
+        (.Some(vp), .None) => vp.to_i64()
+        (.None, .Some(ap)) => ap.to_i64()
+        (.None, .None) => 0
+    }
+    let rec = hydraulics.media.native.Recorder.open(r.path, r.format, v_cid, v_w, v_h, a_cid) catch {
+        e => return .Err("failed opening recorder '${r.path}': ${e}"),
+    }
+    if (try rec.set_pts_origin(origin_us)) is .Err(e) {
+        if (try hydraulics.media.native.Recorder.close(move rec)) is .Err(ce) {
+            std.sys.Stdio.eprintln("[hydraulics] warn: failed closing recorder after pts origin error: ${ce}")
+        }
+        return .Err("failed setting recording pts origin: ${e}")
+    }
+    if v_cid != 0 && r.has_video_cfg {
+        if (try rec.set_video_config(r.video_cfg.view_of())) is .Err(e) {
+            if (try hydraulics.media.native.Recorder.close(move rec)) is .Err(ce) {
+                std.sys.Stdio.eprintln("[hydraulics] warn: failed closing recorder after video config error: ${ce}")
+            }
+            return .Err("failed setting video recording config: ${e}")
+        }
+    }
+    if a_cid != 0 && r.has_audio_cfg {
+        if (try rec.set_audio_config(r.audio_cfg.view_of())) is .Err(e) {
+            if (try hydraulics.media.native.Recorder.close(move rec)) is .Err(ce) {
+                std.sys.Stdio.eprintln("[hydraulics] warn: failed closing recorder after audio config error: ${ce}")
+            }
+            return .Err("failed setting audio recording config: ${e}")
+        }
+    }
+    loop {
+        let take_video: Option<bool> = match (r.pending_video.front(), r.pending_audio.front()) {
+            (.Some(vp), .Some(ap)) => .Some(vp.pts_us <= ap.pts_us)
+            (.Some(_), .None) => .Some(true)
+            (.None, .Some(_)) => .Some(false)
+            (.None, .None) => .None
+        }
+        let .Some(is_video) = take_video else { break }
+        if is_video {
+            if r.pending_video.pop_front() is .Some(pkt) {
+                if v_cid != 0 && !pkt.data.is_empty() {
+                    let pkind = hydraulics.media.native.PacketKind.Video { keyframe: pkt.key_frame }
+                    if (try rec.write_packet(pkind, pkt.data, pkt.pts_us.to_i64())) is .Err(e) {
+                        if (try hydraulics.media.native.Recorder.close(move rec)) is .Err(ce) {
+                            std.sys.Stdio.eprintln("[hydraulics] warn: failed closing recorder after queued video write error: ${ce}")
+                        }
+                        return .Err("failed writing queued video packet: ${e}")
+                    }
+                }
+            }
+        } else {
+            if r.pending_audio.pop_front() is .Some(pkt) {
+                if a_cid != 0 && !pkt.data.is_empty() {
+                    if (try rec.write_packet(.Audio, pkt.data, pkt.pts_us.to_i64())) is .Err(e) {
+                        if (try hydraulics.media.native.Recorder.close(move rec)) is .Err(ce) {
+                            std.sys.Stdio.eprintln("[hydraulics] warn: failed closing recorder after queued audio write error: ${ce}")
+                        }
+                        return .Err("failed writing queued audio packet: ${e}")
+                    }
+                }
+            }
+        }
+    }
+    ActiveRecorder.close_quiet(std.mem.replace(mut r.rec, .Open(move rec)))
+    r.started = true
+    write_line("INFO: Recording started to ${r.path}")
+    .Ok(())
+}
+
+pub fn LiveRecorder.on_video_codec(
+    mut r: LiveRecorder,
+    codec_id: u32,
+) -> Result<(), str> needs { std.sys.Stdio, hydraulics.media.native.IoSinkSys } {
+    if !r.enabled || !r.expect_video {
+        return .Ok(())
+    }
+    r.video_codec_id = codec_id
+    r.try_start(false)
+}
+
+pub fn LiveRecorder.on_video_session(
+    mut r: LiveRecorder,
+    width: u32,
+    height: u32,
+) -> Result<(), str> needs { std.sys.Stdio, hydraulics.media.native.IoSinkSys } {
+    if !r.enabled || !r.expect_video {
+        return .Ok(())
+    }
+    if r.video_w == 0 || r.video_h == 0 {
+        r.video_w = width
+        r.video_h = height
+    }
+    r.try_start(false)
+}
+
+pub fn LiveRecorder.on_video_config(
+    mut r: LiveRecorder,
+    payload: [u8],
+) -> Result<(), str> needs { std.sys.Stdio, hydraulics.media.native.IoSinkSys } {
+    if !r.enabled || !r.expect_video || payload.is_empty() {
+        return .Ok(())
+    }
+    if !r.started {
+        r.video_cfg.clear()
+        r.video_cfg.push_bytes(payload)
+        r.has_video_cfg = true
+        return r.try_start(false)
+    }
+    match move std.mem.replace(mut r.rec, .None) {
+        .None => .Ok(())
+        .Open(rec) => {
+            let res = match try rec.set_video_config(payload) {
+                .Ok(()) => .Ok(())
+                .Err(e) => .Err("failed updating video recording config: ${e}"),
+            }
+            ActiveRecorder.close_quiet(std.mem.replace(mut r.rec, .Open(move rec)))
+            res
+        }
+    }
+}
+
+pub fn LiveRecorder.on_audio_codec(
+    mut r: LiveRecorder,
+    codec_id: u32,
+) -> Result<(), str> needs { std.sys.Stdio, hydraulics.media.native.IoSinkSys } {
+    if !r.enabled || !r.expect_audio {
+        return .Ok(())
+    }
+    r.audio_codec_id = codec_id
+    r.audio_disabled = false
+    r.try_start(false)
+}
+
+pub fn LiveRecorder.on_audio_disabled(
+    mut r: LiveRecorder,
+) -> Result<(), str> needs { std.sys.Stdio, hydraulics.media.native.IoSinkSys } {
+    if !r.enabled || !r.expect_audio {
+        return .Ok(())
+    }
+    r.audio_disabled = true
+    r.pending_audio.clear()
+    r.try_start(true)
+}
+
+pub fn LiveRecorder.on_audio_config(
+    mut r: LiveRecorder,
+    payload: [u8],
+) -> Result<(), str> needs { std.sys.Stdio, hydraulics.media.native.IoSinkSys } {
+    if !r.enabled || !r.expect_audio || r.audio_disabled || payload.is_empty() {
+        return .Ok(())
+    }
+    if !r.started {
+        r.audio_cfg.clear()
+        r.audio_cfg.push_bytes(payload)
+        r.has_audio_cfg = true
+        return r.try_start(false)
+    }
+    match move std.mem.replace(mut r.rec, .None) {
+        .None => .Ok(())
+        .Open(rec) => {
+            let res = match try rec.set_audio_config(payload) {
+                .Ok(()) => .Ok(())
+                .Err(e) => .Err("failed updating audio recording config: ${e}"),
+            }
+            ActiveRecorder.close_quiet(std.mem.replace(mut r.rec, .Open(move rec)))
+            res
+        }
+    }
+}
+
+priv fn LiveRecorder.write_video_packet_direct(
+    mut r: LiveRecorder,
+    payload: [u8],
+    pts_us: u64,
+    key_frame: bool,
+) -> Result<(), str> needs { std.sys.Stdio, hydraulics.media.native.IoSinkSys } {
+    match move std.mem.replace(mut r.rec, .None) {
+        .None => .Ok(())
+        .Open(rec) => {
+            let kind = hydraulics.media.native.PacketKind.Video { keyframe: key_frame }
+            let res = match try rec.write_packet(kind, payload, pts_us.to_i64()) {
+                .Ok(()) => .Ok(())
+                .Err(e) => .Err("failed writing video packet to '${r.path}': ${e}"),
+            }
+            ActiveRecorder.close_quiet(std.mem.replace(mut r.rec, .Open(move rec)))
+            res
+        }
+    }
+}
+
+priv fn LiveRecorder.write_audio_packet_direct(
+    mut r: LiveRecorder,
+    payload: [u8],
+    pts_us: u64,
+) -> Result<(), str> needs { std.sys.Stdio, hydraulics.media.native.IoSinkSys } {
+    match move std.mem.replace(mut r.rec, .None) {
+        .None => .Ok(())
+        .Open(rec) => {
+            let res = match try rec.write_packet(.Audio, payload, pts_us.to_i64()) {
+                .Ok(()) => .Ok(())
+                .Err(e) => .Err("failed writing audio packet to '${r.path}': ${e}"),
+            }
+            ActiveRecorder.close_quiet(std.mem.replace(mut r.rec, .Open(move rec)))
+            res
+        }
+    }
+}
+
+pub fn LiveRecorder.write_video_packet(
+    mut r: LiveRecorder,
+    payload: [u8],
+    pts_us: u64,
+    key_frame: bool,
+) -> Result<(), str> needs { std.sys.Stdio, hydraulics.media.native.IoSinkSys } {
+    if !r.enabled || !r.expect_video || payload.is_empty() {
+        return .Ok(())
+    }
+    if !r.started {
+        if r.pending_video.is_empty() && !key_frame {
+            return .Ok(())
+        }
+        if r.pending_video.len() >= MAX_PENDING_VIDEO_PACKETS {
+            if r.headers_ready() {
+                r.try_start(true)?
+                if r.started {
+                    return r.write_video_packet_direct(payload, pts_us, key_frame)
+                }
+            }
+            if key_frame {
+                r.pending_video.clear()
+            } else {
+                if !r.warned_video_overflow {
+                    r.warned_video_overflow = true
+                    std.sys.Stdio.eprintln("[hydraulics] warn: pre-start video queue full (${MAX_PENDING_VIDEO_PACKETS} packets); dropping frame while waiting for stream headers")
+                }
+                return .Ok(())
+            }
+        }
+        r.pending_video.push_back(PendingPacket {
+            data: clone_slice_to_vec(payload)
+            pts_us
+            key_frame
+        })
+        return r.try_start(false)
+    }
+    r.write_video_packet_direct(payload, pts_us, key_frame)
+}
+
+pub fn LiveRecorder.write_audio_packet(
+    mut r: LiveRecorder,
+    payload: [u8],
+    pts_us: u64,
+) -> Result<(), str> needs { std.sys.Stdio, hydraulics.media.native.IoSinkSys } {
+    if !r.enabled || !r.expect_audio || r.audio_disabled || payload.is_empty() {
+        return .Ok(())
+    }
+    if !r.started {
+        if r.pending_audio.len() >= MAX_PENDING_AUDIO_PACKETS {
+            if r.headers_ready() {
+                r.try_start(true)?
+                if r.started {
+                    return r.write_audio_packet_direct(payload, pts_us)
+                }
+            }
+            let _ = r.pending_audio.pop_front()
+            if !r.warned_audio_overflow {
+                r.warned_audio_overflow = true
+                std.sys.Stdio.eprintln("[hydraulics] warn: pre-start audio queue full (${MAX_PENDING_AUDIO_PACKETS} packets); dropping oldest packet while waiting for stream headers")
+            }
+        }
+        r.pending_audio.push_back(PendingPacket {
+            data: clone_slice_to_vec(payload)
+            pts_us
+            key_frame: false
+        })
+        return r.try_start(false)
+    }
+    r.write_audio_packet_direct(payload, pts_us)
+}
+
+pub fn LiveRecorder.finish(
+    mut r: LiveRecorder,
+    session_ok: bool,
+) -> Result<(), str> needs { std.sys.Stdio, hydraulics.media.native.IoSinkSys } {
+    if !r.enabled {
+        return .Ok(())
+    }
+    if session_ok && !r.started && r.headers_ready() && (!r.pending_video.is_empty() || !r.pending_audio.is_empty()) {
+        r.try_start(true)?
+    }
+    let rec_state = std.mem.replace(mut r.rec, .None)
+    let was_started = r.started
+    r.started = false
+    r.enabled = false
+    r.pending_video.clear()
+    r.pending_audio.clear()
+    match move rec_state {
+        .None => {
+            if session_ok && !was_started {
+                .Err("recording '${r.path}' never started before exit")
+            } else {
+                .Ok(())
+            }
+        }
+        .Open(rec) => {
+            if (try hydraulics.media.native.Recorder.close(move rec)) is .Err(e) {
+                return .Err("failed finalizing recording '${r.path}': ${e}")
+            }
+            write_line("INFO: Recording complete to ${r.path}")
+            .Ok(())
+        }
+    }
+}
+
+pub fn LiveRecorder.close_quiet(move r: LiveRecorder) needs { std.sys.Stdio, hydraulics.media.native.IoSinkSys } {
+    let LiveRecorder {
+        enabled: _,
+        path: _,
+        format: _,
+        expect_video: _,
+        expect_audio: _,
+        video_codec_id: _,
+        video_w: _,
+        video_h: _,
+        audio_codec_id: _,
+        audio_disabled: _,
+        video_cfg: _,
+        audio_cfg: _,
+        has_video_cfg: _,
+        has_audio_cfg: _,
+        pending_video: _,
+        pending_audio: _,
+        warned_video_overflow: _,
+        warned_audio_overflow: _,
+        started: _,
+        rec,
+    } = r
+    ActiveRecorder.close_quiet(move rec)
+}

@@ -1,0 +1,572 @@
+namespace hydraulics.adb
+
+@budget(max_heap_allocs: 0)
+priv fn budget_encode_usb_header(hdr: UsbHeader, mut out: std.bytes.Bytes) {
+    encode_usb_header(hdr, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_decode_usb_header(raw: [u8]) -> UsbHeader fails { AdbWireError } {
+    decode_usb_header(raw)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_needs_host_zlp(payload_len: u64, max_packet_size: u16) -> bool {
+    needs_host_zlp(payload_len, max_packet_size)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_encode_smart_request(service: str, mut out: std.bytes.Bytes) fails { AdbWireError } {
+    encode_smart_request(service, mut out)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_adb_payload_checksum(data: [u8]) -> u32 {
+    adb_payload_checksum(data)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_encode_sync_send(remote_path: str, mode: u32, mut out: std.bytes.Bytes) fails { AdbWireError } {
+    encode_sync_send_header(remote_path, mode, mut out)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_encode_sync_data(chunk: [u8], mut out: std.bytes.Bytes) fails { AdbWireError } {
+    encode_sync_data_chunk(chunk, mut out)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_encode_sync_done(mtime: u32, mut out: std.bytes.Bytes) {
+    encode_sync_done(mtime, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_encode_sync_quit(mut out: std.bytes.Bytes) {
+    encode_sync_quit(mut out)
+}
+
+test "usb command constants match ASCII little-endian tags" {
+    assert ADB_A_SYNC == 0x434e_5953
+    assert ADB_A_CNXN == 0x4e58_4e43
+    assert ADB_A_AUTH == 0x4854_5541
+    assert ADB_A_OPEN == 0x4e45_504f
+    assert ADB_A_OKAY == 0x5941_4b4f
+    assert ADB_A_CLSE == 0x4553_4c43
+    assert ADB_A_WRTE == 0x4554_5257
+    assert ADB_VERSION_MIN == 0x0100_0000
+    assert ADB_VERSION_SKIP_CHECKSUM == 0x0100_0001
+    assert ADB_VERSION == ADB_VERSION_SKIP_CHECKSUM
+    assert ADB_MAX_PAYLOAD == 1_048_576
+    assert ADB_HEADER_LEN == 24
+    assert ADB_AUTH_TOKEN == 1
+    assert ADB_AUTH_SIGNATURE == 2
+    assert ADB_AUTH_RSAPUBLICKEY == 3
+}
+
+test "usb header encode/decode and payload checksum run zero-alloc and validate errors" {
+    let payload: [u8; 5] = [0x68, 0x65, 0x6c, 0x6c, 0x6f]
+    let crc = budget_adb_payload_checksum(payload)
+    assert crc == (0x68 + 0x65 + 0x6c + 0x6c + 0x6f)
+
+    let hdr = UsbHeader.from_payload(ADB_A_WRTE, 1, 7, payload)?
+    assert hdr.magic == (ADB_A_WRTE ^ 0xffff_ffff)
+    let buf = std.bytes.Bytes.with_capacity(ADB_HEADER_LEN + payload.len())
+    budget_encode_usb_header(hdr, mut buf)
+    assert buf.len() == 24
+    let decoded = budget_decode_usb_header(buf)?
+    assert decoded == hdr
+
+    // Full packet helper
+    buf.clear()
+    encode_usb_packet(ADB_A_OPEN, 3, 0, payload, mut buf)?
+    assert buf.len() == 29
+    let d2 = budget_decode_usb_header(buf.view_range(0, 24))?
+    assert d2.command == ADB_A_OPEN && d2.arg0 == 3 && d2.arg1 == 0 && d2.data_length == 5
+
+    // Truncated header
+    assert (try budget_decode_usb_header(buf.view_range(0, 23))) is .Err(.Truncated)
+
+    // Corrupted magic
+    let bad_magic = std.bytes.Bytes.with_capacity(24)
+    budget_encode_usb_header(UsbHeader { magic: hdr.magic ^ 1, ..hdr }, mut bad_magic)
+    assert (try budget_decode_usb_header(bad_magic)) is .Err(.InvalidMagic)
+
+    // Oversized data_length
+    let huge = std.bytes.Bytes.with_capacity(24)
+    budget_encode_usb_header(UsbHeader { data_length: ADB_MAX_PAYLOAD + 1, ..hdr }, mut huge)
+    assert (try budget_decode_usb_header(huge)) is .Err(.PayloadTooLarge)
+
+    // Wrapping checksum check
+    let full = Vec.filled<u8>(256, 0xff)
+    assert budget_adb_payload_checksum(full) == 256 * 255
+}
+
+test "needs_host_zlp handles exact USB boundary sizes with zero allocs" {
+    assert !budget_needs_host_zlp(0, 512)
+    assert !budget_needs_host_zlp(0, 1024)
+    assert !budget_needs_host_zlp(512, 0)
+    assert !budget_needs_host_zlp(511, 512)
+    assert budget_needs_host_zlp(512, 512)
+    assert !budget_needs_host_zlp(513, 512)
+    assert budget_needs_host_zlp(1024, 512)
+    assert budget_needs_host_zlp(1024, 1024)
+    assert !budget_needs_host_zlp(1023, 1024)
+    assert !budget_needs_host_zlp(1025, 1024)
+    assert budget_needs_host_zlp(64, 64)
+}
+
+test "smart-socket request/status and sync framing run zero-alloc and validate errors" {
+    let out = std.bytes.Bytes.with_capacity(128)
+    budget_encode_smart_request("host:version", mut out)?
+    assert out.to_str()? == "000chost:version"
+
+    assert (try budget_encode_smart_request("", mut out)) is .Err(.InvalidService)
+    let too_long = Vec.filled<u8>(0x10000, 'a')
+    let too_long_str = std.text.from_utf8(too_long)?
+    assert (try encode_smart_request(too_long_str, mut out)) is .Err(.PayloadTooLarge)
+
+    assert decode_smart_status(b"OKAY")? == .Okay { consumed: 4 }
+    assert decode_smart_status(b"OKAYextra")? == .Okay { consumed: 4 }
+    assert decode_smart_status(b"OK")? == .NeedMore
+    assert decode_smart_status(b"FA")? == .NeedMore
+    assert decode_smart_status(b"FAIL00")? == .NeedMore
+    assert decode_smart_status(b"FAIL0005ab")? == .NeedMore
+    assert decode_smart_status(b"FAIL000Adevice of")? == .NeedMore
+    assert decode_smart_status(b"FAIL000Bbad request!")? == .Fail { message: "bad request", consumed: 19 }
+    assert decode_smart_status(b"FAIL0000")? == .Fail { message: "", consumed: 8 }
+    assert (try decode_smart_status(b"X")) is .Err(.InvalidStatus)
+    assert (try decode_smart_status(b"NOPE")) is .Err(.InvalidStatus)
+    assert (try decode_smart_status(b"FAILzzzz")) is .Err(.InvalidHexLength)
+
+    // Sync SEND / DATA / DONE / QUIT
+    out.clear()
+    budget_encode_sync_send("/data/local/tmp/scrcpy-server.jar", 33188, mut out)?
+    assert std.bytes.load_u32_le(out, 0) == ADB_SYNC_ID_SEND
+    let spec_len = std.bytes.load_u32_le(out, 4).to_u64()
+    assert out.to_str_range(8, 8 + spec_len)? == "/data/local/tmp/scrcpy-server.jar,33188"
+    assert (try encode_sync_send_header("", 420, mut out)) is .Err(.InvalidService)
+
+    out.clear()
+    budget_encode_sync_data(b"chunk", mut out)?
+    assert std.bytes.load_u32_le(out, 0) == ADB_SYNC_ID_DATA
+    assert std.bytes.load_u32_le(out, 4) == 5
+    assert out.to_str_range(8, 13)? == "chunk"
+
+    let max_chunk = Vec.filled<u8>(ADB_SYNC_MAX_DATA, 0xaa)
+    let big_out = std.bytes.Bytes.with_capacity(ADB_SYNC_MAX_DATA + 8)
+    budget_encode_sync_data(max_chunk, mut big_out)?
+    assert big_out.len() == ADB_SYNC_MAX_DATA + 8
+    max_chunk.push(0xbb)
+    assert (try encode_sync_data_chunk(max_chunk, mut big_out)) is .Err(.SyncDataTooLarge)
+
+    out.clear()
+    budget_encode_sync_done(1700000000, mut out)
+    assert out.len() == 8
+    assert std.bytes.load_u32_le(out, 0) == ADB_SYNC_ID_DONE
+    assert std.bytes.load_u32_le(out, 4) == 1700000000
+
+    out.clear()
+    budget_encode_sync_quit(mut out)
+    assert out.len() == 8
+    assert std.bytes.load_u32_le(out, 0) == ADB_SYNC_ID_QUIT
+    assert std.bytes.load_u32_le(out, 4) == 0
+}
+
+test "UsbSession handles handshake, auth, multiplexing, backpressure, ZLP, and errors" {
+    let sess = UsbSession.new(2048, 512)
+    assert sess.state() == .Disconnected
+    assert sess.max_payload() == 2048
+    assert sess.max_packet_size() == 512
+
+    // Cannot open stream before Ready
+    assert (try sess.open_stream("shell:id")) is .Err(.InvalidState)
+
+    let cnxn_tx = sess.start_connect("host::features=shell_v2")?
+    assert sess.state() == .CnxnSent
+    assert cnxn_tx.header.command == ADB_A_CNXN
+    assert cnxn_tx.header.arg0 == ADB_VERSION
+    assert cnxn_tx.header.arg1 == 2048
+    assert !cnxn_tx.header_zlp && !cnxn_tx.payload_zlp
+
+    // Duplicate connect rejected
+    assert (try sess.start_connect("host::")) is .Err(.InvalidState)
+
+    // Device sends AUTH token
+    let tok: [u8; 20] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+    let tok_hdr = UsbHeader.from_payload(ADB_A_AUTH, ADB_AUTH_TOKEN, 0, tok)?
+    let ev_tok = sess.on_packet(tok_hdr, tok)?
+    assert ev_tok == .AuthToken { token: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20] }
+    assert sess.state() == .AuthChallenge
+
+    // Bad checksum rejected
+    assert (try sess.on_packet(UsbHeader { data_crc32: tok_hdr.data_crc32 ^ 1, ..tok_hdr }, tok)) is .Err(.ChecksumMismatch)
+
+    // Signature and pubkey responses set exact ZLP flags
+    let sig_512 = Vec.filled<u8>(512, 0x42)
+    let sig_tx = sess.auth_signature_frame(sig_512)?
+    assert sig_tx.header.command == ADB_A_AUTH && sig_tx.header.arg0 == ADB_AUTH_SIGNATURE
+    assert sig_tx.payload_zlp && !sig_tx.header_zlp
+
+    let pk_tx = sess.auth_pubkey_frame(b"pk")?
+    assert pk_tx.header.arg0 == ADB_AUTH_RSAPUBLICKEY && !pk_tx.payload_zlp
+
+    // Device completes CNXN with smaller max_payload (1024)
+    let dev_banner = b"device::ro.product.model=Pixel"
+    let dev_cnxn = UsbHeader.from_payload(ADB_A_CNXN, ADB_VERSION, 1024, dev_banner)?
+    let ev_conn = sess.on_packet(dev_cnxn, dev_banner)?
+    assert ev_conn == .Connected { max_payload: 1024, banner: "device::ro.product.model=Pixel" }
+    assert sess.state() == .Ready
+    assert sess.max_payload() == 1024
+
+    // Open two concurrent streams
+    let (id1, open1) = sess.open_stream("localabstract:scrcpy_01")?
+    let (id2, open2) = sess.open_stream("sync:")?
+    assert id1 == 1 && id2 == 2
+    assert open1.header.command == ADB_A_OPEN && open1.payload[open1.payload.len() - 1] == 0
+    assert open2.header.arg0 == 2
+    assert sess.stream_count() == 2
+
+    // Cannot write before OKAY
+    assert (try sess.write_stream(id1, b"x")) is .Err(.InvalidState)
+
+    // Device opens both streams
+    let ok1_hdr = UsbHeader.from_payload(ADB_A_OKAY, 100, id1, [])?
+    let ok2_hdr = UsbHeader.from_payload(ADB_A_OKAY, 200, id2, [])?
+    assert sess.on_packet(ok1_hdr, [])? == .StreamOpened { local_id: 1, remote_id: 100 }
+    assert sess.on_packet(ok2_hdr, [])? == .StreamOpened { local_id: 2, remote_id: 200 }
+
+    // Write 1024 bytes (exact multiple of 512 -> payload_zlp = true)
+    let data_1024 = Vec.filled<u8>(1024, 0x55)
+    let wr_tx = sess.write_stream(id1, data_1024)?
+    assert wr_tx.header.command == ADB_A_WRTE && wr_tx.header.arg0 == 1 && wr_tx.header.arg1 == 100
+    assert wr_tx.payload_zlp
+    let serialized = std.bytes.Bytes.with_capacity(1048)
+    wr_tx.write_to(mut serialized)
+    assert serialized.len() == 1048
+
+    // Second write while awaiting OKAY is rejected
+    assert (try sess.write_stream(id1, b"blocked")) is .Err(.InvalidState)
+    // Exceeding negotiated max_payload (1024) on stream 2 is rejected
+    let too_big = Vec.filled<u8>(1025, 0x11)
+    assert (try sess.write_stream(id2, too_big)) is .Err(.PayloadTooLarge)
+
+    // Peer OKAY clears backpressure
+    assert sess.on_packet(ok1_hdr, [])? == .StreamReady { local_id: 1, remote_id: 100 }
+
+    // Inbound WRTE on stream 2 routes cleanly, and host can emit OKAY ack
+    let in_wr_hdr = UsbHeader.from_payload(ADB_A_WRTE, 200, id2, b"OKAY")?
+    assert sess.on_packet(in_wr_hdr, b"OKAY")? == .StreamData { local_id: 2, remote_id: 200, data: [79, 75, 65, 89] }
+    let ack = sess.ack_stream_frame(id2)?
+    assert ack.header.command == ADB_A_OKAY && ack.header.arg0 == 2 && ack.header.arg1 == 200
+
+    // Close stream 1, racing WRTE is ignored, peer CLSE removes it without requesting reply
+    let cl_tx = sess.close_stream(id1)?
+    assert cl_tx.header.command == ADB_A_CLSE && cl_tx.header.arg0 == 1 && cl_tx.header.arg1 == 100
+    assert sess.on_packet(UsbHeader.from_payload(ADB_A_WRTE, 100, id1, b"late")?, b"late")? == .Ignored
+    let cl_in = UsbHeader.from_payload(ADB_A_CLSE, 100, id1, [])?
+    assert sess.on_packet(cl_in, [])? == .StreamClosed { local_id: 1, remote_id: 100, needs_reply: false }
+    assert sess.stream_count() == 1
+
+    // Disconnect clears session
+    sess.disconnect()
+    assert sess.state() == .Disconnected && sess.stream_count() == 0 && sess.protocol_version == ADB_VERSION
+}
+
+test "UsbSession handles version negotiation, skip-checksum 0x01000001, legacy 0x01000000, remote_id==0, max_payload, and CLSE lifecycle" {
+    // 1. Reject version below ADB_VERSION_MIN.
+    let too_old = UsbSession.new(2048, 512)
+    let _ = too_old.start_connect("host::")?
+    let old_hdr = UsbHeader.from_payload(ADB_A_CNXN, ADB_VERSION_MIN - 1, 1024, b"device::")?
+    assert (try too_old.on_packet(old_hdr, b"device::")) is .Err(.UnsupportedVersion)
+
+    // 2. Negotiated 0x0100_0001 accepts data_crc32 == 0 on AUTH, CNXN, and WRTE,
+    //    while still rejecting corrupted non-zero checksums.
+    let s1 = UsbSession.new(2048, 512)
+    let _ = s1.start_connect("host::")?
+    let tok: [u8; 4] = [0xde, 0xad, 0xbe, 0xef]
+    let tok_zero_crc = UsbHeader {
+        command: ADB_A_AUTH,
+        arg0: ADB_AUTH_TOKEN,
+        arg1: 0,
+        data_length: 4,
+        data_crc32: 0,
+        magic: ADB_A_AUTH ^ 0xffff_ffff,
+    }
+    assert s1.on_packet(tok_zero_crc, tok)? == .AuthToken { token: [0xde, 0xad, 0xbe, 0xef] }
+
+    let tok_bad_crc = UsbHeader { data_crc32: 1, ..tok_zero_crc }
+    assert (try s1.on_packet(tok_bad_crc, tok)) is .Err(.ChecksumMismatch)
+
+    let banner = b"device::ro.product.model=SkipCrc"
+    let cnxn_zero_crc = UsbHeader {
+        command: ADB_A_CNXN,
+        arg0: ADB_VERSION_SKIP_CHECKSUM,
+        arg1: 1024,
+        data_length: banner.len().to_u32(),
+        data_crc32: 0,
+        magic: ADB_A_CNXN ^ 0xffff_ffff,
+    }
+    assert s1.on_packet(cnxn_zero_crc, banner)? == .Connected { max_payload: 1024, banner: "device::ro.product.model=SkipCrc" }
+    assert s1.protocol_version == ADB_VERSION_SKIP_CHECKSUM
+
+    let (id1, _) = s1.open_stream("localabstract:scrcpy")?
+    // Reject remote_id == 0 on OKAY while Opening.
+    let bad_ok = UsbHeader.from_payload(ADB_A_OKAY, 0, id1, [])?
+    assert (try s1.on_packet(bad_ok, [])) is .Err(.InvalidHeader)
+    assert s1.stream_view(id1) is .Some(st) && st.state == .Opening
+
+    let ok1 = UsbHeader.from_payload(ADB_A_OKAY, 77, id1, [])?
+    assert s1.on_packet(ok1, [])? == .StreamOpened { local_id: id1, remote_id: 77 }
+
+    // Inbound WRTE with data_crc32 == 0 passes under 0x0100_0001; non-zero wrong checksum fails.
+    let wr_zero = UsbHeader {
+        command: ADB_A_WRTE,
+        arg0: 77,
+        arg1: id1,
+        data_length: 4,
+        data_crc32: 0,
+        magic: ADB_A_WRTE ^ 0xffff_ffff,
+    }
+    assert s1.on_packet(wr_zero, b"ping")? == .StreamData { local_id: id1, remote_id: 77, data: [112, 105, 110, 103] }
+    assert (try s1.on_packet(UsbHeader { data_crc32: 42, ..wr_zero }, b"ping")) is .Err(.ChecksumMismatch)
+
+    // Inbound WRTE exceeding negotiated s.max_payload (1024) fails PayloadTooLarge even though <= ADB_MAX_PAYLOAD.
+    let big = Vec.filled<u8>(1025, 0x33)
+    let big_wr = UsbHeader.from_payload(ADB_A_WRTE, 77, id1, big)?
+    assert (try s1.on_packet(big_wr, big)) is .Err(.PayloadTooLarge)
+
+    // Wrong remote_id on inbound CLSE for an open stream is rejected.
+    let bad_cl = UsbHeader.from_payload(ADB_A_CLSE, 999, id1, [])?
+    assert (try s1.on_packet(bad_cl, [])) is .Err(.InvalidHeader)
+    assert s1.stream_count() == 1
+
+    // Peer-initiated CLSE removes entry and requests a reciprocal CLSE frame.
+    let peer_cl = UsbHeader.from_payload(ADB_A_CLSE, 77, id1, [])?
+    assert s1.on_packet(peer_cl, [])? == .StreamClosed { local_id: id1, remote_id: 77, needs_reply: true }
+    assert s1.stream_count() == 0
+    let reply = s1.close_reply_frame(id1, 77)?
+    assert reply.header.command == ADB_A_CLSE && reply.header.arg0 == id1 && reply.header.arg1 == 77
+    assert (try s1.close_reply_frame(0, 77)) is .Err(.InvalidHeader)
+    assert (try s1.close_reply_frame(id1, 0)) is .Err(.InvalidHeader)
+
+    // Local close without peer reply leaves a .Closed entry that prune_closed_streams removes.
+    let (id2, _) = s1.open_stream("sync:")?
+    let _ = s1.on_packet(UsbHeader.from_payload(ADB_A_OKAY, 88, id2, [])?, [])?
+    let (id3, _) = s1.open_stream("shell:id")?
+    let _ = s1.on_packet(UsbHeader.from_payload(ADB_A_OKAY, 89, id3, [])?, [])?
+    let _ = s1.close_stream(id2)?
+    assert s1.stream_count() == 2
+    assert s1.prune_closed_streams() == 1
+    assert s1.stream_count() == 1
+    assert s1.stream_view(id3) is .Some(st3) && st3.state == .Open
+
+    // 3. Legacy 0x0100_0000 device enforces strict checksum even when data_crc32 == 0.
+    let s0 = UsbSession.new(2048, 512)
+    let _ = s0.start_connect("host::")?
+    let legacy_banner = b"device::legacy"
+    let legacy_zero_cnxn = UsbHeader {
+        command: ADB_A_CNXN,
+        arg0: ADB_VERSION_MIN,
+        arg1: 1024,
+        data_length: legacy_banner.len().to_u32(),
+        data_crc32: 0,
+        magic: ADB_A_CNXN ^ 0xffff_ffff,
+    }
+    assert (try s0.on_packet(legacy_zero_cnxn, legacy_banner)) is .Err(.ChecksumMismatch)
+    let legacy_cnxn = UsbHeader.from_payload(ADB_A_CNXN, ADB_VERSION_MIN, 1024, legacy_banner)?
+    assert s0.on_packet(legacy_cnxn, legacy_banner)? == .Connected { max_payload: 1024, banner: "device::legacy" }
+    assert s0.protocol_version == ADB_VERSION_MIN
+
+    let (lid, _) = s0.open_stream("sync:")?
+    let _ = s0.on_packet(UsbHeader.from_payload(ADB_A_OKAY, 5, lid, [])?, [])?
+    let legacy_wr_zero = UsbHeader {
+        command: ADB_A_WRTE,
+        arg0: 5,
+        arg1: lid,
+        data_length: 2,
+        data_crc32: 0,
+        magic: ADB_A_WRTE ^ 0xffff_ffff,
+    }
+    assert (try s0.on_packet(legacy_wr_zero, b"hi")) is .Err(.ChecksumMismatch)
+    let legacy_wr_ok = UsbHeader.from_payload(ADB_A_WRTE, 5, lid, b"hi")?
+    assert s0.on_packet(legacy_wr_ok, b"hi")? == .StreamData { local_id: lid, remote_id: 5, data: [104, 105] }
+    s0.disconnect()
+    assert s0.protocol_version == ADB_VERSION
+}
+
+// ---------------------------------------------------------------------------
+// pkg/verify properties & verify.breaks mutation checks
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum UsbMutant {
+    Clean
+    DroppedMagicCheck
+    DroppedMaxPayloadCheck
+    SwappedCommandEndian
+}
+
+priv fn decode_header_mutant(raw: [u8], mutant: UsbMutant) -> UsbHeader fails { AdbWireError } {
+    if mutant is .Clean {
+        return decode_usb_header(raw)?
+    }
+    if raw.len() < ADB_HEADER_LEN {
+        fail .Truncated
+    }
+    let command = if mutant is .SwappedCommandEndian {
+        std.bytes.load_u32_be(raw, 0)
+    } else {
+        std.bytes.load_u32_le(raw, 0)
+    }
+    let arg0 = std.bytes.load_u32_le(raw, 4)
+    let arg1 = std.bytes.load_u32_le(raw, 8)
+    let data_length = std.bytes.load_u32_le(raw, 12)
+    let data_crc32 = std.bytes.load_u32_le(raw, 16)
+    let magic = std.bytes.load_u32_le(raw, 20)
+    if !(mutant is .DroppedMagicCheck) && magic != (command ^ 0xffff_ffff) {
+        fail .InvalidMagic
+    }
+    if !(mutant is .DroppedMaxPayloadCheck) && data_length > ADB_MAX_PAYLOAD {
+        fail .PayloadTooLarge
+    }
+    UsbHeader { command, arg0, arg1, data_length, data_crc32, magic }
+}
+
+priv fn run_header_roundtrip_oracle(move suite: str, mutant: UsbMutant) -> verify.Proof<()> {
+    verify.check(verify.TrialOptions { name: move suite, seed: 52, trials: 256 }) { mut t =>
+        let cmd = t.draw<u32>()
+        let arg0 = t.draw<u32>()
+        let arg1 = t.draw<u32>()
+        let data_length = t.uint_span(0, ADB_MAX_PAYLOAD.to_u64()).to_u32()
+        let crc = t.draw<u32>()
+        let hdr = UsbHeader { command: cmd, arg0, arg1, data_length, data_crc32: crc, magic: cmd ^ 0xffff_ffff }
+        let buf = std.bytes.Bytes.with_capacity(ADB_HEADER_LEN)
+        encode_usb_header(hdr, mut buf)
+        let ok_rt = match (try decode_header_mutant(buf, mutant)) {
+            .Ok(got) => got == hdr,
+            .Err(_) => false,
+        }
+        // Reject corrupted magic
+        let bad_m = std.bytes.Bytes.with_capacity(ADB_HEADER_LEN)
+        encode_usb_header(UsbHeader { magic: hdr.magic ^ 0x10, ..hdr }, mut bad_m)
+        let ok_magic = (try decode_header_mutant(bad_m, mutant)) is .Err(.InvalidMagic)
+        // Reject oversized length
+        let bad_l = std.bytes.Bytes.with_capacity(ADB_HEADER_LEN)
+        encode_usb_header(UsbHeader { data_length: ADB_MAX_PAYLOAD + 1, ..hdr }, mut bad_l)
+        let ok_len = (try decode_header_mutant(bad_l, mutant)) is .Err(.PayloadTooLarge)
+        ok_rt && ok_magic && ok_len
+    }
+}
+
+@derive(Copy)
+priv enum ZlpMutant {
+    Clean
+    EmitOnZero
+    OffByOne
+}
+
+priv fn zlp_mutant(payload_len: u64, max_packet_size: u16, mutant: ZlpMutant) -> bool {
+    match mutant {
+        .Clean => needs_host_zlp(payload_len, max_packet_size),
+        .EmitOnZero => max_packet_size > 0 && payload_len % max_packet_size.to_u64() == 0,
+        .OffByOne => payload_len > 0 && max_packet_size > 0 && (payload_len + 1) % max_packet_size.to_u64() == 0,
+    }
+}
+
+priv fn run_zlp_oracle(move suite: str, mutant: ZlpMutant) -> verify.Proof<()> {
+    verify.check(verify.TrialOptions { name: move suite, seed: 52, trials: 128 }) { mut t =>
+        let mps = match t.pick(3) {
+            0 => 64u16,
+            1 => 512u16,
+            _ => 1024u16,
+        }
+        let mult = t.uint_span(1, 16)
+        let exact = mult * mps.to_u64()
+        let ok_zero = !zlp_mutant(0, mps, mutant)
+        let ok_exact = zlp_mutant(exact, mps, mutant)
+        let ok_minus = !zlp_mutant(exact - 1, mps, mutant)
+        let ok_plus = !zlp_mutant(exact + 1, mps, mutant)
+        let ok_zero_mps = !zlp_mutant(exact, 0, mutant)
+        ok_zero && ok_exact && ok_minus && ok_plus && ok_zero_mps
+    }
+}
+
+@derive(Copy)
+priv enum SmartMutant {
+    Clean
+    UpperHexOnly
+    DropLengthByte
+}
+
+priv fn encode_smart_mutant(service: str, mut out: std.bytes.Bytes, mutant: SmartMutant) fails { AdbWireError } {
+    if mutant is .Clean {
+        encode_smart_request(service, mut out)?
+        return
+    }
+    if service.is_empty() {
+        fail .InvalidService
+    }
+    let n = service.len()
+    if n > 0xffff {
+        fail .PayloadTooLarge
+    }
+    match mutant {
+        .UpperHexOnly => {
+            out.push_byte(std.enc.hex_digit_upper((n >> 12) & 0xf))
+            out.push_byte(std.enc.hex_digit_upper((n >> 8) & 0xf))
+            out.push_byte(std.enc.hex_digit_upper((n >> 4) & 0xf))
+            out.push_byte(std.enc.hex_digit_upper(n & 0xf))
+            out.push_str(service)
+        }
+        .DropLengthByte => {
+            out.push_byte(std.enc.hex_digit_lower((n >> 8) & 0xf))
+            out.push_byte(std.enc.hex_digit_lower((n >> 4) & 0xf))
+            out.push_byte(std.enc.hex_digit_lower(n & 0xf))
+            out.push_str(service)
+        }
+        .Clean => (),
+    }
+}
+
+priv fn run_smart_oracle(move suite: str, mutant: SmartMutant) -> verify.Proof<()> {
+    verify.check(verify.TrialOptions { name: move suite, seed: 52, trials: 64 }) { mut t =>
+        let len = t.uint_span(1, 40)
+        let b = std.bytes.Bytes.with_capacity(len)
+        for i in 0..len {
+            b.push_byte('a' + (i % 26).to_u8())
+        }
+        let svc = b.into_str_lossy()
+        let out = std.bytes.Bytes.with_capacity(len + 4)
+        let encoded_ok = (try encode_smart_mutant(svc, mut out, mutant)) is .Ok(_)
+        if !encoded_ok || out.len() != len + 4 {
+            return false
+        }
+        let decoded_len = match (try parse_hex4(out, 0)) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        let lower_ok = for i in 0..4 {
+            let c = out.byte(i)
+            if c >= 'A' && c <= 'F' { break false }
+        } else { true }
+        let body_ok = (try out.to_str_range(4, out.len())) is .Ok(s) && s == svc
+        decoded_len == len && lower_ok && body_ok
+    }
+}
+
+test "usb header, ZLP, and smart-socket property tests catch all mutants" {
+    run_header_roundtrip_oracle("usb_hdr_clean", .Clean).assert_ok()
+    run_zlp_oracle("usb_zlp_clean", .Clean).assert_ok()
+    run_smart_oracle("smart_clean", .Clean).assert_ok()
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("hdr_drop_magic", run_header_roundtrip_oracle("m_magic", .DroppedMagicCheck), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("hdr_drop_maxlen", run_header_roundtrip_oracle("m_max", .DroppedMaxPayloadCheck), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("hdr_swap_endian", run_header_roundtrip_oracle("m_end", .SwappedCommandEndian), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("zlp_emit_zero", run_zlp_oracle("m_z0", .EmitOnZero), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("zlp_off_by_one", run_zlp_oracle("m_z1", .OffByOne), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("smart_upper_hex", run_smart_oracle("m_hex", .UpperHexOnly), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("smart_drop_len", run_smart_oracle("m_len", .DropLengthByte), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+    ]
+    verify.assert_all_break(checks)
+}

@@ -1,0 +1,72 @@
+namespace hydraulics.media.native
+
+test "sdl3 dynamic probe loads libSDL3 >= 3.2.0" {
+    let ver = provide { Sdl3Sys } {
+        probe_sdl3_version()
+    }
+    if std.os.target() is .MacOs {
+        assert ver >= SDL3_MIN_VERSION
+        return ()
+    }
+    provide { std.sys.Host } {
+        let headless = std.sys.Env.var_non_empty("WAYLAND_DISPLAY").is_none()
+            && std.sys.Env.var_non_empty("DISPLAY").is_none()
+        assert ver >= SDL3_MIN_VERSION || (headless && ver == 0)
+    }
+}
+
+test "sdl3 invalid and zero handles fail safely without crashing" {
+    provide { Sdl3Sys } {
+        let bgra: Vec<u8> = Vec.filled(4 * 4 * 4, 0)
+        let metrics = empty_frame_metrics()
+        assert Sdl3Sys.present_bgra(0, bgra, 4, 4, 16, mut metrics) == -1
+        assert Sdl3Sys.present_bgra(0xDEAD_BEEF, bgra, 4, 4, 16, mut metrics) == -1
+        assert Sdl3Sys.present_decoder_frame(0, 0, mut metrics) == -2
+
+        let events: Vec<InputEvent> = Vec.filled(4, empty_input_event())
+        assert Sdl3Sys.poll_events(0, mut events, 4) == -1
+        assert Sdl3Sys.poll_events(0xDEAD_BEEF, mut events, 4) == -1
+
+        assert Sdl3Sys.set_icon_rgba(0, bgra, 4, 4) == -1
+        assert Sdl3Sys.set_fullscreen(0, 1) == -1
+        assert Sdl3Sys.set_relative_mouse(0, 1) == -1
+
+        let clip_buf: Vec<u8> = Vec.filled(64, 0)
+        assert Sdl3Sys.get_clipboard(0, mut clip_buf, 64) == -1
+        assert Sdl3Sys.set_title(0, c"hydraulics") == -1
+        assert Sdl3Sys.set_clipboard(0, c"hello") == -1
+
+        Sdl3Sys.close(0)
+        Sdl3Sys.close(0xDEAD_BEEF)
+    }
+}
+
+test "sdl3 wrapper rejects bad arguments cleanly" {
+    provide { Sdl3Sys } {
+        let zero_open_rejected = try {
+            let w = Sdl3Window.open("test", 0, 100)?
+            Sdl3Window.close(move w)
+            false
+        } catch {
+            Sdl3Error.InvalidArg => true
+            Sdl3Error.Unavailable => false
+            Sdl3Error.InvalidHandle => false
+            Sdl3Error.InteriorNul => false
+            Sdl3Error.Failed { code: _ } => false
+        }
+        assert zero_open_rejected
+
+        let nul_open_rejected = try {
+            let w = Sdl3Window.open("bad\0title", 64, 64)?
+            Sdl3Window.close(move w)
+            false
+        } catch {
+            Sdl3Error.InteriorNul => true
+            Sdl3Error.Unavailable => false
+            Sdl3Error.InvalidArg => false
+            Sdl3Error.InvalidHandle => false
+            Sdl3Error.Failed { code: _ } => false
+        }
+        assert nul_open_rejected
+    }
+}

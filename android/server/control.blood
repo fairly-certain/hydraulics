@@ -1,0 +1,307 @@
+namespace hydraulics.server
+
+/// Zero-allocation header sizing result for a streaming control message buffer.
+@derive(Copy, Eq, Show)
+pub enum ControlFrameProbe {
+    NeedMore
+    Ready { msg_type: u8, frame_len: u64 }
+}
+
+/// Bounds-checks the leading control message header without allocating heap memory.
+/// Rejects unknown types and oversized variable-length payloads before waiting or allocating.
+@budget(max_heap_allocs: 0)
+pub fn parse_control_msg_header(raw: [u8]) -> ControlFrameProbe fails { hydraulics.proto.WireError } {
+    if raw.is_empty() {
+        return .NeedMore
+    }
+    let msg_type = raw[0]
+    match msg_type {
+        0 => if raw.len() < 14 { .NeedMore } else { .Ready { msg_type, frame_len: 14 } }
+        1 => {
+            if raw.len() < 5 {
+                return .NeedMore
+            }
+            let len = std.bytes.load_u32_be(raw, 1).to_u64()
+            if len > hydraulics.proto.CONTROL_MSG_INJECT_TEXT_MAX_LEN {
+                fail .MessageTooLarge
+            }
+            let total = 5 + len
+            if raw.len() < total { .NeedMore } else { .Ready { msg_type, frame_len: total } }
+        }
+        2 => if raw.len() < 32 { .NeedMore } else { .Ready { msg_type, frame_len: 32 } }
+        3 => if raw.len() < 21 { .NeedMore } else { .Ready { msg_type, frame_len: 21 } }
+        4 => if raw.len() < 2 { .NeedMore } else { .Ready { msg_type, frame_len: 2 } }
+        5 | 6 | 7 | 11 | 15 | 17 | 19 | 20 => .Ready { msg_type, frame_len: 1 }
+        8 => {
+            if raw.len() < 2 {
+                return .NeedMore
+            }
+            if raw[1] > 2 {
+                fail .InvalidHeader
+            }
+            .Ready { msg_type, frame_len: 2 }
+        }
+        9 => {
+            if raw.len() < 14 {
+                return .NeedMore
+            }
+            let len = std.bytes.load_u32_be(raw, 10).to_u64()
+            if len > hydraulics.proto.CONTROL_MSG_CLIPBOARD_MAX_LEN {
+                fail .MessageTooLarge
+            }
+            let total = 14 + len
+            if raw.len() < total { .NeedMore } else { .Ready { msg_type, frame_len: total } }
+        }
+        10 | 18 => if raw.len() < 2 { .NeedMore } else { .Ready { msg_type, frame_len: 2 } }
+        12 => {
+            if raw.len() < 8 {
+                return .NeedMore
+            }
+            let name_len = raw[7].to_u64()
+            if name_len > hydraulics.proto.CONTROL_MSG_UHID_NAME_MAX_LEN {
+                fail .MessageTooLarge
+            }
+            let desc_len_off = 8 + name_len
+            if raw.len() < desc_len_off + 2 {
+                return .NeedMore
+            }
+            let desc_len = std.bytes.load_u16_be(raw, desc_len_off).to_u64()
+            let total = desc_len_off + 2 + desc_len
+            if total > hydraulics.proto.MSG_MAX_SIZE {
+                fail .MessageTooLarge
+            }
+            if raw.len() < total { .NeedMore } else { .Ready { msg_type, frame_len: total } }
+        }
+        13 => {
+            if raw.len() < 5 {
+                return .NeedMore
+            }
+            let len = std.bytes.load_u16_be(raw, 3).to_u64()
+            let total = 5 + len
+            if total > hydraulics.proto.MSG_MAX_SIZE {
+                fail .MessageTooLarge
+            }
+            if raw.len() < total { .NeedMore } else { .Ready { msg_type, frame_len: total } }
+        }
+        14 => if raw.len() < 3 { .NeedMore } else { .Ready { msg_type, frame_len: 3 } }
+        16 => {
+            if raw.len() < 2 {
+                return .NeedMore
+            }
+            let total = 2 + raw[1].to_u64()
+            if raw.len() < total { .NeedMore } else { .Ready { msg_type, frame_len: total } }
+        }
+        21 => if raw.len() < 5 { .NeedMore } else { .Ready { msg_type, frame_len: 5 } }
+        22 => {
+            if raw.len() < 5 {
+                return .NeedMore
+            }
+            let len = std.bytes.load_u32_be(raw, 1).to_u64()
+            if len > hydraulics.proto.CONTROL_MSG_SCAN_FILE_MAX_LEN {
+                fail .MessageTooLarge
+            }
+            let total = 5 + len
+            if raw.len() < total { .NeedMore } else { .Ready { msg_type, frame_len: total } }
+        }
+        _ => fail .UnknownMessageType
+    }
+}
+
+/// Decodes one scrcpy v5.2 control message using the shared `hydraulics.proto` codec.
+pub fn decode_control_message(raw: [u8]) -> hydraulics.proto.ControlDecodeResult fails { hydraulics.proto.WireError } {
+    hydraulics.proto.deserialize_control_msg(raw)?
+}
+
+/// Encodes a server-to-client `DeviceMessage` using `hydraulics.proto`.
+pub fn encode_device_message(
+    msg: hydraulics.proto.DeviceMessage,
+    mut out: std.bytes.Bytes,
+) fails { hydraulics.proto.WireError } {
+    hydraulics.proto.serialize_device_msg(msg, mut out)?
+}
+
+/// Writes the 5-byte big-endian `DeviceMessage.Clipboard` header into `out5` with zero allocations.
+@budget(max_heap_allocs: 0)
+pub fn encode_device_clipboard_header(text_len: u32, mut out5: [u8]) -> bool {
+    if out5.len() < 5 || text_len.to_u64() > hydraulics.proto.DEVICE_MSG_CLIPBOARD_MAX_LEN {
+        return false
+    }
+    out5[0] = hydraulics.proto.DEVICE_MSG_TYPE_CLIPBOARD
+    out5[1] = (text_len >> 24).to_u8()
+    out5[2] = ((text_len >> 16) & 0xff).to_u8()
+    out5[3] = ((text_len >> 8) & 0xff).to_u8()
+    out5[4] = (text_len & 0xff).to_u8()
+    true
+}
+
+/// Writes the 9-byte big-endian `DeviceMessage.AckClipboard` frame into `out9` with zero allocations.
+@budget(max_heap_allocs: 0)
+pub fn encode_ack_clipboard_frame(sequence: u64, mut out9: [u8]) -> bool {
+    if out9.len() < 9 {
+        return false
+    }
+    out9[0] = hydraulics.proto.DEVICE_MSG_TYPE_ACK_CLIPBOARD
+    out9[1] = ((sequence >> 56) & 0xff).to_u8()
+    out9[2] = ((sequence >> 48) & 0xff).to_u8()
+    out9[3] = ((sequence >> 40) & 0xff).to_u8()
+    out9[4] = ((sequence >> 32) & 0xff).to_u8()
+    out9[5] = ((sequence >> 24) & 0xff).to_u8()
+    out9[6] = ((sequence >> 16) & 0xff).to_u8()
+    out9[7] = ((sequence >> 8) & 0xff).to_u8()
+    out9[8] = (sequence & 0xff).to_u8()
+    true
+}
+
+/// Writes the 5-byte big-endian `DeviceMessage.UhidOutput` header into `out5` with zero allocations.
+@budget(max_heap_allocs: 0)
+pub fn encode_uhid_output_header(id: u16, data_len: u16, mut out5: [u8]) -> bool {
+    if out5.len() < 5 {
+        return false
+    }
+    out5[0] = hydraulics.proto.DEVICE_MSG_TYPE_UHID_OUTPUT
+    out5[1] = (id >> 8).to_u8()
+    out5[2] = (id & 0xff).to_u8()
+    out5[3] = (data_len >> 8).to_u8()
+    out5[4] = (data_len & 0xff).to_u8()
+    true
+}
+
+/// Server-side control helper combining `PointersState`, `ResizeDebouncer`, and `KeyComposition`
+/// from `hydraulics.core`.
+pub struct ControlState {
+    pub pointers: hydraulics.core.PointersState
+    pub resize_debouncer: hydraulics.core.ResizeDebouncer
+    pub inverse_transform: Option<hydraulics.core.AffineMatrix>
+    pub video_size: hydraulics.core.Size
+    pub device_size: hydraulics.core.Size
+}
+
+/// Creates a server control state with empty pointer table and identity coordinate mapping.
+pub fn ControlState.new(
+    video_size: hydraulics.core.Size,
+    device_size: hydraulics.core.Size,
+) -> ControlState {
+    ControlState {
+        pointers: hydraulics.core.PointersState.new()
+        resize_debouncer: hydraulics.core.ResizeDebouncer.new()
+        inverse_transform: .None
+        video_size
+        device_size
+    }
+}
+
+/// Maps a client video-space point into device pixel coordinates, matching `PositionMapper.java`.
+pub fn ControlState.map_position(
+    s: ControlState,
+    pos: hydraulics.proto.Position,
+) -> Option<hydraulics.core.PointI32> {
+    if pos.screen_size.width.to_u32() != s.video_size.width
+        || pos.screen_size.height.to_u32() != s.video_size.height
+    {
+        return .None
+    }
+    if s.video_size.width == 0 || s.video_size.height == 0 {
+        return .None
+    }
+    match s.inverse_transform {
+        .None => {
+            if s.device_size.width == 0 || s.device_size.height == 0 {
+                return .None
+            }
+            let x = (pos.point.x.to_i64() * s.device_size.width.to_i64()) / s.video_size.width.to_i64()
+            let y = (pos.point.y.to_i64() * s.device_size.height.to_i64()) / s.video_size.height.to_i64()
+            .Some(hydraulics.core.PointI32 { x: x.to_i32(), y: y.to_i32() })
+        }
+        .Some(inv) => {
+            let full = hydraulics.core.AffineMatrix.ndc_to_pixels(s.device_size)
+                .multiply(inv)
+                .multiply(hydraulics.core.AffineMatrix.ndc_from_pixels(s.video_size))
+            .Some(full.apply_i32(hydraulics.core.PointI32 { x: pos.point.x, y: pos.point.y }))
+        }
+    }
+}
+
+/// Decomposes a Unicode scalar via `hydraulics.core.KeyComposition` for dead-key text injection.
+pub fn ControlState.decompose_char(scalar: u32) -> Option<hydraulics.core.DecomposedKey> {
+    hydraulics.core.KeyComposition.decompose(scalar)
+}
+
+/// Linear handle wrapping a single native Linux `/dev/uhid` file descriptor.
+pub linear struct UhidDevice {
+    pub id: u16
+    priv fd: i32
+}
+
+/// Opens `/dev/uhid` and emits `UHID_CREATE2` for a virtual HID device.
+pub fn UhidDevice.create(
+    id: u16,
+    vendor_id: u16,
+    product_id: u16,
+    name: str,
+    phys: str,
+    report_desc: [u8],
+) -> UhidDevice needs { Sys } fails { TransportError } {
+    if report_desc.len() > 4096 {
+        fail .InvalidArg
+    }
+    let fd = Sys.uhid_create(
+        vendor_id,
+        product_id,
+        name,
+        name.len(),
+        phys,
+        phys.len(),
+        report_desc,
+        report_desc.len(),
+    )
+    if fd < 0 {
+        fail .Syscall { errno: -fd }
+    }
+    UhidDevice { id, fd }
+}
+
+/// Sends a raw HID input report via `UHID_INPUT2` with zero JNI calls.
+pub fn UhidDevice.write_input(dev: UhidDevice, report: [u8]) needs { Sys } fails { TransportError } {
+    if dev.fd < 0 {
+        fail .InvalidHandle
+    }
+    if report.is_empty() || report.len() > 4096 {
+        fail .InvalidArg
+    }
+    let rc = Sys.uhid_input(dev.fd, report, report.len())
+    if rc < 0 {
+        fail .Syscall { errno: -rc }
+    }
+}
+
+/// Attempts a non-blocking read of one `UHID_OUTPUT` report. Returns `.None` when no output event is ready.
+pub fn UhidDevice.read_output(
+    dev: UhidDevice,
+    mut out_buf: [u8],
+) -> Option<u64> needs { Sys } fails { TransportError } {
+    if dev.fd < 0 {
+        fail .InvalidHandle
+    }
+    let len_slot: [u64; 1] = [0]
+    let rc = Sys.uhid_read_output(dev.fd, mut out_buf, out_buf.len(), mut len_slot)
+    if rc == 0 {
+        return .None
+    }
+    if rc < 0 {
+        let err = -rc
+        // EAGAIN / EWOULDBLOCK on non-blocking fd.
+        if err == 11 {
+            return .None
+        }
+        fail .Syscall { errno: err }
+    }
+    .Some(len_slot[0])
+}
+
+/// Closes `/dev/uhid`, unregistering and destroying the virtual HID device in the kernel.
+pub fn UhidDevice.destroy(move dev: UhidDevice) needs { Sys } {
+    let UhidDevice { id: _, fd } = dev
+    if fd >= 0 {
+        let _ = Sys.uhid_destroy(fd)
+    }
+}

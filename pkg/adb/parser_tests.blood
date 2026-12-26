@@ -1,0 +1,431 @@
+namespace hydraulics.adb
+
+const BENCH_DEVICES_FIXTURE: str = "* daemon not running; starting now at tcp:5037\n* daemon started successfully\nadb server version (41) doesn't match this client (39); killing...\nList of devices attached\r\n0123456789abcdef\tdevice usb:2-1 product:komodo model:Pixel_9_Pro device:komodo transport_id:1\r\n192.168.1.42:5555\toffline transport_id:2\r\nemulator-5554\tdevice product:sdk_gphone64_x86_64 model:sdk_gphone64_x86_64 device:emu64xa transport_id:3\r\nmy dev serial\tno permissions; see [http://developer.android.com/tools/device.html]\r\n"
+
+const BENCH_IP_ROUTE_FIXTURE: str = "10.0.2.0/24 dev eth0 proto kernel scope link src 10.0.2.15\r\n192.168.1.0/24 dev wlan0  proto kernel  scope link  src 192.168.1.87\r\n"
+
+@budget(max_heap_allocs: 0)
+priv fn budget_parse_device_ip_span(raw: [u8]) -> Option<ByteSpan> {
+    parse_device_ip_span(raw)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_parse_device_ip_view(raw: str) -> Option<view str> from { raw } {
+    parse_device_ip_view(raw)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_classify_serial(serial: str) -> DeviceType {
+    classify_serial(serial)
+}
+
+priv fn format_devices(devices: [Device]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..devices.len() {
+        if i > 0 {
+            out.push_byte(';')
+        }
+        let d = devices[i]
+        out.push_str(d.serial)
+        out.push_byte('|')
+        out.push_str(d.state)
+        out.push_byte('|')
+        if d.model is .Some(m) {
+            out.push_str(m)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn assert_devices_case(input: str, expected_ok: bool, expected_out: str) {
+    match parse_devices(input) {
+        .Some(devs) => {
+            assert expected_ok
+            assert format_devices(devs) == expected_out
+        }
+        .None => assert !expected_ok,
+    }
+}
+
+priv fn assert_ip_case(input: str, expected_ok: bool, expected_out: str) {
+    let got_owned = parse_device_ip(input)
+    let got_view = budget_parse_device_ip_view(input)
+    let got_span = budget_parse_device_ip_span(input)
+    if expected_ok {
+        assert got_owned is .Some(ip) && ip == expected_out
+        assert got_view is .Some(v) && v == expected_out
+        assert got_span is .Some(sp) && input[sp.start..sp.end] == expected_out
+    } else {
+        assert got_owned is .None
+        assert got_view is .None
+        assert got_span is .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frozen oracle: all 23 vectors from harness/fixtures/adb_parser_v52.tsv
+// ---------------------------------------------------------------------------
+
+test "adb_parser_v52 all 14 parse_devices vectors match upstream" {
+    // 1. test_adb_devices
+    assert_devices_case(
+        "List of devices attached\n0123456789abcdef\tdevice usb:2-1 product:MyProduct model:MyModel device:MyDevice transport_id:1\n192.168.1.1:5555\tdevice product:MyWifiProduct model:MyWifiModel device:MyWifiDevice trandport_id:2\n",
+        true,
+        "0123456789abcdef|device|MyModel;192.168.1.1:5555|device|MyWifiModel",
+    )
+    // 2. test_adb_devices_cr
+    assert_devices_case(
+        "List of devices attached\r\n0123456789abcdef\tdevice usb:2-1 product:MyProduct model:MyModel device:MyDevice transport_id:1\r\n192.168.1.1:5555\tdevice product:MyWifiProduct model:MyWifiModel device:MyWifiDevice trandport_id:2\r\n",
+        true,
+        "0123456789abcdef|device|MyModel;192.168.1.1:5555|device|MyWifiModel",
+    )
+    // 3. test_adb_devices_daemon_start
+    assert_devices_case(
+        "* daemon not running; starting now at tcp:5037\n* daemon started successfully\nList of devices attached\n0123456789abcdef\tdevice usb:2-1 product:MyProduct model:MyModel device:MyDevice transport_id:1\n",
+        true,
+        "0123456789abcdef|device|MyModel",
+    )
+    // 4. test_adb_devices_daemon_start_mixed
+    assert_devices_case(
+        "List of devices attached\nadb server version (41) doesn't match this client (39); killing...\n* daemon started successfully *\n0123456789abcdef\tunauthorized usb:1-1\n87654321\tdevice usb:2-1 product:MyProduct model:MyModel device:MyDevice\n",
+        true,
+        "0123456789abcdef|unauthorized|;87654321|device|MyModel",
+    )
+    // 5. test_adb_devices_without_eol
+    assert_devices_case(
+        "List of devices attached\n0123456789abcdef\tdevice usb:2-1 product:MyProduct model:MyModel device:MyDevice transport_id:1",
+        true,
+        "0123456789abcdef|device|MyModel",
+    )
+    // 6. test_adb_devices_without_header
+    assert_devices_case(
+        "0123456789abcdef\tdevice usb:2-1 product:MyProduct model:MyModel device:MyDevice transport_id:1\n",
+        false,
+        "",
+    )
+    // 7. test_adb_devices_corrupted
+    assert_devices_case(
+        "List of devices attached\ncorrupted_garbage\n",
+        true,
+        "",
+    )
+    // 8. test_adb_devices_spaces
+    assert_devices_case(
+        "List of devices attached\n0123456789abcdef       unauthorized usb:1-4 transport_id:3\n",
+        true,
+        "0123456789abcdef|unauthorized|",
+    )
+    // 9. test_adb_devices_no_permissions
+    assert_devices_case(
+        "List of devices attached\n0123456789abcdef\tno permissions (missing udev rules? user is in the plugdev group); see [http://developer.android.com/tools/device.html] usb:1-4 transport_id:3\n",
+        true,
+        "0123456789abcdef|no permissions|",
+    )
+    // 10. test_adb_devices_no_permissions_spaces
+    assert_devices_case(
+        "List of devices attached\n0123456789abcdef       no permissions (missing udev rules? user is in the plugdev group); see [http://developer.android.com/tools/device.html] usb:1-4 transport_id:3\n",
+        true,
+        "0123456789abcdef|no permissions|",
+    )
+    // 11. test_adb_devices_no_permissions_in_serial
+    assert_devices_case(
+        "List of devices attached\nadb-no permissions (2)._adb-tls-connect._tcp device model:Pixel_10_Pro transport_id:3\n0123456789abcdef permissions\nno permissions\n",
+        true,
+        "adb-no permissions (2)._adb-tls-connect._tcp|device|Pixel_10_Pro",
+    )
+    // 12. test_adb_devices_no_permissions_semicolon
+    assert_devices_case(
+        "List of devices attached\n0123456789abcdef       no permissions; see [http://developer.android.com/tools/device.html] usb:1-4 transport_id:3\n",
+        true,
+        "0123456789abcdef|no permissions|",
+    )
+    // 13. test_adb_devices_serial_with_spaces
+    assert_devices_case(
+        "List of devices attached\nadb-0123456789AB-CDdefg (2)._adb-tls-connect._tcp device product:blazer model:Pixel_10_Pro device:blazer transport_id:3\n",
+        true,
+        "adb-0123456789AB-CDdefg (2)._adb-tls-connect._tcp|device|Pixel_10_Pro",
+    )
+    // 14. test_adb_devices_with_devpath_without_colon
+    assert_devices_case(
+        "List of devices attached\n12345678               device 3-1 product:manet model:23117RK66C device:manet transport_id:2\n",
+        true,
+        "12345678|device|23117RK66C",
+    )
+}
+
+test "adb_parser_v52 all 9 parse_device_ip vectors match upstream" {
+    // 15. test_get_ip_single_line
+    assert_ip_case(
+        "192.168.1.0/24 dev wlan0  proto kernel  scope link  src 192.168.12.34\r\r\n",
+        true,
+        "192.168.12.34",
+    )
+    // 16. test_get_ip_single_line_without_eol
+    assert_ip_case(
+        "192.168.1.0/24 dev wlan0  proto kernel  scope link  src 192.168.12.34",
+        true,
+        "192.168.12.34",
+    )
+    // 17. test_get_ip_single_line_with_trailing_space
+    assert_ip_case(
+        "192.168.1.0/24 dev wlan0  proto kernel  scope link  src 192.168.12.34 \n",
+        true,
+        "192.168.12.34",
+    )
+    // 18. test_get_ip_multiline_first_ok
+    assert_ip_case(
+        "192.168.1.0/24 dev wlan0  proto kernel  scope link  src 192.168.1.2\r\n10.0.0.0/24 dev rmnet  proto kernel  scope link  src 10.0.0.2\r\n",
+        true,
+        "192.168.1.2",
+    )
+    // 19. test_get_ip_multiline_second_ok
+    assert_ip_case(
+        "10.0.0.0/24 dev rmnet  proto kernel  scope link  src 10.0.0.3\r\n192.168.1.0/24 dev wlan0  proto kernel  scope link  src 192.168.1.3\r\n",
+        true,
+        "192.168.1.3",
+    )
+    // 20. test_get_ip_multiline_second_ok_without_cr
+    assert_ip_case(
+        "10.0.0.0/24 dev rmnet  proto kernel  scope link  src 10.0.0.3\n192.168.1.0/24 dev wlan0  proto kernel  scope link  src 192.168.1.3\n",
+        true,
+        "192.168.1.3",
+    )
+    // 21. test_get_ip_no_wlan
+    assert_ip_case(
+        "192.168.1.0/24 dev rmnet  proto kernel  scope link  src 192.168.12.34\r\r\n",
+        false,
+        "",
+    )
+    // 22. test_get_ip_no_wlan_without_eol
+    assert_ip_case(
+        "192.168.1.0/24 dev rmnet  proto kernel  scope link  src 192.168.12.34",
+        false,
+        "",
+    )
+    // 23. test_get_ip_truncated
+    assert_ip_case(
+        "192.168.1.0/24 dev rmnet  proto kernel  scope link  src \n",
+        false,
+        "",
+    )
+}
+
+test "classify_serial and parse_devices_spans cover usb, tcpip, emulator, and mdns" {
+    assert budget_classify_serial("0123456789abcdef") == .Usb
+    assert budget_classify_serial("192.168.1.42:5555") == .TcpIp
+    assert budget_classify_serial("emulator-5554") == .Emulator
+    assert budget_classify_serial("adb-0123456789AB-CDdefg (2)._adb-tls-connect._tcp") == .Mdns
+
+    let spans: Vec<DeviceSpan> = []
+    assert parse_devices_spans(BENCH_DEVICES_FIXTURE, mut spans)
+    assert spans.len() == 4
+    assert spans[0].device_type == .Usb
+    assert spans[1].device_type == .TcpIp
+    assert spans[2].device_type == .Emulator
+    assert spans[3].device_type == .Usb
+    assert BENCH_DEVICES_FIXTURE[spans[0].serial.start..spans[0].serial.end] == "0123456789abcdef"
+    assert BENCH_DEVICES_FIXTURE[spans[3].state.start..spans[3].state.end] == "no permissions"
+
+    let parsed = parse_devices(BENCH_DEVICES_FIXTURE)
+    assert parsed is .Some(devs) && devs.len() == 4
+    assert parse_devices("") is .None
+}
+
+// ---------------------------------------------------------------------------
+// Mutation-tested parser oracle (verify.breaks)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum ParserMutant {
+    Clean
+    SkipHeaderCheck
+    SkipWlanCheck
+    WrongIpColumn
+    DropNoPermissions
+}
+
+priv fn parse_devices_mutant(raw: str, mutant: ParserMutant) -> Option<Vec<Device>> {
+    if mutant is .Clean {
+        return parse_devices(raw)
+    }
+    let total = raw.len()
+    let header_found = mutant is .SkipHeaderCheck
+    let devices: Vec<Device> = if header_found { Vec.with_capacity(4) } else { [] }
+    let pos: u64 = 0
+    while pos < total {
+        let nl = find_line_end(raw, pos)
+        let line_start = pos
+        pos = if nl < total { nl + 1 } else { total }
+
+        if !header_found {
+            if bytes_starts_with_at(raw, line_start, nl, DEVICES_HEADER) {
+                header_found = true
+                devices = Vec.with_capacity(4)
+            }
+            continue
+        }
+
+        let line_end = strip_trailing_cr(raw, line_start, nl)
+        if parse_device_line(raw, line_start, line_end) is .Some(span) {
+            if (mutant is .DropNoPermissions) && raw[span.state.start..span.state.end] == "no permissions" {
+                continue
+            }
+            let model: Option<str> = match span.model {
+                .Some(m) => .Some(owned_slice(raw, m.start, m.end)),
+                .None => .None,
+            }
+            devices.push(Device {
+                serial: owned_slice(raw, span.serial.start, span.serial.end)
+                state: owned_slice(raw, span.state.start, span.state.end)
+                model
+                device_type: span.device_type
+            })
+        }
+    }
+    if header_found {
+        .Some(move devices)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_device_ip_mutant(raw: str, mutant: ParserMutant) -> Option<str> {
+    if mutant is .Clean {
+        return parse_device_ip(raw)
+    }
+    let total = raw.len()
+    let pos: u64 = 0
+    while pos < total {
+        let nl = find_line_end(raw, pos)
+        let line_start = pos
+        pos = if nl < total { nl + 1 } else { total }
+        let line_end = strip_trailing_cr(raw, line_start, nl)
+
+        let .Some(dev_start) = index_of_space_column(raw, line_start, line_end, 2) else { continue }
+        let ip_col: u64 = if mutant is .WrongIpColumn { 5 } else { 6 }
+        let .Some(ip_start) = index_of_space_column(raw, dev_start, line_end, ip_col) else { continue }
+
+        let dev_end = token_end_ws(raw, dev_start, line_end)
+        if !(mutant is .SkipWlanCheck) && !bytes_starts_with_at(raw, dev_start, dev_end, WLAN_PREFIX) {
+            continue
+        }
+        let ip_end = token_end_ws(raw, ip_start, line_end)
+        if ip_end > ip_start {
+            return .Some(owned_slice(raw, ip_start, ip_end))
+        }
+    }
+    .None
+}
+
+priv fn run_parser_oracle(move suite: str, mutant: ParserMutant) -> verify.Proof<()> {
+    verify.check(verify.TrialOptions { name: move suite, seed: 52, trials: 1 }) { mut _t =>
+        let no_hdr_ok = parse_devices_mutant("0123456789abcdef\tdevice\n", mutant) is .None
+        let no_perm_ok = match parse_devices_mutant(
+            "List of devices attached\n0123456789abcdef       no permissions; see [http://developer.android.com/tools/device.html] usb:1-4\n",
+            mutant,
+        ) {
+            .Some(devs) => format_devices(devs) == "0123456789abcdef|no permissions|",
+            .None => false,
+        }
+        let non_wlan_ok = parse_device_ip_mutant(
+            "192.168.1.0/24 dev rmnet proto kernel scope link src 10.0.0.1\n",
+            mutant,
+        ) is .None
+        let col_ok = parse_device_ip_mutant(
+            "192.168.1.0/24 dev wlan0  proto kernel  scope link  src 192.168.12.34\r\r\n",
+            mutant,
+        ) is .Some(ip) && ip == "192.168.12.34"
+        no_hdr_ok && no_perm_ok && non_wlan_ok && col_ok
+    }
+}
+
+test "adb parser oracle catches header, permissions, wlan, and column mutants" {
+    run_parser_oracle("adb_parser_clean", .Clean).assert_ok()
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("skip_header_check", run_parser_oracle("p_hdr", .SkipHeaderCheck), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("drop_no_permissions", run_parser_oracle("p_perm", .DropNoPermissions), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("skip_wlan_check", run_parser_oracle("p_wlan", .SkipWlanCheck), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+        verify.breaks("wrong_ip_column", run_parser_oracle("p_col", .WrongIpColumn), op: .Some("property"), kind: .Some(.Custom("falsified"))),
+    ]
+    verify.assert_all_break(checks)
+}
+
+// ---------------------------------------------------------------------------
+// FNV-1a parity checksum & benchmark (matching bench_scrcpy_c adb-parse)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn fnv1a_byte(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * 0x100000001b3
+}
+
+@overflow(wrap)
+priv fn fnv1a_u64(h: u64, v: u64) -> u64 {
+    (h ^ v) * 0x100000001b3
+}
+
+priv fn fnv1a_bytes(h: u64, data: [u8]) -> u64 {
+    let acc = h
+    for i in 0..data.len() {
+        acc = fnv1a_byte(acc, data[i])
+    }
+    acc
+}
+
+priv fn adb_parse_step(h: u64, devices_raw: str, ip_raw: str) -> u64 {
+    let dlen = std.u64.black_box(devices_raw.len())
+    let ilen = std.u64.black_box(ip_raw.len())
+    let dview: view str = devices_raw[0..dlen]
+    let iview: view str = ip_raw[0..ilen]
+    let acc = h
+    match parse_devices(dview) {
+        .Some(devs) => {
+            acc = fnv1a_byte(acc, 1)
+            acc = fnv1a_u64(acc, devs.len())
+            for k in 0..devs.len() {
+                if devs.get_view(k) is .Some(entry) {
+                    acc = fnv1a_bytes(acc, entry.serial)
+                    acc = fnv1a_bytes(acc, entry.state)
+                    if entry.model is .Some(m) {
+                        acc = fnv1a_bytes(acc, m)
+                    }
+                }
+            }
+        }
+        .None => {
+            acc = fnv1a_byte(acc, 0)
+            acc = fnv1a_u64(acc, 0)
+        }
+    }
+    match parse_device_ip_view(iview) {
+        .Some(ip) => {
+            acc = fnv1a_byte(acc, 1)
+            acc = fnv1a_bytes(acc, ip)
+        }
+        .None => {
+            acc = fnv1a_byte(acc, 0)
+        }
+    }
+    acc
+}
+
+priv fn adb_parse_checksum(iters: u64) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for _ in 0..iters {
+        h = adb_parse_step(h, BENCH_DEVICES_FIXTURE, BENCH_IP_ROUTE_FIXTURE)
+    }
+    h
+}
+
+/// Benchmark matching `bench_scrcpy_c adb-parse`.
+pub fn bench_adb_parse(mut b: std.perf.Bencher) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    while b.step() {
+        h = adb_parse_step(h, BENCH_DEVICES_FIXTURE, BENCH_IP_ROUTE_FIXTURE)
+    }
+    h
+}
+
+test "adb_parse checksum matches bench_scrcpy_c oracle" {
+    assert adb_parse_checksum(1_000_000) == 4676859270750982501
+}

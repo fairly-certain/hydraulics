@@ -1,0 +1,2268 @@
+namespace hydraulics
+
+const TOK_WAYLAND: u64 = 5
+const SDL_POLL_INTERVAL_NS: u64 = 8_000_000
+const DEFAULT_MAX_WINDOW_EDGE: u32 = 960
+const INPUT_EVENT_BATCH: u64 = 32
+const EV_FLAG_REPEAT: u32 = 1
+const EV_FLAG_FROM_TOUCH: u32 = 4
+const EV_FLAG_CLIPBOARD_OWNER: u32 = 1
+const CLIPBOARD_MAX_BYTES_WITH_NUL: u32 = 262_131
+
+pub linear enum ActiveDecoder {
+    None
+    Open(hydraulics.media.native.VideoDecoder)
+}
+
+pub fn ActiveDecoder.close(move d: ActiveDecoder) needs { hydraulics.media.native.VkWlSys } {
+    match move d {
+        .None => ()
+        .Open(dec) => dec.close()
+    }
+}
+
+pub linear enum ActiveV4l2 {
+    None
+    Open(hydraulics.media.native.V4l2Sink)
+}
+
+pub fn ActiveV4l2.close(move s: ActiveV4l2) needs { hydraulics.media.native.IoSinkSys } {
+    match move s {
+        .None => ()
+        .Open(sink) => sink.close()
+    }
+}
+
+pub fn open_v4l2_sink(
+    dev_path: str,
+    width: u32,
+    height: u32,
+) -> Result<hydraulics.media.native.V4l2Sink, str> needs { hydraulics.media.native.IoSinkSys } {
+    match try hydraulics.media.native.V4l2Sink.open(dev_path, width, height) {
+        .Ok(sink) => .Ok(move sink)
+        .Err(e) => .Err("failed opening V4L2 sink '$dev_path': ${e}"),
+    }
+}
+
+pub fn write_v4l2_from_decoder(
+    mut v4l2_state: ActiveV4l2,
+    dec: hydraulics.media.native.VideoDecoder,
+) -> Result<(), str> needs { hydraulics.media.native.IoSinkSys } {
+    match move std.mem.replace(mut v4l2_state, .None) {
+        .None => .Ok(())
+        .Open(sink) => {
+            let res = match try sink.write_decoder_frame(dec) {
+                .Ok(()) => .Ok(())
+                .Err(e) => .Err("v4l2 write_decoder_frame failed: ${e}"),
+            }
+            ActiveV4l2.close(std.mem.replace(mut v4l2_state, .Open(move sink)))
+            res
+        }
+    }
+}
+
+pub fn decode_and_write_v4l2(
+    mut dec_state: ActiveDecoder,
+    mut v4l2_state: ActiveV4l2,
+    payload: [u8],
+    pts_us: u64,
+) -> Result<(), str> needs {
+    hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.IoSinkSys,
+} {
+    match move std.mem.replace(mut dec_state, .None) {
+        .None => .Ok(())
+        .Open(dec) => {
+            let res = match try dec.decode_packet(payload, pts_us.to_i64(), false) {
+                .Ok(.Some(_)) => write_v4l2_from_decoder(mut v4l2_state, dec)
+                .Ok(.None) => .Ok(())
+                .Err(e) => .Err("v4l2 decode_packet failed: ${e}"),
+            }
+            ActiveDecoder.close(std.mem.replace(mut dec_state, .Open(move dec)))
+            res
+        }
+    }
+}
+
+pub linear enum ActiveWindow {
+    None
+    Wayland(hydraulics.media.native.WaylandWindow)
+    Sdl3(hydraulics.media.native.Sdl3Window)
+}
+
+pub fn ActiveWindow.close(move w: ActiveWindow) needs { hydraulics.media.native.VkWlSys, hydraulics.media.native.Sdl3Sys } {
+    match move w {
+        .None => ()
+        .Wayland(win) => win.close()
+        .Sdl3(win) => win.close()
+    }
+}
+
+pub fn hwdec_to_native(mode: hydraulics.core.HwdecMode) -> u32 {
+    match mode {
+        .Auto => 0
+        .VulkanVideo => 1
+        .Vaapi => 2
+        .VideoToolbox => 3
+        .Disabled | .D3d11va => 5
+    }
+}
+
+priv fn dec_backend_label(tag: u32) -> str {
+    match tag {
+        hydraulics.media.native.DEC_VULKAN_VIDEO => "Vulkan-Video"
+        hydraulics.media.native.DEC_VAAPI => "VA-API"
+        hydraulics.media.native.DEC_VIDEOTOOLBOX => "VideoToolbox"
+        hydraulics.media.native.DEC_D3D11VA => "D3D11VA"
+        hydraulics.media.native.DEC_SOFTWARE => "Software"
+        _ => "Unknown"
+    }
+}
+
+priv fn present_backend_label(tag: u32) -> str {
+    match tag {
+        hydraulics.media.native.PRESENT_VULKAN_WAYLAND => "Vulkan-Wayland"
+        hydraulics.media.native.PRESENT_WAYLAND_SHM => "Wayland-SHM"
+        hydraulics.media.native.PRESENT_SDL3 => "SDL3"
+        hydraulics.media.native.PRESENT_HEADLESS => "Headless"
+        _ => "Unknown"
+    }
+}
+
+priv fn compute_initial_window_size(
+    options: hydraulics.core.Options,
+    video_w: u32,
+    video_h: u32,
+) -> (u32, u32) {
+    let req_w = options.window_w.to_u32()
+    let req_h = options.window_h.to_u32()
+    if req_w > 0 && req_h > 0 {
+        return (req_w, req_h)
+    }
+    if video_w == 0 || video_h == 0 {
+        let w = if req_w > 0 { req_w } else { 640 }
+        let h = if req_h > 0 { req_h } else { 480 }
+        return (w, h)
+    }
+    if req_w > 0 {
+        let h = std.num.max(1, (video_h.to_u64() * req_w.to_u64()) / video_w.to_u64()).to_u32()
+        return (req_w, std.num.min(h, 16_384))
+    }
+    if req_h > 0 {
+        let w = std.num.max(1, (video_w.to_u64() * req_h.to_u64()) / video_h.to_u64()).to_u32()
+        return (std.num.min(w, 16_384), req_h)
+    }
+    let max_edge = DEFAULT_MAX_WINDOW_EDGE.to_u64()
+    let vw = video_w.to_u64()
+    let vh = video_h.to_u64()
+    if vw <= max_edge && vh <= max_edge {
+        return (video_w, video_h)
+    }
+    if vw >= vh {
+        let h = std.num.max(1, (vh * max_edge) / vw).to_u32()
+        (DEFAULT_MAX_WINDOW_EDGE, h)
+    } else {
+        let w = std.num.max(1, (vw * max_edge) / vh).to_u32()
+        (w, DEFAULT_MAX_WINDOW_EDGE)
+    }
+}
+
+priv fn compute_fit_rect(
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> hydraulics.core.Rect {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return hydraulics.core.Rect { x: 0, y: 0, width: dst_w, height: dst_h }
+    }
+    let lhs = dst_w.to_u64() * src_h.to_u64()
+    let rhs = dst_h.to_u64() * src_w.to_u64()
+    let (rw, rh) = if lhs > rhs {
+        (std.num.max(1, rhs / src_h.to_u64()).to_u32(), dst_h)
+    } else {
+        (dst_w, std.num.max(1, lhs / src_w.to_u64()).to_u32())
+    }
+    let x = ((dst_w.to_i64() - rw.to_i64()) / 2).to_i32()
+    let y = ((dst_h.to_i64() - rh.to_i64()) / 2).to_i32()
+    hydraulics.core.Rect { x, y, width: rw, height: rh }
+}
+
+priv fn try_load_hydraulics_icon() -> Option<hydraulics.media.DecodedIcon> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let candidates: Vec<str> = []
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        candidates.push("$home/.local/share/hydraulics/icon.png")
+        candidates.push("$home/.local/share/icons/hicolor/256x256/apps/hydraulics.png")
+    }
+    candidates.push("docs/assets/icon.png")
+    candidates.push("/usr/local/share/icons/hicolor/256x256/apps/hydraulics.png")
+    candidates.push("upstream/scrcpy/app/data/scrcpy.png")
+    for path in candidates {
+        let exists = std.sys.Fs.exists(path) catch {
+            std.sys.IoError { kind, path: ep } => {
+                if !(kind is .NotFound) {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: failed checking icon '$ep': ${kind.message()}")
+                }
+                false
+            }
+        }
+        if !exists {
+            continue
+        }
+        let raw = std.sys.Fs.read(path) catch {
+            e => {
+                std.sys.Stdio.eprintln("[hydraulics] warn: failed reading icon '$path': ${e}")
+                continue
+            }
+        }
+        match try hydraulics.media.decode_png_icon(raw) {
+            .Ok(icon) => return .Some(move icon)
+            .Err(e) => {
+                std.sys.Stdio.eprintln("[hydraulics] warn: failed decoding icon '$path': ${e}")
+            }
+        }
+    }
+    .None
+}
+
+pub fn evdev_to_host_key(code: u32) -> hydraulics.core.HostKeyCode {
+    match code {
+        1 => .Escape
+        2 => .Digit1
+        3 => .Digit2
+        4 => .Digit3
+        5 => .Digit4
+        6 => .Digit5
+        7 => .Digit6
+        8 => .Digit7
+        9 => .Digit8
+        10 => .Digit9
+        11 => .Digit0
+        12 => .Minus
+        13 => .Equals
+        14 => .Backspace
+        15 => .Tab
+        16 => .Q
+        17 => .W
+        18 => .E
+        19 => .R
+        20 => .T
+        21 => .Y
+        22 => .U
+        23 => .I
+        24 => .O
+        25 => .P
+        26 => .LeftBracket
+        27 => .RightBracket
+        28 => .Return
+        29 => .LCtrl
+        30 => .A
+        31 => .S
+        32 => .D
+        33 => .F
+        34 => .G
+        35 => .H
+        36 => .J
+        37 => .K
+        38 => .L
+        39 => .Semicolon
+        40 => .Quote
+        41 => .Backquote
+        42 => .LShift
+        43 => .Backslash
+        44 => .Z
+        45 => .X
+        46 => .C
+        47 => .V
+        48 => .B
+        49 => .N
+        50 => .M
+        51 => .Comma
+        52 => .Period
+        53 => .Slash
+        54 => .RShift
+        55 => .KpMultiply
+        56 => .LAlt
+        57 => .Space
+        58 => .CapsLock
+        59 => .F1
+        60 => .F2
+        61 => .F3
+        62 => .F4
+        63 => .F5
+        64 => .F6
+        65 => .F7
+        66 => .F8
+        67 => .F9
+        68 => .F10
+        69 => .NumLock
+        71 => .Kp7
+        72 => .Kp8
+        73 => .Kp9
+        74 => .KpMinus
+        75 => .Kp4
+        76 => .Kp5
+        77 => .Kp6
+        78 => .KpPlus
+        79 => .Kp1
+        80 => .Kp2
+        81 => .Kp3
+        82 => .Kp0
+        83 => .KpPeriod
+        87 => .F11
+        88 => .F12
+        96 => .KpEnter
+        97 => .RCtrl
+        98 => .KpDivide
+        100 => .RAlt
+        102 => .Home
+        103 => .Up
+        104 => .PageUp
+        105 => .Left
+        106 => .Right
+        107 => .End
+        108 => .Down
+        109 => .PageDown
+        110 => .Insert
+        111 => .Delete
+        117 => .KpEquals
+        125 => .LSuper
+        126 => .RSuper
+        179 => .KpLeftParen
+        180 => .KpRightParen
+        _ => .Unknown
+    }
+}
+
+pub fn sdl_scancode_to_host_key(code: u32) -> hydraulics.core.HostKeyCode {
+    match code {
+        4 => .A
+        5 => .B
+        6 => .C
+        7 => .D
+        8 => .E
+        9 => .F
+        10 => .G
+        11 => .H
+        12 => .I
+        13 => .J
+        14 => .K
+        15 => .L
+        16 => .M
+        17 => .N
+        18 => .O
+        19 => .P
+        20 => .Q
+        21 => .R
+        22 => .S
+        23 => .T
+        24 => .U
+        25 => .V
+        26 => .W
+        27 => .X
+        28 => .Y
+        29 => .Z
+        30 => .Digit1
+        31 => .Digit2
+        32 => .Digit3
+        33 => .Digit4
+        34 => .Digit5
+        35 => .Digit6
+        36 => .Digit7
+        37 => .Digit8
+        38 => .Digit9
+        39 => .Digit0
+        40 => .Return
+        41 => .Escape
+        42 => .Backspace
+        43 => .Tab
+        44 => .Space
+        45 => .Minus
+        46 => .Equals
+        47 => .LeftBracket
+        48 => .RightBracket
+        49 => .Backslash
+        51 => .Semicolon
+        52 => .Quote
+        53 => .Backquote
+        54 => .Comma
+        55 => .Period
+        56 => .Slash
+        57 => .CapsLock
+        58 => .F1
+        59 => .F2
+        60 => .F3
+        61 => .F4
+        62 => .F5
+        63 => .F6
+        64 => .F7
+        65 => .F8
+        66 => .F9
+        67 => .F10
+        68 => .F11
+        69 => .F12
+        73 => .Insert
+        74 => .Home
+        75 => .PageUp
+        76 => .Delete
+        77 => .End
+        78 => .PageDown
+        79 => .Right
+        80 => .Left
+        81 => .Down
+        82 => .Up
+        83 => .NumLock
+        84 => .KpDivide
+        85 => .KpMultiply
+        86 => .KpMinus
+        87 => .KpPlus
+        88 => .KpEnter
+        89 => .Kp1
+        90 => .Kp2
+        91 => .Kp3
+        92 => .Kp4
+        93 => .Kp5
+        94 => .Kp6
+        95 => .Kp7
+        96 => .Kp8
+        97 => .Kp9
+        98 => .Kp0
+        99 => .KpPeriod
+        103 => .KpEquals
+        182 => .KpLeftParen
+        183 => .KpRightParen
+        224 => .LCtrl
+        225 => .LShift
+        226 => .LAlt
+        227 => .LSuper
+        228 => .RCtrl
+        229 => .RShift
+        230 => .RAlt
+        231 => .RSuper
+        257 => .Mode
+        _ => .Unknown
+    }
+}
+
+priv fn sym_to_logical_host_key(sym: u32, is_wayland: bool) -> hydraulics.core.HostKeyCode {
+    if is_wayland && (sym == 0xfe03 || sym == 0xff7e) {
+        return .Mode
+    }
+    match sym {
+        'a' | 'A' => .A
+        'b' | 'B' => .B
+        'c' | 'C' => .C
+        'd' | 'D' => .D
+        'e' | 'E' => .E
+        'f' | 'F' => .F
+        'g' | 'G' => .G
+        'h' | 'H' => .H
+        'i' | 'I' => .I
+        'j' | 'J' => .J
+        'k' | 'K' => .K
+        'l' | 'L' => .L
+        'm' | 'M' => .M
+        'n' | 'N' => .N
+        'o' | 'O' => .O
+        'p' | 'P' => .P
+        'q' | 'Q' => .Q
+        'r' | 'R' => .R
+        's' | 'S' => .S
+        't' | 'T' => .T
+        'u' | 'U' => .U
+        'v' | 'V' => .V
+        'w' | 'W' => .W
+        'x' | 'X' => .X
+        'y' | 'Y' => .Y
+        'z' | 'Z' => .Z
+        '0' => .Digit0
+        '1' => .Digit1
+        '2' => .Digit2
+        '3' => .Digit3
+        '4' => .Digit4
+        '5' => .Digit5
+        '6' => .Digit6
+        '7' => .Digit7
+        '8' => .Digit8
+        '9' => .Digit9
+        ' ' => .Space
+        '#' => .Hash
+        '%' => .Percent
+        '\'' => .Quote
+        '*' => .Asterisk
+        '+' => .Plus
+        ',' => .Comma
+        '-' => .Minus
+        '.' => .Period
+        '/' => .Slash
+        ';' => .Semicolon
+        '=' => .Equals
+        '@' => .At
+        '[' => .LeftBracket
+        '\\' => .Backslash
+        ']' => .RightBracket
+        '`' => .Backquote
+        _ => .Unknown
+    }
+}
+
+pub fn host_key_from_event(ev: hydraulics.media.native.InputEvent, is_wayland: bool) -> hydraulics.core.HostKeyCode {
+    let logical = sym_to_logical_host_key(ev.sym, is_wayland)
+    if !(logical is .Unknown) {
+        return logical
+    }
+    if is_wayland {
+        evdev_to_host_key(ev.code)
+    } else {
+        sdl_scancode_to_host_key(ev.code)
+    }
+}
+
+pub fn mouse_button_from_event(code: u32, is_wayland: bool) -> hydraulics.core.HostMouseButton {
+    if is_wayland {
+        match code {
+            272 => .Left
+            273 => .Right
+            274 => .Middle
+            275 => .X1
+            276 => .X2
+            _ => .Unknown
+        }
+    } else {
+        match code {
+            1 => .Left
+            2 => .Middle
+            3 => .Right
+            4 => .X1
+            5 => .X2
+            _ => .Unknown
+        }
+    }
+}
+
+priv fn text_from_input_event(ev: hydraulics.media.native.InputEvent) -> Option<str> {
+    let n = std.num.min(ev.text_len.to_u64(), 32)
+    if n == 0 {
+        return .None
+    }
+    let slice: [u8] = ev.text[0..n]
+    match try std.text.from_utf8_slice(slice) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+priv fn read_host_clipboard(window: ActiveWindow) -> Option<str> needs {
+    std.sys.Stdio,
+    hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.Sdl3Sys,
+} {
+    match window {
+        .None => .None
+        .Wayland(win) => match try win.get_clipboard() {
+            .Ok(text) => .Some(text)
+            .Err(e) => {
+                std.sys.Stdio.eprintln("[hydraulics] warn: failed reading Wayland clipboard: ${e}")
+                .None
+            }
+        }
+        .Sdl3(win) => {
+            let text = win.get_clipboard(CLIPBOARD_MAX_BYTES_WITH_NUL) catch {
+                hydraulics.media.native.Sdl3Error.Unavailable => {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: SDL3 clipboard unavailable")
+                    return .None
+                }
+                hydraulics.media.native.Sdl3Error.InvalidArg => {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: SDL3 clipboard invalid arg")
+                    return .None
+                }
+                hydraulics.media.native.Sdl3Error.InvalidHandle => {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: SDL3 clipboard invalid handle")
+                    return .None
+                }
+                hydraulics.media.native.Sdl3Error.InteriorNul => {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: SDL3 clipboard interior NUL")
+                    return .None
+                }
+                hydraulics.media.native.Sdl3Error.Failed { code } => {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: SDL3 clipboard failed (code=$code)")
+                    return .None
+                }
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: SDL3 clipboard contains invalid UTF-8")
+                    return .None
+                }
+            }
+            .Some(text)
+        }
+    }
+}
+
+priv fn write_host_clipboard(window: ActiveWindow, text: str) -> bool needs {
+    std.sys.Stdio,
+    hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.Sdl3Sys,
+} {
+    match window {
+        .None => false
+        .Wayland(win) => match try win.set_clipboard(text) {
+            .Ok(()) => true
+            .Err(e) => {
+                std.sys.Stdio.eprintln("[hydraulics] warn: failed writing Wayland clipboard: ${e}")
+                false
+            }
+        }
+        .Sdl3(win) => match try win.set_clipboard(text) {
+            .Ok(()) => true
+            .Err(e) => {
+                std.sys.Stdio.eprintln("[hydraulics] warn: failed writing SDL3 clipboard: ${e}")
+                false
+            }
+        }
+    }
+}
+
+priv fn apply_input_actions(
+    move actions: Vec<hydraulics.core.InputAction>,
+    mut input_state: hydraulics.core.InputState,
+    prev_orientation: hydraulics.core.Orientation,
+    mut sender: hydraulics.client.ControlSender,
+    control_open: bool,
+    control_fd_opt: Option<std.os.Fd>,
+    mut window: ActiveWindow,
+    mut is_fullscreen: bool,
+    mut display_paused: bool,
+    mut needs_represent: bool,
+    has_decoded_frame: bool,
+    mut last_clipboard: str,
+    mut fps_enabled: bool,
+    mut fps_counter: hydraulics.client.FpsCounter,
+    mut stop_loop: bool,
+) needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.Sdl3Sys,
+} {
+    for action in move actions {
+        match move action {
+            .SendControl(msg) => {
+                if control_open && control_fd_opt is .Some(cfd) {
+                    let send_res = try sender.send_msg(cfd, msg)
+                    if send_res is .Err(e) {
+                        std.sys.Stdio.eprintln("[hydraulics] warn: failed sending control message: ${e}")
+                    }
+                }
+            }
+            .Quit => {
+                stop_loop = true
+            }
+            .ToggleFullscreen => {
+                let target = !is_fullscreen
+                let fs_res: Result<(), str> = match window {
+                    .None => .Ok(())
+                    .Wayland(win) => match try win.set_fullscreen(target) {
+                        .Ok(()) => .Ok(())
+                        .Err(e) => .Err("${e}")
+                    }
+                    .Sdl3(win) => match try win.set_fullscreen(target) {
+                        .Ok(()) => .Ok(())
+                        .Err(e) => .Err("${e}")
+                    }
+                }
+                match fs_res {
+                    .Ok(()) => is_fullscreen = target
+                    .Err(msg) => std.sys.Stdio.eprintln("[hydraulics] warn: fullscreen toggle failed: $msg")
+                }
+            }
+            .ToggleFpsCounter => {
+                fps_enabled = !fps_enabled
+                if fps_enabled {
+                    fps_counter.start(std.sys.Clock.now())
+                } else {
+                    fps_counter.stop()
+                }
+            }
+            .RotateClientLeft
+            | .RotateClientRight
+            | .FlipClientHorizontal
+            | .FlipClientVertical => {
+                input_state.orientation = prev_orientation
+                write_line("INFO: client-side rotation/flip is not yet supported by renderer; keeping displayed orientation")
+            }
+            .PauseDisplay { paused } => {
+                if display_paused && !paused && has_decoded_frame {
+                    needs_represent = true
+                }
+                display_paused = paused
+            }
+            .PasteHostClipboard { legacy_text, sequence, sync_only } => {
+                if control_open && control_fd_opt is .Some(cfd) {
+                    if read_host_clipboard(window) is .Some(text) {
+                        if !text.is_empty() {
+                            let msg: hydraulics.proto.ControlMessage = if legacy_text {
+                                .InjectText { text }
+                            } else {
+                                last_clipboard = text.clone()
+                                .SetClipboard { sequence, paste: !sync_only, text }
+                            }
+                            if (try sender.send_msg(cfd, msg)) is .Err(e) {
+                                std.sys.Stdio.eprintln("[hydraulics] warn: failed sending clipboard message: ${e}")
+                            }
+                        }
+                    }
+                }
+            }
+            .ResizeToFit | .ResizeToPixelPerfect => ()
+        }
+    }
+}
+
+priv fn pump_window_events(
+    mut window: ActiveWindow,
+    mut decoder: ActiveDecoder,
+    mut ev_buf: Vec<hydraulics.media.native.InputEvent>,
+    mut input_state: hydraulics.core.InputState,
+    session_w: u32,
+    session_h: u32,
+    mut win_w: u32,
+    mut win_h: u32,
+    mut sender: hydraulics.client.ControlSender,
+    control_open: bool,
+    control_fd_opt: Option<std.os.Fd>,
+    mut is_fullscreen: bool,
+    mut display_paused: bool,
+    has_decoded_frame: bool,
+    mut active_pres_tag: u32,
+    mut last_clipboard: str,
+    mut fps_enabled: bool,
+    mut fps_counter: hydraulics.client.FpsCounter,
+    mut resizer: hydraulics.core.ResizeDebouncer,
+    flex_display: bool,
+    mut stop_loop: bool,
+) needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.Sdl3Sys,
+} {
+    let is_wayland = window is .Wayland(_)
+    let needs_represent = false
+    loop {
+        let count: u64 = match window {
+            .None => return
+            .Wayland(win) => match try win.poll_events(mut ev_buf.items.slice_mut(0, INPUT_EVENT_BATCH)) {
+                .Ok(n) => n.to_u64()
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: wayland poll_events failed: ${e}")
+                    stop_loop = true
+                    return
+                }
+            }
+            .Sdl3(win) => match try win.poll_events(mut ev_buf.items.slice_mut(0, INPUT_EVENT_BATCH)) {
+                .Ok(n) => n
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: sdl3 poll_events failed: ${e}")
+                    stop_loop = true
+                    return
+                }
+            }
+        }
+        if count == 0 {
+            break
+        }
+        for i in 0..count {
+            let ev = ev_buf[i]
+            let kind = ev.kind
+            if kind == hydraulics.media.native.EV_QUIT {
+                stop_loop = true
+                return
+            }
+            if kind == hydraulics.media.native.EV_RESIZE {
+                if ev.x > 0 && ev.y > 0 {
+                    win_w = ev.x.to_u32()
+                    win_h = ev.y.to_u32()
+                    let fit = compute_fit_rect(session_w, session_h, win_w, win_h)
+                    let vsize = hydraulics.core.Size { width: session_w, height: session_h }
+                    let orient = input_state.orientation
+                    input_state.set_geometry(fit, vsize, orient)
+                    if flex_display && control_open {
+                        resizer.request(hydraulics.core.Size { width: win_w, height: win_h }, mono_ms())
+                    }
+                    needs_represent = true
+                }
+                continue
+            }
+            if kind == hydraulics.media.native.EV_CLIPBOARD_CHANGED {
+                if input_state.clipboard_autosync
+                    && control_open
+                    && control_fd_opt is .Some(cfd)
+                    && (ev.flags & EV_FLAG_CLIPBOARD_OWNER) == 0
+                {
+                    if read_host_clipboard(window) is .Some(text) {
+                        if !text.is_empty() && text != last_clipboard {
+                            last_clipboard = text.clone()
+                            let msg = hydraulics.proto.ControlMessage.SetClipboard {
+                                sequence: 0
+                                paste: false
+                                text
+                            }
+                            if (try sender.send_msg(cfd, msg)) is .Err(e) {
+                                std.sys.Stdio.eprintln("[hydraulics] warn: failed autosyncing host clipboard: ${e}")
+                            }
+                        }
+                    }
+                }
+                continue
+            }
+            if kind == hydraulics.media.native.EV_KEY_DOWN || kind == hydraulics.media.native.EV_KEY_UP {
+                let prev_orientation = input_state.orientation
+                let key = host_key_from_event(ev, is_wayland)
+                let key_evt = hydraulics.core.HostKeyEvent {
+                    action: if kind == hydraulics.media.native.EV_KEY_DOWN { .Down } else { .Up }
+                    key
+                    scancode: ev.code
+                    mods: hydraulics.core.HostMods.from_bits(ev.mods.to_u16())
+                    repeat: (ev.flags & EV_FLAG_REPEAT) != 0
+                }
+                let actions = input_state.process_key(key_evt)
+                apply_input_actions(
+                    move actions,
+                    mut input_state,
+                    prev_orientation,
+                    mut sender,
+                    control_open,
+                    control_fd_opt,
+                    mut window,
+                    mut is_fullscreen,
+                    mut display_paused,
+                    mut needs_represent,
+                    has_decoded_frame,
+                    mut last_clipboard,
+                    mut fps_enabled,
+                    mut fps_counter,
+                    mut stop_loop,
+                )
+                if stop_loop {
+                    return
+                }
+                continue
+            }
+            if kind == hydraulics.media.native.EV_TEXT {
+                if text_from_input_event(ev) is .Some(txt) {
+                    let prev_orientation = input_state.orientation
+                    let mods = hydraulics.core.HostMods.from_bits(ev.mods.to_u16())
+                    let actions = input_state.process_text(txt, mods)
+                    apply_input_actions(
+                        move actions,
+                        mut input_state,
+                        prev_orientation,
+                        mut sender,
+                        control_open,
+                        control_fd_opt,
+                        mut window,
+                        mut is_fullscreen,
+                        mut display_paused,
+                        mut needs_represent,
+                        has_decoded_frame,
+                        mut last_clipboard,
+                        mut fps_enabled,
+                        mut fps_counter,
+                        mut stop_loop,
+                    )
+                    if stop_loop {
+                        return
+                    }
+                }
+                continue
+            }
+            if kind == hydraulics.media.native.EV_MOUSE_DOWN || kind == hydraulics.media.native.EV_MOUSE_UP {
+                let prev_orientation = input_state.orientation
+                let raw_clicks = (ev.flags >> 8) & 0xFF
+                let clicks: u8 = if raw_clicks == 0 { 1 } else { raw_clicks.to_u8() }
+                let from_touch = (ev.flags & EV_FLAG_FROM_TOUCH) != 0
+                let btn_evt = hydraulics.core.HostMouseButtonEvent {
+                    action: if kind == hydraulics.media.native.EV_MOUSE_DOWN { .Down } else { .Up }
+                    button: mouse_button_from_event(ev.code, is_wayland)
+                    x: ev.x
+                    y: ev.y
+                    clicks
+                    mods: hydraulics.core.HostMods.from_bits(ev.mods.to_u16())
+                    from_touch
+                }
+                let actions = input_state.process_mouse_button(btn_evt)
+                apply_input_actions(
+                    move actions,
+                    mut input_state,
+                    prev_orientation,
+                    mut sender,
+                    control_open,
+                    control_fd_opt,
+                    mut window,
+                    mut is_fullscreen,
+                    mut display_paused,
+                    mut needs_represent,
+                    has_decoded_frame,
+                    mut last_clipboard,
+                    mut fps_enabled,
+                    mut fps_counter,
+                    mut stop_loop,
+                )
+                if stop_loop {
+                    return
+                }
+                continue
+            }
+            if kind == hydraulics.media.native.EV_MOUSE_MOVE {
+                let prev_orientation = input_state.orientation
+                let from_touch = (ev.flags & EV_FLAG_FROM_TOUCH) != 0
+                let mot_evt = hydraulics.core.HostMouseMotion {
+                    x: ev.x
+                    y: ev.y
+                    xrel: ev.dx.to_f32()
+                    yrel: ev.dy.to_f32()
+                    from_touch
+                }
+                let actions = input_state.process_mouse_motion(mot_evt)
+                apply_input_actions(
+                    move actions,
+                    mut input_state,
+                    prev_orientation,
+                    mut sender,
+                    control_open,
+                    control_fd_opt,
+                    mut window,
+                    mut is_fullscreen,
+                    mut display_paused,
+                    mut needs_represent,
+                    has_decoded_frame,
+                    mut last_clipboard,
+                    mut fps_enabled,
+                    mut fps_counter,
+                    mut stop_loop,
+                )
+                if stop_loop {
+                    return
+                }
+                continue
+            }
+            if kind == hydraulics.media.native.EV_MOUSE_WHEEL {
+                let prev_orientation = input_state.orientation
+                let wheel_evt = hydraulics.core.HostMouseWheel {
+                    x: ev.x
+                    y: ev.y
+                    hscroll: ev.dx.to_f32() / 120.0
+                    vscroll: ev.dy.to_f32() / 120.0
+                }
+                let actions = input_state.process_mouse_wheel(wheel_evt)
+                apply_input_actions(
+                    move actions,
+                    mut input_state,
+                    prev_orientation,
+                    mut sender,
+                    control_open,
+                    control_fd_opt,
+                    mut window,
+                    mut is_fullscreen,
+                    mut display_paused,
+                    mut needs_represent,
+                    has_decoded_frame,
+                    mut last_clipboard,
+                    mut fps_enabled,
+                    mut fps_counter,
+                    mut stop_loop,
+                )
+                if stop_loop {
+                    return
+                }
+                continue
+            }
+            if kind == hydraulics.media.native.EV_TOUCH_DOWN
+                || kind == hydraulics.media.native.EV_TOUCH_UP
+                || kind == hydraulics.media.native.EV_TOUCH_MOVE
+            {
+                let prev_orientation = input_state.orientation
+                let t_action: hydraulics.core.HostTouchAction = if kind == hydraulics.media.native.EV_TOUCH_DOWN {
+                    .Down
+                } else if kind == hydraulics.media.native.EV_TOUCH_UP {
+                    .Up
+                } else {
+                    .Move
+                }
+                let touch_evt = hydraulics.core.HostTouchEvent {
+                    action: t_action
+                    pointer_id: ev.pointer_id
+                    x: ev.x
+                    y: ev.y
+                    pressure: ev.pressure
+                }
+                let actions = input_state.process_touch(touch_evt)
+                apply_input_actions(
+                    move actions,
+                    mut input_state,
+                    prev_orientation,
+                    mut sender,
+                    control_open,
+                    control_fd_opt,
+                    mut window,
+                    mut is_fullscreen,
+                    mut display_paused,
+                    mut needs_represent,
+                    has_decoded_frame,
+                    mut last_clipboard,
+                    mut fps_enabled,
+                    mut fps_counter,
+                    mut stop_loop,
+                )
+                if stop_loop {
+                    return
+                }
+            }
+        }
+        if count < INPUT_EVENT_BATCH {
+            break
+        }
+    }
+    if !stop_loop && needs_represent && !display_paused && has_decoded_frame {
+        match present_last_frame(mut decoder, mut window) {
+            .Ok(tag) => {
+                if tag != hydraulics.media.native.PRESENT_NONE {
+                    active_pres_tag = tag
+                }
+            }
+            .Err(msg) => std.sys.Stdio.eprintln("[hydraulics] warn: $msg")
+        }
+    }
+}
+
+priv fn open_sdl3_window_with_icon(
+    title: str,
+    win_w: u32,
+    win_h: u32,
+    fullscreen: bool,
+) -> Result<hydraulics.media.native.Sdl3Window, str> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    hydraulics.media.native.Sdl3Sys,
+} {
+    let win = hydraulics.media.native.Sdl3Window.open(title, win_w, win_h) catch {
+        e => return .Err("failed opening SDL3 window: ${e}")
+    }
+    if try_load_hydraulics_icon() is .Some(icon) {
+        if (try win.set_icon_rgba(icon.rgba, icon.width, icon.height)) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] warn: failed setting SDL3 window icon: ${e}")
+        }
+    }
+    if fullscreen {
+        if (try win.set_fullscreen(true)) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] warn: failed entering fullscreen: ${e}")
+        }
+    }
+    .Ok(move win)
+}
+
+pub fn open_window_for_session(
+    options: hydraulics.core.Options,
+    title: str,
+    win_w: u32,
+    win_h: u32,
+    mut poller: std.sys.Poller,
+) -> Result<(ActiveWindow, i32), str> needs {
+    std.sys.Env,
+    std.sys.Poll,
+    std.sys.Fs,
+    std.sys.Stdio,
+    hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.Sdl3Sys,
+} {
+    if std.os.target() is .Linux && !(options.video_backend is .Sdl3) {
+        match try hydraulics.media.native.WaylandWindow.open_with_options(title, win_w, win_h, options.window_borderless) {
+            .Ok(wl_win) => {
+                if options.fullscreen {
+                    if (try wl_win.set_fullscreen(true)) is .Err(e) {
+                        std.sys.Stdio.eprintln("[hydraulics] warn: failed entering fullscreen: ${e}")
+                    }
+                }
+                let wl_fd = wl_win.fd()
+                let read_interest = std.sys.Interest.of(.Readable)
+                if wl_fd >= 0 {
+                    if (try std.sys.Poll.register(mut poller, wl_fd, std.sys.Token { raw: TOK_WAYLAND }, read_interest)) is .Err(e) {
+                        std.sys.Stdio.eprintln("[hydraulics] warn: failed registering Wayland fd: ${e}")
+                        return .Ok((.Wayland(move wl_win), -1))
+                    }
+                }
+                return .Ok((.Wayland(move wl_win), wl_fd))
+            }
+            .Err(e) => {
+                if options.video_backend is .Vulkan {
+                    return .Err("failed opening Vulkan/Wayland window (--video-backend=vulkan): ${e}")
+                }
+                std.sys.Stdio.eprintln("[hydraulics] warn: Wayland window open failed (${e}), falling back to SDL3")
+            }
+        }
+    }
+    let sdl_win = open_sdl3_window_with_icon(title, win_w, win_h, options.fullscreen)?
+    .Ok((.Sdl3(move sdl_win), -1))
+}
+
+priv fn window_backend_tag(window: ActiveWindow) -> u32 {
+    match window {
+        .None => hydraulics.media.native.PRESENT_NONE
+        .Wayland(win) => win.present_backend()
+        .Sdl3(win) => win.present_backend()
+    }
+}
+
+pub fn reset_active_decoder(
+    mut dec_state: ActiveDecoder,
+) -> Result<u32, str> needs {
+    hydraulics.media.native.VkWlSys,
+} {
+    match move std.mem.replace(mut dec_state, .None) {
+        .None => .Ok(hydraulics.media.native.DEC_NONE)
+        .Open(dec) => {
+            let r = match try dec.reset() {
+                .Ok(()) => .Ok(dec.active_backend())
+                .Err(e) => .Err("decoder reset failed: ${e}")
+            }
+            ActiveDecoder.close(std.mem.replace(mut dec_state, .Open(move dec)))
+            r
+        }
+    }
+}
+
+priv fn present_last_frame(
+    mut dec_state: ActiveDecoder,
+    mut window: ActiveWindow,
+) -> Result<u32, str> needs {
+    hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.Sdl3Sys,
+} {
+    match move std.mem.replace(mut dec_state, .None) {
+        .None => .Ok(window_backend_tag(window))
+        .Open(dec) => {
+            let res: Result<u32, str> = match move std.mem.replace(mut window, .None) {
+                .None => .Ok(hydraulics.media.native.PRESENT_NONE)
+                .Wayland(win) => {
+                    let r = match try win.present_decoder_frame(dec) {
+                        .Ok(m) => .Ok(if m.present_backend != hydraulics.media.native.PRESENT_NONE { m.present_backend } else { win.present_backend() })
+                        .Err(e) => .Err("wayland re-present failed: ${e}")
+                    }
+                    ActiveWindow.close(std.mem.replace(mut window, .Wayland(move win)))
+                    r
+                }
+                .Sdl3(win) => {
+                    let r = match try win.present_decoder_frame(dec) {
+                        .Ok(m) => .Ok(if m.present_backend != hydraulics.media.native.PRESENT_NONE { m.present_backend } else { win.present_backend() })
+                        .Err(e) => .Err("sdl3 re-present failed: ${e}")
+                    }
+                    ActiveWindow.close(std.mem.replace(mut window, .Sdl3(move win)))
+                    r
+                }
+            }
+            ActiveDecoder.close(std.mem.replace(mut dec_state, .Open(move dec)))
+            res
+        }
+    }
+}
+
+priv fn decode_and_present_with_decoder(
+    mut dec: hydraulics.media.native.VideoDecoder,
+    mut window: ActiveWindow,
+    mut v4l2_state: ActiveV4l2,
+    payload: [u8],
+    pts_us: u64,
+    is_config: bool,
+    display_paused: bool,
+    mut has_decoded_frame: bool,
+    mut active_dec_tag: u32,
+    t_pkt_ready_ns: u64,
+    mut telemetry: hydraulics.media.TelemetryTracker,
+) -> Result<Option<(u32, u32, u32, u32)>, str> needs {
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.Sdl3Sys,
+    hydraulics.media.native.IoSinkSys,
+} {
+    let t_dec_start = std.sys.Clock.now()
+    let dec_opt = dec.decode_packet(payload, pts_us.to_i64(), is_config) catch {
+        e => {
+            telemetry.record_drop()
+            return .Err("decode_packet failed: ${e}")
+        }
+    }
+    let .Some(dec_metrics) = dec_opt else {
+        return .Ok(.None)
+    }
+    has_decoded_frame = true
+    if !(v4l2_state is .None) {
+        if write_v4l2_from_decoder(mut v4l2_state, dec) is .Err(msg) {
+            std.sys.Stdio.eprintln("[hydraulics] warn: $msg")
+        }
+    }
+    let dec_tag = dec_metrics.dec_backend
+    if dec_tag != hydraulics.media.native.DEC_NONE {
+        active_dec_tag = dec_tag
+    }
+    if display_paused {
+        return .Ok(.None)
+    }
+    let pres_res: Result<Option<hydraulics.media.native.FrameMetrics>, str> = match move std.mem.replace(mut window, .None) {
+        .None => {
+            telemetry.record_drop()
+            .Ok(.None)
+        }
+        .Wayland(win) => {
+            let r = match try win.present_decoder_frame(dec) {
+                .Ok(m) => .Ok(.Some(m))
+                .Err(e) => {
+                    telemetry.record_drop()
+                    .Err("wayland present failed: ${e}")
+                }
+            }
+            ActiveWindow.close(std.mem.replace(mut window, .Wayland(move win)))
+            r
+        }
+        .Sdl3(win) => {
+            let r = match try win.present_decoder_frame(dec) {
+                .Ok(m) => .Ok(.Some(m))
+                .Err(e) => {
+                    telemetry.record_drop()
+                    .Err("sdl3 present failed: ${e}")
+                }
+            }
+            ActiveWindow.close(std.mem.replace(mut window, .Sdl3(move win)))
+            r
+        }
+    }
+    let pres_metrics = match move pres_res {
+        .Ok(.Some(m)) => m
+        .Ok(.None) => return .Ok(.None)
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    let t_after_present = std.sys.Clock.now()
+    let recv_to_decode_us = if t_dec_start > t_pkt_ready_ns {
+        (t_dec_start - t_pkt_ready_ns) / 1_000
+    } else {
+        0
+    }
+    let wall_total_us = if t_after_present > t_pkt_ready_ns {
+        (t_after_present - t_pkt_ready_ns) / 1_000
+    } else {
+        0
+    }
+    let sum_us = dec_metrics.decode_us.saturating_add(pres_metrics.upload_present_us)
+    let total_host_us = std.num.max(wall_total_us, sum_us)
+    telemetry.record(hydraulics.media.TelemetrySample {
+        recv_to_decode_us
+        decode_us: dec_metrics.decode_us
+        present_us: pres_metrics.upload_present_us
+        total_host_us
+    })
+    let out_w = if pres_metrics.width > 0 { pres_metrics.width } else { dec_metrics.width }
+    let out_h = if pres_metrics.height > 0 { pres_metrics.height } else { dec_metrics.height }
+    let pres_tag = if pres_metrics.present_backend != hydraulics.media.native.PRESENT_NONE {
+        pres_metrics.present_backend
+    } else {
+        window_backend_tag(window)
+    }
+    .Ok(.Some((out_w, out_h, dec_tag, pres_tag)))
+}
+
+priv fn decode_and_present_frame(
+    mut dec_state: ActiveDecoder,
+    mut window: ActiveWindow,
+    mut v4l2_state: ActiveV4l2,
+    payload: [u8],
+    pts_us: u64,
+    is_config: bool,
+    display_paused: bool,
+    mut has_decoded_frame: bool,
+    mut active_dec_tag: u32,
+    t_pkt_ready_ns: u64,
+    mut telemetry: hydraulics.media.TelemetryTracker,
+) -> Result<Option<(u32, u32, u32, u32)>, str> needs {
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.Sdl3Sys,
+    hydraulics.media.native.IoSinkSys,
+} {
+    match move std.mem.replace(mut dec_state, .None) {
+        .None => .Ok(.None)
+        .Open(dec) => {
+            let res = decode_and_present_with_decoder(
+                mut dec,
+                mut window,
+                mut v4l2_state,
+                payload,
+                pts_us,
+                is_config,
+                display_paused,
+                mut has_decoded_frame,
+                mut active_dec_tag,
+                t_pkt_ready_ns,
+                mut telemetry,
+            )
+            ActiveDecoder.close(std.mem.replace(mut dec_state, .Open(move dec)))
+            res
+        }
+    }
+}
+
+priv fn raise_active_window(
+    mut window: ActiveWindow,
+    mut decoder: ActiveDecoder,
+    device_title: str,
+    has_decoded_frame: bool,
+) -> u32 needs {
+    std.sys.Stdio,
+    hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.Sdl3Sys,
+} {
+    match window {
+        .Sdl3(win) => {
+            if (try win.raise()) is .Err(e) {
+                std.sys.Stdio.eprintln("[hydraulics] warn: sdl3 raise failed: ${e}")
+            }
+            win.present_backend()
+        }
+        .Wayland(win) => {
+            if (try win.set_title(device_title)) is .Err(e) {
+                std.sys.Stdio.eprintln("[hydraulics] warn: wayland set_title failed during focus: ${e}")
+            }
+            if has_decoded_frame {
+                match present_last_frame(mut decoder, mut window) {
+                    .Ok(tag) => tag
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln("[hydraulics] warn: $msg")
+                        window_backend_tag(window)
+                    }
+                }
+            } else {
+                win.present_backend()
+            }
+        }
+        .None => hydraulics.media.native.PRESENT_NONE
+    }
+}
+
+/// Runs the live interactive windowed mirror session over the ADB Smart-Socket
+/// (`localabstract:scrcpy_%08x`), multiplexing Wayland, IPC, shell, video, optional audio,
+/// and optional control fds inside a single `std.sys.Poll` (`epoll`) loop.
+/// Supports live PipeWire/SDL3 audio playback, recording, V4L2 sink, flex-display,
+/// screen power toggles, and `--focus-serial` IPC.
+pub fn run_mirror(
+    options: hydraulics.core.Options,
+    server_path_arg: Option<str>,
+) -> u8 needs {
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.Sdl3Sys,
+    hydraulics.media.native.AudioSys,
+    hydraulics.media.native.IoSinkSys,
+} {
+    if options.raw_stream {
+        std.sys.Stdio.eprintln("[hydraulics] error: --raw-stream is not supported in mirror mode")
+        return 2
+    }
+    if options.no_video {
+        std.sys.Stdio.eprintln("[hydraulics] error: --no-video is not supported in mirror mode")
+        return 2
+    }
+
+    let recorder = match LiveRecorder.from_options(options) {
+        .Ok(r) => move r
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+            return 2
+        }
+    }
+    defer recorder.close_quiet()
+
+    probe_direct_usb_fallback(options)
+
+    let endpoint = resolve_adb_endpoint()
+    let serial = match select_device_serial(endpoint, options) {
+        .Ok(s) => s
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+            return 1
+        }
+    }
+
+    let skip_push = std.sys.Env.var_non_empty("HYDRAULICS_SKIP_PUSH") == .Some("1")
+    if !skip_push {
+        let server_path = match resolve_server_path(server_path_arg) {
+            .Ok(p) => p
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                return 1
+            }
+        }
+        let jar_bytes = std.sys.Fs.read(server_path) catch {
+            e => {
+                std.sys.Stdio.eprintln("[hydraulics] error: failed to read server jar '$server_path': ${e}")
+                return 1
+            }
+        }
+        if (try hydraulics.adb.smart_push_bytes(endpoint, serial, REMOTE_SERVER_PATH, SERVER_PUSH_MODE, jar_bytes)) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] error: adb push failed: ${e}")
+            return 1
+        }
+    }
+
+    let scid = new_scid()
+    let server_args = match hydraulics.core.build_server_args(options, scid, .Forward) {
+        .Ok(args) => args
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+            return 2
+        }
+    }
+    let shell_cmd = format_shell_command(server_args)
+    let shell_fd = hydraulics.adb.smart_open_shell(endpoint, serial, shell_cmd) catch {
+        e => {
+            std.sys.Stdio.eprintln("[hydraulics] error: failed to launch scrcpy-server: ${e}")
+            return 1
+        }
+    }
+    defer std.sys.Net.close_quiet(move shell_fd)
+
+    if (try std.sys.Net.set_nonblocking(shell_fd, true)) is .Err(e) {
+        std.sys.Stdio.eprintln("[hydraulics] error: failed setting shell socket non-blocking: ${e}")
+        return 1
+    }
+
+    let poller = std.sys.Poll.open() catch {
+        e => {
+            std.sys.Stdio.eprintln("[hydraulics] error: failed opening poller: ${e}")
+            return 1
+        }
+    }
+    defer {
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+
+    let read_interest = std.sys.Interest.of(.Readable)
+    if (try std.sys.Poll.register_fd(mut poller, shell_fd.borrow(), std.sys.Token { raw: TOK_SHELL }, read_interest)) is .Err(e) {
+        std.sys.Stdio.eprintln("[hydraulics] error: failed registering shell socket: ${e}")
+        return 1
+    }
+    let shell_open = true
+    let shell_buf = std.bytes.Bytes.with_capacity(SHELL_READ_CHUNK)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(16)
+
+    // Pre-open the video decoder immediately after spawning scrcpy-server so FFmpeg +
+    // Vulkan Video device initialization overlaps with Android ART boot (~150-250 ms).
+    let decoder: ActiveDecoder = .None
+    defer decoder.close()
+    let preopened_codec_id: u32 = 0
+    let active_dec_tag: u32 = hydraulics.media.native.DEC_NONE
+    let req_hwdec = hwdec_to_native(options.hwdec)
+    let expected_cid = video_codec_id(options.video_codec)
+    if (try hydraulics.media.native.VideoDecoder.open(expected_cid, req_hwdec)) is .Ok(pre_dec) {
+        active_dec_tag = pre_dec.active_backend()
+        preopened_codec_id = expected_cid
+        ActiveDecoder.close(std.mem.replace(mut decoder, .Open(move pre_dec)))
+    }
+
+    let video_spec = hydraulics.adb.TunnelSpec {
+        serial: serial.clone()
+        scid
+        send_dummy_byte: options.send_dummy_byte
+    }
+    let video_fd = match connect_video_polling_shell(
+        endpoint,
+        video_spec,
+        shell_fd,
+        mut poller,
+        mut events,
+        mut shell_buf,
+        mut shell_open,
+    ) {
+        .Ok(fd) => move fd
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+            return 1
+        }
+    }
+    defer std.sys.Net.close_quiet(move video_fd)
+
+    let socket_name = hydraulics.adb.scrcpy_socket_name(scid)
+    let audio_fd_opt: Option<std.os.Fd> = if !options.no_audio {
+        match try hydraulics.adb.smart_open_localabstract(endpoint, serial, socket_name) {
+            .Ok(fd) => .Some(move fd)
+            .Err(e) => {
+                std.sys.Stdio.eprintln("[hydraulics] error: failed to connect audio socket: ${e}")
+                return 1
+            }
+        }
+    } else {
+        .None
+    }
+    defer if move audio_fd_opt is .Some(afd) {
+        std.sys.Net.close_quiet(move afd)
+    }
+
+    let control_fd_opt: Option<std.os.Fd> = if !options.no_control {
+        match try hydraulics.adb.smart_open_localabstract(endpoint, serial, socket_name) {
+            .Ok(fd) => .Some(move fd)
+            .Err(e) => {
+                std.sys.Stdio.eprintln("[hydraulics] error: failed to connect control socket: ${e}")
+                return 1
+            }
+        }
+    } else {
+        .None
+    }
+    defer if move control_fd_opt is .Some(cfd) {
+        std.sys.Net.close_quiet(move cfd)
+    }
+
+    if (try std.sys.Net.set_nonblocking(video_fd, true)) is .Err(e) {
+        std.sys.Stdio.eprintln("[hydraulics] error: failed setting video socket non-blocking: ${e}")
+        return 1
+    }
+    if (try std.sys.Poll.register_fd(mut poller, video_fd.borrow(), std.sys.Token { raw: TOK_VIDEO }, read_interest)) is .Err(e) {
+        std.sys.Stdio.eprintln("[hydraulics] error: failed registering video socket: ${e}")
+        return 1
+    }
+
+    let audio_open = false
+    if audio_fd_opt is .Some(afd) {
+        if (try std.sys.Net.set_nonblocking(afd, true)) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] error: failed setting audio socket non-blocking: ${e}")
+            return 1
+        }
+        if (try std.sys.Poll.register_fd(mut poller, afd.borrow(), std.sys.Token { raw: TOK_AUDIO }, read_interest)) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] error: failed registering audio socket: ${e}")
+            return 1
+        }
+        audio_open = true
+    }
+
+    let control_open = false
+    if control_fd_opt is .Some(cfd) {
+        if (try std.sys.Net.set_nonblocking(cfd, true)) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] error: failed setting control socket non-blocking: ${e}")
+            return 1
+        }
+        if (try std.sys.Poll.register_fd(mut poller, cfd.borrow(), std.sys.Token { raw: TOK_CONTROL }, read_interest)) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] error: failed registering control socket: ${e}")
+            return 1
+        }
+        control_open = true
+    }
+
+    let sessions_dir = resolve_sessions_dir()
+    let sessions_dir_ok = match ensure_private_sessions_dir(sessions_dir) {
+        .Ok(()) => true
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("[hydraulics] warn: $msg")
+            false
+        }
+    }
+    let pid = std.os.current_pid()
+    let session_registered = false
+    defer if session_registered {
+        let rm_res = try hydraulics.client.unregister_session(sessions_dir, serial, pid)
+        if rm_res is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] warn: failed unregistering session: ${e}")
+        }
+    }
+
+    let v4l2_sink: ActiveV4l2 = .None
+    defer v4l2_sink.close()
+
+    let ipc_server = SessionIpcServer.none()
+    defer ipc_server.close(mut poller)
+
+    // Declare `window` before `audio_pipe` so LIFO `defer` closes audio output before SDL3/Wayland.
+    let window: ActiveWindow = .None
+    let wl_fd: i32 = -1
+    defer {
+        if wl_fd >= 0 {
+            let _ = try std.sys.Poll.deregister(mut poller, wl_fd)
+        }
+        window.close()
+    }
+
+    let audio_pipe = AudioPipe.new(options)
+    defer audio_pipe.close()
+
+    let video_stream = NbStream.new_video()
+    let audio_stream = NbStream.new_audio()
+    let control_rcv = hydraulics.client.DeviceMsgReceiver.with_options(16_384, 0)
+    let sender = hydraulics.client.ControlSender.new()
+    let resizer = hydraulics.core.ResizeDebouncer.new()
+    let telemetry = hydraulics.media.TelemetryTracker.new(hydraulics.media.DEFAULT_TELEMETRY_CAPACITY)
+    let ev_buf: Vec<hydraulics.media.native.InputEvent> = Vec.filled(
+        INPUT_EVENT_BATCH,
+        hydraulics.media.native.empty_input_event(),
+    )
+
+    let input_state = hydraulics.core.InputState.new(hydraulics.core.InputConfig {
+        control: !options.no_control
+        has_kp: !options.no_control && !(options.keyboard_mode is .Disabled)
+        has_mp: !options.no_control && !(options.mouse_mode is .Disabled)
+        kp_hid: options.keyboard_mode is .Uhid || options.keyboard_mode is .Aoa
+        kp_async_paste: false
+        video: true
+        camera: options.video_source is .Camera
+        relative_mode: false
+        mouse_mode: options.mouse_mode
+        mouse_bindings: options.mouse_bindings
+        mouse_hover: options.mouse_hover
+        key_inject_mode: options.key_inject_mode
+        forward_key_repeat: options.forward_key_repeat
+        legacy_paste: options.legacy_paste
+        clipboard_autosync: options.clipboard_autosync
+        shortcut_mods: options.shortcut_mods
+        content_rect: hydraulics.core.Rect { x: 0, y: 0, width: 0, height: 0 }
+        video_size: hydraulics.core.Size { width: 0, height: 0 }
+        orientation: .Orient0
+    })
+    if !(options.display_orientation is .Orient0) {
+        std.sys.Stdio.eprintln("[hydraulics] warn: client-side --display-orientation is not yet applied by renderer; keeping .Orient0 for coordinate parity")
+    }
+
+    let start_ns = std.sys.Clock.now()
+    let has_limit = options.time_limit_ms > 0
+    let limit_deadline_ns: u64 = if has_limit {
+        start_ns.saturating_add(options.time_limit_ms.saturating_mul(1_000_000))
+    } else {
+        0
+    }
+    let handshake_deadline_ns = start_ns.saturating_add(HANDSHAKE_TIMEOUT_NS)
+
+    let fps_enabled = options.print_fps
+    let fps_counter = hydraulics.client.FpsCounter.new()
+    if fps_enabled {
+        fps_counter.start(start_ns)
+    }
+
+    let device_title = "hydraulics"
+    let session_ready = false
+    let session_w: u32 = 0
+    let session_h: u32 = 0
+    let win_w: u32 = 0
+    let win_h: u32 = 0
+    let is_fullscreen = options.fullscreen
+    let display_paused = false
+    let has_decoded_frame = false
+    let last_clipboard = ""
+    let first_frame_emitted = false
+    let presented_frames: u64 = 0
+    let active_pres_tag: u32 = hydraulics.media.native.PRESENT_NONE
+    let steady_alloc_base: u64 = 0
+    let steady_armed = false
+    let exit_code: u8 = 0
+    let stop_loop = false
+
+    while !stop_loop {
+        let now_ns = std.sys.Clock.now()
+        if has_limit && now_ns >= limit_deadline_ns {
+            break
+        }
+        if !session_ready && now_ns >= handshake_deadline_ns {
+            std.sys.Stdio.eprintln("[hydraulics] error: timed out waiting for video session header")
+            exit_code = 1
+            break
+        }
+        let is_sdl_active = window is .Sdl3(_)
+        let timeout_opt: Option<u64> = if !session_ready {
+            let eff_deadline = if has_limit && limit_deadline_ns < handshake_deadline_ns {
+                limit_deadline_ns
+            } else {
+                handshake_deadline_ns
+            }
+            .Some(remaining_ns(eff_deadline, now_ns))
+        } else if is_sdl_active {
+            if has_limit {
+                .Some(std.num.min(remaining_ns(limit_deadline_ns, now_ns), SDL_POLL_INTERVAL_NS))
+            } else {
+                .Some(SDL_POLL_INTERVAL_NS)
+            }
+        } else if has_limit {
+            .Some(remaining_ns(limit_deadline_ns, now_ns))
+        } else {
+            .None
+        }
+        if options.flex_display {
+            if resizer.deadline_ms() is .Some(dl_ms) {
+                let now_ms = mono_ms()
+                let resize_wait_ns = if dl_ms > now_ms {
+                    (dl_ms - now_ms).saturating_mul(1_000_000)
+                } else {
+                    0
+                }
+                timeout_opt = match timeout_opt {
+                    .Some(cur) => .Some(std.num.min(cur, resize_wait_ns))
+                    .None => .Some(resize_wait_ns)
+                }
+            }
+        }
+
+        events.clear()
+        let _ready_count = std.sys.Poll.wait(mut poller, mut events, timeout_opt) catch {
+            e => {
+                std.sys.Stdio.eprintln("[hydraulics] error: poll wait failed: ${e}")
+                exit_code = 1
+                break
+            }
+        }
+
+        let shell_ready = false
+        let video_ready = false
+        let audio_ready = false
+        let control_ready = false
+        let wayland_ready = false
+        let ipc_ready = false
+        let ipc_client_ready = false
+        for ev in events {
+            let hit = ev.readable || ev.hangup || ev.error
+            if !hit {
+                continue
+            }
+            match ev.token.raw {
+                TOK_SHELL => shell_ready = true
+                TOK_VIDEO => video_ready = true
+                TOK_AUDIO => audio_ready = true
+                TOK_CONTROL => control_ready = true
+                TOK_WAYLAND => wayland_ready = true
+                TOK_IPC => ipc_ready = true
+                TOK_IPC_CLIENT => ipc_client_ready = true
+                _ => ()
+            }
+        }
+
+        if shell_ready && shell_open {
+            match drain_shell_output(shell_fd, mut shell_buf) {
+                .Ok(true) => ()
+                .Ok(false) => {
+                    shell_open = false
+                    deregister_quiet(mut poller, shell_fd)
+                    if !has_limit || std.sys.Clock.now() < limit_deadline_ns {
+                        std.sys.Stdio.eprintln("[hydraulics] error: scrcpy-server exited unexpectedly")
+                        exit_code = 1
+                    }
+                    stop_loop = true
+                    continue
+                }
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                    exit_code = 1
+                    stop_loop = true
+                    continue
+                }
+            }
+        }
+
+        let window_opened_this_iter = false
+        if video_ready && video_stream.open {
+            loop {
+                if has_limit && std.sys.Clock.now() >= limit_deadline_ns {
+                    stop_loop = true
+                    break
+                }
+                let got_bytes = match video_stream.read_once(video_fd) {
+                    .Ok(b) => b
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln("[hydraulics] error: video $msg")
+                        exit_code = 1
+                        stop_loop = true
+                        break
+                    }
+                }
+                loop {
+                    let ev_opt = match video_stream.poll_event() {
+                        .Ok(opt) => opt
+                        .Err(msg) => {
+                            std.sys.Stdio.eprintln("[hydraulics] error: video demux failed: ${msg}")
+                            exit_code = 1
+                            stop_loop = true
+                            break
+                        }
+                    }
+                    let .Some(ev) = ev_opt else { break }
+                    match ev {
+                        .DeviceMeta(device_name) => {
+                            write_line("[hydraulics] device_ready: $device_name")
+                            device_title = match options.window_title {
+                                .Some(t) => if !t.is_empty() { t.clone() } else { device_name.clone() }
+                                .None => device_name.clone()
+                            }
+                        }
+                        .CodecReady(cid) => {
+                            if preopened_codec_id == cid {
+                                preopened_codec_id = 0
+                            } else {
+                                preopened_codec_id = 0
+                                let dec = hydraulics.media.native.VideoDecoder.open(cid, req_hwdec) catch {
+                                    e => {
+                                        std.sys.Stdio.eprintln("[hydraulics] error: failed opening video decoder for ${codec_label(cid)}: ${e}")
+                                        exit_code = 1
+                                        stop_loop = true
+                                        break
+                                    }
+                                }
+                                active_dec_tag = dec.active_backend()
+                                ActiveDecoder.close(std.mem.replace(mut decoder, .Open(move dec)))
+                            }
+                            has_decoded_frame = false
+                            if recorder.on_video_codec(cid) is .Err(msg) {
+                                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                                exit_code = 1
+                                stop_loop = true
+                                break
+                            }
+                        }
+                        .CodecDisabled => {
+                            std.sys.Stdio.eprintln("[hydraulics] error: video stream disabled by server")
+                            exit_code = 1
+                            stop_loop = true
+                            break
+                        }
+                        .CodecConfigError => {
+                            std.sys.Stdio.eprintln("[hydraulics] error: server reported video config error")
+                            exit_code = 1
+                            stop_loop = true
+                            break
+                        }
+                        .Session { width, height, .. } => {
+                            let dims_changed = width != session_w || height != session_h
+                            session_w = width
+                            session_h = height
+                            if !session_ready {
+                                let (init_w, init_h) = compute_initial_window_size(options, width, height)
+                                win_w = init_w
+                                win_h = init_h
+                                match open_window_for_session(options, device_title, win_w, win_h, mut poller) {
+                                    .Ok((opened_win, opened_fd)) => {
+                                        active_pres_tag = window_backend_tag(opened_win)
+                                        ActiveWindow.close(std.mem.replace(mut window, move opened_win))
+                                        wl_fd = opened_fd
+                                        window_opened_this_iter = true
+                                    }
+                                    .Err(msg) => {
+                                        std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                                        exit_code = 1
+                                        stop_loop = true
+                                        break
+                                    }
+                                }
+                                let pres_name = present_backend_label(active_pres_tag)
+                                write_line("INFO: Renderer: $pres_name")
+                                if options.v4l2_sink is .Some(dev_path) {
+                                    match open_v4l2_sink(dev_path, width, height) {
+                                        .Ok(sink) => {
+                                            write_line("INFO: V4L2 sink opened: $dev_path (${width}x${height})")
+                                            ActiveV4l2.close(std.mem.replace(mut v4l2_sink, .Open(move sink)))
+                                        }
+                                        .Err(msg) => {
+                                            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                                            exit_code = 1
+                                            stop_loop = true
+                                            break
+                                        }
+                                    }
+                                }
+                                if sessions_dir_ok {
+                                    match SessionIpcServer.bind(sessions_dir, serial, pid, mut poller) {
+                                        .Ok(srv) => {
+                                            let old_srv = std.mem.replace(mut ipc_server, move srv)
+                                            old_srv.close(mut poller)
+                                        }
+                                        .Err(msg) => std.sys.Stdio.eprintln("[hydraulics] warn: $msg")
+                                    }
+                                    let record = hydraulics.client.SessionRecord {
+                                        serial: serial.clone()
+                                        pid
+                                        window_title: device_title.clone()
+                                        transport: "smart-abstract"
+                                        started_at_ms: wall_ms()
+                                        backend: pres_name
+                                    }
+                                    let reg_res = try hydraulics.client.register_session(sessions_dir, record)
+                                    match reg_res {
+                                        .Ok(_) => session_registered = true
+                                        .Err(e) => std.sys.Stdio.eprintln("[hydraulics] warn: failed registering session: ${e}")
+                                    }
+                                }
+                                session_ready = true
+                                if control_open && control_fd_opt is .Some(cfd) {
+                                    let _sent = sender.send_msg(cfd, .GetClipboard { copy_key: .None }) catch {
+                                        e => {
+                                            std.sys.Stdio.eprintln("[hydraulics] warn: failed sending GetClipboard: ${e}")
+                                            0
+                                        }
+                                    }
+                                    if options.turn_screen_off {
+                                        if (try sender.send_msg(cfd, .SetDisplayPower { on: false })) is .Err(e) {
+                                            std.sys.Stdio.eprintln("[hydraulics] warn: failed turning screen off: ${e}")
+                                        }
+                                    }
+                                }
+                            } else {
+                                has_decoded_frame = false
+                                match reset_active_decoder(mut decoder) {
+                                    .Ok(dec_tag) => {
+                                        if dec_tag != hydraulics.media.native.DEC_NONE {
+                                            active_dec_tag = dec_tag
+                                        }
+                                    }
+                                    .Err(msg) => std.sys.Stdio.eprintln("[hydraulics] warn: $msg")
+                                }
+                                if dims_changed {
+                                    if options.v4l2_sink is .Some(dev_path) {
+                                        ActiveV4l2.close(std.mem.replace(mut v4l2_sink, .None))
+                                        match open_v4l2_sink(dev_path, width, height) {
+                                            .Ok(sink) => {
+                                                write_line("INFO: V4L2 sink reopened: $dev_path (${width}x${height})")
+                                                ActiveV4l2.close(std.mem.replace(mut v4l2_sink, .Open(move sink)))
+                                            }
+                                            .Err(msg) => {
+                                                std.sys.Stdio.eprintln("[hydraulics] warn: failed reopening V4L2 sink after resize: $msg")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if recorder.on_video_session(width, height) is .Err(msg) {
+                                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                                exit_code = 1
+                                stop_loop = true
+                                break
+                            }
+                            let fit = compute_fit_rect(session_w, session_h, win_w, win_h)
+                            let vsize = hydraulics.core.Size { width: session_w, height: session_h }
+                            let orient = input_state.orientation
+                            input_state.set_geometry(fit, vsize, orient)
+                        }
+                        .Packet { config, key_frame, pts_us, .. } => {
+                            if config {
+                                if recorder.on_video_config(video_stream.payload.view_of()) is .Err(msg) {
+                                    std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                                    exit_code = 1
+                                    stop_loop = true
+                                    break
+                                }
+                                continue
+                            }
+                            if recorder.is_enabled() {
+                                if recorder.write_video_packet(video_stream.payload.view_of(), pts_us, key_frame) is .Err(msg) {
+                                    std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                                    exit_code = 1
+                                    stop_loop = true
+                                    break
+                                }
+                            }
+                            let t_pkt_ready = std.sys.Clock.now()
+                            match decode_and_present_frame(
+                                mut decoder,
+                                mut window,
+                                mut v4l2_sink,
+                                video_stream.payload.view_of(),
+                                pts_us,
+                                config,
+                                display_paused,
+                                mut has_decoded_frame,
+                                mut active_dec_tag,
+                                t_pkt_ready,
+                                mut telemetry,
+                            ) {
+                                .Ok(.Some((fw, fh, dec_tag, pres_tag))) => {
+                                    active_dec_tag = dec_tag
+                                    active_pres_tag = pres_tag
+                                    presented_frames += 1
+                                    if !first_frame_emitted {
+                                        first_frame_emitted = true
+                                        write_line("INFO: Texture (${dec_backend_label(dec_tag)}): ${fw}x${fh}")
+                                        if sessions_dir_ok {
+                                            if (try hydraulics.client.prune_stale_sessions(sessions_dir, { p => p == pid || is_pid_alive(p) })) is .Err(e) {
+                                                std.sys.Stdio.eprintln("[hydraulics] warn: failed pruning stale sessions: ${e}")
+                                            }
+                                        }
+                                    }
+                                    if !steady_armed
+                                        && presented_frames >= 2
+                                        && (!audio_pipe.is_enabled() || audio_pipe.is_ready() || !audio_open)
+                                        && (!recorder.is_enabled() || recorder.is_started())
+                                    {
+                                        steady_alloc_base = std.perf.heap_allocs()
+                                        steady_armed = true
+                                    }
+                                    if fps_enabled {
+                                        if fps_counter.add_rendered(std.sys.Clock.now()) is .Some(sample) {
+                                            print_fps_sample(sample)
+                                        }
+                                    }
+                                }
+                                .Ok(.None) => ()
+                                .Err(msg) => {
+                                    std.sys.Stdio.eprintln("[hydraulics] warn: $msg")
+                                }
+                            }
+                        }
+                    }
+                }
+                if stop_loop {
+                    break
+                }
+                if !video_stream.open {
+                    deregister_quiet(mut poller, video_fd)
+                    if !video_stream.at_clean_eof() {
+                        std.sys.Stdio.eprintln("[hydraulics] error: unexpected EOF on video stream")
+                        exit_code = 1
+                    }
+                    stop_loop = true
+                    break
+                }
+                if !got_bytes {
+                    break
+                }
+            }
+        }
+
+        if !stop_loop && (wayland_ready || window is .Sdl3(_) || window_opened_this_iter) && !(window is .None) {
+            pump_window_events(
+                mut window,
+                mut decoder,
+                mut ev_buf,
+                mut input_state,
+                session_w,
+                session_h,
+                mut win_w,
+                mut win_h,
+                mut sender,
+                control_open,
+                control_fd_opt,
+                mut is_fullscreen,
+                mut display_paused,
+                has_decoded_frame,
+                mut active_pres_tag,
+                mut last_clipboard,
+                mut fps_enabled,
+                mut fps_counter,
+                mut resizer,
+                options.flex_display,
+                mut stop_loop,
+            )
+            if stop_loop {
+                break
+            }
+        }
+
+        if !stop_loop && options.flex_display && control_open && control_fd_opt is .Some(cfd) {
+            if resizer.poll_due(mono_ms()) is .Some(sz) {
+                let rw = std.num.min(sz.width, 65_535).to_u16()
+                let rh = std.num.min(sz.height, 65_535).to_u16()
+                if rw > 0 && rh > 0 {
+                    if (try sender.send_msg(cfd, .ResizeDisplay { width: rw, height: rh })) is .Err(e) {
+                        std.sys.Stdio.eprintln("[hydraulics] warn: failed sending ResizeDisplay: ${e}")
+                    }
+                }
+            }
+        }
+
+        if !stop_loop && ipc_ready {
+            ipc_server.accept_ready(mut poller)
+        }
+        if !stop_loop && ipc_client_ready {
+            if ipc_server.poll_client_command(mut poller) is .Some(cmd) {
+                if cmd == "focus" {
+                    let tag = raise_active_window(mut window, mut decoder, device_title, has_decoded_frame)
+                    if tag != hydraulics.media.native.PRESENT_NONE {
+                        active_pres_tag = tag
+                    }
+                    ipc_server.reply_and_close(mut poller, b"ok\n")
+                } else if cmd == "ping" {
+                    ipc_server.reply_and_close(mut poller, b"ok\n")
+                } else {
+                    ipc_server.reply_and_close(mut poller, b"err\n")
+                }
+            }
+        }
+
+        if !stop_loop && audio_ready && audio_open && audio_fd_opt is .Some(afd) {
+            loop {
+                if has_limit && std.sys.Clock.now() >= limit_deadline_ns {
+                    stop_loop = true
+                    break
+                }
+                let got_bytes = match audio_stream.read_once(afd) {
+                    .Ok(b) => b
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln("[hydraulics] error: audio $msg")
+                        exit_code = 1
+                        stop_loop = true
+                        break
+                    }
+                }
+                loop {
+                    let ev_opt = match audio_stream.poll_event() {
+                        .Ok(opt) => opt
+                        .Err(msg) => {
+                            std.sys.Stdio.eprintln("[hydraulics] error: audio demux failed: ${msg}")
+                            exit_code = 1
+                            stop_loop = true
+                            break
+                        }
+                    }
+                    let .Some(ev) = ev_opt else { break }
+                    match ev {
+                        .CodecReady(cid) => {
+                            if audio_pipe.is_enabled() {
+                                if audio_pipe.on_codec_ready(options, cid) is .Err(msg) {
+                                    std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                                    exit_code = 1
+                                    stop_loop = true
+                                    break
+                                }
+                            }
+                            if recorder.on_audio_codec(cid) is .Err(msg) {
+                                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                                exit_code = 1
+                                stop_loop = true
+                                break
+                            }
+                        }
+                        .CodecDisabled => {
+                            if options.require_audio || options.no_video {
+                                std.sys.Stdio.eprintln("[hydraulics] error: audio stream disabled by device (--require-audio / --no-video)")
+                                exit_code = 1
+                                stop_loop = true
+                                break
+                            }
+                            audio_open = false
+                            deregister_quiet(mut poller, afd)
+                            if recorder.on_audio_disabled() is .Err(msg) {
+                                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                                exit_code = 1
+                                stop_loop = true
+                            }
+                            break
+                        }
+                        .CodecConfigError => {
+                            std.sys.Stdio.eprintln("[hydraulics] error: server reported audio config error")
+                            exit_code = 1
+                            stop_loop = true
+                            break
+                        }
+                        .Packet { config, pts_us, .. } => {
+                            if config {
+                                if audio_pipe.is_enabled() {
+                                    if audio_pipe.on_config(audio_stream.payload.view_of()) is .Err(msg) {
+                                        std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                                        exit_code = 1
+                                        stop_loop = true
+                                        break
+                                    }
+                                }
+                                if recorder.on_audio_config(audio_stream.payload.view_of()) is .Err(msg) {
+                                    std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                                    exit_code = 1
+                                    stop_loop = true
+                                    break
+                                }
+                            } else {
+                                if recorder.is_enabled() {
+                                    if recorder.write_audio_packet(audio_stream.payload.view_of(), pts_us) is .Err(msg) {
+                                        std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                                        exit_code = 1
+                                        stop_loop = true
+                                        break
+                                    }
+                                }
+                                if audio_pipe.is_enabled() {
+                                    if audio_pipe.on_packet(audio_stream.payload.view_of(), pts_us) is .Err(msg) {
+                                        std.sys.Stdio.eprintln("[hydraulics] warn: $msg")
+                                    }
+                                }
+                            }
+                        }
+                        .DeviceMeta(_) | .Session { .. } => ()
+                    }
+                }
+                if stop_loop || !audio_open {
+                    break
+                }
+                if !audio_stream.open {
+                    audio_open = false
+                    deregister_quiet(mut poller, afd)
+                    if !audio_stream.at_clean_eof() {
+                        std.sys.Stdio.eprintln("[hydraulics] error: unexpected EOF on audio stream")
+                        exit_code = 1
+                        stop_loop = true
+                    }
+                    break
+                }
+                if !got_bytes {
+                    break
+                }
+            }
+        }
+
+        if !stop_loop && control_ready && control_open && control_fd_opt is .Some(cfd) {
+            match drain_control_messages(mut control_rcv, cfd, mut control_open, mut poller) {
+                .Ok(.Some(clip_text)) => {
+                    if !(window is .None) {
+                        if write_host_clipboard(window, clip_text) {
+                            last_clipboard = clip_text
+                        }
+                    }
+                }
+                .Ok(.None) => ()
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                    exit_code = 1
+                    stop_loop = true
+                }
+            }
+        }
+    }
+
+    let steady_allocs: u64 = if steady_armed {
+        let end_allocs = std.perf.heap_allocs()
+        if end_allocs >= steady_alloc_base { end_allocs - steady_alloc_base } else { 0 }
+    } else {
+        0
+    }
+
+    if exit_code == 0 && options.power_off_on_close && control_open && control_fd_opt is .Some(cfd) {
+        if (try sender.send_msg(cfd, .SetDisplayPower { on: false })) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] warn: failed powering off device on close: ${e}")
+        }
+    }
+    if recorder.finish(exit_code == 0) is .Err(msg) {
+        std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+        exit_code = 1
+    }
+
+    let summary = telemetry.summarize()
+    if options.telemetry {
+        let backend_name = "${dec_backend_label(active_dec_tag)}+${present_backend_label(active_pres_tag)}"
+        let json = hydraulics.media.format_summary_json(summary, backend_name, steady_allocs)
+        write_line("[hydraulics] telemetry: $json")
+    }
+    if exit_code == 0 {
+        write_line("[hydraulics] summary: frames=${summary.frames} dropped=${summary.dropped} steady_allocs=$steady_allocs")
+    }
+    exit_code
+}

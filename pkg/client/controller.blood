@@ -1,0 +1,343 @@
+namespace hydraulics.client
+
+/// Maximum number of queued messages before droppable control events are discarded
+/// (matches `SC_CONTROL_MSG_QUEUE_LIMIT` in `upstream/scrcpy/app/src/controller.c`).
+pub const CONTROL_QUEUE_DROPPABLE_LIMIT: u64 = 60
+
+/// Bounded retry budget for transient `IoKind.WouldBlock` responses during control sends.
+pub const DEFAULT_SEND_EAGAIN_RETRIES: u32 = 256
+
+/// Reports whether `msg` may be dropped when the control queue reaches its limit.
+/// Matches `sc_control_msg_is_droppable`: `UHID_CREATE` and `UHID_DESTROY` are never dropped.
+pub fn is_droppable_control_msg(msg: hydraulics.proto.ControlMessage) -> bool {
+    !(msg is .UhidCreate { .. } || msg is .UhidDestroy { .. })
+}
+
+/// Bounded coalescing control queue matching upstream `controller.c`:
+/// - drops droppable messages once `queued_len >= droppable_limit`
+/// - retains non-droppable `UHID_CREATE` / `UHID_DESTROY` messages
+/// - coalesces `RESIZE_DISPLAY` into a single high-priority slot that preempts ordinary messages
+pub struct ControlQueue {
+    priv queue: std.VecDeque<hydraulics.proto.ControlMessage>
+    priv pending_resize: Option<(u16, u16)>
+    priv droppable_limit: u64
+    priv dropped_count: u64
+}
+
+/// Constructs a `ControlQueue` pre-allocated for `CONTROL_QUEUE_DROPPABLE_LIMIT + 4` entries.
+pub fn ControlQueue.new() -> ControlQueue {
+    ControlQueue.with_limit(CONTROL_QUEUE_DROPPABLE_LIMIT)
+}
+
+/// Constructs a `ControlQueue` with a custom droppable limit and 4 spare non-droppable slots.
+pub fn ControlQueue.with_limit(limit: u64) -> ControlQueue {
+    ControlQueue {
+        queue: std.VecDeque.with_capacity<hydraulics.proto.ControlMessage>(limit.saturating_add(4))
+        pending_resize: .None
+        droppable_limit: limit
+        dropped_count: 0
+    }
+}
+
+/// Returns the number of ordinary queued messages (excluding any pending coalesced resize).
+pub fn ControlQueue.queued_len(q: ControlQueue) -> u64 {
+    q.queue.len()
+}
+
+/// Returns total pending items including any coalesced `ResizeDisplay` slot.
+pub fn ControlQueue.len(q: ControlQueue) -> u64 {
+    let resize_n: u64 = if q.pending_resize is .Some(_) { 1 } else { 0 }
+    q.queue.len() + resize_n
+}
+
+/// Reports whether both the ordinary queue and the coalesced resize slot are empty.
+pub fn ControlQueue.is_empty(q: ControlQueue) -> bool {
+    q.pending_resize is .None && q.queue.is_empty()
+}
+
+/// Reports whether a coalesced `ResizeDisplay` event is waiting to preempt queued messages.
+pub fn ControlQueue.has_pending_resize(q: ControlQueue) -> bool {
+    q.pending_resize is .Some(_)
+}
+
+/// Returns how many droppable messages were discarded due to queue saturation.
+pub fn ControlQueue.dropped(q: ControlQueue) -> u64 {
+    q.dropped_count
+}
+
+/// Updates the coalesced single-slot `ResizeDisplay` request.
+/// Rejects zero width or height, matching `controller.c`.
+pub fn ControlQueue.resize_display(mut q: ControlQueue, width: u16, height: u16) -> bool {
+    if width == 0 || height == 0 {
+        return false
+    }
+    q.pending_resize = .Some((width, height))
+    true
+}
+
+/// Enqueues `msg`, routing `ResizeDisplay` into the coalesced slot and enforcing the droppable
+/// limit for all other messages. Returns `true` when accepted or coalesced, `false` when dropped
+/// or rejected as an invalid zero-sized resize.
+pub fn ControlQueue.push(mut q: ControlQueue, move msg: hydraulics.proto.ControlMessage) -> bool {
+    if msg is .ResizeDisplay { width, height } {
+        return q.resize_display(width, height)
+    }
+    if q.queue.len() < q.droppable_limit || !is_droppable_control_msg(msg) {
+        q.queue.push_back(move msg)
+        return true
+    }
+    q.dropped_count += 1
+    false
+}
+
+/// Pops the next control message to transmit. A pending coalesced `ResizeDisplay` always
+/// preempts ordinary queued messages.
+pub fn ControlQueue.pop_next(mut q: ControlQueue) -> Option<hydraulics.proto.ControlMessage> {
+    if std.mem.replace(mut q.pending_resize, .None) is .Some((width, height)) {
+        return .Some(.ResizeDisplay { width, height })
+    }
+    q.queue.pop_front()
+}
+
+/// Clears all queued messages and any pending resize request while retaining queue capacity.
+pub fn ControlQueue.clear(mut q: ControlQueue) {
+    q.queue.clear()
+    q.pending_resize = .None
+}
+
+/// Errors produced when serializing or writing control messages onto the control socket.
+@derive(Eq)
+pub enum ControlError {
+    Wire(hydraulics.proto.WireError)
+    Io { kind: std.sys.IoKind, path: str }
+}
+
+impl std.Show for ControlError {
+    fn show(e: ControlError, mut out: str) {
+        match e {
+            .Wire(w) => {
+                out.push("wire error: ")
+                std.Show.show(w, mut out)
+            }
+            .Io { kind, path } => {
+                out.push("io error: ")
+                out.push(kind.message())
+                if !path.is_empty() {
+                    out.push(" (")
+                    out.push(path)
+                    out.push(")")
+                }
+            }
+        }
+    }
+}
+
+/// Zero-alloc steady-state serializer and partial-write sender for scrcpy v5.2 control messages.
+pub struct ControlSender {
+    priv scratch: std.bytes.Bytes
+    priv max_eagain_retries: u32
+    priv sent_bytes: u64
+    priv partial_writes: u64
+}
+
+/// Constructs a sender with a pre-allocated `MSG_MAX_SIZE` scratch buffer.
+pub fn ControlSender.new() -> ControlSender {
+    ControlSender.with_retries(DEFAULT_SEND_EAGAIN_RETRIES)
+}
+
+/// Constructs a sender with an explicit `WouldBlock` retry budget.
+pub fn ControlSender.with_retries(max_eagain_retries: u32) -> ControlSender {
+    ControlSender {
+        scratch: std.bytes.Bytes.with_capacity(hydraulics.proto.MSG_MAX_SIZE)
+        max_eagain_retries
+        sent_bytes: 0
+        partial_writes: 0
+    }
+}
+
+/// Total payload bytes successfully handed off to `std.sys.Net.send_from`.
+pub fn ControlSender.sent_bytes(s: ControlSender) -> u64 {
+    s.sent_bytes
+}
+
+/// Number of partial writes or transient `WouldBlock` retries observed.
+pub fn ControlSender.partial_writes(s: ControlSender) -> u64 {
+    s.partial_writes
+}
+
+/// Flushes `s.scratch` completely via `Net.send_from`, handling partial writes and transient
+/// `WouldBlock` failures cleanly.
+pub fn ControlSender.flush_scratch(
+    mut s: ControlSender,
+    fd: std.os.Fd,
+) -> u64 needs { std.sys.Net } fails { ControlError } {
+    let total = s.scratch.len()
+    if total == 0 {
+        return 0
+    }
+    loop (off: u64 = 0, retries: u32 = 0) {
+        if off >= total {
+            s.sent_bytes += total
+            break total
+        }
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(fd, s.scratch, off)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(n) => {
+                if n == 0 {
+                    fail .Io { kind: .BrokenPipe, path: "" }
+                }
+                if n < total - off {
+                    s.partial_writes += 1
+                }
+                continue(off + n, 0)
+            }
+            .Err(std.sys.IoError { kind, path }) => {
+                if kind is .WouldBlock && retries < s.max_eagain_retries {
+                    s.partial_writes += 1
+                    continue(off, retries + 1)
+                }
+                fail .Io { kind, path }
+            }
+        }
+    }
+}
+
+/// Serializes `msg` into the reusable scratch buffer and writes all bytes to `fd`.
+pub fn ControlSender.send_msg(
+    mut s: ControlSender,
+    fd: std.os.Fd,
+    msg: hydraulics.proto.ControlMessage,
+) -> u64 needs { std.sys.Net } fails { ControlError } {
+    s.scratch.clear()
+    hydraulics.proto.serialize_control_msg(msg, mut s.scratch) catch {
+        e => fail .Wire(e),
+    }
+    s.flush_scratch(fd)?
+}
+
+/// Zero-alloc fast path for borrowing `UHID_INPUT` reports directly from a slice.
+pub fn ControlSender.send_uhid_input(
+    mut s: ControlSender,
+    fd: std.os.Fd,
+    id: u16,
+    data: [u8],
+) -> u64 needs { std.sys.Net } fails { ControlError } {
+    s.scratch.clear()
+    hydraulics.proto.serialize_uhid_input(id, data, mut s.scratch) catch {
+        e => fail .Wire(e),
+    }
+    s.flush_scratch(fd)?
+}
+
+/// Zero-alloc fast path for injecting touch events without allocating a `ControlMessage`.
+pub fn ControlSender.send_inject_touch_event(
+    mut s: ControlSender,
+    fd: std.os.Fd,
+    action: u8,
+    pointer_id: u64,
+    position: hydraulics.proto.Position,
+    pressure: f32,
+    action_button: u32,
+    buttons: u32,
+) -> u64 needs { std.sys.Net } fails { ControlError } {
+    s.scratch.clear()
+    hydraulics.proto.serialize_inject_touch_event(
+        action,
+        pointer_id,
+        position,
+        pressure,
+        action_button,
+        buttons,
+        mut s.scratch,
+    )
+    s.flush_scratch(fd)?
+}
+
+/// Drains `q` in priority order (coalesced resize first) and sends every message on `fd`.
+/// Returns the number of control messages sent.
+pub fn ControlSender.drain_queue(
+    mut s: ControlSender,
+    fd: std.os.Fd,
+    mut q: ControlQueue,
+) -> u64 needs { std.sys.Net } fails { ControlError } {
+    loop (sent: u64 = 0) {
+        let .Some(msg) = q.pop_next() else { break sent }
+        let _ = s.send_msg(fd, msg)?
+        continue(sent + 1)
+    }
+}
+
+/// Outcome of recording or polling a clipboard acknowledgement sequence.
+@derive(Copy, Eq, Show)
+pub enum AckResult {
+    Matched
+    Pending
+    Interrupted
+    OutOfOrder { expected_min: u64, got: u64 }
+}
+
+/// Pure monotonic sequence matcher for `SET_CLIPBOARD` -> `ACK_CLIPBOARD` synchronization
+/// (pure equivalent of `upstream/scrcpy/app/src/util/acksync.c`).
+@derive(Copy, Eq, Show)
+pub struct AckSync {
+    priv last_ack: u64
+    priv next_seq: u64
+    priv has_ack: bool
+    priv interrupted: bool
+}
+
+/// Constructs a fresh `AckSync` with sequence numbers starting at `1`.
+pub fn AckSync.new() -> AckSync {
+    AckSync { last_ack: 0, next_seq: 1, has_ack: false, interrupted: false }
+}
+
+/// Allocates the next monotonically increasing sequence number for `SET_CLIPBOARD`.
+pub fn AckSync.alloc_seq(mut a: AckSync) -> u64 {
+    let seq = a.next_seq
+    a.next_seq = a.next_seq.saturating_add(1)
+    seq
+}
+
+/// Records an incoming `ACK_CLIPBOARD` sequence number, enforcing monotonicity.
+pub fn AckSync.ack(mut a: AckSync, sequence: u64) -> AckResult {
+    if a.interrupted {
+        return .Interrupted
+    }
+    if a.has_ack && sequence < a.last_ack {
+        return .OutOfOrder { expected_min: a.last_ack, got: sequence }
+    }
+    a.last_ack = sequence
+    a.has_ack = true
+    .Matched
+}
+
+/// Checks whether `target_seq` has been acknowledged yet.
+pub fn AckSync.check(a: AckSync, target_seq: u64) -> AckResult {
+    if a.interrupted {
+        return .Interrupted
+    }
+    if a.has_ack && a.last_ack >= target_seq {
+        .Matched
+    } else {
+        .Pending
+    }
+}
+
+/// Interrupts any waiting clipboard acknowledgement checks.
+pub fn AckSync.interrupt(mut a: AckSync) {
+    a.interrupted = true
+}
+
+/// Returns the highest acknowledged sequence number, if any.
+pub fn AckSync.last_ack(a: AckSync) -> Option<u64> {
+    if a.has_ack { .Some(a.last_ack) } else { .None }
+}
+
+/// Reports whether this `AckSync` has been interrupted.
+pub fn AckSync.is_interrupted(a: AckSync) -> bool {
+    a.interrupted
+}

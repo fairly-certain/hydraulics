@@ -1,0 +1,26 @@
+/// Native Android (`android-arm64`) and host-testable scrcpy v5.2 server package.
+/// Shares `hydraulics.proto` and `hydraulics.core` with the desktop client.
+/// Uses `Ffi.common` so `android-arm64` (`common_only`) and host Linux both build cleanly.
+Package {
+    name: "hydraulics.server"
+    src: "."
+    caps: []
+    test_caps: [.Env, .Fs]
+    deps: [
+        Dep { name: "hydraulics.proto" },
+        Dep { name: "hydraulics.core" },
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["hyd_srv_*"]
+        common: Link {
+            c_sources: [
+                "c/hyd_android_sys.c",
+                "c/hyd_android_gl.c",
+                "c/hyd_jni_bridge.c",
+            ]
+            include_dirs: ["c"]
+            c_flags: ["-std=c11", "-D_GNU_SOURCE"]
+            libs: ["dl", "m"]
+        }
+    } }
+}

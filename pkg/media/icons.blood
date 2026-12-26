@@ -1,0 +1,44 @@
+namespace hydraulics.media
+
+/// Tightly packed RGBA8 icon decoded in pure Blood via `pkg/image`.
+pub struct DecodedIcon {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+/// Failure returned when decoding an embedded or on-disk PNG icon.
+@derive(Eq, Show)
+pub enum IconError {
+    DecodeFailed(str)
+    InvalidDimensions
+}
+
+/// Decodes a PNG image into tightly packed RGBA8 bytes (`width * height * 4`).
+///
+/// Replaces upstream `app/src/icon.c` without linking `libavformat` or `libavcodec`.
+pub fn decode_png_icon(raw: [u8]) -> DecodedIcon fails { IconError } {
+    let img = image.png_decode(raw, image.Caps.default(), .Libpng) catch { err =>
+        match err {
+            .Malformed => fail .DecodeFailed("malformed PNG"),
+            .Unsupported => fail .DecodeFailed("unsupported PNG"),
+            .PixelLimit { w, h } => fail .DecodeFailed("PNG exceeds pixel limit ($w x $h)"),
+        }
+    }
+    if img.w == 0 || img.h == 0 {
+        fail .InvalidDimensions
+    }
+    let pixels = img.w.to_u64() * img.h.to_u64()
+    if pixels > image.MAX_RASTER_PIXELS {
+        fail .InvalidDimensions
+    }
+    let expected_len = pixels * 4
+    if img.pixels.len() != expected_len {
+        fail .InvalidDimensions
+    }
+    DecodedIcon {
+        width: img.w
+        height: img.h
+        rgba: move img.pixels
+    }
+}

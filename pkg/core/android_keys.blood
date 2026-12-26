@@ -1,0 +1,257 @@
+namespace hydraulics.core
+
+/// Android input event types from `app/src/android/input.h`.
+pub const AINPUT_EVENT_TYPE_KEY: u32 = 1
+pub const AINPUT_EVENT_TYPE_MOTION: u32 = 2
+
+/// Android key event actions from `app/src/android/input.h`.
+pub const AKEY_EVENT_ACTION_DOWN: u32 = 0
+pub const AKEY_EVENT_ACTION_UP: u32 = 1
+pub const AKEY_EVENT_ACTION_MULTIPLE: u32 = 2
+
+/// Android key event flags from `app/src/android/input.h`.
+pub const AKEY_EVENT_FLAG_WOKE_HERE: u32 = 0x1
+pub const AKEY_EVENT_FLAG_SOFT_KEYBOARD: u32 = 0x2
+pub const AKEY_EVENT_FLAG_KEEP_TOUCH_MODE: u32 = 0x4
+pub const AKEY_EVENT_FLAG_FROM_SYSTEM: u32 = 0x8
+pub const AKEY_EVENT_FLAG_EDITOR_ACTION: u32 = 0x10
+pub const AKEY_EVENT_FLAG_CANCELED: u32 = 0x20
+pub const AKEY_EVENT_FLAG_VIRTUAL_HARD_KEY: u32 = 0x40
+pub const AKEY_EVENT_FLAG_LONG_PRESS: u32 = 0x80
+pub const AKEY_EVENT_FLAG_CANCELED_LONG_PRESS: u32 = 0x100
+pub const AKEY_EVENT_FLAG_TRACKING: u32 = 0x200
+pub const AKEY_EVENT_FLAG_FALLBACK: u32 = 0x400
+
+/// Android modifier metastate masks from `app/src/android/input.h`.
+pub const AMETA_NONE: u32 = 0
+pub const AMETA_SHIFT_ON: u32 = 0x01
+pub const AMETA_ALT_ON: u32 = 0x02
+pub const AMETA_SYM_ON: u32 = 0x04
+pub const AMETA_FUNCTION_ON: u32 = 0x08
+pub const AMETA_ALT_LEFT_ON: u32 = 0x10
+pub const AMETA_ALT_RIGHT_ON: u32 = 0x20
+pub const AMETA_SHIFT_LEFT_ON: u32 = 0x40
+pub const AMETA_SHIFT_RIGHT_ON: u32 = 0x80
+pub const AMETA_CTRL_ON: u32 = 0x1000
+pub const AMETA_CTRL_LEFT_ON: u32 = 0x2000
+pub const AMETA_CTRL_RIGHT_ON: u32 = 0x4000
+pub const AMETA_META_ON: u32 = 0x10000
+pub const AMETA_META_LEFT_ON: u32 = 0x20000
+pub const AMETA_META_RIGHT_ON: u32 = 0x40000
+pub const AMETA_CAPS_LOCK_ON: u32 = 0x100000
+pub const AMETA_NUM_LOCK_ON: u32 = 0x200000
+pub const AMETA_SCROLL_LOCK_ON: u32 = 0x400000
+
+/// Android motion event action masks and codes from `app/src/android/input.h`.
+pub const AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT: u32 = 8
+pub const AMOTION_EVENT_ACTION_MASK: u32 = 0xff
+pub const AMOTION_EVENT_ACTION_POINTER_INDEX_MASK: u32 = 0xff00
+pub const AMOTION_EVENT_ACTION_DOWN: u32 = 0
+pub const AMOTION_EVENT_ACTION_UP: u32 = 1
+pub const AMOTION_EVENT_ACTION_MOVE: u32 = 2
+pub const AMOTION_EVENT_ACTION_CANCEL: u32 = 3
+pub const AMOTION_EVENT_ACTION_OUTSIDE: u32 = 4
+pub const AMOTION_EVENT_ACTION_POINTER_DOWN: u32 = 5
+pub const AMOTION_EVENT_ACTION_POINTER_UP: u32 = 6
+pub const AMOTION_EVENT_ACTION_HOVER_MOVE: u32 = 7
+pub const AMOTION_EVENT_ACTION_SCROLL: u32 = 8
+pub const AMOTION_EVENT_ACTION_HOVER_ENTER: u32 = 9
+pub const AMOTION_EVENT_ACTION_HOVER_EXIT: u32 = 10
+pub const AMOTION_EVENT_ACTION_BUTTON_PRESS: u32 = 11
+pub const AMOTION_EVENT_ACTION_BUTTON_RELEASE: u32 = 12
+
+/// Android motion event button masks from `app/src/android/input.h`.
+pub const AMOTION_EVENT_BUTTON_PRIMARY: u32 = 1 << 0
+pub const AMOTION_EVENT_BUTTON_SECONDARY: u32 = 1 << 1
+pub const AMOTION_EVENT_BUTTON_TERTIARY: u32 = 1 << 2
+pub const AMOTION_EVENT_BUTTON_BACK: u32 = 1 << 3
+pub const AMOTION_EVENT_BUTTON_FORWARD: u32 = 1 << 4
+pub const AMOTION_EVENT_BUTTON_STYLUS_PRIMARY: u32 = 1 << 5
+pub const AMOTION_EVENT_BUTTON_STYLUS_SECONDARY: u32 = 1 << 6
+
+/// Android motion event tool types from `app/src/android/input.h`.
+pub const AMOTION_EVENT_TOOL_TYPE_UNKNOWN: u32 = 0
+pub const AMOTION_EVENT_TOOL_TYPE_FINGER: u32 = 1
+pub const AMOTION_EVENT_TOOL_TYPE_STYLUS: u32 = 2
+pub const AMOTION_EVENT_TOOL_TYPE_MOUSE: u32 = 3
+pub const AMOTION_EVENT_TOOL_TYPE_ERASER: u32 = 4
+
+/// Special scrcpy pointer IDs from `app/src/control_msg.h`.
+pub const SC_POINTER_ID_MOUSE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+pub const SC_POINTER_ID_GENERIC_FINGER: u64 = 0xFFFF_FFFF_FFFF_FFFE
+pub const SC_POINTER_ID_VIRTUAL_FINGER: u64 = 0xFFFF_FFFF_FFFF_FFFD
+
+/// Android keycodes from `app/src/android/keycodes.h`.
+pub const AKEYCODE_UNKNOWN: u32 = 0
+pub const AKEYCODE_SOFT_LEFT: u32 = 1
+pub const AKEYCODE_SOFT_RIGHT: u32 = 2
+pub const AKEYCODE_HOME: u32 = 3
+pub const AKEYCODE_BACK: u32 = 4
+pub const AKEYCODE_CALL: u32 = 5
+pub const AKEYCODE_ENDCALL: u32 = 6
+pub const AKEYCODE_0: u32 = 7
+pub const AKEYCODE_1: u32 = 8
+pub const AKEYCODE_2: u32 = 9
+pub const AKEYCODE_3: u32 = 10
+pub const AKEYCODE_4: u32 = 11
+pub const AKEYCODE_5: u32 = 12
+pub const AKEYCODE_6: u32 = 13
+pub const AKEYCODE_7: u32 = 14
+pub const AKEYCODE_8: u32 = 15
+pub const AKEYCODE_9: u32 = 16
+pub const AKEYCODE_STAR: u32 = 17
+pub const AKEYCODE_POUND: u32 = 18
+pub const AKEYCODE_DPAD_UP: u32 = 19
+pub const AKEYCODE_DPAD_DOWN: u32 = 20
+pub const AKEYCODE_DPAD_LEFT: u32 = 21
+pub const AKEYCODE_DPAD_RIGHT: u32 = 22
+pub const AKEYCODE_DPAD_CENTER: u32 = 23
+pub const AKEYCODE_VOLUME_UP: u32 = 24
+pub const AKEYCODE_VOLUME_DOWN: u32 = 25
+pub const AKEYCODE_POWER: u32 = 26
+pub const AKEYCODE_CAMERA: u32 = 27
+pub const AKEYCODE_CLEAR: u32 = 28
+pub const AKEYCODE_A: u32 = 29
+pub const AKEYCODE_B: u32 = 30
+pub const AKEYCODE_C: u32 = 31
+pub const AKEYCODE_D: u32 = 32
+pub const AKEYCODE_E: u32 = 33
+pub const AKEYCODE_F: u32 = 34
+pub const AKEYCODE_G: u32 = 35
+pub const AKEYCODE_H: u32 = 36
+pub const AKEYCODE_I: u32 = 37
+pub const AKEYCODE_J: u32 = 38
+pub const AKEYCODE_K: u32 = 39
+pub const AKEYCODE_L: u32 = 40
+pub const AKEYCODE_M: u32 = 41
+pub const AKEYCODE_N: u32 = 42
+pub const AKEYCODE_O: u32 = 43
+pub const AKEYCODE_P: u32 = 44
+pub const AKEYCODE_Q: u32 = 45
+pub const AKEYCODE_R: u32 = 46
+pub const AKEYCODE_S: u32 = 47
+pub const AKEYCODE_T: u32 = 48
+pub const AKEYCODE_U: u32 = 49
+pub const AKEYCODE_V: u32 = 50
+pub const AKEYCODE_W: u32 = 51
+pub const AKEYCODE_X: u32 = 52
+pub const AKEYCODE_Y: u32 = 53
+pub const AKEYCODE_Z: u32 = 54
+pub const AKEYCODE_COMMA: u32 = 55
+pub const AKEYCODE_PERIOD: u32 = 56
+pub const AKEYCODE_ALT_LEFT: u32 = 57
+pub const AKEYCODE_ALT_RIGHT: u32 = 58
+pub const AKEYCODE_SHIFT_LEFT: u32 = 59
+pub const AKEYCODE_SHIFT_RIGHT: u32 = 60
+pub const AKEYCODE_TAB: u32 = 61
+pub const AKEYCODE_SPACE: u32 = 62
+pub const AKEYCODE_SYM: u32 = 63
+pub const AKEYCODE_EXPLORER: u32 = 64
+pub const AKEYCODE_ENVELOPE: u32 = 65
+pub const AKEYCODE_ENTER: u32 = 66
+pub const AKEYCODE_DEL: u32 = 67
+pub const AKEYCODE_GRAVE: u32 = 68
+pub const AKEYCODE_MINUS: u32 = 69
+pub const AKEYCODE_EQUALS: u32 = 70
+pub const AKEYCODE_LEFT_BRACKET: u32 = 71
+pub const AKEYCODE_RIGHT_BRACKET: u32 = 72
+pub const AKEYCODE_BACKSLASH: u32 = 73
+pub const AKEYCODE_SEMICOLON: u32 = 74
+pub const AKEYCODE_APOSTROPHE: u32 = 75
+pub const AKEYCODE_SLASH: u32 = 76
+pub const AKEYCODE_AT: u32 = 77
+pub const AKEYCODE_NUM: u32 = 78
+pub const AKEYCODE_HEADSETHOOK: u32 = 79
+pub const AKEYCODE_FOCUS: u32 = 80
+pub const AKEYCODE_PLUS: u32 = 81
+pub const AKEYCODE_MENU: u32 = 82
+pub const AKEYCODE_NOTIFICATION: u32 = 83
+pub const AKEYCODE_SEARCH: u32 = 84
+pub const AKEYCODE_MEDIA_PLAY_PAUSE: u32 = 85
+pub const AKEYCODE_MEDIA_STOP: u32 = 86
+pub const AKEYCODE_MEDIA_NEXT: u32 = 87
+pub const AKEYCODE_MEDIA_PREVIOUS: u32 = 88
+pub const AKEYCODE_MEDIA_REWIND: u32 = 89
+pub const AKEYCODE_MEDIA_FAST_FORWARD: u32 = 90
+pub const AKEYCODE_MUTE: u32 = 91
+pub const AKEYCODE_PAGE_UP: u32 = 92
+pub const AKEYCODE_PAGE_DOWN: u32 = 93
+pub const AKEYCODE_ESCAPE: u32 = 111
+pub const AKEYCODE_FORWARD_DEL: u32 = 112
+pub const AKEYCODE_CTRL_LEFT: u32 = 113
+pub const AKEYCODE_CTRL_RIGHT: u32 = 114
+pub const AKEYCODE_CAPS_LOCK: u32 = 115
+pub const AKEYCODE_SCROLL_LOCK: u32 = 116
+pub const AKEYCODE_META_LEFT: u32 = 117
+pub const AKEYCODE_META_RIGHT: u32 = 118
+pub const AKEYCODE_FUNCTION: u32 = 119
+pub const AKEYCODE_SYSRQ: u32 = 120
+pub const AKEYCODE_BREAK: u32 = 121
+pub const AKEYCODE_MOVE_HOME: u32 = 122
+pub const AKEYCODE_MOVE_END: u32 = 123
+pub const AKEYCODE_INSERT: u32 = 124
+pub const AKEYCODE_FORWARD: u32 = 125
+pub const AKEYCODE_MEDIA_PLAY: u32 = 126
+pub const AKEYCODE_MEDIA_PAUSE: u32 = 127
+pub const AKEYCODE_F1: u32 = 131
+pub const AKEYCODE_F2: u32 = 132
+pub const AKEYCODE_F3: u32 = 133
+pub const AKEYCODE_F4: u32 = 134
+pub const AKEYCODE_F5: u32 = 135
+pub const AKEYCODE_F6: u32 = 136
+pub const AKEYCODE_F7: u32 = 137
+pub const AKEYCODE_F8: u32 = 138
+pub const AKEYCODE_F9: u32 = 139
+pub const AKEYCODE_F10: u32 = 140
+pub const AKEYCODE_F11: u32 = 141
+pub const AKEYCODE_F12: u32 = 142
+pub const AKEYCODE_NUM_LOCK: u32 = 143
+pub const AKEYCODE_NUMPAD_0: u32 = 144
+pub const AKEYCODE_NUMPAD_1: u32 = 145
+pub const AKEYCODE_NUMPAD_2: u32 = 146
+pub const AKEYCODE_NUMPAD_3: u32 = 147
+pub const AKEYCODE_NUMPAD_4: u32 = 148
+pub const AKEYCODE_NUMPAD_5: u32 = 149
+pub const AKEYCODE_NUMPAD_6: u32 = 150
+pub const AKEYCODE_NUMPAD_7: u32 = 151
+pub const AKEYCODE_NUMPAD_8: u32 = 152
+pub const AKEYCODE_NUMPAD_9: u32 = 153
+pub const AKEYCODE_NUMPAD_DIVIDE: u32 = 154
+pub const AKEYCODE_NUMPAD_MULTIPLY: u32 = 155
+pub const AKEYCODE_NUMPAD_SUBTRACT: u32 = 156
+pub const AKEYCODE_NUMPAD_ADD: u32 = 157
+pub const AKEYCODE_NUMPAD_DOT: u32 = 158
+pub const AKEYCODE_NUMPAD_COMMA: u32 = 159
+pub const AKEYCODE_NUMPAD_ENTER: u32 = 160
+pub const AKEYCODE_NUMPAD_EQUALS: u32 = 161
+pub const AKEYCODE_NUMPAD_LEFT_PAREN: u32 = 162
+pub const AKEYCODE_NUMPAD_RIGHT_PAREN: u32 = 163
+pub const AKEYCODE_VOLUME_MUTE: u32 = 164
+pub const AKEYCODE_APP_SWITCH: u32 = 187
+pub const AKEYCODE_BRIGHTNESS_DOWN: u32 = 220
+pub const AKEYCODE_BRIGHTNESS_UP: u32 = 221
+pub const AKEYCODE_SLEEP: u32 = 223
+pub const AKEYCODE_WAKEUP: u32 = 224
+pub const AKEYCODE_CUT: u32 = 277
+pub const AKEYCODE_COPY: u32 = 278
+pub const AKEYCODE_PASTE: u32 = 279
+pub const AKEYCODE_ALL_APPS: u32 = 284
+
+/// Fills derived aggregate modifier flags (`AMETA_SHIFT_ON`, `AMETA_CTRL_ON`, `AMETA_ALT_ON`,
+/// `AMETA_META_ON`) matching `autocomplete_metastate` in `app/src/keyboard_sdk.c`.
+pub fn autocomplete_metastate(metastate: u32) -> u32 {
+    let out = metastate
+    if (out & (AMETA_SHIFT_LEFT_ON | AMETA_SHIFT_RIGHT_ON)) != 0 {
+        out |= AMETA_SHIFT_ON
+    }
+    if (out & (AMETA_CTRL_LEFT_ON | AMETA_CTRL_RIGHT_ON)) != 0 {
+        out |= AMETA_CTRL_ON
+    }
+    if (out & (AMETA_ALT_LEFT_ON | AMETA_ALT_RIGHT_ON)) != 0 {
+        out |= AMETA_ALT_ON
+    }
+    if (out & (AMETA_META_LEFT_ON | AMETA_META_RIGHT_ON)) != 0 {
+        out |= AMETA_META_ON
+    }
+    out
+}

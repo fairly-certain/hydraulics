@@ -1,0 +1,6 @@
+namespace hydraulics.client
+
+/// High-level summary line for the hydraulics client build.
+pub fn banner() -> str {
+    "hydraulics 0.1.0 (scrcpy protocol ${hydraulics.core.protocol_version()})"
+}

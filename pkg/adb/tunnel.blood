@@ -1,0 +1,639 @@
+namespace hydraulics.adb
+
+/// Sentinel SCID meaning "omit suffix and use plain `scrcpy` abstract socket name".
+pub const SCID_NONE: u32 = 0xFFFF_FFFF
+
+/// Mask keeping generated SCIDs positive 31-bit values (matching upstream scrcpy).
+pub const SCID_MASK: u32 = 0x7FFF_FFFF
+
+/// Initial and maximum backoff intervals (milliseconds) for forward / direct stream connect retries.
+pub const BACKOFF_INITIAL_MS: u64 = 5
+pub const BACKOFF_MAX_MS: u64 = 40
+
+/// Default timeout for fallback `adb` subprocess invocations (30 seconds).
+pub const DEFAULT_ADB_TIMEOUT_NS: u64 = 30_000_000_000
+
+/// TCP listener backlog for reverse tunnels (video, audio, and control streams).
+priv const REVERSE_LISTEN_BACKLOG: i32 = 3
+
+/// Parameters for opening a scrcpy transport tunnel to one Android device.
+pub struct TunnelSpec {
+    pub serial: str
+    pub scid: u32 = SCID_NONE
+    pub port_min: u16 = DEFAULT_PORT_MIN
+    pub port_max: u16 = DEFAULT_PORT_MAX
+    pub force_forward: bool = false
+    pub send_dummy_byte: bool = true
+}
+
+/// Selected transport strategy for reaching `scrcpy-server`.
+@derive(Copy, Eq, Show)
+pub enum TunnelMode {
+    DirectSmartAbstract
+    Reverse
+    Forward
+}
+
+/// Caller preference controlling tunnel selection order.
+@derive(Copy, Eq, Show)
+pub enum TunnelStrategy {
+    PreferDirect
+    PreferReverse
+    ForceForward
+}
+
+/// Whether to read and verify the single `0x00` dummy byte on a newly opened stream socket.
+@derive(Copy, Eq, Show)
+pub enum DummyByteMode {
+    ExpectZero
+    Skip
+}
+
+/// Abstract lifecycle phase of an ADB tunnel (verified exhaustively in `transport_tests.blood`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum TunnelPhase {
+    Idle
+    Reversing
+    Listening
+    Forwarding
+    Connected
+    Closing
+    Closed
+}
+
+/// Concrete plan computed before touching the network.
+@derive(Eq, Show)
+pub struct TunnelPlan {
+    pub endpoint: Endpoint
+    pub socket_name: str
+    pub mode: TunnelMode
+    pub port_min: u16
+    pub port_max: u16
+    pub send_dummy_byte: bool
+}
+
+/// Live tunnel resource. Linear because `DirectSmartAbstract` and `Reverse` hold an owned `std.os.Fd`;
+/// always consume with `close_tunnel` or `close_tunnel_quiet`.
+pub enum ActiveTunnel {
+    DirectSmartAbstract {
+        endpoint: Endpoint
+        serial: str
+        socket_name: str
+        stream_fd: std.os.Fd
+    }
+    Reverse {
+        endpoint: Endpoint
+        serial: str
+        socket_name: str
+        local_port: u16
+        listener_fd: std.os.Fd
+    }
+    Forward {
+        endpoint: Endpoint
+        serial: str
+        socket_name: str
+        local_port: u16
+    }
+}
+
+priv fn hex_lower_u8(nibble: u8) -> u8 {
+    if nibble < 10 { '0' + nibble } else { 'a' + (nibble - 10) }
+}
+
+/// Formats the Android abstract socket name (`"scrcpy"` for `SCID_NONE`, else `"scrcpy_%08x"`
+/// masked to 31 bits).
+pub fn scrcpy_socket_name(scid: u32) -> str {
+    if scid == SCID_NONE {
+        return "scrcpy"
+    }
+    let masked = scid & SCID_MASK
+    let buf = std.bytes.Bytes.with_capacity(15)
+    buf.push_str("scrcpy_")
+    buf.push_byte(hex_lower_u8(((masked >> 28) & 0xf).to_u8()))
+    buf.push_byte(hex_lower_u8(((masked >> 24) & 0xf).to_u8()))
+    buf.push_byte(hex_lower_u8(((masked >> 20) & 0xf).to_u8()))
+    buf.push_byte(hex_lower_u8(((masked >> 16) & 0xf).to_u8()))
+    buf.push_byte(hex_lower_u8(((masked >> 12) & 0xf).to_u8()))
+    buf.push_byte(hex_lower_u8(((masked >> 8) & 0xf).to_u8()))
+    buf.push_byte(hex_lower_u8(((masked >> 4) & 0xf).to_u8()))
+    buf.push_byte(hex_lower_u8((masked & 0xf).to_u8()))
+    try {
+        buf.to_str()?
+    } catch {
+        std.Malformed { .. } => "scrcpy",
+    }
+}
+
+/// Computes the next exponential backoff delay in milliseconds (`5 -> 10 -> 20 -> 40 -> 40`).
+pub fn next_backoff_ms(current_ms: u64) -> u64 {
+    if current_ms < BACKOFF_INITIAL_MS {
+        return BACKOFF_INITIAL_MS
+    }
+    let doubled = current_ms.saturating_mul(2)
+    if doubled > BACKOFF_MAX_MS { BACKOFF_MAX_MS } else { doubled }
+}
+
+/// Returns the active tunnel mode without consuming `t`.
+pub fn ActiveTunnel.mode(t: ActiveTunnel) -> TunnelMode {
+    match t {
+        .DirectSmartAbstract { .. } => .DirectSmartAbstract,
+        .Reverse { .. } => .Reverse,
+        .Forward { .. } => .Forward,
+    }
+}
+
+/// Returns the local TCP port bound or forwarded for `t`, or `None` for `DirectSmartAbstract`.
+pub fn ActiveTunnel.local_port(t: ActiveTunnel) -> Option<u16> {
+    match t {
+        .DirectSmartAbstract { .. } => .None,
+        .Reverse { local_port, .. } => .Some(local_port),
+        .Forward { local_port, .. } => .Some(local_port),
+    }
+}
+
+/// Builds a `TunnelPlan` from `endpoint`, `spec`, and `strategy`.
+pub fn plan_tunnel(endpoint: Endpoint, spec: TunnelSpec, strategy: TunnelStrategy) -> TunnelPlan {
+    let mode: TunnelMode = if spec.force_forward {
+        .Forward
+    } else {
+        match strategy {
+            .PreferDirect => .DirectSmartAbstract,
+            .PreferReverse => .Reverse,
+            .ForceForward => .Forward,
+        }
+    }
+    TunnelPlan {
+        endpoint: endpoint.clone(),
+        socket_name: scrcpy_socket_name(spec.scid),
+        mode,
+        port_min: spec.port_min,
+        port_max: spec.port_max,
+        send_dummy_byte: spec.send_dummy_byte,
+    }
+}
+
+priv fn dummy_mode_for(spec: TunnelSpec) -> DummyByteMode {
+    if spec.send_dummy_byte { .ExpectZero } else { .Skip }
+}
+
+priv fn verify_dummy_byte(fd: std.os.Fd) needs { std.sys.Net } fails { AdbSmartError } {
+    let buf = std.bytes.Bytes.with_capacity(1)
+    recv_exact(fd, 1, mut buf)?
+    if buf.view_of()[0] != 0 {
+        fail .Protocol("expected 0x00 dummy byte from scrcpy-server")
+    }
+}
+
+/// Connects directly to `localabstract:<socket_name>` through the ADB smart-socket without
+/// opening a TCP listener or registering a reverse/forward rule.
+pub fn open_direct_smart_abstract(
+    endpoint: Endpoint,
+    spec: TunnelSpec,
+) -> ActiveTunnel needs { std.sys.Net } fails { AdbSmartError } {
+    let socket_name = scrcpy_socket_name(spec.scid)
+    let stream_fd = smart_open_localabstract(endpoint, spec.serial, socket_name)?
+    if spec.send_dummy_byte {
+        let verified: Result<(), AdbSmartError> = try {
+            verify_dummy_byte(stream_fd)?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        if verified is .Err(err) {
+            std.sys.Net.close_quiet(move stream_fd)
+            fail err
+        }
+    }
+    .DirectSmartAbstract { endpoint: endpoint.clone(), serial: spec.serial.clone(), socket_name, stream_fd }
+}
+
+/// Connects directly to `localabstract:<socket_name>` with fast exponential backoff
+/// (`5ms -> 10ms -> 20ms -> 40ms`) until the device-side server starts listening.
+pub fn connect_direct_abstract_with_backoff(
+    endpoint: Endpoint,
+    spec: TunnelSpec,
+    max_attempts: u64,
+) -> ActiveTunnel needs { std.sys.Net, std.sys.Clock } fails { AdbSmartError } {
+    if max_attempts == 0 {
+        fail .Protocol("max_attempts must be at least 1")
+    }
+    loop (attempt: u64 = 0, delay_ms: u64 = BACKOFF_INITIAL_MS, last_err: AdbSmartError = .Truncated) {
+        if attempt >= max_attempts {
+            fail last_err
+        }
+        let outcome: Result<ActiveTunnel, AdbSmartError> = try {
+            .Ok(open_direct_smart_abstract(endpoint, spec)?)
+        } catch {
+            e => .Err(e),
+        }
+        match move outcome {
+            .Ok(tunnel) => break move tunnel,
+            .Err(err) => {
+                let next_err: AdbSmartError = match move err {
+                    .Protocol(msg) => fail .Protocol(msg),
+                    other => move other,
+                }
+                if attempt + 1 < max_attempts {
+                    std.sys.Clock.sleep(std.time.Duration { ns: (delay_ms * 1_000_000).to_i64() })
+                }
+                continue(attempt + 1, next_backoff_ms(delay_ms), move next_err)
+            },
+        }
+    }
+}
+
+/// Opens a reverse tunnel by probing `spec.port_min..=spec.port_max`. If `smart_reverse` itself
+/// fails, returns that error immediately so `open_tunnel` can fall back to forward mode.
+pub fn open_reverse_tunnel(
+    endpoint: Endpoint,
+    spec: TunnelSpec,
+) -> ActiveTunnel needs { std.sys.Net } fails { AdbSmartError } {
+    if spec.port_min > spec.port_max {
+        fail .Protocol("invalid port range: ${spec.port_min}..=${spec.port_max}")
+    }
+    let socket_name = scrcpy_socket_name(spec.scid)
+    let remote = "localabstract:$socket_name"
+    let listen_opts = std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: false,
+        backlog: REVERSE_LISTEN_BACKLOG,
+    }
+    loop (port: u16 = spec.port_min) {
+        let local = "tcp:$port"
+        // If registering the reverse rule fails, all ports will fail; let caller fall back.
+        smart_reverse(endpoint, spec.serial, remote, local)?
+        let bound: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Net.listen(std.sys.SocketAddr.localhost(port), listen_opts)?)
+        } catch {
+            e => .Err(e),
+        }
+        match move bound {
+            .Ok(listener_fd) => {
+                break .Reverse {
+                    endpoint: endpoint.clone(),
+                    serial: spec.serial.clone(),
+                    socket_name,
+                    local_port: port,
+                    listener_fd,
+                }
+            },
+            .Err(io_err) => {
+                let next_err: AdbSmartError = .Io(io_err)
+                let _removed: Result<(), AdbSmartError> = try {
+                    smart_reverse_remove(endpoint, spec.serial, remote)?
+                    .Ok(())
+                } catch {
+                    e => .Err(e),
+                }
+                if port < spec.port_max {
+                    continue(port + 1)
+                }
+                fail next_err
+            },
+        }
+    }
+}
+
+/// Opens a forward tunnel by probing `spec.port_min..=spec.port_max`.
+pub fn open_forward_tunnel(
+    endpoint: Endpoint,
+    spec: TunnelSpec,
+) -> ActiveTunnel needs { std.sys.Net } fails { AdbSmartError } {
+    if spec.port_min > spec.port_max {
+        fail .Protocol("invalid port range: ${spec.port_min}..=${spec.port_max}")
+    }
+    let socket_name = scrcpy_socket_name(spec.scid)
+    let remote = "localabstract:$socket_name"
+    loop (port: u16 = spec.port_min) {
+        let local = "tcp:$port"
+        let outcome: Result<(), AdbSmartError> = try {
+            smart_forward(endpoint, spec.serial, local, remote)?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        match outcome {
+            .Ok(()) => {
+                break .Forward {
+                    endpoint: endpoint.clone(),
+                    serial: spec.serial.clone(),
+                    socket_name,
+                    local_port: port,
+                }
+            },
+            .Err(err) => {
+                if port < spec.port_max {
+                    continue(port + 1)
+                }
+                fail err
+            },
+        }
+    }
+}
+
+/// Opens a reverse tunnel unless `spec.force_forward` is set, automatically falling back to
+/// forward mode if reverse setup fails (matching upstream `adb_tunnel.c`).
+pub fn open_tunnel(
+    endpoint: Endpoint,
+    spec: TunnelSpec,
+) -> ActiveTunnel needs { std.sys.Net } fails { AdbSmartError } {
+    if spec.port_min > spec.port_max {
+        fail .Protocol("invalid port range: ${spec.port_min}..=${spec.port_max}")
+    }
+    if !spec.force_forward {
+        let rev: Result<ActiveTunnel, AdbSmartError> = try {
+            .Ok(open_reverse_tunnel(endpoint, spec)?)
+        } catch {
+            e => .Err(e),
+        }
+        match move rev {
+            .Ok(tunnel) => return move tunnel,
+            .Err(_) => (),
+        }
+    }
+    open_forward_tunnel(endpoint, spec)?
+}
+
+/// Tries `DirectSmartAbstract` first when `!spec.force_forward`, falling back to `open_tunnel`
+/// (`Reverse` -> `Forward`).
+pub fn open_tunnel_or_direct(
+    endpoint: Endpoint,
+    spec: TunnelSpec,
+) -> ActiveTunnel needs { std.sys.Net } fails { AdbSmartError } {
+    if spec.port_min > spec.port_max {
+        fail .Protocol("invalid port range: ${spec.port_min}..=${spec.port_max}")
+    }
+    if !spec.force_forward {
+        let direct: Result<ActiveTunnel, AdbSmartError> = try {
+            .Ok(open_direct_smart_abstract(endpoint, spec)?)
+        } catch {
+            e => .Err(e),
+        }
+        match move direct {
+            .Ok(tunnel) => return move tunnel,
+            .Err(_) => (),
+        }
+    }
+    open_tunnel(endpoint, spec)?
+}
+
+priv fn dial_forward_once(
+    addr: std.sys.SocketAddr,
+    dummy_mode: DummyByteMode,
+) -> std.os.Fd needs { std.sys.Net } fails { AdbSmartError } {
+    let fd = try {
+        std.sys.Net.connect(addr, .None)?
+    } catch {
+        e => fail .Io(e),
+    }
+    if dummy_mode is .ExpectZero {
+        let checked: Result<(), AdbSmartError> = try {
+            verify_dummy_byte(fd)?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        if checked is .Err(err) {
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        }
+    }
+    fd
+}
+
+/// Connects to an ADB-forwarded local TCP port with fast exponential backoff
+/// (`5ms -> 10ms -> 20ms -> 40ms`) instead of upstream's fixed 100ms sleep. When `dummy_mode` is
+/// `ExpectZero`, verifies the server's initial `0x00` byte to detect a listening device socket.
+pub fn connect_forward_with_backoff(
+    endpoint: Endpoint,
+    local_port: u16,
+    dummy_mode: DummyByteMode,
+    max_attempts: u64,
+) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { AdbSmartError } {
+    if max_attempts == 0 {
+        fail .Protocol("max_attempts must be at least 1")
+    }
+    let addr = endpoint.to_socket_addr()?.with_port(local_port)
+    loop (attempt: u64 = 0, delay_ms: u64 = BACKOFF_INITIAL_MS, last_err: AdbSmartError = .Truncated) {
+        if attempt >= max_attempts {
+            fail last_err
+        }
+        let outcome: Result<std.os.Fd, AdbSmartError> = try {
+            .Ok(dial_forward_once(addr, dummy_mode)?)
+        } catch {
+            e => .Err(e),
+        }
+        match move outcome {
+            .Ok(fd) => break move fd,
+            .Err(err) => {
+                let next_err: AdbSmartError = match move err {
+                    .Protocol(msg) => fail .Protocol(msg),
+                    other => move other,
+                }
+                if attempt + 1 < max_attempts {
+                    std.sys.Clock.sleep(std.time.Duration { ns: (delay_ms * 1_000_000).to_i64() })
+                }
+                continue(attempt + 1, next_backoff_ms(delay_ms), move next_err)
+            },
+        }
+    }
+}
+
+/// Consumes `tunnel`, always closing any owned socket descriptor and removing any registered
+/// reverse/forward rule.
+pub fn close_tunnel(move tunnel: ActiveTunnel) -> Result<(), AdbSmartError> needs { std.sys.Net } {
+    match move tunnel {
+        .DirectSmartAbstract { stream_fd, .. } => {
+            std.sys.Net.close_quiet(move stream_fd)
+            .Ok(())
+        },
+        .Reverse { endpoint, serial, socket_name, listener_fd, .. } => {
+            std.sys.Net.close_quiet(move listener_fd)
+            try {
+                smart_reverse_remove(endpoint, serial, "localabstract:$socket_name")?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            }
+        },
+        .Forward { endpoint, serial, socket_name: _, local_port } => {
+            try {
+                smart_forward_remove(endpoint, serial, "tcp:$local_port")?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            }
+        },
+    }
+}
+
+/// Consumes `tunnel` for `defer` cleanup paths, returning `true` when teardown succeeded cleanly.
+pub fn close_tunnel_quiet(move tunnel: ActiveTunnel) -> bool needs { std.sys.Net } {
+    match close_tunnel(move tunnel) {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Connects to `tunnel` for a forward session using `spec.send_dummy_byte`.
+pub fn connect_tunnel_forward(
+    endpoint: Endpoint,
+    local_port: u16,
+    spec: TunnelSpec,
+    max_attempts: u64,
+) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { AdbSmartError } {
+    connect_forward_with_backoff(endpoint, local_port, dummy_mode_for(spec), max_attempts)?
+}
+
+priv fn resolve_adb_program() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("ADB") {
+        .Some(path) => path,
+        .None => "adb",
+    }
+}
+
+priv fn format_adb_failure(label: str, exit: std.sys.Exit, stderr_text: str) -> str {
+    let base = match exit {
+        .Code { code } => "$label exited with code $code",
+        .Signal { number } => "$label terminated by signal $number",
+        .Unknown => "$label exited abnormally",
+    }
+    if stderr_text.is_empty() {
+        base
+    } else {
+        "$base: $stderr_text"
+    }
+}
+
+priv fn drain_stderr_bounded(mut child: std.sys.IoChild) -> str {
+    let err_buf = std.bytes.Bytes.with_capacity(256)
+    loop (reads: u64 = 0) {
+        if reads >= 16 || err_buf.len() >= 4096 {
+            break
+        }
+        let chunk: Result<u64, std.sys.IoError> = try {
+            .Ok(child.read_stderr_within(mut err_buf, 10_000_000)?)
+        } catch {
+            e => .Err(e),
+        }
+        match chunk {
+            .Ok(0) => break,
+            .Ok(_) => continue(reads + 1),
+            .Err(_) => break,
+        }
+    }
+    std.text.from_utf8_lossy(err_buf.view_of()).trim()
+}
+
+priv fn run_program_subprocess(
+    program: str,
+    args: Vec<str>,
+    timeout_ns: u64,
+) -> (std.sys.Exit, str) needs { std.sys.Process } fails { AdbSmartError } {
+    let effective_timeout_ns = if timeout_ns == 0 { DEFAULT_ADB_TIMEOUT_NS } else { timeout_ns }
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.timeout_ns = effective_timeout_ns
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        e => fail .Io(e),
+    }
+    let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+        .Ok(child.wait_within(effective_timeout_ns)?)
+    } catch {
+        e => .Err(e),
+    }
+    match move waited {
+        .Ok(.Some(exit)) => {
+            if exit is .Code { code: 0 } {
+                // Use `wait()` rather than `close()` so a daemon grandchild inheriting
+                // stderr (for example `adb start-server`) cannot block EOF draining.
+                let final_exit = try {
+                    child.wait()?
+                } catch {
+                    e => fail .Io(e),
+                }
+                (final_exit, "")
+            } else {
+                // Read buffered stderr with a short per-read timeout so non-zero exits
+                // report stderr without hanging if a grandchild inherited the pipe fd.
+                let stderr_text = drain_stderr_bounded(mut child)
+                let wait_note = try {
+                    let _ = child.wait()?
+                    ""
+                } catch {
+                    std.sys.IoError { kind, .. } => " (wait error: ${kind.message()})",
+                }
+                let combined_err = if stderr_text.is_empty() {
+                    wait_note.trim()
+                } else {
+                    "$stderr_text$wait_note"
+                }
+                (exit, combined_err)
+            }
+        },
+        .Ok(.None) => {
+            child.abort()
+            fail .Io(std.sys.io(.TimedOut, program))
+        },
+        .Err(err) => {
+            child.abort()
+            fail .Io(err.clone())
+        },
+    }
+}
+
+priv fn run_adb_subprocess(
+    args: Vec<str>,
+    timeout_ns: u64,
+) -> (std.sys.Exit, str) needs { std.sys.Process, std.sys.Env } fails { AdbSmartError } {
+    run_program_subprocess(resolve_adb_program(), args, timeout_ns)?
+}
+
+/// Probes `host:version` over the smart-socket first and falls back to `adb start-server` only
+/// when the ADB server is not yet reachable.
+pub fn adb_start_server_if_needed(
+    endpoint: Endpoint,
+    timeout_ns: u64,
+) needs { std.sys.Net, std.sys.Process, std.sys.Env } fails { AdbSmartError } {
+    let probe: Result<str, AdbSmartError> = try {
+        .Ok(smart_version(endpoint)?)
+    } catch {
+        e => .Err(e),
+    }
+    if probe is .Ok(_) {
+        return
+    }
+    let (exit, stderr_text) = run_adb_subprocess(["start-server"], timeout_ns)?
+    if !(exit is .Code { code: 0 }) {
+        fail .Protocol(format_adb_failure("adb start-server", exit, stderr_text))
+    }
+}
+
+/// Runs `adb -s <serial> install -r <apk_path>` in its own process group with bounded timeout.
+pub fn adb_install_apk(
+    serial: str,
+    apk_path: str,
+    timeout_ns: u64,
+) needs { std.sys.Process, std.sys.Env } fails { AdbSmartError } {
+    if serial.is_empty() {
+        fail .Protocol("empty serial for adb install")
+    }
+    if apk_path.is_empty() {
+        fail .Protocol("empty apk_path for adb install")
+    }
+    let (exit, stderr_text) = run_adb_subprocess(["-s", serial.clone(), "install", "-r", apk_path.clone()], timeout_ns)?
+    if !(exit is .Code { code: 0 }) {
+        fail .Protocol(format_adb_failure("adb install", exit, stderr_text))
+    }
+}

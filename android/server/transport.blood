@@ -1,0 +1,303 @@
+namespace hydraulics.server
+
+/// Foreign C primitives implemented in `c/hyd_android_sys.c` and `c/hyd_android_gl.c`.
+pub extern service Sys {
+    fn transport_open(
+        scid: i32,
+        tunnel_forward: bool,
+        video: bool,
+        audio: bool,
+        control: bool,
+        send_dummy_byte: bool,
+    ) -> u64 = "hyd_srv_transport_open"
+    fn transport_get_video_fd(handle: u64) -> i32 = "hyd_srv_transport_get_video_fd"
+    fn transport_get_audio_fd(handle: u64) -> i32 = "hyd_srv_transport_get_audio_fd"
+    fn transport_get_control_fd(handle: u64) -> i32 = "hyd_srv_transport_get_control_fd"
+    fn transport_send_device_meta(handle: u64, @ptr name: [u8], name_len: u64) -> i32 = "hyd_srv_transport_send_device_meta"
+    fn transport_shutdown(handle: u64) = "hyd_srv_transport_shutdown"
+    fn transport_close(handle: u64) = "hyd_srv_transport_close"
+
+    fn abstract_listen(scid: i32) -> i32 = "hyd_srv_abstract_listen"
+    fn abstract_accept(listen_fd: i32) -> i32 = "hyd_srv_abstract_accept"
+    fn abstract_connect(scid: i32) -> i32 = "hyd_srv_abstract_connect"
+    fn socket_set_sndtimeo(fd: i32, timeout_ms: i32) -> i32 = "hyd_srv_socket_set_sndtimeo"
+    fn socketpair(@ptr mut out_fds: [i32]) -> i32 = "hyd_srv_socketpair"
+    fn fd_close(fd: i32) -> i32 = "hyd_srv_fd_close"
+    fn fd_shutdown(fd: i32) -> i32 = "hyd_srv_fd_shutdown"
+    fn fd_read(fd: i32, @ptr mut buf: [u8], len: u64) -> i64 = "hyd_srv_fd_read"
+    fn fd_write_all(fd: i32, @ptr buf: [u8], len: u64) -> i64 = "hyd_srv_fd_write_all"
+
+    fn writev_packet(fd: i32, @ptr hdr12: [u8], @ptr payload: [u8], payload_len: u64) -> i32 = "hyd_srv_writev_packet"
+    fn write_codec_header(fd: i32, codec_id: u32) -> i32 = "hyd_srv_write_codec_header"
+    fn write_session_header(fd: i32, client_resized: bool, width: u32, height: u32) -> i32 = "hyd_srv_write_session_header"
+    fn write_packet(
+        fd: i32,
+        @ptr payload: [u8],
+        payload_len: u64,
+        pts_us: i64,
+        config: bool,
+        key_frame: bool,
+        send_frame_meta: bool,
+    ) -> i32 = "hyd_srv_write_packet"
+
+    fn uhid_create(
+        vendor_id: u16,
+        product_id: u16,
+        @ptr name: [u8],
+        name_len: u64,
+        @ptr phys: [u8],
+        phys_len: u64,
+        @ptr report_desc: [u8],
+        desc_len: u64,
+    ) -> i32 = "hyd_srv_uhid_create"
+    fn uhid_input(fd: i32, @ptr data: [u8], data_len: u64) -> i32 = "hyd_srv_uhid_input"
+    fn uhid_read_output(fd: i32, @ptr mut out_data: [u8], out_cap: u64, @ptr mut out_len: [u64]) -> i32 = "hyd_srv_uhid_read_output"
+    fn uhid_destroy(fd: i32) -> i32 = "hyd_srv_uhid_destroy"
+    fn uhid_build_create2(
+        vendor_id: u16,
+        product_id: u16,
+        @ptr name: [u8],
+        name_len: u64,
+        @ptr phys: [u8],
+        phys_len: u64,
+        @ptr report_desc: [u8],
+        desc_len: u64,
+        @ptr mut out_buf: [u8],
+        out_cap: u64,
+        @ptr mut out_len: [u64],
+    ) -> i32 = "hyd_srv_uhid_build_create2"
+    fn uhid_build_input2(
+        @ptr data: [u8],
+        data_len: u64,
+        @ptr mut out_buf: [u8],
+        out_cap: u64,
+        @ptr mut out_len: [u64],
+    ) -> i32 = "hyd_srv_uhid_build_input2"
+
+    fn send_device_clipboard(transport_handle: u64, @ptr text: [u8], len: u64) -> i32 = "hyd_srv_send_device_clipboard"
+    fn send_ack_clipboard(transport_handle: u64, sequence: u64) -> i32 = "hyd_srv_send_ack_clipboard"
+    fn send_uhid_output(control_fd: i32, id: u16, @ptr data: [u8], len: u64) -> i32 = "hyd_srv_send_uhid_output"
+
+    fn watchdog_start(
+        @ptr jar_path: [u8],
+        jar_len: u64,
+        stay_awake: bool,
+        restore_stay_on: i32,
+        disable_show_touches: bool,
+        restore_screen_off_timeout: i32,
+        power_off_on_close: bool,
+    ) -> u64 = "hyd_srv_watchdog_start"
+    fn watchdog_stop(handle: u64, skip_restore: bool) -> i32 = "hyd_srv_watchdog_stop"
+
+    fn file_exists(@ptr path: [u8], len: u64) -> i32 = "hyd_srv_file_exists"
+
+    fn gl_open(
+        native_window: Option<std.ffi.MutPtr<u8>>,
+        input_w: i32,
+        input_h: i32,
+        output_w: i32,
+        output_h: i32,
+        @ptr user_matrix16: [f32],
+    ) -> u64 = "hyd_srv_gl_open"
+    fn gl_draw_frame(handle: u64, timestamp_ns: i64) -> i32 = "hyd_srv_gl_draw_frame"
+    fn gl_close(handle: u64) = "hyd_srv_gl_close"
+}
+
+/// Errors produced by server socket framing and transport operations.
+@derive(Copy, Eq, Show)
+pub enum TransportError {
+    OpenFailed
+    InvalidHandle
+    InvalidArg
+    Wire(hydraulics.proto.WireError)
+    Syscall { errno: i32 }
+}
+
+/// Formats the Linux abstract Unix socket name (without the leading NUL byte)
+/// matching `DesktopConnection.getSocketName`: `"scrcpy"` when `scid == -1`,
+/// or `"scrcpy_%08x"` otherwise.
+pub fn format_abstract_socket_name(scid: i32) -> Result<str, str> {
+    if scid == -1 {
+        return .Ok("scrcpy")
+    }
+    if scid < -1 {
+        return .Err("scid may not be negative (except -1 for 'none')")
+    }
+    let hex_chars = "0123456789abcdef"
+    let out = "scrcpy_"
+    let val = scid.to_u32()
+    for shift in [28u32, 24, 20, 16, 12, 8, 4, 0] {
+        let nibble = ((val >> shift) & 0x0f).to_u64()
+        out.push(hex_chars[nibble..(nibble + 1)])
+    }
+    .Ok(out)
+}
+
+/// Connection options for opening the abstract Unix socket transport.
+@derive(Copy, Eq, Show)
+pub struct TransportOpenOptions {
+    pub scid: i32 = -1
+    pub tunnel_forward: bool = false
+    pub video: bool = true
+    pub audio: bool = true
+    pub control: bool = true
+    pub send_dummy_byte: bool = true
+}
+
+/// Per-packet framing metadata for `write_media_packet_fd`.
+@derive(Copy, Eq, Show)
+pub struct PacketMeta {
+    pub pts_us: u64 = 0
+    pub config: bool = false
+    pub key_frame: bool = false
+    pub send_frame_meta: bool = true
+}
+
+/// Linear owner of connected scrcpy v5.2 video/audio/control abstract sockets.
+pub linear struct Transport {
+    priv handle: u64
+}
+
+/// Opens the server transport sockets in forward (listen/accept) or reverse (connect) mode.
+pub fn Transport.open(options: TransportOpenOptions) -> Transport needs { Sys } fails { TransportError } {
+    if (!options.video && !options.audio && !options.control) || options.scid < -1 {
+        fail .InvalidArg
+    }
+    let handle = Sys.transport_open(
+        options.scid,
+        options.tunnel_forward,
+        options.video,
+        options.audio,
+        options.control,
+        options.send_dummy_byte,
+    )
+    if handle == 0 {
+        fail .OpenFailed
+    }
+    Transport { handle }
+}
+
+/// Returns the opaque handle for JNI/C interop.
+pub fn Transport.raw_handle(t: Transport) -> u64 {
+    t.handle
+}
+
+/// Returns the video socket fd (`-1` if video is disabled).
+pub fn Transport.video_fd(t: Transport) -> i32 needs { Sys } {
+    Sys.transport_get_video_fd(t.handle)
+}
+
+/// Returns the audio socket fd (`-1` if audio is disabled).
+pub fn Transport.audio_fd(t: Transport) -> i32 needs { Sys } {
+    Sys.transport_get_audio_fd(t.handle)
+}
+
+/// Returns the control socket fd (`-1` if control is disabled).
+pub fn Transport.control_fd(t: Transport) -> i32 needs { Sys } {
+    Sys.transport_get_control_fd(t.handle)
+}
+
+/// Writes the 64-byte UTF-8-truncated NUL-padded device metadata header using `hydraulics.proto`.
+pub fn Transport.send_device_meta(t: Transport, model: str) needs { Sys } fails { TransportError } {
+    if t.handle == 0 {
+        fail .InvalidHandle
+    }
+    let rc = Sys.transport_send_device_meta(t.handle, model, model.len())
+    if rc < 0 {
+        fail .Syscall { errno: -rc }
+    }
+}
+
+/// Shuts down all open stream sockets without closing their descriptors yet.
+pub fn Transport.shutdown(t: Transport) needs { Sys } {
+    if t.handle != 0 {
+        Sys.transport_shutdown(t.handle)
+    }
+}
+
+/// Closes all open stream sockets and frees native transport state.
+pub fn Transport.close(move t: Transport) needs { Sys } {
+    let Transport { handle } = t
+    if handle != 0 {
+        Sys.transport_close(handle)
+    }
+}
+
+/// Encodes the 64-byte device metadata block using shared `hydraulics.proto.encode_device_meta`.
+pub fn encode_server_device_meta(model: str, mut out: std.bytes.Bytes) {
+    hydraulics.proto.encode_device_meta(model, mut out)
+}
+
+/// Writes a 4-byte big-endian codec ID header to `fd`.
+pub fn write_codec_header_fd(fd: i32, codec_id: u32) needs { Sys } fails { TransportError } {
+    let rc = Sys.write_codec_header(fd, codec_id)
+    if rc < 0 {
+        fail .Syscall { errno: -rc }
+    }
+}
+
+/// Writes a 12-byte scrcpy v5.2 video session header to `fd` using a stack buffer.
+pub fn write_session_header_fd(
+    fd: i32,
+    client_resized: bool,
+    width: u32,
+    height: u32,
+) needs { Sys } fails { TransportError } {
+    let hdr: [u8; 12] = [0; 12]
+    if encode_session_header_into(client_resized, width, height, mut hdr) != 0 {
+        fail .InvalidArg
+    }
+    let w = Sys.fd_write_all(fd, hdr, 12)
+    if w < 0 {
+        fail .Syscall { errno: (-w).to_i32() }
+    }
+}
+
+/// Strips Android Opus (`AOPUSHDR`) or FLAC (`fLaC`) CSD envelopes when `config` is true,
+/// returning a zero-copy slice of the wire payload matching `Streamer.java`.
+pub fn prepare_wire_config_payload(codec_id: u32, raw: [u8]) -> [u8] fails { hydraulics.proto.WireError } {
+    if codec_id == hydraulics.proto.AUDIO_CODEC_OPUS {
+        hydraulics.proto.strip_opus_config_header(raw)?
+    } else if codec_id == hydraulics.proto.AUDIO_CODEC_FLAC {
+        hydraulics.proto.strip_flac_config_header(raw)?
+    } else {
+        raw
+    }
+}
+
+/// Writes one scrcpy v5.2 media packet via single-syscall `sendmsg(..., MSG_NOSIGNAL)`.
+/// Strips Opus/FLAC CSD envelopes when `meta.config` is true.
+pub fn write_media_packet_fd(
+    fd: i32,
+    codec_id: u32,
+    raw_payload: [u8],
+    meta: PacketMeta,
+) needs { Sys } fails { TransportError } {
+    let payload = if meta.config {
+        prepare_wire_config_payload(codec_id, raw_payload) catch {
+            e => fail .Wire(e)
+        }
+    } else {
+        raw_payload
+    }
+    if payload.is_empty() || payload.len() > hydraulics.proto.PACKET_MAX_SIZE.to_u64() {
+        fail .InvalidArg
+    }
+    if !meta.send_frame_meta {
+        let w = Sys.fd_write_all(fd, payload, payload.len())
+        if w < 0 {
+            fail .Syscall { errno: (-w).to_i32() }
+        }
+        return
+    }
+    let flags: u32 = (if meta.config { MEDIA_HDR_FLAG_CONFIG } else { 0 })
+        | (if meta.key_frame { MEDIA_HDR_FLAG_KEY_FRAME } else { 0 })
+    let hdr: [u8; 12] = [0; 12]
+    if encode_media_header_into(flags, meta.pts_us, payload.len().to_u32(), mut hdr) != 0 {
+        fail .InvalidArg
+    }
+    let rc = Sys.writev_packet(fd, hdr, payload, payload.len())
+    if rc < 0 {
+        fail .Syscall { errno: -rc }
+    }
+}
