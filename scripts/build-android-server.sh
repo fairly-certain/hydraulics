@@ -35,6 +35,7 @@ for arg in "$@"; do
 done
 
 TMP_DIR=""
+STAGE_DIR=""
 JAR_TMP=""
 ALIGNED_TMP=""
 cleanup() {
@@ -43,6 +44,9 @@ cleanup() {
     fi
     if [ -n "${ALIGNED_TMP}" ] && [ -f "${ALIGNED_TMP}" ]; then
         rm -f "${ALIGNED_TMP}"
+    fi
+    if [ -n "${STAGE_DIR}" ] && [ -d "${STAGE_DIR}" ]; then
+        rm -rf "${STAGE_DIR}"
     fi
     if [ -n "${TMP_DIR}" ] && [ -d "${TMP_DIR}" ]; then
         rm -rf "${TMP_DIR}"
@@ -398,25 +402,33 @@ normalize_mtime "${DEX_DIR}/classes.dex"
     TZ=UTC "${ZIP}" -q -X -9 "${JAR_TMP}" classes.dex
 )
 
+MARKER_REL="META-INF/hydraulics-server-v2.marker"
+STAGE_DIR="${OUT_DIR}/jar-stage"
+rm -rf "${STAGE_DIR}"
+mkdir -p "${STAGE_DIR}/META-INF"
+printf 'hydraulics-server-v2\n' > "${STAGE_DIR}/${MARKER_REL}"
+normalize_mtime "${STAGE_DIR}/${MARKER_REL}"
+STORED_ENTRIES=("${MARKER_REL}")
+SO_ENTRIES=()
 if [ "${SKIP_NATIVE}" -eq 0 ]; then
-    STAGE_DIR="${OUT_DIR}/jar-stage"
-    rm -rf "${STAGE_DIR}"
     mkdir -p "${STAGE_DIR}/lib/arm64-v8a"
     cp "${NATIVE_ARM64_SO}" "${STAGE_DIR}/lib/arm64-v8a/libhydraulics_server.so"
     normalize_mtime "${STAGE_DIR}/lib/arm64-v8a/libhydraulics_server.so"
-    SO_ENTRIES=("lib/arm64-v8a/libhydraulics_server.so")
+    SO_ENTRIES+=("lib/arm64-v8a/libhydraulics_server.so")
     if [ "${ARM64_ONLY}" -eq 0 ]; then
         mkdir -p "${STAGE_DIR}/lib/x86_64"
         cp "${NATIVE_X64_SO}" "${STAGE_DIR}/lib/x86_64/libhydraulics_server.so"
         normalize_mtime "${STAGE_DIR}/lib/x86_64/libhydraulics_server.so"
         SO_ENTRIES+=("lib/x86_64/libhydraulics_server.so")
     fi
-    (
-        cd "${STAGE_DIR}"
-        TZ=UTC "${ZIP}" -q -X -0 "${JAR_TMP}" "${SO_ENTRIES[@]}"
-    )
-    rm -rf "${STAGE_DIR}"
+    STORED_ENTRIES+=("${SO_ENTRIES[@]}")
 fi
+(
+    cd "${STAGE_DIR}"
+    TZ=UTC "${ZIP}" -q -X -0 "${JAR_TMP}" "${STORED_ENTRIES[@]}"
+)
+rm -rf "${STAGE_DIR}"
+STAGE_DIR=""
 
 "${ZIPALIGN}" -P 16 -f 4 "${JAR_TMP}" "${ALIGNED_TMP}"
 rm -f "${JAR_TMP}"
@@ -425,9 +437,28 @@ if ! "${ZIPALIGN}" -c -P 16 4 "${ALIGNED_TMP}"; then
     echo "zipalign verification failed (-c -P 16 4); leaving ${JAR_OUT} untouched" >&2
     exit 1
 fi
+HAS_MARKER=0
+if command -v unzip >/dev/null 2>&1; then
+    if unzip -Z1 "${ALIGNED_TMP}" | grep -Fxq "${MARKER_REL}"; then
+        HAS_MARKER=1
+    fi
+elif command -v python3 >/dev/null 2>&1; then
+    if python3 -c 'import sys, zipfile; sys.exit(0 if sys.argv[2] in zipfile.ZipFile(sys.argv[1]).namelist() else 1)' "${ALIGNED_TMP}" "${MARKER_REL}"; then
+        HAS_MARKER=1
+    fi
+else
+    rm -f "${ALIGNED_TMP}"
+    echo "Neither unzip nor python3 found to verify ${MARKER_REL}; leaving ${JAR_OUT} untouched" >&2
+    exit 1
+fi
+if [ "${HAS_MARKER}" -ne 1 ]; then
+    rm -f "${ALIGNED_TMP}"
+    echo "JAR marker verification failed: missing ${MARKER_REL}; leaving ${JAR_OUT} untouched" >&2
+    exit 1
+fi
 mv -f "${ALIGNED_TMP}" "${JAR_OUT}"
 if [ "${SKIP_NATIVE}" -eq 0 ]; then
-    echo "[build-android-server] Packaged & 16 KB zipaligned classes.dex + uncompressed ${SO_ENTRIES[*]} -> ${JAR_OUT}"
+    echo "[build-android-server] Packaged & 16 KB zipaligned classes.dex + ${MARKER_REL} + uncompressed ${SO_ENTRIES[*]} -> ${JAR_OUT}"
 else
-    echo "[build-android-server] Packaged & 16 KB zipaligned classes.dex (--skip-native; native .so omitted) -> ${JAR_OUT}"
+    echo "[build-android-server] Packaged & 16 KB zipaligned classes.dex + ${MARKER_REL} (--skip-native; native .so omitted) -> ${JAR_OUT}"
 fi

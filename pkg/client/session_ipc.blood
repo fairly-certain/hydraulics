@@ -143,7 +143,7 @@ pub fn session_record_path(dir: str, serial: str, pid: u32) -> str fails { Sessi
 }
 
 /// Computes the deterministic local Unix socket path `<dir>/<encoded_serial>.<pid>.sock`
-/// for session control IPC (such as `--focus-serial`). Falls back to a deterministic
+/// for session control IPC (such as `hydraulics focus`). Falls back to a deterministic
 /// 16-hex-char FNV-1a digest (`s_<hex16>.<pid>.sock`) when the full path exceeds 100 bytes
 /// so long mDNS serials stay within Linux's 108-byte `sun_path` limit.
 pub fn session_socket_path(dir: str, serial: str, pid: u32) -> str fails { SessionIpcError } {

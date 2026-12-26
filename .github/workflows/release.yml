@@ -196,6 +196,45 @@ jobs:
             --server-jar build/android/hydraulics-server.jar \
             --require-server-jar \
             --no-checksums
+          SMOKE_DIR="$(mktemp -d)"
+          SMOKE_HOME="$(mktemp -d)"
+          SMOKE_CWD="$(mktemp -d)"
+          trap 'rm -rf "${SMOKE_DIR}" "${SMOKE_HOME}" "${SMOKE_CWD}"' EXIT
+          tar -xzf dist/hydraulics_linux_amd64.tar.gz -C "${SMOKE_DIR}"
+          SUB_VER="$(cd "${SMOKE_CWD}" && env -u SCRCPY_SERVER_PATH -u HYDRAULICS_SERVER_PATH -u HYDRAULICS_SERVER_JAR -u HYDRAULICS_SHARE_DIR -u XDG_DATA_HOME HOME="${SMOKE_HOME}" "${SMOKE_DIR}/hydraulics" version)"
+          echo "${SUB_VER}"
+          SUB_VER_LINE="$(printf '%s\n' "${SUB_VER}" | head -n 1)"
+          test -n "${SUB_VER_LINE}"
+          if [ "${RELEASE_IS_TAG}" = "true" ]; then
+            case "${SUB_VER_LINE}" in
+              "hydraulics ${BASE_VER}"|"hydraulics ${BASE_VER} "*) ;;
+              *)
+                echo "Version mismatch: 'hydraulics version' reported '${SUB_VER_LINE}', expected 'hydraulics ${BASE_VER}' for tag '${RELEASE_TAG}'" >&2
+                exit 1
+                ;;
+            esac
+          fi
+          DOC_JSON="$(cd "${SMOKE_CWD}" && env -u SCRCPY_SERVER_PATH -u HYDRAULICS_SERVER_PATH -u HYDRAULICS_SERVER_JAR -u HYDRAULICS_SHARE_DIR -u XDG_DATA_HOME HOME="${SMOKE_HOME}" "${SMOKE_DIR}/hydraulics" doctor --json)"
+          echo "${DOC_JSON}"
+          python3 - "${DOC_JSON}" "${SMOKE_DIR}" <<'PY'
+          import hashlib, json, os, sys
+          from pathlib import Path
+
+          doc = json.loads(sys.argv[1])
+          sj = doc.get("server_jar", {})
+          assert sj.get("found") is True, f"server_jar.found != True: {doc}"
+          expected_jar = Path(sys.argv[2]) / "share/hydraulics/hydraulics-server.jar"
+          expected_path = os.path.realpath(expected_jar)
+          actual_path = sj.get("path")
+          assert isinstance(actual_path, str) and os.path.realpath(actual_path) == expected_path, (
+              f"server_jar.path mismatch: actual={actual_path!r} expected={expected_path!r}"
+          )
+          expected_sha256 = hashlib.sha256(expected_jar.read_bytes()).hexdigest()
+          actual_sha256 = sj.get("sha256")
+          assert actual_sha256 == expected_sha256, (
+              f"server_jar.sha256 mismatch: actual={actual_sha256!r} expected={expected_sha256!r}"
+          )
+          PY
 
       - uses: actions/upload-artifact@v4
         with:
@@ -259,6 +298,45 @@ jobs:
             --server-jar build/android/hydraulics-server.jar \
             --require-server-jar \
             --no-checksums
+          SMOKE_DIR="$(mktemp -d)"
+          SMOKE_HOME="$(mktemp -d)"
+          SMOKE_CWD="$(mktemp -d)"
+          trap 'rm -rf "${SMOKE_DIR}" "${SMOKE_HOME}" "${SMOKE_CWD}"' EXIT
+          tar -xzf dist/hydraulics_darwin_arm64.tar.gz -C "${SMOKE_DIR}"
+          SUB_VER="$(cd "${SMOKE_CWD}" && env -u SCRCPY_SERVER_PATH -u HYDRAULICS_SERVER_PATH -u HYDRAULICS_SERVER_JAR -u HYDRAULICS_SHARE_DIR -u XDG_DATA_HOME HOME="${SMOKE_HOME}" "${SMOKE_DIR}/hydraulics" version)"
+          echo "${SUB_VER}"
+          SUB_VER_LINE="$(printf '%s\n' "${SUB_VER}" | head -n 1)"
+          test -n "${SUB_VER_LINE}"
+          if [ "${RELEASE_IS_TAG}" = "true" ]; then
+            case "${SUB_VER_LINE}" in
+              "hydraulics ${BASE_VER}"|"hydraulics ${BASE_VER} "*) ;;
+              *)
+                echo "Version mismatch: 'hydraulics version' reported '${SUB_VER_LINE}', expected 'hydraulics ${BASE_VER}' for tag '${RELEASE_TAG}'" >&2
+                exit 1
+                ;;
+            esac
+          fi
+          DOC_JSON="$(cd "${SMOKE_CWD}" && env -u SCRCPY_SERVER_PATH -u HYDRAULICS_SERVER_PATH -u HYDRAULICS_SERVER_JAR -u HYDRAULICS_SHARE_DIR -u XDG_DATA_HOME HOME="${SMOKE_HOME}" "${SMOKE_DIR}/hydraulics" doctor --json)"
+          echo "${DOC_JSON}"
+          python3 - "${DOC_JSON}" "${SMOKE_DIR}" <<'PY'
+          import hashlib, json, os, sys
+          from pathlib import Path
+
+          doc = json.loads(sys.argv[1])
+          sj = doc.get("server_jar", {})
+          assert sj.get("found") is True, f"server_jar.found != True: {doc}"
+          expected_jar = Path(sys.argv[2]) / "share/hydraulics/hydraulics-server.jar"
+          expected_path = os.path.realpath(expected_jar)
+          actual_path = sj.get("path")
+          assert isinstance(actual_path, str) and os.path.realpath(actual_path) == expected_path, (
+              f"server_jar.path mismatch: actual={actual_path!r} expected={expected_path!r}"
+          )
+          expected_sha256 = hashlib.sha256(expected_jar.read_bytes()).hexdigest()
+          actual_sha256 = sj.get("sha256")
+          assert actual_sha256 == expected_sha256, (
+              f"server_jar.sha256 mismatch: actual={actual_sha256!r} expected={expected_sha256!r}"
+          )
+          PY
 
       - uses: actions/upload-artifact@v4
         with:

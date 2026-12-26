@@ -3,7 +3,7 @@
 <h1 align="center">Hydraulics</h1>
 
 <p align="center">
-  Native <a href="https://github.com/anomalyco/blood">Blood</a> (<code>v0.0.23</code>) rewrite of <a href="https://github.com/Genymobile/scrcpy"><code>genymobile/scrcpy</code></a> (<code>v5.2</code>) for low-latency Android screen mirroring, audio, input, recording, and session IPC, designed to work standalone or as the mirroring backend for <a href="https://github.com/fairly-certain/cradle">Cradle</a>.
+  Native <a href="https://github.com/anomalyco/blood">Blood</a> (<code>v0.0.23</code>) Android mirroring, resident daemon, and agent RPC runtime built on the <code>HYD1</code> wire protocol, with zero <code>scrcpy-server</code> dependency, designed to work standalone or as the backend for <a href="https://github.com/fairly-certain/cradle">Cradle</a>.
 </p>
 
 <p align="center">
@@ -15,16 +15,19 @@
 
 ## Architecture
 
-Hydraulics keeps wire framing, input state machines, ADB orchestration, and media contracts in Blood, with thin `dlopen`-backed C shims for platform GPU, audio, USB, and muxer APIs.
+Hydraulics v2 keeps wire framing, input state machines, ABR control, ADB orchestration, and media contracts in Blood, with thin `dlopen`-backed C shims for platform GPU, audio, USB, and muxer APIs.
 
+- **Resident authenticated daemon (`hydraulics-daemon`) & `HYD1` protocol:** One resident Android process (`com.hydraulics.server.DaemonMain`) listens on an authenticated Unix abstract socket with a per-launch token and SHA-256-verified `hydraulics-server.jar`, multiplexing video, audio, control, Binder RPC, and ABR feedback over `HYD1` frames. Direct `--no-daemon` launches run `com.hydraulics.server.Server` from the same JAR with zero `scrcpy-server` fallback.
 - **Primary Linux backend:** Vulkan Video (`VK_KHR_video_decode_*` with a shared `VkDevice` and zero-copy GPU NV12-to-RGB shader) presented directly on Wayland (`xdg_shell`, `wp_viewporter`, `wp_fractional_scale`, relative pointer, pointer constraints), with PipeWire audio.
 - **Cross-platform fallback:** SDL3 + FFmpeg (`VideoToolbox` on macOS, `VA-API` or software decode on Linux) + `libopus` + `libusb` (OTG/AOA2 HID) behind the same `pkg/media` Blood service contracts.
-- **Pure-Blood core:** `pkg/proto`, `pkg/core`, `pkg/adb`, `pkg/client`, and `pkg/media` provide zero-allocation wire codecs for all 23 `ControlMessage` and 3 `DeviceMessage` types, pure-Blood FLAC/WAV/PNG handling, a zero-subprocess ADB Smart-Socket client, `AdaptiveJitter` buffering, and Unix session IPC (`--list-sessions --json`, `--focus-serial <serial>`).
-- **Hybrid native Android server:** `android/server/` compiles to an `android-arm64` Blood `cdylib` (`libhydraulics_server.so`, ~270 KB) sharing `pkg/proto` and `pkg/core`, paired with a minimal hidden-API Java/DEX shim in `android/java-shim/` (2,386 Java LOC vs 12,274 upstream, `-80.6%`).
+- **Adaptive streaming & remote peers:** Closed-loop ABR (`pkg/core/abr.blood`), pause-on-minimise, and native `--peer <ssh-host>` OpenSSH ControlMaster forwarding (`pkg/adb/ssh_peer.blood`).
+- **Session IPC v2 & agent RPCs:** Unix JSON-lines IPC v2 (`stats`, `subscribe`, `snapshot`, `open_url`, `input`, `rotate`, `set_bitrate`, `toggle_audio`, `record_start`/`record_stop`, `focus`, `ping`, `quit`), host `<10 ms` framebuffer snapshots, and Android Binder RPC subcommands (`shot`, `ui`, `input`, `open`, `launch`, `device-info`).
+- **Pure-Blood core:** `pkg/proto`, `pkg/core`, `pkg/adb`, `pkg/client`, and `pkg/media` provide zero-allocation wire codecs (`HYD1` plus 23 control and 3 device message types), pure-Blood FLAC/WAV/PNG handling, a zero-subprocess ADB Smart-Socket client, and `AdaptiveJitter` buffering.
+- **Hybrid native Android server:** `android/server/` compiles to an `android-arm64` / `x86_64` Blood `cdylib` (`libhydraulics_server.so`) sharing `pkg/proto` and `pkg/core`, paired with the minimal hidden-API Java/DEX shim (`android/java-shim/`).
 
 ## Benchmarks
 
-All figures are recorded in [harness/benchmarks/history.tsv](harness/benchmarks/history.tsv) and [harness/benchmarks/cradle-history.tsv](harness/benchmarks/cradle-history.tsv).
+All figures are recorded in [harness/benchmarks/history.tsv](harness/benchmarks/history.tsv), [harness/benchmarks/cradle-history.tsv](harness/benchmarks/cradle-history.tsv), [harness/benchmarks/macos-history.tsv](harness/benchmarks/macos-history.tsv), and [harness/benchmarks/v2-history.tsv](harness/benchmarks/v2-history.tsv).
 
 ### Standalone vs `scrcpy` (`Pixel_5_API_35`, `1080x2340`, 1w+3r, 3s PTY, `--no-audio`)
 
@@ -80,6 +83,7 @@ Notes:
 
 - [Blood](https://github.com/anomalyco/blood) `v0.0.23` (`~/.blood/bin/blood`)
 - `adb` (Android Platform Tools) on `PATH`
+- **Android server build (`build/android/hydraulics-server.jar`):** JDK 17+ (`javac`), Android SDK (`platforms;android-35` and `build-tools;35.0.0`), Android NDK `29` (`29.0.14206865`), and `zip` (plus `unzip` or `python3` to verify the JAR marker). Not required if installing with a prebuilt `SERVER_JAR=/path/to/hydraulics-server.jar`.
 - **Linux dev headers:** `libwayland-dev`, `libxkbcommon-dev`, `libpipewire-0.3-dev`, `libvulkan-dev`, `libavcodec-dev`, `libavformat-dev`, `libavutil-dev`, `libopus-dev`, `libusb-1.0-0-dev`, and SDL3 headers (for Debian/Ubuntu releases without `libsdl3-dev`, use `scripts/fetch-linux-headers.sh` on 25.04+ or stage `SDL3-3.4.2/include/SDL3` into `/usr/local/include/SDL3`).
 - **macOS dependencies:** `brew install sdl3 ffmpeg opus libusb`
 
@@ -89,33 +93,59 @@ Notes:
 git clone https://github.com/fairly-certain/hydraulics.git
 cd hydraulics
 blood pkg fetch
-make check    # blood check --all-errors, blood lint, blood test
-make install  # installs ~/.local/bin/hydraulics (and server assets/desktop icon)
+make check                       # blood check --all-errors, blood lint, blood test
+./scripts/build-android-server.sh # builds build/android/hydraulics-server.jar (optional before make install)
+make install                     # builds the server JAR if needed and installs binary, JAR, and icons
 ```
 
-Hydraulics looks for `scrcpy-server` in `$SCRCPY_SERVER_PATH`, `~/.local/share/hydraulics/scrcpy-server`, `~/.local/share/scrcpy/scrcpy-server`, `upstream/prebuilt/scrcpy-server-v5.2`, `/usr/local/share/scrcpy/scrcpy-server`, and `/usr/share/scrcpy/scrcpy-server`. Place the `scrcpy-server` `v5.2` jar at:
+`make install` requires `hydraulics-server.jar`. If `build/android/hydraulics-server.jar` is missing and JDK/Android SDK/NDK are detected, it runs `./scripts/build-android-server.sh`; otherwise it fails loudly. On machines without the Android NDK, pass a prebuilt JAR:
 
 ```sh
-mkdir -p ~/.local/share/hydraulics
-cp /path/to/scrcpy-server-v5.2 ~/.local/share/hydraulics/scrcpy-server
+make install SERVER_JAR=/path/to/hydraulics-server.jar
 ```
 
-Run `./hydraulics --help` or `hydraulics --version` to verify the installation. Common flags include `--list-sessions --json`, `--focus-serial <serial>`, `--video-backend=auto|vulkan|vulkan-wayland|sdl3`, `--audio-backend=auto|pipewire|sdl3|null`, `--record=<file>`, `--v4l2-sink=<path>`, and `--telemetry`.
+Hydraulics v2 requires only `hydraulics-server.jar` (no `scrcpy-server` dependency). It searches `$HYDRAULICS_SERVER_JAR`, `$HYDRAULICS_SHARE_DIR`, `<exe_dir>/../share/hydraulics/hydraulics-server.jar`, `<exe_dir>/share/hydraulics/hydraulics-server.jar`, `<exe_dir>/android/hydraulics-server.jar`, `~/.local/share/hydraulics/hydraulics-server.jar`, `/opt/homebrew/share/hydraulics/hydraulics-server.jar`, `/home/linuxbrew/.linuxbrew/share/hydraulics/hydraulics-server.jar`, `/usr/local/share/hydraulics/hydraulics-server.jar`, `/usr/share/hydraulics/hydraulics-server.jar`, and `build/android/hydraulics-server.jar`. Pass `--server-jar=<path>` or set `HYDRAULICS_SERVER_JAR` to override.
+
+Verify the installation with:
+
+```sh
+hydraulics version
+hydraulics doctor --json
+```
+
+### CLI Subcommands
+
+| Command | Purpose |
+| :--- | :--- |
+| `hydraulics [mirror] [OPTIONS]` | Mirror an Android device (default when flags are supplied) |
+| `hydraulics sessions [--json]` | List live local and remote mirror sessions |
+| `hydraulics focus <serial> [--peer HOST] [--json]` | Raise the window of a live session for `<serial>` |
+| `hydraulics doctor [--server-jar PATH] [--json]` | Check `hydraulics-server.jar` ABIs/SHA-256, ADB reachability, direct USB, and sessions directory |
+| `hydraulics version` | Print version and protocol (`hydraulics 0.2.0 (HYD1 protocol v1)`) |
+| `hydraulics daemon <status\|start\|stop> [--daemon-idle-ms N] [--json]` | Manage the resident `HYD1` device daemon |
+| `hydraulics shot [--out PATH] [--format png\|jpeg] [--quality N] [--max-size N] [--json]` | Capture a screenshot via host framebuffer or Binder RPC |
+| `hydraulics ui [--display-id N] [--max-depth N] [--max-nodes N] [--include-invisible] [--json]` | Dump the device UI accessibility tree |
+| `hydraulics input <tap\|swipe\|text\|key> ... [--json]` | Inject tap, swipe, text, or key events |
+| `hydraulics open <URL> [--display-id N] [--json]` | Open a URL on the device |
+| `hydraulics launch <PACKAGE> [--force-stop] [--display-id N] [--json]` | Launch an Android app package |
+| `hydraulics device-info [--json]` | Query device model, ABI, SDK, and display metadata |
+
+Common mirror flags include `--bitrate=<rate>`, `--codec=h264|h265|av1|vp8|vp9`, `--borderless`, `--camera`, `--peer <ssh-host>`, `--direct-usb`, `--video-backend=auto|vulkan|sdl3`, `--audio-backend=auto|pipewire|sdl3|null`, `--record=<file>`, `--v4l2-sink=<path>`, `--no-abr`, `--no-daemon`, and `--telemetry`.
 
 ## Workspace Layout
 
 | Path | Role |
 | :--- | :--- |
-| `pkg/proto/` | Pure Blood (`caps: []`) `scrcpy v5.2` wire protocol types and zero-alloc big-endian codecs |
-| `pkg/core/` | Pure Blood (`caps: []`) CLI/options parser, geometry, orientation algebra, clock estimator, packet merger, regulators, HID descriptors, and input state machines |
-| `pkg/adb/` | ADB output parsers, Smart-Socket client, direct USB/ADB framing (`A_CNXN`/`A_AUTH`/ZLP), and tunnel orchestration |
+| `pkg/proto/` | Pure Blood (`caps: []`) `HYD1` multiplexed frame codecs and zero-alloc big-endian control/device codecs |
+| `pkg/core/` | Pure Blood (`caps: []`) v2 CLI/options parser, closed-loop ABR, geometry, orientation algebra, clock estimator, packet merger, regulators, HID descriptors, and input state machines |
+| `pkg/adb/` | ADB output parsers, Smart-Socket client, OpenSSH ControlMaster `--peer` manager, direct USB/ADB framing (`A_CNXN`/`A_AUTH`/ZLP), and tunnel orchestration |
 | `pkg/media/` | Typed Blood service contracts, pure-Blood FLAC/WAV/PNG helpers, and `AdaptiveJitter` simulation tests |
 | `pkg/media_native/` | Thin `dlopen`-backed C FFI backends (Vulkan Video + Wayland + PipeWire on Linux; SDL3 + FFmpeg + `libopus` + `libusb` fallback) |
 | `pkg/client/` | Streaming pipeline orchestration (demuxer, controller, receiver, lifecycle, Unix session IPC) |
-| `apps/hydraulics/` | Desktop CLI binary (`hydraulics.main`) |
-| `android/server/` | Native Blood `android-arm64` `cdylib` server data plane sharing `pkg/proto` and `pkg/core` |
-| `android/java-shim/` | Minimal hidden-API Java/DEX shim for `app_process` |
-| `harness/` | Frozen golden fixtures, C-oracle benchmarks, `parity-matrix.tsv`, and benchmark histories |
+| `apps/hydraulics/` | Desktop CLI binary (`hydraulics.main`), resident daemon client, JSON-lines IPC v2, and `doctor` |
+| `android/server/` | Native Blood `android-arm64` / `x86_64` `cdylib` server data plane sharing `pkg/proto` and `pkg/core` |
+| `android/java-shim/` | Minimal hidden-API Java/DEX shim (`DaemonMain`, `Server`, Binder RPC bridges) for `app_process` |
+| `harness/` | Frozen golden fixtures, C-oracle benchmarks, `parity-matrix.tsv` capability matrix, and benchmark histories |
 
 See [hydraulics-plan.md](hydraulics-plan.md) for the architecture decisions, phase plan, and hill-climbing methodology, and [harness/parity-matrix.tsv](harness/parity-matrix.tsv) for feature coverage.
 

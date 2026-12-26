@@ -373,8 +373,8 @@ priv fn run_bidirectional_sim_scenario(faults: std.sim.NetFaults, nonblocking: b
     assert server_msgs[3] is .InjectTouchEvent { .. }
 }
 
-test "client banner reports protocol 5.2" {
-    assert banner() == "hydraulics 0.1.0 (scrcpy protocol 5.2)"
+test "client banner reports hydraulics v2 HYD1 protocol" {
+    assert banner() == "hydraulics 0.2.0 (HYD1 protocol v1)"
 }
 
 test "SimNet bidirectional streaming under Tasks.Deterministic passes cleanly" {

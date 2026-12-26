@@ -22,8 +22,8 @@ test "options parse defaults and full v5.2 options" {
     assert def.video_bit_rate == 8_000_000
     assert def.audio_bit_rate == 128_000
     assert def.vd_name == "scrcpy"
-    assert def.send_device_meta && def.send_frame_meta && def.send_dummy_byte && def.send_stream_meta
-    assert def.cleanup && !def.keep_jar && def.clipboard_autosync && def.power_on && def.downsize_on_error
+    assert def.send_device_meta && def.send_frame_meta && def.send_stream_meta
+    assert def.cleanup && def.clipboard_autosync && def.power_on && def.downsize_on_error
     assert def.list_flags() == 0
 
     let .Ok(o) = parse_server_args([
@@ -85,7 +85,7 @@ test "options parse defaults and full v5.2 options" {
 test "options raw_stream and rejection guards" {
     let .Ok(raw) = parse_server_args(["5.2", "raw_stream=true"]) else { assert false; return }
     assert raw.raw_stream
-    assert !raw.send_device_meta && !raw.send_frame_meta && !raw.send_dummy_byte && !raw.send_stream_meta
+    assert !raw.send_device_meta && !raw.send_frame_meta && !raw.send_stream_meta
 
     assert parse_server_args([]).is_err()
     assert parse_server_args(["3.3.4"]).is_err()
@@ -132,7 +132,7 @@ priv fn packed_str_eq(buf: [u8], off: u32, len: u32, expected: str) -> bool {
     true
 }
 
-test "flat options export packs 47 ints and 11 strings" {
+test "flat options export packs 45 ints and 11 strings" {
     let packed = std.bytes.Bytes.new()
     pack_arg(mut packed, "5.2")
     pack_arg(mut packed, "scid=00000042")
@@ -167,9 +167,8 @@ test "flat options export packs 47 ints and 11 strings" {
     pack_arg(mut packed, "ignore_video_encoder_constraints=true")
     pack_arg(mut packed, "flex_display=true")
     pack_arg(mut packed, "log_level=warn")
-    pack_arg(mut packed, "keep_jar=true")
 
-    let ints: [i64; 47] = [0; 47]
+    let ints: [i64; 45] = [0; 45]
     let strs: [u8; 512] = [0; 512]
     let offs: [u32; 11] = [0; 11]
     let lens: [u32; 11] = [0; 11]
@@ -180,30 +179,29 @@ test "flat options export packs 47 ints and 11 strings" {
     assert ints[5] == hydraulics.proto.VIDEO_CODEC_AV1.to_i64()
     assert ints[6] == hydraulics.proto.AUDIO_CODEC_AAC.to_i64()
     assert ints[10] == 29_970
-    assert ints[23] == LIST_FLAG_DISPLAYS
+    assert ints[22] == LIST_FLAG_DISPLAYS
+    assert ints[23] == 1
     assert ints[24] == 1
-    assert ints[25] == 1
-    assert ints[26] == 16
-    assert ints[27] == -45_125
-    assert ints[28] == hydraulics.core.Orientation.Flip90.to_u8().to_i64()
-    assert ints[29] == 1
+    assert ints[25] == 16
+    assert ints[26] == -45_125
+    assert ints[27] == hydraulics.core.Orientation.Flip90.to_u8().to_i64()
+    assert ints[28] == 1
+    assert ints[29] == 0
     assert ints[30] == 0
-    assert ints[31] == 0
-    assert ints[32] == 15_000
+    assert ints[31] == 15_000
+    assert ints[32] == 0
     assert ints[33] == 0
-    assert ints[34] == 0
+    assert ints[34] == 1
     assert ints[35] == 1
-    assert ints[36] == 1
-    assert ints[37] == 2
-    assert ints[38] == 60
+    assert ints[36] == 2
+    assert ints[37] == 60
+    assert ints[38] == 1
     assert ints[39] == 1
-    assert ints[40] == 1
-    assert ints[41] == 2_500
+    assert ints[40] == 2_500
+    assert ints[41] == 1
     assert ints[42] == 1
     assert ints[43] == 1
-    assert ints[44] == 1
-    assert ints[45] == 3
-    assert ints[46] == 1
+    assert ints[44] == 3
     assert packed_str_eq(strs, offs[0], lens[0], "c2.av1")
     assert packed_str_eq(strs, offs[6], lens[6], "desk")
     assert packed_str_eq(strs, offs[7], lens[7], "mic")
@@ -212,49 +210,42 @@ test "flat options export packs 47 ints and 11 strings" {
     assert packed_str_eq(strs, offs[10], lens[10], "16:9")
 
     // Verify undersized buffers are rejected cleanly.
-    let small_ints: [i64; 46] = [0; 46]
+    let small_ints: [i64; 44] = [0; 44]
     let small_offs: [u32; 8] = [0; 8]
     let small_lens: [u32; 8] = [0; 8]
     assert hyd_srv_parse_options_flat(packed.view_of(), mut small_ints, mut strs, mut offs, mut lens) == -22
     assert hyd_srv_parse_options_flat(packed.view_of(), mut ints, mut strs, mut small_offs, mut lens) == -22
     assert hyd_srv_parse_options_flat(packed.view_of(), mut ints, mut strs, mut offs, mut small_lens) == -22
 
-    // Verify invalid keep_jar boolean is rejected cleanly.
-    let bad_keep = std.bytes.Bytes.new()
-    pack_arg(mut bad_keep, "5.2")
-    pack_arg(mut bad_keep, "keep_jar=bogus")
-    assert hyd_srv_parse_options_flat(bad_keep.view_of(), mut ints, mut strs, mut offs, mut lens) == -22
-
     // Verify defaults plus LockedInitial, unlocked Exact orientation, front/back facing, and local/hide IME.
     let def_packed = std.bytes.Bytes.new()
     pack_arg(mut def_packed, "5.2")
-    let def_ints: [i64; 47] = [0; 47]
+    let def_ints: [i64; 45] = [0; 45]
     let def_offs: [u32; 11] = [0; 11]
     let def_lens: [u32; 11] = [0; 11]
     assert hyd_srv_parse_options_flat(def_packed.view_of(), mut def_ints, mut strs, mut def_offs, mut def_lens) == 0
+    assert def_ints[23] == 0
     assert def_ints[24] == 0
-    assert def_ints[25] == 0
-    assert def_ints[26] == 1
-    assert def_ints[27] == 0
-    assert def_ints[28] == -1
+    assert def_ints[25] == 1
+    assert def_ints[26] == 0
+    assert def_ints[27] == -1
+    assert def_ints[28] == 0
     assert def_ints[29] == 0
-    assert def_ints[30] == 0
-    assert def_ints[31] == 1
-    assert def_ints[32] == -1
+    assert def_ints[30] == 1
+    assert def_ints[31] == -1
+    assert def_ints[32] == 1
     assert def_ints[33] == 1
-    assert def_ints[34] == 1
-    assert def_ints[35] == 0
+    assert def_ints[34] == 0
+    assert def_ints[35] == -1
     assert def_ints[36] == -1
-    assert def_ints[37] == -1
+    assert def_ints[37] == 0
     assert def_ints[38] == 0
     assert def_ints[39] == 0
-    assert def_ints[40] == 0
-    assert def_ints[41] == 1_000
+    assert def_ints[40] == 1_000
+    assert def_ints[41] == 0
     assert def_ints[42] == 0
     assert def_ints[43] == 0
-    assert def_ints[44] == 0
-    assert def_ints[45] == 1
-    assert def_ints[46] == 0
+    assert def_ints[44] == 1
     assert def_lens[8] == 0 && def_lens[9] == 0 && def_lens[10] == 0
 
     let init_packed = std.bytes.Bytes.new()
@@ -264,12 +255,12 @@ test "flat options export packs 47 ints and 11 strings" {
     pack_arg(mut init_packed, "camera_facing=front")
     pack_arg(mut init_packed, "angle=-0.0006")
     assert hyd_srv_parse_options_flat(init_packed.view_of(), mut def_ints, mut strs, mut def_offs, mut def_lens) == 0
+    assert def_ints[26] == -1
     assert def_ints[27] == -1
-    assert def_ints[28] == -1
+    assert def_ints[28] == 1
     assert def_ints[29] == 1
-    assert def_ints[30] == 1
+    assert def_ints[35] == 0
     assert def_ints[36] == 0
-    assert def_ints[37] == 0
 
     let unlocked_packed = std.bytes.Bytes.new()
     pack_arg(mut unlocked_packed, "5.2")
@@ -278,14 +269,14 @@ test "flat options export packs 47 ints and 11 strings" {
     pack_arg(mut unlocked_packed, "camera_facing=back")
     pack_arg(mut unlocked_packed, "angle=0.0006")
     assert hyd_srv_parse_options_flat(unlocked_packed.view_of(), mut def_ints, mut strs, mut def_offs, mut def_lens) == 0
-    assert def_ints[27] == 1
-    assert def_ints[28] == hydraulics.core.Orientation.Orient180.to_u8().to_i64()
+    assert def_ints[26] == 1
+    assert def_ints[27] == hydraulics.core.Orientation.Orient180.to_u8().to_i64()
+    assert def_ints[28] == 0
     assert def_ints[29] == 0
-    assert def_ints[30] == 0
-    assert def_ints[36] == 2
-    assert def_ints[37] == 1
+    assert def_ints[35] == 2
+    assert def_ints[36] == 1
 
-    // Verify all 5 log_level variants pack into slot 45.
+    // Verify all 5 log_level variants pack into slot 44.
     let levels: [(str, i64); 5] = [
         ("log_level=verbose", 0),
         ("log_level=debug", 1),
@@ -298,7 +289,7 @@ test "flat options export packs 47 ints and 11 strings" {
         pack_arg(mut lp, "5.2")
         pack_arg(mut lp, arg)
         assert hyd_srv_parse_options_flat(lp.view_of(), mut def_ints, mut strs, mut def_offs, mut def_lens) == 0
-        assert def_ints[45] == expected
+        assert def_ints[44] == expected
     }
 }
 
@@ -517,34 +508,17 @@ test "uhid builders and invalid fd guards" {
     }
 }
 
-test "posix cleanup watchdog unlinks server jar immediately on start without exit race" {
-    provide { std.sys.Host } {
-        provide { Sys } {
-            let tmp = std.r#test.TempDir.with_prefix("hyd_srv_wd_")?
-            let res: Result<(), std.sys.IoError> = try {
-                // Fast no-fork path (no settings to restore): unlinks JAR immediately on start.
-                let target1 = tmp.join("dummy_server_1.jar")?
-                std.sys.write_text(target1, "hydraulics-watchdog-test")?
-                assert Sys.file_exists(target1, target1.len()) == 1
+test "posix cleanup watchdog starts and stops cleanly for no-fork and restore paths" {
+    provide { Sys } {
+        // Fast no-fork path (no settings to restore).
+        let wd1 = Sys.watchdog_start(false, -1, false, -1, false)
+        assert wd1 != 0
+        assert Sys.watchdog_stop(wd1, true) == 0
 
-                let wd1 = Sys.watchdog_start(target1, target1.len(), false, -1, false, -1, false)
-                assert wd1 != 0
-                assert Sys.file_exists(target1, target1.len()) == 0
-                assert Sys.watchdog_stop(wd1, true) == 0
-
-                // Forked restore watchdog path: unlinks JAR immediately and exits cleanly on stop.
-                let target2 = tmp.join("dummy_server_2.jar")?
-                std.sys.write_text(target2, "hydraulics-watchdog-restore")?
-                assert Sys.file_exists(target2, target2.len()) == 1
-
-                let wd2 = Sys.watchdog_start(target2, target2.len(), true, 0, false, -1, false)
-                assert wd2 != 0
-                assert Sys.file_exists(target2, target2.len()) == 0
-                assert Sys.watchdog_stop(wd2, true) == 0
-            }
-            std.r#test.TempDir.close_quiet(move tmp)
-            res?
-        }
+        // Forked restore watchdog path exits cleanly on stop.
+        let wd2 = Sys.watchdog_start(true, 0, false, -1, false)
+        assert wd2 != 0
+        assert Sys.watchdog_stop(wd2, true) == 0
     }
 }
 

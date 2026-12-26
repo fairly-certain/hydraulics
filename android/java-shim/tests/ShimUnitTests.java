@@ -177,11 +177,6 @@ public final class ShimUnitTests {
         assertFalse(ShimLogic.shouldArmImeWatchdog(true, false, 2, true, 0, ""), "no IME watchdog without server path");
         assertFalse(ShimLogic.shouldArmImeWatchdog(true, false, 2, true, 0, null), "no IME watchdog with null server path");
 
-        assertTrue(ShimLogic.shouldDeferJarUnlink(true, true, false), "defer JAR unlink when cleanup+watchdog and !keepJar");
-        assertFalse(ShimLogic.shouldDeferJarUnlink(false, true, false), "never defer JAR unlink when cleanup=false");
-        assertFalse(ShimLogic.shouldDeferJarUnlink(true, false, false), "no defer JAR unlink without watchdog");
-        assertFalse(ShimLogic.shouldDeferJarUnlink(true, true, true), "no defer JAR unlink when keepJar=true");
-
         // B2: Mutations require wdHandle != 0 whenever cleanupEnabled is true; IME mutation also requires needsImeWatchdog.
         assertTrue(ShimLogic.shouldApplyDeviceMutations(true, 123L), "mutate allowed when watchdog running");
         assertFalse(ShimLogic.shouldApplyDeviceMutations(true, 0L), "mutate blocked when cleanup=true and watchdog failed");
@@ -197,14 +192,6 @@ public final class ShimUnitTests {
         assertTrue(ShimLogic.shouldSkipWatchdogImeRestore(false, true), "skip IME restore when not applied (true)");
         assertTrue(ShimLogic.shouldSkipWatchdogImeRestore(true, true), "skip IME restore when confirmed restored");
         assertFalse(ShimLogic.shouldSkipWatchdogImeRestore(true, false), "keep IME restore armed when unconfirmed");
-
-        // M1/M2: Immediate startup unlink on watchdog failure (never at shutdown) strictly gated.
-        assertTrue(ShimLogic.shouldImmediateUnlinkOnWatchdogFailure(true, false, true, 0L, "/tmp/h.jar"), "immediate startup unlink when watchdog failed");
-        assertFalse(ShimLogic.shouldImmediateUnlinkOnWatchdogFailure(false, false, true, 0L, "/tmp/h.jar"), "no unlink when cleanup=false");
-        assertFalse(ShimLogic.shouldImmediateUnlinkOnWatchdogFailure(true, true, true, 0L, "/tmp/h.jar"), "no unlink when keepJar=true");
-        assertFalse(ShimLogic.shouldImmediateUnlinkOnWatchdogFailure(true, false, false, 0L, "/tmp/h.jar"), "no unlink when not deferred");
-        assertFalse(ShimLogic.shouldImmediateUnlinkOnWatchdogFailure(true, false, true, 42L, "/tmp/h.jar"), "no unlink when watchdog active");
-        assertFalse(ShimLogic.shouldImmediateUnlinkOnWatchdogFailure(true, false, true, 0L, ""), "no unlink with empty path");
     }
 
     private static void testInverseAffineTouchTransform() {
@@ -406,9 +393,14 @@ public final class ShimUnitTests {
 
         long[] intParams = cfg.toIntParams();
         String[] strParams = cfg.toStrParams();
-        assertEquals(47, intParams.length, "toIntParams length");
+        assertEquals(45, intParams.length, "toIntParams length");
         assertEquals(11, strParams.length, "toStrParams length");
         assertEquals(1920, (int) intParams[7], "toIntParams P_MAX_SIZE");
+        assertEquals(2, (int) intParams[27], "toIntParams P_CAPTURE_ORIENT_ORD");
+        assertEquals(1, (int) intParams[28], "toIntParams P_CAPTURE_ORIENT_LOCKED");
+        assertEquals(1, (int) intParams[29], "toIntParams P_CAPTURE_ORIENT_INITIAL");
+        assertEquals(1000, (int) intParams[40], "toIntParams P_CAMERA_ZOOM_MILLI");
+        assertEquals(2, (int) intParams[44], "toIntParams P_LOG_LEVEL");
         assertEquals("1080:1920:0:0", strParams[4], "toStrParams S_CROP");
 
         // Error cases: truncated header, truncated value, wrong count, wrong bool len, out-of-bounds offset.

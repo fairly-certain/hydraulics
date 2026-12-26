@@ -509,13 +509,29 @@ pub const HYD1_DISPLAY_ID_NONE_WIRE: u32 = 0xFFFF_FFFF
 /// Reports whether `options` can run on the resident `HYD1` daemon without bypassing
 /// Wave 0 crash-resilient per-session watchdog restoration of device settings.
 pub fn options_supported_by_daemon(options: hydraulics.core.Options) -> bool {
-    options_supported_by_native_server(options)
+    !options.list_cameras
+        && !options.list_camera_sizes
+        && !options.list_apps
+        && !options.list_displays
+        && !options.list_encoders
         && !options.stay_awake
         && !options.show_touches
         && !options.power_off_on_close
         && options.screen_off_timeout_ms == -1
         && options.display_ime_policy is .Undefined
         && !options.keep_active
+}
+
+/// Reports whether `options` is eligible to route through the resident `HYD1` daemon
+/// in both interactive mirror and headless modes.
+pub fn should_use_daemon(options: hydraulics.core.Options) -> bool {
+    options.use_daemon
+        && !options.direct_usb
+        && !options.otg
+        && !options.raw_stream
+        && !options.no_video
+        && options.list_flags() == 0
+        && options_supported_by_daemon(options)
 }
 
 /// Classification of `ServerHello.audio_codec` for a HYD1 session.
@@ -1422,13 +1438,14 @@ pub enum RpcDispatch {
     PostDispatch
 }
 
-priv fn emit_rpc_error_exit(
+pub fn emit_rpc_error_exit(
     json_output: bool,
     code: str,
-    dispatched: bool,
+    dispatch: RpcDispatch,
     error_msg: str,
     exit_code: u8,
 ) -> u8 needs { std.sys.Stdio } {
+    let dispatched = dispatch is .PostDispatch
     let safe_err = redact_embedded_urls(error_msg)
     std.sys.Stdio.eprintln("[hydraulics] error: $safe_err")
     if json_output {
@@ -1447,8 +1464,7 @@ pub fn emit_rpc_error(
     dispatch: RpcDispatch,
     error_msg: str,
 ) -> u8 needs { std.sys.Stdio } {
-    let dispatched = dispatch is .PostDispatch
-    emit_rpc_error_exit(json_output, code, dispatched, error_msg, 1)
+    emit_rpc_error_exit(json_output, code, dispatch, error_msg, 1)
 }
 
 /// Computes the RPC timeout budget for `input` calls, adding `duration_ms` for `swipe`.
@@ -1806,6 +1822,7 @@ pub linear enum Hyd1ConnectOutcome {
 
 /// Resolves and hashes the native `hydraulics-server.jar` from a pre-resolved lookup.
 pub fn resolve_daemon_jar_from_lookup(
+    peer: str,
     endpoint: hydraulics.adb.Endpoint,
     serial: str,
     lookup: NativeServerLookup,
@@ -1821,15 +1838,12 @@ pub fn resolve_daemon_jar_from_lookup(
     match lookup {
         .Use(path) => {
             let jar_bytes = std.sys.Fs.read(path) catch {
-                e => return .Err("failed reading native server jar '$path': ${e}"),
+                e => return .Err("failed reading hydraulics-server.jar '$path': ${e}"),
             }
-            if !is_native_server_jar(jar_bytes) {
-                return .Ok(.None)
-            }
+            validate_server_jar_bytes(path, jar_bytes, .None)?
             let sha = full_sha256_hex(jar_bytes)
             .Ok(.Some((jar_bytes, sha)))
         }
-        .Fallback => .Ok(.None)
         .NeedProbe(native_path) => {
             let raw_opt: Option<str> = match try hydraulics.adb.smart_shell_output_bounded(
                 endpoint,
@@ -1841,23 +1855,22 @@ pub fn resolve_daemon_jar_from_lookup(
                 .Ok(raw_info) => .Some(raw_info)
                 .Err(_) => .None
             }
-            if raw_opt is .Some(raw_info) {
-                if parse_abi_sdk_output(raw_info) is .Some((abi, sdk)) {
-                    store_cached_abi_sdk(serial, abi, sdk)
-                    if native_server_abi_sdk_supported(abi, sdk)
-                        && jar_file_contains_abi(native_path, abi)
-                    {
-                        let jar_bytes = std.sys.Fs.read(native_path) catch {
-                            e => return .Err("failed reading native server jar '$native_path': ${e}"),
-                        }
-                        if is_native_server_jar(jar_bytes) {
-                            let sha = full_sha256_hex(jar_bytes)
-                            return .Ok(.Some((jar_bytes, sha)))
-                        }
-                    }
-                }
+            let .Some(raw_info) = raw_opt else {
+                return .Err("failed probing device ABI/SDK for hydraulics-server.jar validation")
             }
-            .Ok(.None)
+            let .Some((abi, sdk)) = parse_abi_sdk_output(raw_info) else {
+                return .Err("unexpected device ABI/SDK probe output for hydraulics-server.jar validation")
+            }
+            store_cached_abi_sdk(peer, endpoint, serial, abi, sdk)
+            if !native_server_abi_sdk_supported(abi, sdk) {
+                return .Err("device ABI '$abi' (SDK $sdk) is not supported by hydraulics-server.jar (requires arm64-v8a or x86_64, SDK >= 28)")
+            }
+            let jar_bytes = std.sys.Fs.read(native_path) catch {
+                e => return .Err("failed reading hydraulics-server.jar '$native_path': ${e}"),
+            }
+            validate_server_jar_bytes(native_path, jar_bytes, .Some(abi))?
+            let sha = full_sha256_hex(jar_bytes)
+            .Ok(.Some((jar_bytes, sha)))
         }
     }
 }
@@ -1875,8 +1888,8 @@ priv fn resolve_daemon_jar(
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
 } {
-    let lookup = check_native_server_candidate(endpoint, serial, options, .None)?
-    resolve_daemon_jar_from_lookup(endpoint, serial, lookup)
+    let lookup = check_native_server_candidate(options.peer, endpoint, serial, options.server_jar)?
+    resolve_daemon_jar_from_lookup(options.peer, endpoint, serial, lookup)
 }
 
 priv fn connect_to_daemon_state(
@@ -2015,7 +2028,7 @@ priv fn inject_daemon_status_fields(raw_json: str, warm: bool) -> str {
     "{\"running\":true,\"warm\":$warm_s,\"status\":\"ok\"}"
 }
 
-/// Implements `hydraulics --daemon-status`.
+/// Implements `hydraulics daemon status`.
 pub fn run_daemon_status(options: hydraulics.core.Options) -> u8 needs {
     std.sys.Net,
     std.sys.Poll,
@@ -2026,17 +2039,11 @@ pub fn run_daemon_status(options: hydraulics.core.Options) -> u8 needs {
     let endpoint = resolve_adb_endpoint_for(options)
     let serial = match select_device_serial(endpoint, options) {
         .Ok(s) => s
-        .Err(msg) => {
-            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-            return 1
-        }
+        .Err(msg) => return emit_rpc_error(options.json_output, "device_unavailable", .PreDispatch, msg),
     }
     let probe_opt = match probe_daemon_state(endpoint, serial, DAEMON_RPC_TIMEOUT_NS) {
         .Ok(opt) => opt
-        .Err(msg) => {
-            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-            return 1
-        }
+        .Err(msg) => return emit_rpc_error(options.json_output, "daemon_unavailable", .PreDispatch, msg),
     }
     let .Some(probe) = probe_opt else {
         return if write_out_line("{\"running\":false}") { 0 } else { 1 }
@@ -2063,12 +2070,20 @@ pub fn run_daemon_status(options: hydraulics.core.Options) -> u8 needs {
             if write_out_line(out) { 0 } else { 1 }
         }
         .Ok((status, body)) => {
-            std.sys.Stdio.eprintln("[hydraulics] error: daemon status RPC failed (status=$status): $body")
-            1
+            emit_rpc_error(
+                options.json_output,
+                hyd1_err_code_to_json_code(status.to_u32()),
+                .PostDispatch,
+                "daemon status RPC failed (status=$status): $body",
+            )
         }
         .Err(msg) => {
-            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-            1
+            emit_rpc_error(
+                options.json_output,
+                classify_post_dispatch_err_code(msg),
+                .PostDispatch,
+                msg,
+            )
         }
     }
 }
@@ -2251,7 +2266,7 @@ pub fn remove_daemon_cache_file(path: str) needs { std.sys.Fs, std.sys.Stdio } {
     }
 }
 
-/// Implements `hydraulics --daemon-stop`.
+/// Implements `hydraulics daemon stop`.
 pub fn run_daemon_stop(options: hydraulics.core.Options) -> u8 needs {
     std.sys.Net,
     std.sys.Poll,
@@ -2263,19 +2278,13 @@ pub fn run_daemon_stop(options: hydraulics.core.Options) -> u8 needs {
     let endpoint = resolve_adb_endpoint_for(options)
     let serial = match select_device_serial(endpoint, options) {
         .Ok(s) => s
-        .Err(msg) => {
-            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-            return 1
-        }
+        .Err(msg) => return emit_rpc_error(options.json_output, "device_unavailable", .PreDispatch, msg),
     }
     let cache_dir = resolve_daemon_cache_dir_from(resolve_sessions_dir())
     let cache_path = daemon_cache_file_path(cache_dir, serial, options.peer)
     let probe_opt = match probe_daemon_state(endpoint, serial, DAEMON_RPC_TIMEOUT_NS) {
         .Ok(opt) => opt
-        .Err(msg) => {
-            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-            return 1
-        }
+        .Err(msg) => return emit_rpc_error(options.json_output, "daemon_unavailable", .PreDispatch, msg),
     }
     let .Some(probe) = probe_opt else {
         remove_daemon_cache_file(cache_path)
@@ -2300,8 +2309,7 @@ pub fn run_daemon_stop(options: hydraulics.core.Options) -> u8 needs {
     let pid = probe.state.pid
     if probe.state_incompatible {
         if terminate_daemon_best_effort(endpoint, serial, probe.state, true) is .Err(msg) {
-            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-            return 1
+            return emit_rpc_error(options.json_output, "daemon_unavailable", .PreDispatch, msg)
         }
         remove_daemon_cache_file(cache_path)
         return if write_out_line("{\"running\":false,\"stopped\":true,\"incompatible\":true,\"pid\":$pid}") { 0 } else { 1 }
@@ -2317,17 +2325,25 @@ pub fn run_daemon_stop(options: hydraulics.core.Options) -> u8 needs {
             if write_out_line("{\"running\":false,\"stopped\":true,\"pid\":$pid}") { 0 } else { 1 }
         }
         .Ok((status, body)) => {
-            std.sys.Stdio.eprintln("[hydraulics] error: daemon stop RPC failed (status=$status): $body")
-            1
+            emit_rpc_error(
+                options.json_output,
+                hyd1_err_code_to_json_code(status.to_u32()),
+                .PostDispatch,
+                "daemon stop RPC failed (status=$status): $body",
+            )
         }
         .Err(msg) => {
-            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-            1
+            emit_rpc_error(
+                options.json_output,
+                classify_post_dispatch_err_code(msg),
+                .PostDispatch,
+                msg,
+            )
         }
     }
 }
 
-/// Implements `hydraulics --daemon-start`.
+/// Implements `hydraulics daemon start`.
 pub fn run_daemon_start(options: hydraulics.core.Options) -> u8 needs {
     std.sys.Net,
     std.sys.Poll,
@@ -2340,21 +2356,12 @@ pub fn run_daemon_start(options: hydraulics.core.Options) -> u8 needs {
     let endpoint = resolve_adb_endpoint_for(options)
     let serial = match select_device_serial(endpoint, options) {
         .Ok(s) => s
-        .Err(msg) => {
-            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-            return 1
-        }
+        .Err(msg) => return emit_rpc_error(options.json_output, "device_unavailable", .PreDispatch, msg),
     }
     let (jar_bytes, jar_sha256) = match resolve_daemon_jar(endpoint, serial, options) {
         .Ok(.Some(pair)) => pair
-        .Ok(.None) => {
-            std.sys.Stdio.eprintln("[hydraulics] error: no compatible native hydraulics-server.jar found")
-            return 1
-        }
-        .Err(msg) => {
-            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-            return 1
-        }
+        .Ok(.None) => return emit_rpc_error(options.json_output, "invalid_config", .PreDispatch, "no compatible native hydraulics-server.jar found"),
+        .Err(msg) => return emit_rpc_error(options.json_output, "invalid_config", .PreDispatch, msg),
     }
     match ensure_daemon_running(endpoint, serial, jar_bytes, jar_sha256, options.daemon_idle_ms) {
         .Ok((state, warm_hit)) => {
@@ -2365,10 +2372,7 @@ pub fn run_daemon_start(options: hydraulics.core.Options) -> u8 needs {
             let out = "{\"running\":true,\"warm\":$warm_s,\"pid\":${state.pid},\"jar_sha256\":\"${state.jar_sha256}\",\"socket\":\"${state.socket}\"}"
             if write_out_line(out) { 0 } else { 1 }
         }
-        .Err(msg) => {
-            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-            1
-        }
+        .Err(msg) => emit_rpc_error(options.json_output, "daemon_unavailable", .PreDispatch, msg),
     }
 }
 
@@ -3034,7 +3038,7 @@ pub fn run_rpc_input(options: hydraulics.core.Options) -> u8 needs {
     }
     let req = match build_rpc_input_json(options) {
         .Ok(s) => s
-        .Err(msg) => return emit_rpc_error_exit(options.json_output, "invalid_config", false, msg, 2),
+        .Err(msg) => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, msg, 2),
     }
     let warm_timeout_ns = compute_input_rpc_timeout_ns(options.rpc_input_kind, options.rpc_duration_ms, false)
     let cold_timeout_ns = compute_input_rpc_timeout_ns(options.rpc_input_kind, options.rpc_duration_ms, true)
@@ -3329,18 +3333,12 @@ pub fn run_hyd1_headless(
     let endpoint = resolve_adb_endpoint_for(options)
     let serial = match select_device_serial(endpoint, options) {
         .Ok(s) => s
-        .Err(msg) => {
-            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-            return .Some(1)
-        }
+        .Err(msg) => return .Some(emit_rpc_error(options.json_output, "device_unavailable", .PreDispatch, msg)),
     }
     let conn = match hyd1_connect_mirror(endpoint, serial, options) {
         .Connected(sess) => move sess
         .Fallback(_) => return .None,
-        .Error(msg) => {
-            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-            return .Some(1)
-        }
+        .Error(msg) => return .Some(emit_rpc_error(options.json_output, "daemon_unavailable", .PreDispatch, msg)),
     }
     defer conn.close()
     let mode_label = if conn.warm_hit { "warm" } else { "cold" }
@@ -3349,10 +3347,7 @@ pub fn run_hyd1_headless(
 
     let recorder = match LiveRecorder.from_options(options) {
         .Ok(r) => move r
-        .Err(msg) => {
-            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-            return .Some(2)
-        }
+        .Err(msg) => return .Some(emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, msg, 2)),
     }
     defer recorder.close_quiet()
 

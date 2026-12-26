@@ -45,7 +45,7 @@ priv fn pack_options_into_buffers(
     mut out_str_offsets: [u32],
     mut out_str_lens: [u32],
 ) -> i32 {
-    if out_ints.len() < 47 || out_str_offsets.len() < 11 || out_str_lens.len() < 11 {
+    if out_ints.len() < 45 || out_str_offsets.len() < 11 || out_str_lens.len() < 11 {
         return -22
     }
     out_ints[0] = options.scid.to_i64()
@@ -62,16 +62,15 @@ priv fn pack_options_into_buffers(
     out_ints[11] = options.display_id.to_i64()
     out_ints[12] = if options.send_device_meta { 1 } else { 0 }
     out_ints[13] = if options.send_frame_meta { 1 } else { 0 }
-    out_ints[14] = if options.send_dummy_byte { 1 } else { 0 }
-    out_ints[15] = if options.send_stream_meta { 1 } else { 0 }
-    out_ints[16] = if options.raw_stream { 1 } else { 0 }
-    out_ints[17] = if options.cleanup { 1 } else { 0 }
-    out_ints[18] = if options.power_off_on_close { 1 } else { 0 }
-    out_ints[19] = if options.stay_awake { 1 } else { 0 }
-    out_ints[20] = if options.show_touches { 1 } else { 0 }
-    out_ints[21] = if options.clipboard_autosync { 1 } else { 0 }
-    out_ints[22] = if options.power_on { 1 } else { 0 }
-    out_ints[23] = options.list_flags()
+    out_ints[14] = if options.send_stream_meta { 1 } else { 0 }
+    out_ints[15] = if options.raw_stream { 1 } else { 0 }
+    out_ints[16] = if options.cleanup { 1 } else { 0 }
+    out_ints[17] = if options.power_off_on_close { 1 } else { 0 }
+    out_ints[18] = if options.stay_awake { 1 } else { 0 }
+    out_ints[19] = if options.show_touches { 1 } else { 0 }
+    out_ints[20] = if options.clipboard_autosync { 1 } else { 0 }
+    out_ints[21] = if options.power_on { 1 } else { 0 }
+    out_ints[22] = options.list_flags()
 
     let (co_ord, co_locked, co_initial): (i64, i64, i64) = match options.capture_orientation {
         .None => (-1, 0, 0)
@@ -90,38 +89,37 @@ priv fn pack_options_into_buffers(
         .Some(.Back) => 1
         .Some(.External) => 2
     }
-    out_ints[24] = match options.video_source {
+    out_ints[23] = match options.video_source {
         .Display => 0
         .Camera => 1
     }
-    out_ints[25] = if options.audio_dup { 1 } else { 0 }
-    out_ints[26] = options.min_size_alignment.to_i64()
-    out_ints[27] = round_milli(options.angle)
-    out_ints[28] = co_ord
-    out_ints[29] = co_locked
-    out_ints[30] = co_initial
-    out_ints[31] = if options.downsize_on_error { 1 } else { 0 }
-    out_ints[32] = options.screen_off_timeout.to_i64()
-    out_ints[33] = if options.vd_destroy_content { 1 } else { 0 }
-    out_ints[34] = if options.vd_system_decorations { 1 } else { 0 }
-    out_ints[35] = if options.vd_desktop_mode { 1 } else { 0 }
-    out_ints[36] = ime_policy
-    out_ints[37] = cam_facing
-    out_ints[38] = options.camera_fps.to_i64()
-    out_ints[39] = if options.camera_high_speed { 1 } else { 0 }
-    out_ints[40] = if options.camera_torch { 1 } else { 0 }
-    out_ints[41] = round_milli(options.camera_zoom)
-    out_ints[42] = if options.keep_active { 1 } else { 0 }
-    out_ints[43] = if options.ignore_video_encoder_constraints { 1 } else { 0 }
-    out_ints[44] = if options.flex_display { 1 } else { 0 }
-    out_ints[45] = match options.log_level {
+    out_ints[24] = if options.audio_dup { 1 } else { 0 }
+    out_ints[25] = options.min_size_alignment.to_i64()
+    out_ints[26] = round_milli(options.angle)
+    out_ints[27] = co_ord
+    out_ints[28] = co_locked
+    out_ints[29] = co_initial
+    out_ints[30] = if options.downsize_on_error { 1 } else { 0 }
+    out_ints[31] = options.screen_off_timeout.to_i64()
+    out_ints[32] = if options.vd_destroy_content { 1 } else { 0 }
+    out_ints[33] = if options.vd_system_decorations { 1 } else { 0 }
+    out_ints[34] = if options.vd_desktop_mode { 1 } else { 0 }
+    out_ints[35] = ime_policy
+    out_ints[36] = cam_facing
+    out_ints[37] = options.camera_fps.to_i64()
+    out_ints[38] = if options.camera_high_speed { 1 } else { 0 }
+    out_ints[39] = if options.camera_torch { 1 } else { 0 }
+    out_ints[40] = round_milli(options.camera_zoom)
+    out_ints[41] = if options.keep_active { 1 } else { 0 }
+    out_ints[42] = if options.ignore_video_encoder_constraints { 1 } else { 0 }
+    out_ints[43] = if options.flex_display { 1 } else { 0 }
+    out_ints[44] = match options.log_level {
         .Verbose => 0
         .Debug => 1
         .Info => 2
         .Warn => 3
         .Error => 4
     }
-    out_ints[46] = if options.keep_jar { 1 } else { 0 }
 
     let cur: u64 = 0
     let .Some(c1) = write_packed_str(0, options.video_encoder, mut out_strs, mut out_str_offsets, mut out_str_lens, cur) else { return -12 }
@@ -139,7 +137,7 @@ priv fn pack_options_into_buffers(
 }
 
 /// Parses length-prefixed (`[u32_be len][utf8 bytes]...`) server args and fills the
-/// exact 47-int / 11-string JNI contract for `NativeBridge.nativeParseAndValidate`.
+/// exact 45-int / 11-string JNI contract for `NativeBridge.nativeParseAndValidate`.
 @export("hyd_srv_parse_options_flat")
 pub fn hyd_srv_parse_options_flat(
     args_packed: [u8],

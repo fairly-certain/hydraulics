@@ -69,9 +69,7 @@ test "server_cache build_promote_server_cmd verifies native sha256 before mv and
         .Err(_) => assert false,
     }
 
-    let upstream_tmp = unique_sibling_tmp_path("upstream", 1234, 1)
-    assert build_promote_server_cmd(upstream_tmp, REMOTE_SERVER_PATH, "") == .Ok("mv -f '${upstream_tmp}' '${REMOTE_SERVER_PATH}' && echo OK")
-
+    assert build_promote_server_cmd(tmp, remote, expected) is .Ok(_)
     assert !is_valid_lower_hex64("BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD")
     assert !is_valid_lower_hex64("short")
     assert build_promote_server_cmd(tmp, remote, "bad'digest") is .Err(_)

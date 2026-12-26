@@ -572,8 +572,7 @@ uint64_t hyd_srv_transport_open(
     bool tunnel_forward,
     bool video,
     bool audio,
-    bool control,
-    bool send_dummy_byte) {
+    bool control) {
     if (!video && !audio && !control) {
         return 0;
     }
@@ -584,7 +583,6 @@ uint64_t hyd_srv_transport_open(
     int audio_fd = -1;
     int control_fd = -1;
     int listen_fd = -1;
-    uint8_t dummy = 0;
 
     if (tunnel_forward) {
         listen_fd = hyd_srv_abstract_listen(scid);
@@ -597,35 +595,17 @@ uint64_t hyd_srv_transport_open(
             if (video_fd < 0) {
                 goto fail;
             }
-            if (send_dummy_byte) {
-                if (hyd_srv_fd_write_all(video_fd, &dummy, 1) < 0) {
-                    goto fail;
-                }
-                send_dummy_byte = false;
-            }
         }
         if (audio) {
             audio_fd = hyd_srv_abstract_accept(listen_fd);
             if (audio_fd < 0) {
                 goto fail;
             }
-            if (send_dummy_byte) {
-                if (hyd_srv_fd_write_all(audio_fd, &dummy, 1) < 0) {
-                    goto fail;
-                }
-                send_dummy_byte = false;
-            }
         }
         if (control) {
             control_fd = hyd_srv_abstract_accept(listen_fd);
             if (control_fd < 0) {
                 goto fail;
-            }
-            if (send_dummy_byte) {
-                if (hyd_srv_fd_write_all(control_fd, &dummy, 1) < 0) {
-                    goto fail;
-                }
-                send_dummy_byte = false;
             }
         }
         close(listen_fd);
@@ -1267,98 +1247,6 @@ int hyd_watchdog_exec_wait(char *const argv[], char *const envp[]) {
     return -1;
 }
 
-static atomic_uint g_watchdog_jar_seq = 0u;
-
-static int hyd_copy_file_excl(const char *src, const char *dst) {
-    int in_fd = open(src, O_RDONLY | O_CLOEXEC);
-    if (in_fd < 0) {
-        return -errno;
-    }
-    int out_fd = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    if (out_fd < 0) {
-        int e = errno;
-        close(in_fd);
-        return -e;
-    }
-    uint8_t buf[16384];
-    int rc = 0;
-    for (;;) {
-        ssize_t r;
-        do {
-            r = read(in_fd, buf, sizeof(buf));
-        } while (r < 0 && errno == EINTR);
-        if (r == 0) {
-            break;
-        }
-        if (r < 0) {
-            rc = -errno;
-            break;
-        }
-        size_t off = 0;
-        while (off < (size_t)r) {
-            ssize_t w;
-            do {
-                w = write(out_fd, buf + off, (size_t)r - off);
-            } while (w < 0 && errno == EINTR);
-            if (w <= 0) {
-                rc = w < 0 ? -errno : -EIO;
-                break;
-            }
-            off += (size_t)w;
-        }
-        if (rc != 0) {
-            break;
-        }
-    }
-    close(in_fd);
-    if (close(out_fd) != 0 && rc == 0) {
-        rc = -errno;
-    }
-    if (rc != 0) {
-        (void)unlink(dst);
-    }
-    return rc;
-}
-
-static int hyd_create_unique_recovery_jar(const char *src, char *out_path, size_t out_cap) {
-    long pid = (long)getpid();
-    for (int attempt = 0; attempt < 16; attempt++) {
-        int n;
-        if (attempt == 0) {
-            n = snprintf(out_path, out_cap, "%s.cleanup.%ld", src, pid);
-        } else {
-            unsigned int seq = atomic_fetch_add_explicit(&g_watchdog_jar_seq, 1u, memory_order_relaxed) + 1u;
-            n = snprintf(out_path, out_cap, "%s.cleanup.%ld.%u", src, pid, seq);
-        }
-        if (n < 0 || (size_t)n >= out_cap) {
-            out_path[0] = '\0';
-            return -ENAMETOOLONG;
-        }
-        if (link(src, out_path) == 0) {
-            return 0;
-        }
-        int e = errno;
-        if (e == EEXIST) {
-            continue;
-        }
-        if (e == EXDEV || e == EPERM) {
-            int crc = hyd_copy_file_excl(src, out_path);
-            if (crc == 0) {
-                return 0;
-            }
-            if (crc == -EEXIST) {
-                continue;
-            }
-            out_path[0] = '\0';
-            return crc;
-        }
-        out_path[0] = '\0';
-        return -e;
-    }
-    out_path[0] = '\0';
-    return -EEXIST;
-}
-
 static void hyd_fmt_i32_safe(int32_t v, char *buf, size_t cap) {
     if (cap < 16u) {
         buf[0] = '\0';
@@ -1393,8 +1281,6 @@ static void hyd_fmt_i32_safe(int32_t v, char *buf, size_t cap) {
 }
 
 uint64_t hyd_srv_watchdog_start_ex(
-    const uint8_t *jar_path,
-    size_t jar_len,
     bool stay_awake,
     int32_t restore_stay_on,
     bool disable_show_touches,
@@ -1403,11 +1289,7 @@ uint64_t hyd_srv_watchdog_start_ex(
     int32_t restore_ime_display_id,
     int32_t restore_ime_policy,
     const uint8_t *ime_classpath,
-    size_t ime_classpath_len,
-    bool unlink_jar_on_exit) {
-    if (jar_len >= PATH_MAX || (!jar_path && jar_len > 0)) {
-        return 0;
-    }
+    size_t ime_classpath_len) {
     if (ime_classpath_len >= PATH_MAX || (!ime_classpath && ime_classpath_len > 0)) {
         return 0;
     }
@@ -1415,48 +1297,12 @@ uint64_t hyd_srv_watchdog_start_ex(
                           && restore_ime_policy >= 0
                           && restore_ime_policy <= 2
                           && ime_classpath_len > 0;
-    char path_copy[PATH_MAX];
-    char recovery_path[PATH_MAX];
-    memset(path_copy, 0, sizeof(path_copy));
-    memset(recovery_path, 0, sizeof(recovery_path));
-    bool defer_unlink = false;
-    bool unlink_original_after_fork = false;
-    if (jar_len > 0) {
-        memcpy(path_copy, jar_path, jar_len);
-        path_copy[jar_len] = '\0';
-        if (unlink_jar_on_exit) {
-            /* Create a session-unique hardlink (or copy on EXDEV/EPERM) BEFORE fork(),
-             * then unlink path_copy so back-to-back launches never collide on jar_path
-             * while crash-path app_process still loads com.hydraulics.server.ImeCleanup. */
-            int rrc = hyd_create_unique_recovery_jar(path_copy, recovery_path, sizeof(recovery_path));
-            if (rrc == 0) {
-                defer_unlink = true;
-                unlink_original_after_fork = true;
-            } else {
-                hyd_srv_log(
-                    HYD_LOG_ERROR,
-                    "failed to create unique IME recovery JAR for %s: %s",
-                    path_copy,
-                    strerror(-rrc));
-                if (needs_ime_restore) {
-                    return 0;
-                }
-                (void)unlink(path_copy);
-            }
-        } else {
-            /* Unlink the server JAR immediately on startup (matching CleanUp.unlinkSelf()
-             * once ART has opened it and libhydraulics_server.so is loaded) so back-to-back
-             * launches never race with an exiting previous session unlinking a freshly pushed JAR. */
-            (void)unlink(path_copy);
-        }
-    }
-
     bool needs_restore = (stay_awake && restore_stay_on >= 0)
                       || disable_show_touches
                       || restore_screen_off_timeout >= 0
                       || power_off_on_close
                       || needs_ime_restore;
-    if (!needs_restore && !defer_unlink) {
+    if (!needs_restore) {
         HydWatchdog *wd = calloc(1, sizeof(*wd));
         if (!wd) {
             return 0;
@@ -1481,21 +1327,9 @@ uint64_t hyd_srv_watchdog_start_ex(
     char **ime_envp = ime_envp_stack;
     char **ime_envp_heap = NULL;
     if (needs_ime_restore) {
-        const char *eff_cp = (const char *)ime_classpath;
-        size_t eff_cp_len = ime_classpath_len;
-        if (defer_unlink && recovery_path[0] != '\0') {
-            eff_cp = recovery_path;
-            eff_cp_len = strlen(recovery_path);
-        }
-        if (eff_cp_len >= PATH_MAX) {
-            if (defer_unlink) {
-                (void)unlink(recovery_path);
-            }
-            return 0;
-        }
         memcpy(ime_cp_env, "CLASSPATH=", 10u);
-        memcpy(ime_cp_env + 10u, eff_cp, eff_cp_len);
-        ime_cp_env[10u + eff_cp_len] = '\0';
+        memcpy(ime_cp_env + 10u, ime_classpath, ime_classpath_len);
+        ime_cp_env[10u + ime_classpath_len] = '\0';
 
         size_t env_count = 0;
         if (environ) {
@@ -1509,9 +1343,6 @@ uint64_t hyd_srv_watchdog_start_ex(
         if (needed > sizeof(ime_envp_stack) / sizeof(ime_envp_stack[0])) {
             ime_envp_heap = malloc(needed * sizeof(char *));
             if (!ime_envp_heap) {
-                if (defer_unlink) {
-                    (void)unlink(recovery_path);
-                }
                 return 0;
             }
             ime_envp = ime_envp_heap;
@@ -1534,9 +1365,6 @@ uint64_t hyd_srv_watchdog_start_ex(
 #if defined(__ANDROID__)
         free(ime_envp_heap);
 #endif
-        if (defer_unlink) {
-            (void)unlink(recovery_path);
-        }
         return 0;
     }
 
@@ -1554,9 +1382,6 @@ uint64_t hyd_srv_watchdog_start_ex(
 #if defined(__ANDROID__)
         free(ime_envp_heap);
 #endif
-        if (defer_unlink) {
-            (void)unlink(recovery_path);
-        }
         return 0;
     }
     if (pid == 0) {
@@ -1655,9 +1480,6 @@ uint64_t hyd_srv_watchdog_start_ex(
         (void)ime_display_buf;
         (void)ime_policy_buf;
 #endif
-        if (defer_unlink) {
-            (void)unlink(recovery_path);
-        }
         _exit(failed ? 1 : 0);
     }
 
@@ -1677,28 +1499,22 @@ uint64_t hyd_srv_watchdog_start_ex(
         while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
         return 0;
     }
-    if (unlink_original_after_fork) {
-        (void)unlink(path_copy);
-    }
     wd->pipe_wfd = fds[1];
     wd->pid = pid;
     return (uint64_t)(uintptr_t)wd;
 }
 
 uint64_t hyd_srv_watchdog_start(
-    const uint8_t *jar_path,
-    size_t jar_len,
     bool stay_awake,
     int32_t restore_stay_on,
     bool disable_show_touches,
     int32_t restore_screen_off_timeout,
     bool power_off_on_close) {
     return hyd_srv_watchdog_start_ex(
-        jar_path, jar_len,
         stay_awake, restore_stay_on,
         disable_show_touches, restore_screen_off_timeout,
         power_off_on_close,
-        -1, -1, NULL, 0, false);
+        -1, -1, NULL, 0);
 }
 
 int32_t hyd_srv_watchdog_stop_mode(uint64_t handle, int32_t mode) {

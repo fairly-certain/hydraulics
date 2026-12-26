@@ -69,20 +69,13 @@ public final class Server {
         Log.setLevel((int) p[NativeBridge.P_LOG_LEVEL]);
         String loadMsg = NativeBridge.lastLoadMessage();
         if (!loadMsg.isEmpty()) { Log.d(loadMsg); }
-        boolean keepJar = p[NativeBridge.P_KEEP_JAR] != 0;
 
         Log.i("Device: [" + Build.MANUFACTURER + "] " + Build.BRAND + " " + Build.MODEL
                 + " (Android " + Build.VERSION.RELEASE + ")");
 
         int listFlags = (int) p[NativeBridge.P_LIST_FLAGS];
         if (listFlags != 0) {
-            try { runListQueries(listFlags); }
-            finally {
-                if (p[NativeBridge.P_CLEANUP] != 0 && !keepJar && !SERVER_PATH.isEmpty()) {
-                    File self = new File(SERVER_PATH);
-                    if (self.exists() && !self.delete()) { Log.w("Could not unlink " + SERVER_PATH); }
-                }
-            }
+            runListQueries(listFlags);
             return 0;
         }
 
@@ -90,7 +83,6 @@ public final class Server {
         boolean video = p[NativeBridge.P_VIDEO] != 0, audio = p[NativeBridge.P_AUDIO] != 0, control = p[NativeBridge.P_CONTROL] != 0;
         boolean sendDevMeta = !raw && p[NativeBridge.P_SEND_DEVICE_META] != 0;
         boolean sendFrameMeta = !raw && p[NativeBridge.P_SEND_FRAME_META] != 0;
-        boolean sendDummy = !raw && p[NativeBridge.P_SEND_DUMMY_BYTE] != 0;
         boolean sendStreamMeta = !raw && p[NativeBridge.P_SEND_STREAM_META] != 0;
         boolean isCamera = p[NativeBridge.P_VIDEO_SOURCE] == NativeBridge.VIDEO_SOURCE_CAMERA;
         int displayId = (int) p[NativeBridge.P_DISPLAY_ID];
@@ -146,10 +138,8 @@ public final class Server {
 
         boolean needsImeWatchdog = ShimLogic.shouldArmImeWatchdog(
                 cleanupEnabled, isCamera, displayId, planImeChange, plannedImePolicy, SERVER_PATH);
-        boolean deferJarUnlink = ShimLogic.shouldDeferJarUnlink(cleanupEnabled, needsImeWatchdog, keepJar);
         long wdHandle = cleanupEnabled
                 ? NativeBridge.nativeStartCleanupWatchdog(
-                        keepJar ? "" : SERVER_PATH,
                         planStay,
                         planStay ? origStay : -1,
                         planTouches,
@@ -157,14 +147,8 @@ public final class Server {
                         p[NativeBridge.P_POWER_OFF_ON_CLOSE] != 0,
                         needsImeWatchdog ? displayId : -1,
                         needsImeWatchdog ? plannedImePolicy : -1,
-                        needsImeWatchdog ? SERVER_PATH : "",
-                        deferJarUnlink)
+                        needsImeWatchdog ? SERVER_PATH : "")
                 : 0;
-        if (ShimLogic.shouldImmediateUnlinkOnWatchdogFailure(
-                cleanupEnabled, keepJar, deferJarUnlink, wdHandle, SERVER_PATH)) {
-            File self = new File(SERVER_PATH);
-            if (self.exists() && !self.delete()) { Log.w("Could not unlink " + SERVER_PATH); }
-        }
         boolean appliedStay = false, appliedTouches = false, appliedScreenOff = false, appliedIme = false;
         long transport = 0;
         VideoAudioBridge bridge = new VideoAudioBridge();
@@ -201,7 +185,7 @@ public final class Server {
                 }
             }
             transport = NativeBridge.nativeOpenTransport((int) p[NativeBridge.P_SCID], p[NativeBridge.P_TUNNEL_FORWARD] != 0,
-                    video, audio, control, sendDummy);
+                    video, audio, control);
             if (transport == 0) { Log.e("nativeOpenTransport failed"); return 1; }
             if (sendDevMeta && NativeBridge.nativeSendDeviceMeta(transport, Build.MODEL) != 0) {
                 Log.e("nativeSendDeviceMeta failed"); return 1;

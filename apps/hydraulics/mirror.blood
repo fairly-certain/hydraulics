@@ -228,7 +228,6 @@ priv fn try_load_hydraulics_icon() -> Option<hydraulics.media.DecodedIcon> needs
     }
     candidates.push("docs/assets/icon.png")
     candidates.push("/usr/local/share/icons/hicolor/256x256/apps/hydraulics.png")
-    candidates.push("upstream/scrcpy/app/data/scrcpy.png")
     for path in candidates {
         let exists = std.sys.Fs.exists(path) catch {
             std.sys.IoError { kind, path: ep } => {
@@ -2018,7 +2017,7 @@ priv fn accept_mirror_sockets_reverse(
         }
         let now_ns = std.sys.Clock.now()
         if now_ns >= deadline_ns {
-            err_msg = .Some("timed out waiting for scrcpy-server reverse connection")
+            err_msg = .Some("timed out waiting for hydraulics-server reverse connection")
             break
         }
         events.clear()
@@ -2050,7 +2049,7 @@ priv fn accept_mirror_sockets_reverse(
                 .Ok(false) => {
                     shell_open = false
                     deregister_quiet(mut conn_poller, shell_fd)
-                    err_msg = .Some("scrcpy-server exited before connecting back")
+                    err_msg = .Some("hydraulics-server exited before connecting back")
                     break
                 }
                 .Err(msg) => {
@@ -2136,10 +2135,10 @@ priv fn try_setup_local_reverse(
     if transport_label == "direct-usb"
         || endpoint.port != hydraulics.adb.DEFAULT_ADB_PORT
         || !is_loopback_host
-        || options.force_adb_forward
     {
         return .Forward
     }
+    let _ = options
     let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8 }
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), opts) catch {
         e => {
@@ -2843,7 +2842,7 @@ priv fn raise_active_window(
 /// (`localabstract:scrcpy_%08x`), multiplexing Wayland, IPC, shell, video, optional audio,
 /// and optional control fds inside a single `std.sys.Poll` (`epoll`) loop.
 /// Supports live PipeWire/SDL3 audio playback, recording, V4L2 sink, flex-display,
-/// screen power toggles, and `--focus-serial` IPC.
+/// screen power toggles, and `hydraulics focus <serial>` IPC.
 priv fn poll_pending_signal(opt: Option<std.sys.SignalWatcher>) -> Option<std.sys.Signal> needs { std.sys.Signals, std.sys.Stdio } {
     let .Some(w) = opt else {
         return .None
@@ -2862,7 +2861,6 @@ priv fn signal_exit_code(sig: std.sys.Signal) -> u8 {
 
 pub fn run_mirror(
     options: hydraulics.core.Options,
-    server_path_arg: Option<str>,
     sig_watcher_opt: Option<std.sys.SignalWatcher>,
 ) -> u8 needs {
     std.tasks.Tasks,
@@ -2882,16 +2880,13 @@ pub fn run_mirror(
     hydraulics.media.native.UsbSys,
 } {
     if options.raw_stream {
-        std.sys.Stdio.eprintln("[hydraulics] error: --raw-stream is not supported in mirror mode")
-        return 2
+        return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, "--raw-stream is not supported in mirror mode", 2)
     }
     if options.no_video {
-        std.sys.Stdio.eprintln("[hydraulics] error: --no-video is not supported in mirror mode")
-        return 2
+        return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, "--no-video is not supported in mirror mode", 2)
     }
     if !options.peer.is_empty() && options.direct_usb {
-        std.sys.Stdio.eprintln("[hydraulics] error: --peer and --direct-usb cannot be used together")
-        return 2
+        return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, "--peer and --direct-usb cannot be used together", 2)
     }
 
     if options.direct_usb && options.peer.is_empty() {
@@ -2908,7 +2903,7 @@ pub fn run_mirror(
                     }
                     stop_h.signal_and_release()
                     std.sys.Stdio.eprintln("[hydraulics] warn: failed handing off Direct USB bridge; falling back to ADB smart-socket")
-                    return run_mirror_on(options, server_path_arg, resolve_adb_endpoint_for(options), .None, "smart-abstract", sig_watcher_opt)
+                    return run_mirror_on(options, resolve_adb_endpoint_for(options), .None, "smart-abstract", sig_watcher_opt)
                 }
                 write_line("INFO: Direct USB active (serial=${info.serial}, endpoint=${ep.host}:${ep.port}, max_payload=${info.max_payload}, wMaxPacketSize=${info.max_packet_size})")
                 let rc: u8 = scope {
@@ -2928,7 +2923,7 @@ pub fn run_mirror(
                             std.sys.Stdio.eprintln("[hydraulics] warn: Direct USB bridge exited with error: $msg")
                         }
                     }
-                    run_mirror_on(options, server_path_arg, ep, .Some(info.serial), "direct-usb", sig_watcher_opt)
+                    run_mirror_on(options, ep, .Some(info.serial), "direct-usb", sig_watcher_opt)
                 }
                 return rc
             }
@@ -2937,12 +2932,11 @@ pub fn run_mirror(
             }
         }
     }
-    run_mirror_on(options, server_path_arg, resolve_adb_endpoint_for(options), .None, "smart-abstract", sig_watcher_opt)
+    run_mirror_on(options, resolve_adb_endpoint_for(options), .None, "smart-abstract", sig_watcher_opt)
 }
 
 priv fn run_mirror_on(
     options: hydraulics.core.Options,
-    server_path_arg: Option<str>,
     endpoint: hydraulics.adb.Endpoint,
     forced_serial: Option<str>,
     transport_label: str,
@@ -2965,10 +2959,7 @@ priv fn run_mirror_on(
 } {
     let recorder = match LiveRecorder.from_options(options) {
         .Ok(r) => move r
-        .Err(msg) => {
-            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-            return 2
-        }
+        .Err(msg) => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, msg, 2),
     }
     defer recorder.close_quiet()
 
@@ -3005,8 +2996,7 @@ priv fn run_mirror_on(
         .None => match options.serial {
             .Some(s) => {
                 if s.is_empty() {
-                    std.sys.Stdio.eprintln("[hydraulics] error: empty device serial")
-                    return 1
+                    return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, "empty device serial", 1)
                 }
                 s.clone()
             }
@@ -3049,10 +3039,7 @@ priv fn run_mirror_on(
                 }
                 match disc_res {
                     .Ok(s) => s
-                    .Err(msg) => {
-                        std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-                        return 1
-                    }
+                    .Err(msg) => return emit_rpc_error_exit(options.json_output, "device_unavailable", .PreDispatch, msg, 1),
                 }
             }
         }
@@ -3068,25 +3055,15 @@ priv fn run_mirror_on(
     let prepared_sdl3: PreparedSdl3 = .None
     defer prepared_sdl3.close()
 
-    if options.use_daemon
-        && !options.raw_stream
-        && server_path_arg is .None
-        && options_supported_by_daemon(options)
-        && std.sys.Env.var_non_empty("SCRCPY_SERVER_PATH") is .None
+    if should_use_daemon(options)
         && std.sys.Env.var_non_empty("HYDRAULICS_SKIP_PUSH") != .Some("1")
     {
-        let hyd_jar_opt: Option<(Vec<u8>, str)> = match check_native_server_candidate(endpoint, serial, options, .None) {
-            .Ok(lookup) => match resolve_daemon_jar_from_lookup(endpoint, serial, lookup) {
+        let hyd_jar_opt: Option<(Vec<u8>, str)> = match check_native_server_candidate(options.peer, endpoint, serial, options.server_jar) {
+            .Ok(lookup) => match resolve_daemon_jar_from_lookup(options.peer, endpoint, serial, lookup) {
                 .Ok(opt) => opt
-                .Err(msg) => {
-                    std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-                    return 1
-                }
+                .Err(msg) => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, msg, 1),
             }
-            .Err(msg) => {
-                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-                return 1
-            }
+            .Err(msg) => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, msg, 1),
         }
         if hyd_jar_opt is .Some((hyd_jar_bytes, hyd_jar_sha)) {
         let hyd_out_ch: std.sync.Channel<Hyd1ConnectOutcome> = std.sync.Channel.new(1)
@@ -3193,30 +3170,19 @@ priv fn run_mirror_on(
                     )
                 }
                 .Fallback(_) => ()
-                .Error(msg) => {
-                    std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-                    return 1
-                }
+                .Error(msg) => return emit_rpc_error_exit(options.json_output, "daemon_unavailable", .PreDispatch, msg, 1),
             }
         }
         }
     }
 
     let remote_jar_path = REMOTE_SERVER_PATH
-    let keep_jar = false
     let prepared_was_cached = false
     let saved_jar_bytes: Vec<u8> = []
     let skip_push = std.sys.Env.var_non_empty("HYDRAULICS_SKIP_PUSH") == .Some("1")
     if !skip_push {
-        let server_path = match check_native_server_candidate(endpoint, serial, options, server_path_arg) {
+        let server_path = match check_native_server_candidate(options.peer, endpoint, serial, options.server_jar) {
             .Ok(.Use(p)) => p
-            .Ok(.Fallback) => match resolve_server_path(server_path_arg) {
-                .Ok(p) => p
-                .Err(msg) => {
-                    std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-                    return 1
-                }
-            }
             .Ok(.NeedProbe(native_path)) => {
                 let probe_done = std.sync.Atomic.new<bool>(false)
                 let probe_waker_ch: std.sync.Channel<std.sys.Waker> = std.sync.Channel.new(1)
@@ -3263,24 +3229,15 @@ priv fn run_mirror_on(
                 if probe_sig is .Some(sig) {
                     return signal_exit_code(sig)
                 }
-                match finish_native_server_probe(serial, native_path, raw_probe, server_path_arg) {
+                match finish_native_server_probe(options.peer, endpoint, serial, native_path, raw_probe) {
                     .Ok(p) => p
-                    .Err(msg) => {
-                        std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-                        return 1
-                    }
+                    .Err(msg) => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, msg, 1),
                 }
             }
-            .Err(msg) => {
-                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-                return 1
-            }
+            .Err(msg) => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, msg, 1),
         }
         saved_jar_bytes = std.sys.Fs.read(server_path) catch {
-            e => {
-                std.sys.Stdio.eprintln("[hydraulics] error: failed to read server jar '$server_path': ${e}")
-                return 1
-            }
+            e => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, "failed to read server jar '$server_path': ${e}", 1),
         }
         let force_push = std.sys.Env.var_non_empty("HYDRAULICS_FORCE_PUSH") == .Some("1")
         match prepare_server_jar_interruptible(
@@ -3295,13 +3252,9 @@ priv fn run_mirror_on(
             .Signaled(sig) => return signal_exit_code(sig)
             .Done(.Ok(prep)) => {
                 remote_jar_path = prep.remote_path
-                keep_jar = prep.keep_jar
                 prepared_was_cached = prep.was_cached
             }
-            .Done(.Err(msg)) => {
-                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-                return 1
-            }
+            .Done(.Err(msg)) => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, msg, 1),
         }
     }
 
@@ -3340,12 +3293,11 @@ priv fn run_mirror_on(
                 return 2
             }
         }
-        let shell_cmd_rev = format_shell_command_with_path(remote_jar_path, server_args_rev, keep_jar)
-        let shell_cmd_fwd = format_shell_command_with_path(remote_jar_path, server_args_fwd, keep_jar)
+        let shell_cmd_rev = format_shell_command_with_path(remote_jar_path, server_args_rev)
+        let shell_cmd_fwd = format_shell_command_with_path(remote_jar_path, server_args_fwd)
         let video_spec = hydraulics.adb.TunnelSpec {
             serial: serial.clone()
             scid
-            send_dummy_byte: options.send_dummy_byte
         }
 
         let conn_out_ch: std.sync.Channel<MirrorConnectResult> = std.sync.Channel.new(1)
@@ -3391,7 +3343,7 @@ priv fn run_mirror_on(
                             video_fd: .None
                             audio_fd: .None
                             control_fd: .None
-                            err_msg: .Some("failed to launch scrcpy-server: ${e}")
+                            err_msg: .Some("failed to launch hydraulics-server: ${e}")
                         }
                     }
                     .Ok(sh) => match move listen_plan {
@@ -3480,7 +3432,6 @@ priv fn run_mirror_on(
             .Signaled(sig) => return signal_exit_code(sig)
             .Done(.Ok(prep)) => {
                 remote_jar_path = prep.remote_path
-                keep_jar = prep.keep_jar
                 continue(true)
             }
             .Done(.Err(msg)) => {
@@ -3520,8 +3471,7 @@ priv fn run_mirror_on(
         if move video_fd_opt is .Some(vfd) {
             std.sys.Net.close_quiet(move vfd)
         }
-        std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-        return 1
+        return emit_rpc_error_exit(options.json_output, "device_unavailable", .PreDispatch, msg, 1)
     }
     let .Some(shell_fd_back) = move shell_fd_opt else {
         if move video_fd_opt is .Some(vfd) {
@@ -3667,7 +3617,7 @@ priv fn run_mirror_on(
         mouse_hover: options.mouse_hover
         key_inject_mode: options.key_inject_mode
         forward_key_repeat: options.forward_key_repeat
-        legacy_paste: options.legacy_paste
+        legacy_paste: false
         clipboard_autosync: options.clipboard_autosync
         shortcut_mods: options.shortcut_mods
         content_rect: hydraulics.core.Rect { x: 0, y: 0, width: 0, height: 0 }
@@ -3860,7 +3810,7 @@ priv fn run_mirror_on(
                     shell_open = false
                     deregister_quiet(mut poller, shell_fd_back)
                     if !has_limit || std.sys.Clock.now() < limit_deadline_ns {
-                        std.sys.Stdio.eprintln("[hydraulics] error: scrcpy-server exited unexpectedly")
+                        std.sys.Stdio.eprintln("[hydraulics] error: hydraulics-server exited unexpectedly")
                         exit_code = 1
                     }
                     stop_loop = true
@@ -4501,7 +4451,7 @@ priv fn run_mirror_on(
 
 /// Runs the interactive windowed mirror session over a connected `HYD1` resident daemon socket,
 /// reusing the full Vulkan/Wayland, SDL3/Metal, PipeWire/SDL3 audio, recording, V4L2, input,
-/// drag-and-drop, and `--focus-serial` IPC infrastructure plus pause-on-minimise and closed-loop ABR.
+/// drag-and-drop, and `hydraulics focus <serial>` IPC infrastructure plus pause-on-minimise and closed-loop ABR.
 priv fn run_mirror_hyd1(
     options: hydraulics.core.Options,
     endpoint: hydraulics.adb.Endpoint,
@@ -4715,7 +4665,7 @@ priv fn run_mirror_hyd1(
         mouse_hover: options.mouse_hover
         key_inject_mode: options.key_inject_mode
         forward_key_repeat: options.forward_key_repeat
-        legacy_paste: options.legacy_paste
+        legacy_paste: false
         clipboard_autosync: options.clipboard_autosync
         shortcut_mods: options.shortcut_mods
         content_rect: hydraulics.core.Rect { x: 0, y: 0, width: 0, height: 0 }

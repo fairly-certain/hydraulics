@@ -1,11 +1,5 @@
 namespace hydraulics.core
 
-/// Default local TCP port range start matching `DEFAULT_LOCAL_PORT_RANGE_FIRST`.
-pub const DEFAULT_LOCAL_PORT_RANGE_FIRST: u16 = 27183
-
-/// Default local TCP port range end matching `DEFAULT_LOCAL_PORT_RANGE_LAST`.
-pub const DEFAULT_LOCAL_PORT_RANGE_LAST: u16 = 27199
-
 /// Sentinel value indicating automatic window position (`SC_WINDOW_POSITION_UNDEFINED`).
 pub const WINDOW_POSITION_UNDEFINED: i16 = -32768
 
@@ -299,22 +293,6 @@ pub enum RenderFit {
     Unscaled
 }
 
-/// Pause-on-exit behavior matching `enum sc_pause_on_exit`.
-@derive(Copy, Eq, Show)
-pub enum PauseOnExit {
-    Undefined
-    True
-    False
-    IfError
-}
-
-/// Local TCP port range for adb tunneling.
-@derive(Copy, Eq, Show)
-pub struct PortRange {
-    pub first: u16 = DEFAULT_LOCAL_PORT_RANGE_FIRST
-    pub last: u16 = DEFAULT_LOCAL_PORT_RANGE_LAST
-}
-
 /// Hydraulics video presentation/decode backend selector.
 @derive(Copy, Eq, Show)
 pub enum VideoBackend {
@@ -335,17 +313,12 @@ pub enum AudioBackend {
 /// Complete scrcpy v5.2 client + server options plus hydraulics-specific flags.
 @derive(Eq, Show)
 pub struct Options {
-    // Device selection and adb tunnel
+    // Device selection
     pub serial: Option<str> = .None
     pub select_usb: bool = false
     pub select_tcpip: bool = false
     pub tcpip: bool = false
     pub tcpip_dst: Option<str> = .None
-    pub port_range: PortRange = PortRange {}
-    pub tunnel_host: Option<str> = .None
-    pub tunnel_port: u16 = 0
-    pub force_adb_forward: bool = false
-    pub kill_adb_on_close: bool = false
 
     // Stream selection and codecs
     pub video_codec: VideoCodec = .H264
@@ -394,9 +367,7 @@ pub struct Options {
     // Window, decoding, and rendering
     pub hwdec: HwdecMode = .Auto
     pub render_fit: RenderFit = .Auto
-    pub render_driver: Option<str> = .None
     pub background_color: u32 = DEFAULT_BACKGROUND_COLOR
-    pub mipmaps: bool = true
     pub window_title: Option<str> = .None
     pub window_x: i16 = WINDOW_POSITION_UNDEFINED
     pub window_y: i16 = WINDOW_POSITION_UNDEFINED
@@ -419,7 +390,6 @@ pub struct Options {
     pub key_inject_mode: KeyInjectMode = .Mixed
     pub forward_key_repeat: bool = true
     pub mouse_hover: bool = true
-    pub legacy_paste: bool = false
 
     // Device control and lifecycle
     pub stay_awake: bool = false
@@ -462,23 +432,23 @@ pub struct Options {
     pub list_camera_sizes: bool = false
     pub list_apps: bool = false
 
-    // Server v5.2 framing flags (raw stream disables all metadata and dummy byte)
+    // Hydraulics framing flags (raw stream disables all metadata)
     pub send_device_meta: bool = true
     pub send_frame_meta: bool = true
-    pub send_dummy_byte: bool = true
     pub send_stream_meta: bool = true
     pub raw_stream: bool = false
 
     // Hydraulics-specific extensions
     pub list_sessions: bool = false
     pub focus_serial: Option<str> = .None
+    pub doctor: bool = false
+    pub server_jar: Option<str> = .None
     pub json_output: bool = false
     pub video_backend: VideoBackend = .Auto
     pub audio_backend: AudioBackend = .Auto
     pub direct_usb: bool = false
     pub telemetry: bool = false
     pub headless_probe: bool = false
-    pub probe_usb: bool = false
     pub use_daemon: bool = true
     pub abr_enabled: bool = true
     pub daemon_idle_ms: u32 = 300_000

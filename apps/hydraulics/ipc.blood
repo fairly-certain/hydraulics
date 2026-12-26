@@ -681,7 +681,7 @@ pub fn resolve_session_peer() -> str needs { std.sys.Env } {
     trimmed
 }
 
-/// Resolves the expected peer for `--focus-serial`, preferring an explicit CLI override
+/// Resolves the expected peer for `hydraulics focus`, preferring an explicit CLI override
 /// over `HYDRAULICS_SESSION_PEER`.
 pub fn resolve_expected_focus_peer(peer_override: str) -> str needs { std.sys.Env } {
     if !peer_override.is_empty() {
@@ -1270,7 +1270,7 @@ pub fn SessionIpcServer.close(
 }
 
 /// Picks the newest live session matching both `serial` and `expected_peer`
-/// so local `--focus-serial` never activates a remote peer session (or vice versa).
+/// so local `hydraulics focus` never activates a remote peer session (or vice versa).
 pub fn pick_live_session_for_focus(
     move records: Vec<hydraulics.client.SessionRecord>,
     serial: str,
@@ -1295,7 +1295,7 @@ pub fn pick_live_session_for_focus(
     best
 }
 
-/// Maps a focus IPC reply line to the `--focus-serial` CLI exit code:
+/// Maps a focus IPC reply line to the `hydraulics focus` CLI exit code:
 /// `0` on `"ok"`, `3` on `"ok_fallback"`, `4` on explicit `"err"`,
 /// and `1` on empty/closed or unexpected replies.
 pub fn classify_focus_reply(text: str) -> u8 {
@@ -1311,8 +1311,41 @@ pub fn classify_focus_reply(text: str) -> u8 {
     1
 }
 
-/// CLI handler for `--focus-serial <serial>`: locates the live session matching
-/// `resolve_expected_focus_peer(peer_override)`, connects to its local Unix socket,
+priv fn focus_emit_json_err(serial: str, peer: str, error: str) needs { std.sys.Stdio } {
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_str("code", "focus_failed")
+    w.field_bool("dispatched", false)
+    w.field_str("serial", serial)
+    w.field_str("peer", peer)
+    w.field_str("error", error)
+    w.end_object()
+    w.newline()
+    std.sys.Stdio.write_out(w.finish()) catch {
+        e => std.sys.Stdio.eprintln("[hydraulics] warn: failed writing focus JSON error: ${e}")
+    }
+}
+
+priv fn focus_emit_json_status(serial: str, peer: str, ok: bool, status: str, error: str) needs { std.sys.Stdio } {
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    w.field_bool("ok", ok)
+    w.field_str("status", status)
+    w.field_str("serial", serial)
+    w.field_str("peer", peer)
+    if !error.is_empty() {
+        w.field_str("error", error)
+    }
+    w.end_object()
+    w.newline()
+    std.sys.Stdio.write_out(w.finish()) catch {
+        e => std.sys.Stdio.eprintln("[hydraulics] warn: failed writing focus JSON status: ${e}")
+    }
+}
+
+/// CLI handler for `hydraulics focus <serial> [--peer HOST] [--json]`: locates the live session
+/// matching `resolve_expected_focus_peer(peer_override)`, connects to its local Unix socket,
 /// sends `"focus\n"`, and verifies the reply using non-blocking I/O and a strict 1.5 s
 /// total deadline.
 /// Exit codes:
@@ -1320,7 +1353,7 @@ pub fn classify_focus_reply(text: str) -> u8 {
 /// - `1`: no live session, connect failure, timeout, empty/unexpected reply, or I/O error
 /// - `3`: live session exists, but compositor did not activate focus (`"ok_fallback"`)
 /// - `4`: live session exists, and explicitly returned `"err"`
-pub fn focus_serial_cmd(serial: str, peer_override: str) -> u8 needs {
+pub fn focus_serial_cmd(serial: str, peer_override: str, json_output: bool) -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
     std.sys.Process,
@@ -1333,7 +1366,8 @@ pub fn focus_serial_cmd(serial: str, peer_override: str) -> u8 needs {
     let sessions_dir = resolve_sessions_dir()
     let expected_peer = resolve_expected_focus_peer(peer_override)
     if (try hydraulics.client.session_socket_path(sessions_dir, serial, 1)) is .Err(e) {
-        std.sys.Stdio.eprintln("[hydraulics] error: invalid session serial '$serial': ${e}")
+        let msg = "invalid session serial '$serial': ${e}"
+        if json_output { focus_emit_json_err(serial, expected_peer, msg) } else { std.sys.Stdio.eprintln("[hydraulics] error: $msg") }
         return 1
     }
     let live = hydraulics.client.list_live_sessions(
@@ -1341,35 +1375,41 @@ pub fn focus_serial_cmd(serial: str, peer_override: str) -> u8 needs {
         { pid => is_pid_alive(pid) },
     ) catch {
         e => {
-            std.sys.Stdio.eprintln("[hydraulics] error: failed searching sessions for '$serial': ${e}")
+            let msg = "failed searching sessions for '$serial': ${e}"
+            if json_output { focus_emit_json_err(serial, expected_peer, msg) } else { std.sys.Stdio.eprintln("[hydraulics] error: $msg") }
             return 1
         }
     }
     let found = pick_live_session_for_focus(move live, serial, expected_peer)
     let .Some(rec) = found else {
-        std.sys.Stdio.eprintln("[hydraulics] error: no live hydraulics session found for serial '$serial'")
+        let msg = "no live hydraulics session found for serial '$serial'"
+        if json_output { focus_emit_json_err(serial, expected_peer, msg) } else { std.sys.Stdio.eprintln("[hydraulics] error: $msg") }
         return 1
     }
     let sock_path = hydraulics.client.session_socket_path(sessions_dir, rec.serial, rec.pid) catch {
         e => {
-            std.sys.Stdio.eprintln("[hydraulics] error: invalid session socket path: ${e}")
+            let msg = "invalid session socket path: ${e}"
+            if json_output { focus_emit_json_err(serial, expected_peer, msg) } else { std.sys.Stdio.eprintln("[hydraulics] error: $msg") }
             return 1
         }
     }
     let fd = std.sys.Unix.connect(sock_path) catch {
         e => {
-            std.sys.Stdio.eprintln("[hydraulics] error: failed connecting to session IPC '$sock_path': ${e}")
+            let msg = "failed connecting to session IPC '$sock_path': ${e}"
+            if json_output { focus_emit_json_err(serial, expected_peer, msg) } else { std.sys.Stdio.eprintln("[hydraulics] error: $msg") }
             return 1
         }
     }
     defer std.sys.Net.close_quiet(move fd)
     if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
-        std.sys.Stdio.eprintln("[hydraulics] error: failed setting focus socket non-blocking: ${e}")
+        let msg = "failed setting focus socket non-blocking: ${e}"
+        if json_output { focus_emit_json_err(serial, expected_peer, msg) } else { std.sys.Stdio.eprintln("[hydraulics] error: $msg") }
         return 1
     }
     let poller = std.sys.Poll.open() catch {
         e => {
-            std.sys.Stdio.eprintln("[hydraulics] error: failed opening poller for focus request: ${e}")
+            let msg = "failed opening poller for focus request: ${e}"
+            if json_output { focus_emit_json_err(serial, expected_peer, msg) } else { std.sys.Stdio.eprintln("[hydraulics] error: $msg") }
             return 1
         }
     }
@@ -1379,7 +1419,8 @@ pub fn focus_serial_cmd(serial: str, peer_override: str) -> u8 needs {
     }
     let write_interest = std.sys.Interest.of(.Writable)
     if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: TOK_FOCUS }, write_interest)) is .Err(e) {
-        std.sys.Stdio.eprintln("[hydraulics] error: failed registering focus socket: ${e}")
+        let msg = "failed registering focus socket: ${e}"
+        if json_output { focus_emit_json_err(serial, expected_peer, msg) } else { std.sys.Stdio.eprintln("[hydraulics] error: $msg") }
         return 1
     }
 
@@ -1395,7 +1436,8 @@ pub fn focus_serial_cmd(serial: str, peer_override: str) -> u8 needs {
         }
         match step {
             .Ok(0) => {
-                std.sys.Stdio.eprintln("[hydraulics] error: focus socket closed while sending request")
+                let msg = "focus socket closed while sending request"
+                if json_output { focus_emit_json_err(serial, expected_peer, msg) } else { std.sys.Stdio.eprintln("[hydraulics] error: $msg") }
                 return 1
             }
             .Ok(n) => sent += n
@@ -1403,18 +1445,21 @@ pub fn focus_serial_cmd(serial: str, peer_override: str) -> u8 needs {
                 if kind is .WouldBlock {
                     let now_ns = std.sys.Clock.now()
                     if now_ns >= deadline_ns {
-                        std.sys.Stdio.eprintln("[hydraulics] error: timed out sending focus request for '$serial'")
+                        let msg = "timed out sending focus request for '$serial'"
+                        if json_output { focus_emit_json_err(serial, expected_peer, msg) } else { std.sys.Stdio.eprintln("[hydraulics] error: $msg") }
                         return 1
                     }
                     events.clear()
                     let _ = std.sys.Poll.wait(mut poller, mut events, .Some(remaining_ns(deadline_ns, now_ns))) catch {
                         e => {
-                            std.sys.Stdio.eprintln("[hydraulics] error: focus poll wait failed during send: ${e}")
+                            let msg = "focus poll wait failed during send: ${e}"
+                            if json_output { focus_emit_json_err(serial, expected_peer, msg) } else { std.sys.Stdio.eprintln("[hydraulics] error: $msg") }
                             return 1
                         }
                     }
                 } else {
-                    std.sys.Stdio.eprintln("[hydraulics] error: failed sending focus request: ${kind.message()} ($path)")
+                    let msg = "failed sending focus request: ${kind.message()} ($path)"
+                    if json_output { focus_emit_json_err(serial, expected_peer, msg) } else { std.sys.Stdio.eprintln("[hydraulics] error: $msg") }
                     return 1
                 }
             }
@@ -1423,7 +1468,8 @@ pub fn focus_serial_cmd(serial: str, peer_override: str) -> u8 needs {
 
     let read_interest = std.sys.Interest.of(.Readable)
     if (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: TOK_FOCUS }, read_interest)) is .Err(e) {
-        std.sys.Stdio.eprintln("[hydraulics] error: failed switching focus socket to read poll: ${e}")
+        let msg = "failed switching focus socket to read poll: ${e}"
+        if json_output { focus_emit_json_err(serial, expected_peer, msg) } else { std.sys.Stdio.eprintln("[hydraulics] error: $msg") }
         return 1
     }
 
@@ -1452,18 +1498,21 @@ pub fn focus_serial_cmd(serial: str, peer_override: str) -> u8 needs {
                 if kind is .WouldBlock {
                     let now_ns = std.sys.Clock.now()
                     if now_ns >= deadline_ns {
-                        std.sys.Stdio.eprintln("[hydraulics] error: timed out waiting for focus reply for '$serial'")
+                        let msg = "timed out waiting for focus reply for '$serial'"
+                        if json_output { focus_emit_json_err(serial, expected_peer, msg) } else { std.sys.Stdio.eprintln("[hydraulics] error: $msg") }
                         return 1
                     }
                     events.clear()
                     let _ = std.sys.Poll.wait(mut poller, mut events, .Some(remaining_ns(deadline_ns, now_ns))) catch {
                         e => {
-                            std.sys.Stdio.eprintln("[hydraulics] error: focus poll wait failed during read: ${e}")
+                            let msg = "focus poll wait failed during read: ${e}"
+                            if json_output { focus_emit_json_err(serial, expected_peer, msg) } else { std.sys.Stdio.eprintln("[hydraulics] error: $msg") }
                             return 1
                         }
                     }
                 } else {
-                    std.sys.Stdio.eprintln("[hydraulics] error: failed reading focus reply: ${kind.message()} ($path)")
+                    let msg = "failed reading focus reply: ${kind.message()} ($path)"
+                    if json_output { focus_emit_json_err(serial, expected_peer, msg) } else { std.sys.Stdio.eprintln("[hydraulics] error: $msg") }
                     return 1
                 }
             }
@@ -1472,26 +1521,44 @@ pub fn focus_serial_cmd(serial: str, peer_override: str) -> u8 needs {
     let text = match trim_cmd_line(reply.view_of()) {
         .Ok(t) => t
         .Err(e) => {
-            std.sys.Stdio.eprintln("[hydraulics] error: invalid UTF-8 focus reply for '$serial': ${e}")
+            let msg = "invalid UTF-8 focus reply for '$serial': ${e}"
+            if json_output { focus_emit_json_err(serial, expected_peer, msg) } else { std.sys.Stdio.eprintln("[hydraulics] error: $msg") }
             return 1
         }
     }
     let code = classify_focus_reply(text)
     if code == 0 {
+        if json_output {
+            focus_emit_json_status(serial, expected_peer, true, "ok", "")
+        }
         return 0
     }
     if code == 3 {
-        std.sys.Stdio.eprintln("[hydraulics] warn: session for '$serial' is running, but compositor did not activate focus")
+        if json_output {
+            focus_emit_json_status(serial, expected_peer, true, "ok_fallback", "")
+        } else {
+            std.sys.Stdio.eprintln("[hydraulics] warn: session for '$serial' is running, but compositor did not activate focus")
+        }
         return 3
     }
     if code == 4 {
-        std.sys.Stdio.eprintln("[hydraulics] error: live session for '$serial' failed or rejected focus activation")
+        let msg = "live session for '$serial' failed or rejected focus activation"
+        if json_output {
+            focus_emit_json_status(serial, expected_peer, false, "err", msg)
+        } else {
+            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+        }
         return 4
     }
-    if text.is_empty() {
-        std.sys.Stdio.eprintln("[hydraulics] error: focus IPC closed without reply for '$serial'")
+    let msg = if text.is_empty() {
+        "focus IPC closed without reply for '$serial'"
     } else {
-        std.sys.Stdio.eprintln("[hydraulics] error: unexpected focus reply for '$serial': '$text'")
+        "unexpected focus reply for '$serial': '$text'"
+    }
+    if json_output {
+        focus_emit_json_err(serial, expected_peer, msg)
+    } else {
+        std.sys.Stdio.eprintln("[hydraulics] error: $msg")
     }
     1
 }

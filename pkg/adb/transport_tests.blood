@@ -57,8 +57,6 @@ priv struct MockAdbConfig {
     fail_devices: bool = false
     fail_sync: bool = false
     fail_localabstract: bool = false
-    send_dummy_on_abstract: bool = true
-    dummy_byte: u8 = 0
 }
 
 @derive(Copy, Eq)
@@ -295,9 +293,6 @@ priv fn mock_handle_conn(
                 return
             }
             mock_send_okay(fd)?
-            if cfg.send_dummy_on_abstract {
-                send_all(fd, [cfg.dummy_byte])?
-            }
             let ping = std.bytes.Bytes.with_capacity(4)
             recv_exact(fd, 4, mut ping)?
             std.sync.Shared.with_mutex<MockAdbRecord, ()>(rec_shared) { mut rec =>
@@ -411,7 +406,6 @@ priv fn wait_and_serve_forward_on(
     }
     defer std.sys.Net.close_quiet(move conn)
     try {
-        send_all(conn, [dummy_byte])?
         send_all(conn, b"HI")?
         .Ok(())
     } catch {
@@ -604,7 +598,7 @@ test "smart_push_bytes propagates sync FAIL responses and rejects paths over ADB
     }
 }
 
-test "open_tunnel falls back from reverse FAIL to forward and connect verifies 0x00 dummy byte" {
+test "open_tunnel falls back from reverse FAIL to forward and connects cleanly" {
     provide {
         std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
         std.tasks.Tasks.Deterministic, YieldingSimNet,
@@ -649,14 +643,14 @@ test "open_tunnel falls back from reverse FAIL to forward and connect verifies 0
         }
         assert fwd_cmds_ok
 
-        // 2) Forward connect retries with 5ms -> 10ms -> 20ms backoff until 0x00 dummy byte arrives.
+        // 2) Forward connect succeeds immediately once listening without waiting for a dummy byte.
         let fwd_ready = std.sync.Atomic.new<bool>(false)
         let t0 = std.sim.ClockCtrl.peek_ns()
         let (fwd_srv_res, dial_res) = scope {
-            let srv = fork { wait_and_serve_forward_on(27183, fwd_ready, 3, 0u8) }
+            let srv = fork { wait_and_serve_forward_on(27183, fwd_ready, 0, 0u8) }
             wait_ready(fwd_ready)
             let res: Result<str, AdbSmartError> = try {
-                let sock = connect_forward_with_backoff(Endpoint.default(), 27183, .ExpectZero, 6)?
+                let sock = connect_forward_with_backoff(Endpoint.default(), 27183, 6)?
                 defer std.sys.Net.close_quiet(move sock)
                 let buf = std.bytes.Bytes.with_capacity(2)
                 recv_exact(sock, 2, mut buf)?
@@ -670,12 +664,12 @@ test "open_tunnel falls back from reverse FAIL to forward and connect verifies 0
         let elapsed_ms = (std.sim.ClockCtrl.peek_ns() - t0) / 1_000_000
         assert fwd_srv_res is .Ok(())
         assert dial_res is .Ok("HI")
-        assert elapsed_ms == 35
+        assert elapsed_ms == 0
         assert std.sim.NetCtrl.open_socket_count() == 0
     }
 }
 
-test "smart_forward rejects OKAY followed by FAIL and non-zero dummy byte fails Protocol" {
+test "smart_forward rejects OKAY followed by FAIL" {
     provide {
         std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
         std.tasks.Tasks.Deterministic, YieldingSimNet,
@@ -698,22 +692,6 @@ test "smart_forward rejects OKAY followed by FAIL and non-zero dummy byte fails 
         }
         assert srv_res is .Ok(())
         assert fwd_res is .Err(.ServerFail("port busy"))
-
-        let bad_ready = std.sync.Atomic.new<bool>(false)
-        let (bad_srv_res, bad_conn) = scope {
-            let srv = fork { wait_and_serve_forward_on(27184, bad_ready, 0, 0x42u8) }
-            wait_ready(bad_ready)
-            let res: Result<(), AdbSmartError> = try {
-                let fd = connect_forward_with_backoff(Endpoint.default(), 27184, .ExpectZero, 3)?
-                std.sys.Net.close_quiet(move fd)
-                .Ok(())
-            } catch {
-                e => .Err(e),
-            }
-            (std.tasks.Task.join_ok(move srv), res)
-        }
-        assert bad_srv_res is .Ok(())
-        assert bad_conn is .Err(.Protocol(_))
         assert std.sim.NetCtrl.open_socket_count() == 0
     }
 }
@@ -1744,7 +1722,7 @@ test "smart_open_localabstract_pair overlaps transport and enforces deterministi
     }
 }
 
-test "deadline socket helpers fail fast when dummy byte is withheld and shell closes or times out" {
+test "deadline socket helpers handle version, reverse setup, teardown, and bounded shell output" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let addr = std.sys.SocketAddr.localhost(0)
         let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 8, reuse_addr: true })?
@@ -1752,100 +1730,16 @@ test "deadline socket helpers fail fast when dummy byte is withheld and shell cl
         let port = std.sys.Net.local_port(listener)?
         let ep = Endpoint { host: "127.0.0.1", port }
 
-        // A. Peer returns OKAY for video service, withholds dummy byte, and closes shell -> fast ShellReadable EOF.
-        let release_video = std.sync.Channel.new<u8>(1)
-        defer std.sync.Channel.release(move release_video)
-        let t0 = std.sys.Clock.now()
-        let (srv_a, cli_a) = scope {
-            let srv = fork {
-                let sh_peer = std.sys.Net.accept(listener) catch { e => fail AdbSmartError.Io(e) }
-                let sh_peer_opt: Option<std.os.Fd> = .Some(move sh_peer)
-                defer if move sh_peer_opt is .Some(f) {
-                    std.sys.Net.close_quiet(move f)
-                }
-                if sh_peer_opt is .Some(sp) {
-                    assert mock_read_cmd(sp)? == "host:transport:dev1"
-                    mock_send_okay(sp)?
-                    assert mock_read_cmd(sp)? == "shell:start"
-                    mock_send_okay(sp)?
-                }
-
-                let vid_peer = std.sys.Net.accept(listener) catch { e => fail AdbSmartError.Io(e) }
-                defer std.sys.Net.close_quiet(move vid_peer)
-                assert mock_read_cmd(vid_peer)? == "host:transport:dev1"
-                mock_send_okay(vid_peer)?
-                assert mock_read_cmd(vid_peer)? == "localabstract:scrcpy_00000099"
-                mock_send_okay(vid_peer)?
-                // Withhold dummy byte and close shell immediately.
-                if move std.mem.replace(mut sh_peer_opt, .None) is .Some(f) {
-                    std.sys.Net.close_quiet(move f)
-                }
-                let _ = try release_video.recv()
-            }
-            let r: Result<(DummyWaitEvent, u64), AdbSmartError> = try {
-                let sh_fd = smart_open_shell(ep, "dev1", "start")?
-                defer std.sys.Net.close_quiet(move sh_fd)
-                std.sys.Net.set_nonblocking(sh_fd, true) catch { e => fail AdbSmartError.Io(e) }
-                let dl = std.sys.Clock.now().saturating_add(5_000_000_000)
-                let vfd = smart_open_transport_deadline(ep, "dev1", dl)?
-                defer std.sys.Net.close_quiet(move vfd)
-                smart_open_localabstract_on_transport_deadline(vfd, "scrcpy_00000099", dl)?
-                let ev = smart_wait_dummy_byte_or_shell_deadline(vfd, sh_fd, true, dl)?
-                let sh_buf = std.bytes.Bytes.with_capacity(16)
-                let n = std.sys.Net.recv_upto(sh_fd, mut sh_buf, 16) catch { e => fail AdbSmartError.Io(e) }
-                .Ok((ev, n))
-            } catch {
-                e => .Err(e),
-            }
-            std.sync.Channel.close(release_video)
-            (std.tasks.Task.join(move srv), r)
-        }
-        let elapsed_a_ms = (std.sys.Clock.now() - t0) / 1_000_000
-        assert srv_a is .Ok(())
-        assert cli_a is .Ok((.ShellReadable, 0))
-        assert elapsed_a_ms < 2_000
-
-        // B. Peer withholds dummy byte and keeps shell open -> TimedOut within short deadline.
-        let release_b = std.sync.Channel.new<u8>(1)
-        defer std.sync.Channel.release(move release_b)
-        let (srv_b, cli_b) = scope {
-            let srv = fork {
-                let sh_peer = std.sys.Net.accept(listener) catch { e => fail AdbSmartError.Io(e) }
-                defer std.sys.Net.close_quiet(move sh_peer)
-                let _ = mock_read_cmd(sh_peer)?
-                mock_send_okay(sh_peer)?
-                let _ = mock_read_cmd(sh_peer)?
-                mock_send_okay(sh_peer)?
-
-                let vid_peer = std.sys.Net.accept(listener) catch { e => fail AdbSmartError.Io(e) }
-                defer std.sys.Net.close_quiet(move vid_peer)
-                let _ = mock_read_cmd(vid_peer)?
-                mock_send_okay(vid_peer)?
-                let _ = mock_read_cmd(vid_peer)?
-                mock_send_okay(vid_peer)?
-                let _ = try release_b.recv()
-            }
-            let r: Result<DummyWaitEvent, AdbSmartError> = try {
-                let sh_fd = smart_open_shell(ep, "dev1", "start")?
-                defer std.sys.Net.close_quiet(move sh_fd)
-                std.sys.Net.set_nonblocking(sh_fd, true) catch { e => fail AdbSmartError.Io(e) }
-                let dl = std.sys.Clock.now().saturating_add(120_000_000)
-                let vfd = smart_open_transport_deadline(ep, "dev1", dl)?
-                defer std.sys.Net.close_quiet(move vfd)
-                smart_open_localabstract_on_transport_deadline(vfd, "scrcpy_00000100", dl)?
-                .Ok(smart_wait_dummy_byte_or_shell_deadline(vfd, sh_fd, true, dl)?)
-            } catch {
-                e => .Err(e),
-            }
-            std.sync.Channel.close(release_b)
-            (std.tasks.Task.join(move srv), r)
-        }
-        assert srv_b is .Ok(())
-        assert cli_b is .Err(.Io(std.sys.IoError { kind: .TimedOut, .. }))
-
-        // C. smart_reverse_deadline, smart_reverse_remove_deadline, and smart_shell_output_bounded.
+        // smart_version_deadline, smart_reverse_deadline, smart_reverse_remove_deadline, and smart_shell_output_bounded.
         let (srv_c, cli_c) = scope {
             let srv = fork {
+                {
+                    let pv = std.sys.Net.accept(listener) catch { e => fail AdbSmartError.Io(e) }
+                    defer std.sys.Net.close_quiet(move pv)
+                    assert mock_read_cmd(pv)? == "host:version"
+                    mock_send_okay(pv)?
+                    mock_send_payload(pv, "0029")?
+                }
                 {
                     let p1 = std.sys.Net.accept(listener) catch { e => fail AdbSmartError.Io(e) }
                     defer std.sys.Net.close_quiet(move p1)
@@ -1873,17 +1767,19 @@ test "deadline socket helpers fail fast when dummy byte is withheld and shell cl
                     send_all(p3, b"  arm64-v8a\r\n34\n")?
                 }
             }
-            let r: Result<str, AdbSmartError> = try {
+            let r: Result<(str, str), AdbSmartError> = try {
                 let dl = std.sys.Clock.now().saturating_add(5_000_000_000)
+                let ver = smart_version_deadline(ep, dl)?
                 smart_reverse_deadline(ep, "dev1", "localabstract:scrcpy_1", "tcp:27183", dl)?
                 smart_reverse_remove_deadline(ep, "dev1", "localabstract:scrcpy_1", dl)?
-                .Ok(smart_shell_output_bounded(ep, "dev1", "getprop ro.product.cpu.abi; getprop ro.build.version.sdk", 256, 5_000_000_000)?)
+                let prop = smart_shell_output_bounded(ep, "dev1", "getprop ro.product.cpu.abi; getprop ro.build.version.sdk", 256, 5_000_000_000)?
+                .Ok((ver, prop))
             } catch {
                 e => .Err(e),
             }
             (std.tasks.Task.join(move srv), r)
         }
         assert srv_c is .Ok(())
-        assert cli_c is .Ok("arm64-v8a\r\n34")
+        assert cli_c is .Ok(("0029", "arm64-v8a\r\n34"))
     }
 }

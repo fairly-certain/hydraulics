@@ -8,7 +8,6 @@ pub extern service Sys {
         video: bool,
         audio: bool,
         control: bool,
-        send_dummy_byte: bool,
     ) -> u64 = "hyd_srv_transport_open"
     fn transport_get_video_fd(handle: u64) -> i32 = "hyd_srv_transport_get_video_fd"
     fn transport_get_audio_fd(handle: u64) -> i32 = "hyd_srv_transport_get_audio_fd"
@@ -79,8 +78,6 @@ pub extern service Sys {
     fn send_uhid_output(control_fd: i32, id: u16, @ptr data: [u8], len: u64) -> i32 = "hyd_srv_send_uhid_output"
 
     fn watchdog_start(
-        @ptr jar_path: [u8],
-        jar_len: u64,
         stay_awake: bool,
         restore_stay_on: i32,
         disable_show_touches: bool,
@@ -141,7 +138,6 @@ pub struct TransportOpenOptions {
     pub video: bool = true
     pub audio: bool = true
     pub control: bool = true
-    pub send_dummy_byte: bool = true
 }
 
 /// Per-packet framing metadata for `write_media_packet_fd`.
@@ -169,7 +165,6 @@ pub fn Transport.open(options: TransportOpenOptions) -> Transport needs { Sys } 
         options.video,
         options.audio,
         options.control,
-        options.send_dummy_byte,
     )
     if handle == 0 {
         fail .OpenFailed

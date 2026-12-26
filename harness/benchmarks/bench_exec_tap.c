@@ -23,13 +23,18 @@ int main(int argc, char **argv) {
         return 126;
     }
 
-    /* Check if this is an IPC/metadata subcommand (--list-sessions / --focus-serial / --version):
+    /* Check if this is an IPC/metadata subcommand (sessions / focus / doctor / version / legacy):
      * pass straight through transparently without redirecting stdout/stderr or logging! */
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--list-sessions") == 0 ||
+        if (strcmp(argv[i], "sessions") == 0 ||
+            strcmp(argv[i], "focus") == 0 ||
+            strcmp(argv[i], "doctor") == 0 ||
+            strcmp(argv[i], "version") == 0 ||
+            strcmp(argv[i], "--list-sessions") == 0 ||
             strcmp(argv[i], "--focus-serial") == 0 ||
             strncmp(argv[i], "--focus-serial=", 15) == 0 ||
             strcmp(argv[i], "--version") == 0 ||
+            strcmp(argv[i], "-v") == 0 ||
             strcmp(argv[i], "-V") == 0 ||
             strcmp(argv[i], "--help") == 0) {
             execv(target, argv);

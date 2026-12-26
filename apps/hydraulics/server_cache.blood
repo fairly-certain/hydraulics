@@ -197,10 +197,9 @@ pub fn build_promote_server_cmd(
     .Ok(out.into_str_lossy())
 }
 
-/// Result of preparing a server JAR on the target Android device.
+/// Result of preparing a `hydraulics-server.jar` on the target Android device.
 pub struct PreparedServerJar {
     pub remote_path: str
-    pub keep_jar: bool
     pub was_cached: bool
 }
 
@@ -228,9 +227,9 @@ priv fn cleanup_remote_tmp(
     }
 }
 
-/// Resolves the remote server JAR path, verifying cached native JARs with a full SHA-256
-/// digest check under the Android `shell` UID, and uploads missing/mismatched/forced JARs
-/// atomically via a unique sibling temp file and `mv -f`.
+/// Resolves the content-addressed remote `hydraulics-server.jar` path, verifying cached
+/// JARs with a full SHA-256 digest check under the Android `shell` UID, and uploads missing,
+/// mismatched, or forced JARs atomically via a unique sibling temp file and `mv -f`.
 pub fn prepare_server_jar_on_device(
     endpoint: hydraulics.adb.Endpoint,
     serial: str,
@@ -242,17 +241,13 @@ pub fn prepare_server_jar_on_device(
     std.sys.Poll,
     std.sys.Clock,
 } {
-    let is_native = is_native_server_jar(jar_bytes)
-    let expected_hex64 = if is_native { full_sha256_hex(jar_bytes) } else { "" }
-    let remote_path = if is_native {
-        server_path_from_hex64(expected_hex64)
-    } else {
-        REMOTE_SERVER_PATH
-    }
+    validate_server_jar_bytes("hydraulics-server.jar", jar_bytes, .None)?
+    let expected_hex64 = full_sha256_hex(jar_bytes)
+    let remote_path = server_path_from_hex64(expected_hex64)
     if !is_safe_remote_target(remote_path) {
         return .Err("unsafe remote server path: $remote_path")
     }
-    if is_native && !force_push {
+    if !force_push {
         match try hydraulics.adb.smart_shell_output_bounded(
             endpoint,
             serial,
@@ -262,7 +257,7 @@ pub fn prepare_server_jar_on_device(
         ) {
             .Ok(raw_sum) => {
                 if sha256sum_matches_jar(raw_sum, expected_hex64) {
-                    return .Ok(PreparedServerJar { remote_path, keep_jar: true, was_cached: true })
+                    return .Ok(PreparedServerJar { remote_path, was_cached: true })
                 }
             }
             .Err(_) => {
@@ -272,12 +267,8 @@ pub fn prepare_server_jar_on_device(
             }
         }
     }
-    let tag: str = if is_native {
-        let hex32: view str = expected_hex64[0..32]
-        hex32.to_owned()
-    } else {
-        "upstream"
-    }
+    let hex32: view str = expected_hex64[0..32]
+    let tag: str = hex32.to_owned()
     let pid = std.os.current_pid()
     let nonce = std.sys.Clock.now() & 0xffff_ffff
     let tmp_path = unique_sibling_tmp_path(tag, pid, nonce)
@@ -324,5 +315,5 @@ pub fn prepare_server_jar_on_device(
             return .Err("adb atomic rename failed: ${e}")
         }
     }
-    .Ok(PreparedServerJar { remote_path, keep_jar: is_native, was_cached: false })
+    .Ok(PreparedServerJar { remote_path, was_cached: false })
 }

@@ -939,6 +939,44 @@ priv fn read_sync_response_deadline(
     fail .Protocol("unexpected sync response id")
 }
 
+/// Queries `host:version` within `deadline_ns`, cancelling promptly on `std.tasks.scope_cancelled()`.
+pub fn smart_version_deadline(
+    endpoint: Endpoint,
+    deadline_ns: u64,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AdbSmartError } {
+    let fd = smart_connect_deadline(endpoint, deadline_ns, true)?
+    defer std.sys.Net.close_quiet(move fd)
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch {
+        e => fail .Io(e),
+    }
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        e => fail .Io(e),
+    }
+    defer {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            fd.borrow(),
+            std.sys.Token { raw: TOK_SYNC_WAIT },
+            std.sys.Interest.of(.Writable),
+        )?
+    } catch {
+        e => fail .Io(e),
+    }
+    let interest_write = true
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    send_smart_cmd_deadline(fd, "host:version", mut poller, mut events, mut interest_write, deadline_ns, true)?
+    read_smart_status_deadline(fd, mut poller, mut events, mut interest_write, deadline_ns, true)?
+    read_smart_payload_deadline(fd, mut poller, mut events, mut interest_write, deadline_ns, true)?
+}
+
 /// Queries `host:devices-l` within `deadline_ns`, cancelling promptly on `std.tasks.scope_cancelled()`.
 pub fn smart_devices_l_deadline(
     endpoint: Endpoint,
@@ -1129,151 +1167,6 @@ pub fn smart_open_localabstract_on_transport_deadline(
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
     send_smart_cmd_deadline(fd, "localabstract:$socket_name", mut poller, mut events, mut interest_write, deadline_ns, true)?
     read_smart_status_deadline(fd, mut poller, mut events, mut interest_write, deadline_ns, true)?
-}
-
-/// Event returned by `smart_wait_dummy_byte_or_shell_deadline`.
-@derive(Copy, Eq, Show)
-pub enum DummyWaitEvent {
-    GotDummyByte
-    ShellReadable
-}
-
-/// Waits for the single `0x00` dummy byte on non-blocking `video_fd` while concurrently polling
-/// `shell_fd` (when `poll_shell` is true) within one monotonic `deadline_ns` and cancelling on
-/// `std.tasks.scope_cancelled()`. Returns `.ShellReadable` when `shell_fd` has bytes or EOF/HUP
-/// so the caller can drain output and abort immediately on server exit.
-pub fn smart_wait_dummy_byte_or_shell_deadline(
-    video_fd: std.os.Fd,
-    shell_fd: std.os.Fd,
-    poll_shell: bool,
-    deadline_ns: u64,
-) -> DummyWaitEvent needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AdbSmartError } {
-    if std.tasks.scope_cancelled() {
-        fail .Protocol("adb dummy byte wait cancelled")
-    }
-    if std.sys.Clock.now() >= deadline_ns {
-        fail .Io(std.sys.io(.TimedOut, "adb dummy byte"))
-    }
-    let dummy = std.bytes.Bytes.with_capacity(1)
-    let first_step: Result<u64, std.sys.IoError> = try {
-        .Ok(std.sys.Net.recv_upto(video_fd, mut dummy, 1)?)
-    } catch {
-        e => .Err(e),
-    }
-    match first_step {
-        .Ok(0) => fail .Truncated,
-        .Ok(_) => {
-            if dummy.view_of()[0] != 0 {
-                fail .Protocol("expected 0x00 dummy byte from scrcpy-server")
-            }
-            return .GotDummyByte
-        },
-        .Err(err) => {
-            if !is_retryable_io(err) {
-                fail .Io(err.clone())
-            }
-        },
-    }
-
-    let poller = try {
-        std.sys.Poll.open()?
-    } catch {
-        e => fail .Io(e),
-    }
-    defer {
-        let _ = try std.sys.Poll.deregister_fd(mut poller, video_fd.borrow())
-        if poll_shell {
-            let _ = try std.sys.Poll.deregister_fd(mut poller, shell_fd.borrow())
-        }
-        let _ = try std.sys.Poll.close(mut poller)
-    }
-    let read_interest = std.sys.Interest.of(.Readable)
-    try {
-        std.sys.Poll.register_fd(mut poller, video_fd.borrow(), std.sys.Token { raw: TOK_SYNC_WAIT }, read_interest)?
-    } catch {
-        e => fail .Io(e),
-    }
-    if poll_shell {
-        try {
-            std.sys.Poll.register_fd(mut poller, shell_fd.borrow(), std.sys.Token { raw: TOK_PAIR_SECOND }, read_interest)?
-        } catch {
-            e => fail .Io(e),
-        }
-    }
-    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
-    loop {
-        if std.tasks.scope_cancelled() {
-            fail .Protocol("adb dummy byte wait cancelled")
-        }
-        let now_ns = std.sys.Clock.now()
-        if now_ns >= deadline_ns {
-            fail .Io(std.sys.io(.TimedOut, "adb dummy byte"))
-        }
-        events.clear()
-        let step: Result<u64, std.sys.IoError> = try {
-            .Ok(std.sys.Poll.wait(mut poller, mut events, .Some(remaining_deadline_ns(deadline_ns, now_ns)))?)
-        } catch {
-            e => .Err(e),
-        }
-        match step {
-            .Ok(0) => {
-                if std.tasks.scope_cancelled() {
-                    fail .Protocol("adb dummy byte wait cancelled")
-                }
-                if std.sys.Clock.now() >= deadline_ns {
-                    fail .Io(std.sys.io(.TimedOut, "adb dummy byte"))
-                }
-            },
-            .Ok(_) => {
-                let video_ready = false
-                let shell_ready = false
-                for ev in events {
-                    if !(ev.readable || ev.hangup || ev.error) {
-                        continue
-                    }
-                    if ev.token.raw == TOK_SYNC_WAIT {
-                        video_ready = true
-                    } else if ev.token.raw == TOK_PAIR_SECOND {
-                        shell_ready = true
-                    }
-                }
-                if video_ready {
-                    dummy.clear()
-                    let rstep: Result<u64, std.sys.IoError> = try {
-                        .Ok(std.sys.Net.recv_upto(video_fd, mut dummy, 1)?)
-                    } catch {
-                        e => .Err(e),
-                    }
-                    match rstep {
-                        .Ok(0) => fail .Truncated,
-                        .Ok(_) => {
-                            if dummy.view_of()[0] != 0 {
-                                fail .Protocol("expected 0x00 dummy byte from scrcpy-server")
-                            }
-                            return .GotDummyByte
-                        },
-                        .Err(err) => {
-                            if !is_retryable_io(err) {
-                                fail .Io(err.clone())
-                            }
-                        },
-                    }
-                }
-                if shell_ready {
-                    return .ShellReadable
-                }
-            },
-            .Err(err) => {
-                if std.tasks.scope_cancelled() {
-                    fail .Protocol("adb dummy byte wait cancelled")
-                }
-                if err.kind is .Other { code } && code == std.os.EINTR {
-                    continue
-                }
-                fail .Io(err.clone())
-            },
-        }
-    }
 }
 
 /// Installs an ADB reverse tunnel (`reverse:forward:<remote>;<local>`) within `deadline_ns`,

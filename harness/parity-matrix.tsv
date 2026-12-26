@@ -73,3 +73,15 @@ server	android_gles2_crop_angle_orientation_and_flex_display	server/src/main/jav
 dist	reproducible_release_tarballs_and_homebrew_tap	new(dist)	w4	implemented	scripts/release-tarball.sh,.github/workflows/release.yml,fairly-certain/homebrew-tap/scripts/test-render-suite-formulas.py
 cradle	gui_live_badges_and_progressive_startup	fairly-certain/cradle/cmd/cradle-gui/	w1	implemented	fairly-certain/cradle/cmd/cradle-gui/gui_tests.blood
 cradle	in_process_unix_focus_ipc_and_peer_fast_path	fairly-certain/cradle/pkg/providers/	w5	implemented	fairly-certain/cradle/pkg/core/core_tests.blood,fairly-certain/cradle/pkg/providers/providers_tests.blood
+v2_proto	hyd1_multiplexed_wire_protocol	new(hydraulics_v2)	v2-w0	implemented	pkg/proto/hyd1_tests.blood,android/server/c/tests/test_hyd_hyd1.c
+v2_daemon	resident_authenticated_daemon	new(hydraulics_v2)	v2-w1	implemented	apps/hydraulics/daemon_client_tests.blood,apps/hydraulics/server_cache_tests.blood
+v2_power	pause_on_minimise	new(hydraulics_v2)	v2-w1	implemented	apps/hydraulics/mirror.blood,pkg/core/abr_tests.blood
+v2_abr	closed_loop_abr	new(hydraulics_v2)	v2-w1	implemented	pkg/core/abr_tests.blood,apps/hydraulics/daemon_client_tests.blood
+v2_peer	native_peer_ssh_controlmaster	new(hydraulics_v2)	v2-w2	implemented	pkg/adb/ssh_peer_tests.blood,pkg/core/cli_tests.blood
+v2_ipc	ipc_v2_json_lines_subscribe	new(hydraulics_v2)	v2-w2	implemented	apps/hydraulics/ipc_tests.blood
+v2_snap	host_framebuffer_snapshot	new(hydraulics_v2)	v2-w2	implemented	apps/hydraulics/ipc_tests.blood,harness/benchmarks/v2-history.tsv
+v2_rpc	android_binder_snapshot_rpc	new(hydraulics_v2)	v2-w3	implemented	apps/hydraulics/daemon_client_tests.blood,android/java-shim/tests/ShimUnitTests.java
+v2_rpc	android_binder_ui_tree_rpc	new(hydraulics_v2)	v2-w3	implemented	apps/hydraulics/daemon_client_tests.blood,android/java-shim/tests/ShimUnitTests.java
+v2_rpc	android_binder_input_open_launch_info_rpcs	new(hydraulics_v2)	v2-w3	implemented	apps/hydraulics/daemon_client_tests.blood,pkg/core/cli_tests.blood,android/java-shim/tests/ShimUnitTests.java
+v2_cli	clean_v2_cli_and_doctor	new(hydraulics_v2)	v2-w4	implemented	pkg/core/cli_tests.blood,apps/hydraulics/direct_usb_tests.blood
+v2_server	zero_scrcpy_server_dependency	new(hydraulics_v2)	v2-w4	implemented	apps/hydraulics/loopback.blood,apps/hydraulics/server_cache_tests.blood,apps/hydraulics/direct_usb_tests.blood

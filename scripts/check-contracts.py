@@ -6,6 +6,7 @@ Checks:
   2. HYD1 wire protocol constant sync across hyd1.blood, hyd_hyd1.h, and ShimLogic.java.
   3. Clean Linux/macOS C11 header hygiene without vendored sysroot_inc/.
   4. Tracked file privacy hygiene (no personal home paths or RFC 6598 CGNAT/Tailscale IPs).
+  5. No legacy com.genymobile.scrcpy entry point or reference in android/java-shim/.
 """
 
 from __future__ import annotations
@@ -36,7 +37,6 @@ EXPECTED_INT_FIELD_HINTS: dict[str, str] = {
     "P_DISPLAY_ID": "options.display_id",
     "P_SEND_DEVICE_META": "options.send_device_meta",
     "P_SEND_FRAME_META": "options.send_frame_meta",
-    "P_SEND_DUMMY_BYTE": "options.send_dummy_byte",
     "P_SEND_STREAM_META": "options.send_stream_meta",
     "P_RAW_STREAM": "options.raw_stream",
     "P_CLEANUP": "options.cleanup",
@@ -68,7 +68,6 @@ EXPECTED_INT_FIELD_HINTS: dict[str, str] = {
     "P_IGNORE_VIDEO_ENCODER_CONSTRAINTS": "options.ignore_video_encoder_constraints",
     "P_FLEX_DISPLAY": "options.flex_display",
     "P_LOG_LEVEL": "options.log_level",
-    "P_KEEP_JAR": "options.keep_jar",
 }
 
 EXPECTED_STR_FIELD_HINTS: dict[str, str] = {
@@ -191,6 +190,14 @@ def check_jni_contract() -> list[str]:
             f"missing={sorted(set(range(exp_str_off)) - set(exp_strs.keys()))} "
             f"extra={sorted(set(exp_strs.keys()) - set(range(exp_str_off)))}"
         )
+
+    for label, mapping, hints in (
+        ("P_*", j_p, EXPECTED_INT_FIELD_HINTS),
+        ("S_*", j_s, EXPECTED_STR_FIELD_HINTS),
+    ):
+        stale = sorted(set(hints.keys()) - set(mapping.keys()))
+        if stale:
+            errors.append(f"check-contracts.py: stale {label} hints not in NativeBridge.java: {stale}")
 
     for name, idx in sorted(j_p.items(), key=lambda kv: kv[1]):
         hint = EXPECTED_INT_FIELD_HINTS.get(name)
@@ -648,12 +655,55 @@ def check_privacy_hygiene() -> list[str]:
     return errors
 
 
+def check_no_legacy_scrcpy_shim() -> list[str]:
+    errors: list[str] = []
+    shim_root = ROOT / "android/java-shim"
+    if not shim_root.is_dir():
+        return [f"legacy shim guard: missing directory {shim_root.relative_to(ROOT)}"]
+
+    for path in sorted(shim_root.rglob("*")):
+        rel = path.relative_to(ROOT).as_posix()
+        if "com/genymobile/scrcpy" in rel or "genymobile" in path.relative_to(shim_root).parts:
+            errors.append(f"legacy scrcpy shim path forbidden: {rel}")
+            continue
+        if path.is_file():
+            data = path.read_bytes()
+            if b"\x00" in data:
+                continue
+            text = data.decode("utf-8", errors="ignore")
+            for lineno, line in enumerate(text.splitlines(), 1):
+                if "com.genymobile.scrcpy" in line or "com/genymobile/scrcpy" in line:
+                    errors.append(f"legacy scrcpy shim reference in {rel}:{lineno}")
+
+    apps_root = ROOT / "apps/hydraulics"
+    if apps_root.is_dir():
+        forbidden_runtime_tokens = (
+            "SCRCPY_SERVER_PATH",
+            "com.genymobile.scrcpy",
+            "upstream/prebuilt/scrcpy-server",
+        )
+        for path in sorted(apps_root.glob("*.blood")):
+            if path.name.endswith("_tests.blood"):
+                continue
+            rel = path.relative_to(ROOT).as_posix()
+            text = path.read_text(encoding="utf-8", errors="ignore")
+            for lineno, line in enumerate(text.splitlines(), 1):
+                for tok in forbidden_runtime_tokens:
+                    if tok in line:
+                        errors.append(f"legacy scrcpy runtime reference '{tok}' in {rel}:{lineno}")
+
+    if not errors:
+        print("[check-contracts] No legacy scrcpy shim or runtime fallback references")
+    return errors
+
+
 def main() -> int:
     all_errors: list[str] = []
     all_errors.extend(check_jni_contract())
     all_errors.extend(check_hyd1_contract())
     all_errors.extend(check_header_hygiene())
     all_errors.extend(check_privacy_hygiene())
+    all_errors.extend(check_no_legacy_scrcpy_shim())
     if all_errors:
         for err in all_errors:
             print(f"[check-contracts] ERROR: {err}", file=sys.stderr)

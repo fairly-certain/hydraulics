@@ -1,6 +1,7 @@
 BLOOD ?= $(HOME)/.blood/bin/blood
 PREFIX ?= $(HOME)/.local/bin
 SHARE_DIR ?= $(HOME)/.local/share/hydraulics
+SERVER_JAR ?= build/android/hydraulics-server.jar
 
 .DEFAULT_GOAL := typecheck
 .PHONY: check check-contracts test-c test-hyd1 test-java test-bench typecheck lint test build install clean
@@ -67,8 +68,29 @@ build:
 	"$(BLOOD)" build --release --opt 3 --lto thin hydraulics.main -o build/hydraulics
 
 install: build
+	@if [ ! -f "$(SERVER_JAR)" ]; then \
+		sdk_root="$${ANDROID_HOME:-$${ANDROID_SDK_ROOT:-$$HOME/Android/Sdk}}"; \
+		has_platform=0; has_d8=0; has_zipalign=0; has_ndk=0; \
+		for f in "$$sdk_root"/platforms/android-*/android.jar; do [ -f "$$f" ] && has_platform=1 && break; done; \
+		for f in "$$sdk_root"/build-tools/*/d8; do [ -x "$$f" ] && has_d8=1 && break; done; \
+		for f in "$$sdk_root"/build-tools/*/zipalign; do [ -x "$$f" ] && has_zipalign=1 && break; done; \
+		if [ -n "$${ANDROID_NDK_HOME:-}" ] && [ -d "$${ANDROID_NDK_HOME}" ]; then has_ndk=1; fi; \
+		for d in "$$sdk_root"/ndk/*; do [ -d "$$d" ] && has_ndk=1 && break; done; \
+		if [ "$(SERVER_JAR)" = "build/android/hydraulics-server.jar" ] && command -v javac >/dev/null 2>&1 && command -v zip >/dev/null 2>&1 && [ "$$has_platform" -eq 1 ] && [ "$$has_d8" -eq 1 ] && [ "$$has_zipalign" -eq 1 ] && [ "$$has_ndk" -eq 1 ]; then \
+			echo "[install] Building $(SERVER_JAR) via ./scripts/build-android-server.sh..."; \
+			./scripts/build-android-server.sh; \
+		else \
+			echo "missing $(SERVER_JAR): run ./scripts/build-android-server.sh (requires JDK 17+, Android SDK platform-35/build-tools 35.0.0, NDK 29) or pass SERVER_JAR=/path/to/hydraulics-server.jar" >&2; \
+			exit 1; \
+		fi; \
+	fi
+	@if [ ! -f "$(SERVER_JAR)" ]; then \
+		echo "missing $(SERVER_JAR): run ./scripts/build-android-server.sh (requires JDK 17+, Android SDK platform-35/build-tools 35.0.0, NDK 29) or pass SERVER_JAR=/path/to/hydraulics-server.jar" >&2; \
+		exit 1; \
+	fi
 	mkdir -p "$(PREFIX)" "$(SHARE_DIR)"
 	install -m 755 build/hydraulics "$(PREFIX)/hydraulics"
+	install -m 644 "$(SERVER_JAR)" "$(SHARE_DIR)/hydraulics-server.jar"
 	@if [ -f docs/assets/icon.png ]; then \
 		install -m 644 docs/assets/icon.png "$(SHARE_DIR)/icon.png"; \
 	fi
@@ -81,12 +103,6 @@ install: build
 			install -m 644 docs/assets/icon.png "$(HOME)/.local/share/icons/hicolor/256x256/apps/hydraulics.png"; \
 		fi; \
 		printf '[Desktop Entry]\nType=Application\nName=Hydraulics\nComment=Low-latency Android screen mirroring\nExec=%s/hydraulics\nIcon=hydraulics\nStartupWMClass=hydraulics\nCategories=Utility;\nNoDisplay=true\n' "$(PREFIX)" > "$(HOME)/.local/share/applications/hydraulics.desktop"; \
-	fi
-	@if [ -f upstream/prebuilt/scrcpy-server-v5.2 ]; then \
-		install -m 644 upstream/prebuilt/scrcpy-server-v5.2 "$(SHARE_DIR)/scrcpy-server"; \
-	fi
-	@if [ -f build/android/hydraulics-server.jar ]; then \
-		install -m 644 build/android/hydraulics-server.jar "$(SHARE_DIR)/hydraulics-server.jar"; \
 	fi
 
 clean:

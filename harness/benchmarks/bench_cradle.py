@@ -383,7 +383,7 @@ def bench_gui_session_refresh(
     Measures:
       1) Active-session query latency across `iters` iterations:
          - scrcpy mode: `ps -eo pid=,args=` (exact command run by active_scrcpy_serials)
-         - hydraulics_ipc mode: `hydraulics --list-sessions --json`
+         - hydraulics_ipc mode: `hydraulics sessions --json`
          - hydraulics_fs mode: direct in-process read of $XDG_RUNTIME_DIR/hydraulics/sessions/*.json + /proc/<pid>/stat
       2) Full `cradle-gui --headless-check` wall time (1w + 5r) under clean config.
     """
@@ -430,7 +430,7 @@ def bench_gui_session_refresh(
         elif tool_mode == "hydraulics_ipc":
             for i in range(5 + iters):
                 ts = time.monotonic_ns()
-                r = subprocess.run([str(HYDRAULICS_BIN), "--list-sessions", "--json"], capture_output=True, text=True)
+                r = subprocess.run([str(HYDRAULICS_BIN), "sessions", "--json"], capture_output=True, text=True)
                 dt = (time.monotonic_ns() - ts) / 1e6
                 assert r.returncode == 0
                 if i >= 5:

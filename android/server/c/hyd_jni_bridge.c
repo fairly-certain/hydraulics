@@ -220,7 +220,7 @@ static int hyd_jni_clear_exc(JNIEnv *env, const char *ctx) {
  * 1. nativeParseAndValidate([Ljava/lang/String;[J[Ljava/lang/String;)I
  * ========================================================================== */
 
-#define HYD_INT_PARAM_COUNT 47
+#define HYD_INT_PARAM_COUNT 45
 #define HYD_STR_PARAM_COUNT 11
 
 static jint jni_parse_and_validate(
@@ -338,8 +338,7 @@ static jlong jni_open_transport(
     jboolean tunnel_forward,
     jboolean video,
     jboolean audio,
-    jboolean control,
-    jboolean send_dummy_byte) {
+    jboolean control) {
     (void)env;
     (void)cls;
     return (jlong)hyd_srv_transport_open(
@@ -347,8 +346,7 @@ static jlong jni_open_transport(
         tunnel_forward == JNI_TRUE,
         video == JNI_TRUE,
         audio == JNI_TRUE,
-        control == JNI_TRUE,
-        send_dummy_byte == JNI_TRUE);
+        control == JNI_TRUE);
 }
 
 static jint jni_send_device_meta(JNIEnv *env, jclass cls, jlong handle, jstring device_name) {
@@ -1167,7 +1165,6 @@ static jint jni_send_ack_clipboard(JNIEnv *env, jclass cls, jlong handle, jlong 
 static jlong jni_start_cleanup_watchdog(
     JNIEnv *env,
     jclass cls,
-    jstring jar_path,
     jboolean stay_awake,
     jint restore_stay_on,
     jboolean disable_show_touches,
@@ -1175,22 +1172,14 @@ static jlong jni_start_cleanup_watchdog(
     jboolean power_off_on_close,
     jint restore_ime_display_id,
     jint restore_ime_policy,
-    jstring ime_classpath,
-    jboolean unlink_jar_on_exit) {
+    jstring ime_classpath) {
     (void)cls;
-    uint8_t *jar_bytes = NULL;
-    size_t jar_len = 0;
-    if (hyd_jni_get_utf8_bytes(env, jar_path, &jar_bytes, &jar_len) < 0) {
-        return 0;
-    }
     uint8_t *cp_bytes = NULL;
     size_t cp_len = 0;
     if (hyd_jni_get_utf8_bytes(env, ime_classpath, &cp_bytes, &cp_len) < 0) {
-        free(jar_bytes);
         return 0;
     }
     uint64_t h = hyd_srv_watchdog_start_ex(
-        jar_bytes, jar_len,
         stay_awake == JNI_TRUE,
         restore_stay_on,
         disable_show_touches == JNI_TRUE,
@@ -1198,10 +1187,8 @@ static jlong jni_start_cleanup_watchdog(
         power_off_on_close == JNI_TRUE,
         restore_ime_display_id,
         restore_ime_policy,
-        cp_bytes, cp_len,
-        unlink_jar_on_exit == JNI_TRUE);
+        cp_bytes, cp_len);
     free(cp_bytes);
-    free(jar_bytes);
     return (jlong)h;
 }
 
@@ -1731,7 +1718,7 @@ static void jni_hyd1_close_control_ctx(JNIEnv *env, jclass cls, jlong ctx_handle
 
 static const JNINativeMethod k_native_methods[] = {
     { "nativeParseAndValidate",     "([Ljava/lang/String;[J[Ljava/lang/String;)I",                   (void *)jni_parse_and_validate },
-    { "nativeOpenTransport",        "(IZZZZZ)J",                                                      (void *)jni_open_transport },
+    { "nativeOpenTransport",        "(IZZZZ)J",                                                       (void *)jni_open_transport },
     { "nativeSendDeviceMeta",       "(JLjava/lang/String;)I",                                         (void *)jni_send_device_meta },
     { "nativeGetVideoFd",           "(J)I",                                                           (void *)jni_get_video_fd },
     { "nativeGetAudioFd",           "(J)I",                                                           (void *)jni_get_audio_fd },
@@ -1755,7 +1742,7 @@ static const JNINativeMethod k_native_methods[] = {
     { "nativeRunControlLoop",       "(JLjava/lang/Object;II)I",                                       (void *)jni_run_control_loop },
     { "nativeSendDeviceClipboard",  "(JLjava/lang/String;)I",                                         (void *)jni_send_device_clipboard },
     { "nativeSendAckClipboard",     "(JJ)I",                                                          (void *)jni_send_ack_clipboard },
-    { "nativeStartCleanupWatchdog", "(Ljava/lang/String;ZIZIZIILjava/lang/String;Z)J",                   (void *)jni_start_cleanup_watchdog },
+    { "nativeStartCleanupWatchdog", "(ZIZIZIILjava/lang/String;)J",                                     (void *)jni_start_cleanup_watchdog },
     { "nativeStopCleanupWatchdog",  "(JZZ)V",                                                         (void *)jni_stop_cleanup_watchdog },
     { "nativeShutdownTransport",    "(J)V",                                                           (void *)jni_shutdown_transport },
     { "nativeCloseTransport",       "(J)V",                                                           (void *)jni_close_transport },

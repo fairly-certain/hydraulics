@@ -16,17 +16,16 @@ pub const DEFAULT_ADB_TIMEOUT_NS: u64 = 30_000_000_000
 /// TCP listener backlog for reverse tunnels (video, audio, and control streams).
 priv const REVERSE_LISTEN_BACKLOG: i32 = 3
 
-/// Parameters for opening a scrcpy transport tunnel to one Android device.
+/// Parameters for opening a hydraulics transport tunnel to one Android device.
 pub struct TunnelSpec {
     pub serial: str
     pub scid: u32 = SCID_NONE
     pub port_min: u16 = DEFAULT_PORT_MIN
     pub port_max: u16 = DEFAULT_PORT_MAX
     pub force_forward: bool = false
-    pub send_dummy_byte: bool = true
 }
 
-/// Selected transport strategy for reaching `scrcpy-server`.
+/// Selected transport strategy for reaching `hydraulics-server`.
 @derive(Copy, Eq, Show)
 pub enum TunnelMode {
     DirectSmartAbstract
@@ -40,13 +39,6 @@ pub enum TunnelStrategy {
     PreferDirect
     PreferReverse
     ForceForward
-}
-
-/// Whether to read and verify the single `0x00` dummy byte on a newly opened stream socket.
-@derive(Copy, Eq, Show)
-pub enum DummyByteMode {
-    ExpectZero
-    Skip
 }
 
 /// Abstract lifecycle phase of an ADB tunnel (verified exhaustively in `transport_tests.blood`).
@@ -69,7 +61,6 @@ pub struct TunnelPlan {
     pub mode: TunnelMode
     pub port_min: u16
     pub port_max: u16
-    pub send_dummy_byte: bool
 }
 
 /// Live tunnel resource. Linear because `DirectSmartAbstract` and `Reverse` hold an owned `std.os.Fd`;
@@ -168,19 +159,6 @@ pub fn plan_tunnel(endpoint: Endpoint, spec: TunnelSpec, strategy: TunnelStrateg
         mode,
         port_min: spec.port_min,
         port_max: spec.port_max,
-        send_dummy_byte: spec.send_dummy_byte,
-    }
-}
-
-priv fn dummy_mode_for(spec: TunnelSpec) -> DummyByteMode {
-    if spec.send_dummy_byte { .ExpectZero } else { .Skip }
-}
-
-priv fn verify_dummy_byte(fd: std.os.Fd) needs { std.sys.Net } fails { AdbSmartError } {
-    let buf = std.bytes.Bytes.with_capacity(1)
-    recv_exact(fd, 1, mut buf)?
-    if buf.view_of()[0] != 0 {
-        fail .Protocol("expected 0x00 dummy byte from scrcpy-server")
     }
 }
 
@@ -192,18 +170,6 @@ pub fn open_direct_smart_abstract(
 ) -> ActiveTunnel needs { std.sys.Net } fails { AdbSmartError } {
     let socket_name = scrcpy_socket_name(spec.scid)
     let stream_fd = smart_open_localabstract(endpoint, spec.serial, socket_name)?
-    if spec.send_dummy_byte {
-        let verified: Result<(), AdbSmartError> = try {
-            verify_dummy_byte(stream_fd)?
-            .Ok(())
-        } catch {
-            e => .Err(e),
-        }
-        if verified is .Err(err) {
-            std.sys.Net.close_quiet(move stream_fd)
-            fail err
-        }
-    }
     .DirectSmartAbstract { endpoint: endpoint.clone(), serial: spec.serial.clone(), socket_name, stream_fd }
 }
 
@@ -379,35 +345,19 @@ pub fn open_tunnel_or_direct(
 
 priv fn dial_forward_once(
     addr: std.sys.SocketAddr,
-    dummy_mode: DummyByteMode,
 ) -> std.os.Fd needs { std.sys.Net } fails { AdbSmartError } {
-    let fd = try {
+    try {
         std.sys.Net.connect(addr, .None)?
     } catch {
         e => fail .Io(e),
     }
-    if dummy_mode is .ExpectZero {
-        let checked: Result<(), AdbSmartError> = try {
-            verify_dummy_byte(fd)?
-            .Ok(())
-        } catch {
-            e => .Err(e),
-        }
-        if checked is .Err(err) {
-            std.sys.Net.close_quiet(move fd)
-            fail err
-        }
-    }
-    fd
 }
 
 /// Connects to an ADB-forwarded local TCP port with fast exponential backoff
-/// (`5ms -> 10ms -> 20ms -> 40ms`) instead of upstream's fixed 100ms sleep. When `dummy_mode` is
-/// `ExpectZero`, verifies the server's initial `0x00` byte to detect a listening device socket.
+/// (`5ms -> 10ms -> 20ms -> 40ms`).
 pub fn connect_forward_with_backoff(
     endpoint: Endpoint,
     local_port: u16,
-    dummy_mode: DummyByteMode,
     max_attempts: u64,
 ) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { AdbSmartError } {
     if max_attempts == 0 {
@@ -419,7 +369,7 @@ pub fn connect_forward_with_backoff(
             fail last_err
         }
         let outcome: Result<std.os.Fd, AdbSmartError> = try {
-            .Ok(dial_forward_once(addr, dummy_mode)?)
+            .Ok(dial_forward_once(addr)?)
         } catch {
             e => .Err(e),
         }
@@ -475,14 +425,13 @@ pub fn close_tunnel_quiet(move tunnel: ActiveTunnel) -> bool needs { std.sys.Net
     }
 }
 
-/// Connects to `tunnel` for a forward session using `spec.send_dummy_byte`.
+/// Connects to `tunnel` for a forward session.
 pub fn connect_tunnel_forward(
     endpoint: Endpoint,
     local_port: u16,
-    spec: TunnelSpec,
     max_attempts: u64,
 ) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { AdbSmartError } {
-    connect_forward_with_backoff(endpoint, local_port, dummy_mode_for(spec), max_attempts)?
+    connect_forward_with_backoff(endpoint, local_port, max_attempts)?
 }
 
 pub fn resolve_adb_program() -> str needs { std.sys.Env } {

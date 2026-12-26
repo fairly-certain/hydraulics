@@ -206,13 +206,6 @@ public final class ShimLogic {
     }
 
     /**
-     * Decides whether JAR unlinking should be deferred to the cleanup watchdog child.
-     */
-    public static boolean shouldDeferJarUnlink(boolean cleanupEnabled, boolean needsImeWatchdog, boolean keepJar) {
-        return cleanupEnabled && needsImeWatchdog && !keepJar;
-    }
-
-    /**
      * Decides whether device setting mutations are permitted to proceed.
      * When {@code cleanupEnabled} is true, mutations require a running watchdog ({@code wdHandle != 0}).
      */
@@ -234,17 +227,6 @@ public final class ShimLogic {
      */
     public static boolean shouldSkipWatchdogImeRestore(boolean appliedIme, boolean imeRestoredInProcess) {
         return !appliedIme || imeRestoredInProcess;
-    }
-
-    /**
-     * Decides whether to unlink {@code serverPath} immediately on startup after watchdog creation
-     * failed with deferred unlink requested (never at shutdown, avoiding racing replacement JARs).
-     */
-    public static boolean shouldImmediateUnlinkOnWatchdogFailure(boolean cleanupEnabled, boolean keepJar,
-                                                                 boolean deferJarUnlink, long wdHandle,
-                                                                 String serverPath) {
-        return cleanupEnabled && !keepJar && deferJarUnlink && wdHandle == 0
-                && serverPath != null && !serverPath.isEmpty();
     }
 
     /**
@@ -417,7 +399,7 @@ public final class ShimLogic {
         public int unknownTagCount = 0;
 
         public long[] toIntParams() {
-            long[] p = new long[47];
+            long[] p = new long[45];
             p[0] = -1; // P_SCID unused in HYD1
             p[1] = 1;  // P_TUNNEL_FORWARD
             p[2] = video ? 1 : 0;
@@ -430,31 +412,31 @@ public final class ShimLogic {
             p[9] = audioBitRate;
             p[10] = maxFpsMilli;
             p[11] = displayId;
-            p[17] = cleanup ? 1 : 0;
-            p[18] = powerOffClose ? 1 : 0;
-            p[19] = stayAwake ? 1 : 0;
-            p[20] = showTouches ? 1 : 0;
-            p[21] = clipboardAuto ? 1 : 0;
-            p[22] = powerOn ? 1 : 0;
-            p[24] = videoSource;
-            p[25] = audioDup ? 1 : 0;
-            p[26] = minAlign;
-            p[27] = captureAngleMdeg;
-            p[28] = captureOrientOrd;
-            p[29] = captureOrientLocked ? 1 : 0;
-            p[30] = captureOrientInitial ? 1 : 0;
-            p[31] = downsizeErr ? 1 : 0;
-            p[32] = screenOffMs;
-            p[33] = vdDestroy ? 1 : 0;
-            p[34] = vdSystemDec ? 1 : 0;
-            p[36] = displayIme;
-            p[37] = cameraFacing;
-            p[38] = cameraFps;
-            p[39] = cameraHighSpd ? 1 : 0;
-            p[41] = 1000; // P_CAMERA_ZOOM_MILLI default 1.0x
-            p[43] = ignoreEncCon ? 1 : 0;
-            p[44] = flexDisplay ? 1 : 0;
-            p[45] = logLevel;
+            p[16] = cleanup ? 1 : 0;
+            p[17] = powerOffClose ? 1 : 0;
+            p[18] = stayAwake ? 1 : 0;
+            p[19] = showTouches ? 1 : 0;
+            p[20] = clipboardAuto ? 1 : 0;
+            p[21] = powerOn ? 1 : 0;
+            p[23] = videoSource;
+            p[24] = audioDup ? 1 : 0;
+            p[25] = minAlign;
+            p[26] = captureAngleMdeg;
+            p[27] = captureOrientOrd;
+            p[28] = captureOrientLocked ? 1 : 0;
+            p[29] = captureOrientInitial ? 1 : 0;
+            p[30] = downsizeErr ? 1 : 0;
+            p[31] = screenOffMs;
+            p[32] = vdDestroy ? 1 : 0;
+            p[33] = vdSystemDec ? 1 : 0;
+            p[35] = displayIme;
+            p[36] = cameraFacing;
+            p[37] = cameraFps;
+            p[38] = cameraHighSpd ? 1 : 0;
+            p[40] = 1000; // P_CAMERA_ZOOM_MILLI default 1.0x
+            p[42] = ignoreEncCon ? 1 : 0;
+            p[43] = flexDisplay ? 1 : 0;
+            p[44] = logLevel;
             return p;
         }
 

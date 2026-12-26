@@ -1,6 +1,6 @@
 namespace hydraulics.core
 
-/// ADB tunnel direction passed to `scrcpy-server` (`tunnel_forward=true` when `Forward`).
+/// ADB tunnel direction passed to `hydraulics-server` (`tunnel_forward=true` when `Forward`).
 @derive(Copy, Eq, Show)
 pub enum TunnelMode {
     Reverse
@@ -12,7 +12,6 @@ pub enum TunnelMode {
 pub enum CliResult {
     Ok {
         options: Options
-        pause_on_exit: PauseOnExit
     }
     Help
     Version
@@ -223,56 +222,6 @@ priv fn parse_window_position(s: str) -> Result<i16, str> {
 
 priv fn parse_window_dimension(s: str) -> Result<u16, str> {
     .Ok(parse_integer_arg(s, false, 0, 0xFFFF, "window dimension")?.to_u16())
-}
-
-priv fn parse_port_range(s: str) -> Result<PortRange, str> {
-    match try s.find(":") {
-        .Err(_) => {
-            let p = parse_integer_arg(s, false, 0, 0xFFFF, "port")?.to_u16()
-            .Ok(PortRange { first: p, last: p })
-        }
-        .Ok(idx) => {
-            let first_s: view str = s[..idx]
-            let rest: view str = s[idx + 1..]
-            if rest.contains(":") {
-                return .Err("invalid port range: $s")
-            }
-            let v0 = parse_integer_arg(first_s, false, 0, 0xFFFF, "port")?.to_u16()
-            let v1 = parse_integer_arg(rest, false, 0, 0xFFFF, "port")?.to_u16()
-            if v0 < v1 {
-                .Ok(PortRange { first: v0, last: v1 })
-            } else {
-                .Ok(PortRange { first: v1, last: v0 })
-            }
-        }
-    }
-}
-
-priv fn parse_ipv4(move s: str) -> Result<str, str> {
-    let parts = s.split(".")
-    if parts.len() != 4 {
-        return .Err("invalid IPv4 address: $s")
-    }
-    for part in parts {
-        if part.is_empty() || part.len() > 3 {
-            return .Err("invalid IPv4 address: $s")
-        }
-        if part.len() > 1 && part.byte(0) == '0' {
-            return .Err("invalid IPv4 address: $s")
-        }
-        let val: u64 = 0
-        for i in 0..part.len() {
-            let b = part.byte(i)
-            if b < '0' || b > '9' {
-                return .Err("invalid IPv4 address: $s")
-            }
-            val = val * 10 + (b - '0').to_u64()
-        }
-        if val > 255 {
-            return .Err("invalid IPv4 address: $s")
-        }
-    }
-    .Ok(s)
 }
 
 /// Validates an OpenSSH peer alias or hostname passed via `--peer`.
@@ -516,7 +465,7 @@ priv fn parse_hwdec(s: str) -> Result<HwdecMode, str> {
 priv fn parse_video_backend(s: str) -> Result<VideoBackend, str> {
     match s {
         "auto" => .Ok(.Auto)
-        "vulkan" => .Ok(.Vulkan)
+        "vulkan" | "vulkan-wayland" => .Ok(.Vulkan)
         "sdl3" => .Ok(.Sdl3)
         _ => .Err("unsupported video backend: $s")
     }
@@ -532,13 +481,17 @@ priv fn parse_audio_backend(s: str) -> Result<AudioBackend, str> {
     }
 }
 
-priv fn parse_pause_on_exit(s: str) -> Result<PauseOnExit, str> {
-    match s {
-        "true" => .Ok(.True)
-        "false" => .Ok(.False)
-        "if-error" => .Ok(.IfError)
-        _ => .Err("unsupported pause-on-exit mode: $s")
+priv fn is_missing_value_token(s: str) -> bool {
+    if s == "--" || s.starts_with("--") {
+        return true
     }
+    if s.len() >= 2 && s.byte(0) == '-' {
+        let b = s.byte(1)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+            return true
+        }
+    }
+    false
 }
 
 priv fn take_value(args: [str], mut idx: u64, move eq_val: Option<str>, name: str) -> Result<str, str> {
@@ -548,7 +501,11 @@ priv fn take_value(args: [str], mut idx: u64, move eq_val: Option<str>, name: st
     if idx >= args.len() {
         return .Err("missing value for $name")
     }
-    let v = args[idx].clone()
+    let next = args[idx]
+    if is_missing_value_token(next) {
+        return .Err("missing value for $name")
+    }
+    let v = next.clone()
     idx += 1
     .Ok(v)
 }
@@ -561,7 +518,6 @@ priv fn apply_long_option(
     mut opts: Options,
     mut help: bool,
     mut version: bool,
-    mut pause_on_exit: PauseOnExit,
 ) -> Result<(), str> {
     match name {
         "help" => {
@@ -602,11 +558,22 @@ priv fn apply_long_option(
         "audio-source" => {
             opts.audio_source = parse_audio_source(take_value(args, mut idx, move eq_val, "--audio-source")?)?
         }
+        "bitrate" => {
+            opts.video_bit_rate = parse_bit_rate(take_value(args, mut idx, move eq_val, "--bitrate")?)?
+        }
         "video-bit-rate" => {
             opts.video_bit_rate = parse_bit_rate(take_value(args, mut idx, move eq_val, "--video-bit-rate")?)?
         }
+        "borderless" => {
+            if eq_val is .Some(_) { return .Err("--borderless does not take a value") }
+            opts.window_borderless = true
+        }
         "background-color" => {
             opts.background_color = parse_hex_color(take_value(args, mut idx, move eq_val, "--background-color")?)?
+        }
+        "camera" => {
+            if eq_val is .Some(_) { return .Err("--camera does not take a value") }
+            opts.video_source = .Camera
         }
         "camera-ar" => { opts.camera_ar = .Some(take_value(args, mut idx, move eq_val, "--camera-ar")?) }
         "camera-facing" => {
@@ -680,10 +647,6 @@ priv fn apply_long_option(
             if eq_val is .Some(_) { return .Err("--fullscreen does not take a value") }
             opts.fullscreen = true
         }
-        "force-adb-forward" => {
-            if eq_val is .Some(_) { return .Err("--force-adb-forward does not take a value") }
-            opts.force_adb_forward = true
-        }
         "gamepad" => { opts.gamepad_mode = parse_gamepad(take_value(args, mut idx, move eq_val, "--gamepad")?)? }
         "hwdec" => { opts.hwdec = parse_hwdec(take_value(args, mut idx, move eq_val, "--hwdec")?)? }
         "ignore-video-encoder-constraints" => {
@@ -695,14 +658,6 @@ priv fn apply_long_option(
             opts.keep_active = true
         }
         "keyboard" => { opts.keyboard_mode = parse_keyboard(take_value(args, mut idx, move eq_val, "--keyboard")?)? }
-        "kill-adb-on-close" => {
-            if eq_val is .Some(_) { return .Err("--kill-adb-on-close does not take a value") }
-            opts.kill_adb_on_close = true
-        }
-        "legacy-paste" => {
-            if eq_val is .Some(_) { return .Err("--legacy-paste does not take a value") }
-            opts.legacy_paste = true
-        }
         "list-apps" => {
             if eq_val is .Some(_) { return .Err("--list-apps does not take a value") }
             opts.list_apps = true
@@ -781,10 +736,6 @@ priv fn apply_long_option(
             if eq_val is .Some(_) { return .Err("--no-key-repeat does not take a value") }
             opts.forward_key_repeat = false
         }
-        "no-mipmaps" => {
-            if eq_val is .Some(_) { return .Err("--no-mipmaps does not take a value") }
-            opts.mipmaps = false
-        }
         "no-mouse-hover" => {
             if eq_val is .Some(_) { return .Err("--no-mouse-hover does not take a value") }
             opts.mouse_hover = false
@@ -818,31 +769,9 @@ priv fn apply_long_option(
             if eq_val is .Some(_) { return .Err("--otg does not take a value") }
             opts.otg = true
         }
-        "port" => { opts.port_range = parse_port_range(take_value(args, mut idx, move eq_val, "--port")?)? }
-        "pause-on-exit" => {
-            if move eq_val is .Some(v) {
-                pause_on_exit = parse_pause_on_exit(v)?
-            } else {
-                pause_on_exit = .True
-            }
-        }
         "power-off-on-close" => {
             if eq_val is .Some(_) { return .Err("--power-off-on-close does not take a value") }
             opts.power_off_on_close = true
-        }
-        "prefer-text" => {
-            if eq_val is .Some(_) { return .Err("--prefer-text does not take a value") }
-            if opts.key_inject_mode != .Mixed {
-                return .Err("--prefer-text is incompatible with --raw-key-events")
-            }
-            opts.key_inject_mode = .Text
-        }
-        "raw-key-events" => {
-            if eq_val is .Some(_) { return .Err("--raw-key-events does not take a value") }
-            if opts.key_inject_mode != .Mixed {
-                return .Err("--prefer-text is incompatible with --raw-key-events")
-            }
-            opts.key_inject_mode = .Raw
         }
         "print-fps" => {
             if eq_val is .Some(_) { return .Err("--print-fps does not take a value") }
@@ -858,7 +787,6 @@ priv fn apply_long_option(
             }
             opts.record_format = fmt
         }
-        "render-driver" => { opts.render_driver = .Some(take_value(args, mut idx, move eq_val, "--render-driver")?) }
         "render-fit" => { opts.render_fit = parse_render_fit(take_value(args, mut idx, move eq_val, "--render-fit")?)? }
         "require-audio" => {
             if eq_val is .Some(_) { return .Err("--require-audio does not take a value") }
@@ -903,19 +831,6 @@ priv fn apply_long_option(
             )?
             opts.time_limit_ms = secs.to_u64() * 1_000
         }
-        "tunnel-host" => {
-            let raw = take_value(args, mut idx, move eq_val, "--tunnel-host")?
-            opts.tunnel_host = .Some(parse_ipv4(move raw)?)
-        }
-        "tunnel-port" => {
-            opts.tunnel_port = parse_integer_arg(
-                take_value(args, mut idx, move eq_val, "--tunnel-port")?,
-                false,
-                0,
-                0xFFFF,
-                "tunnel-port",
-            )?.to_u16()
-        }
         "verbosity" => { opts.log_level = parse_log_level(take_value(args, mut idx, move eq_val, "--verbosity")?)? }
         "v4l2-sink" => { opts.v4l2_sink = .Some(take_value(args, mut idx, move eq_val, "--v4l2-sink")?) }
         "v4l2-buffer" => {
@@ -934,6 +849,9 @@ priv fn apply_long_option(
         }
         "video-buffer" => {
             opts.video_buffer_ms = parse_buffering_ms(take_value(args, mut idx, move eq_val, "--video-buffer")?)?
+        }
+        "codec" => {
+            opts.video_codec = parse_video_codec(take_value(args, mut idx, move eq_val, "--codec")?)?
         }
         "video-codec" => {
             opts.video_codec = parse_video_codec(take_value(args, mut idx, move eq_val, "--video-codec")?)?
@@ -973,18 +891,19 @@ priv fn apply_long_option(
             opts.raw_stream = true
             opts.send_device_meta = false
             opts.send_frame_meta = false
-            opts.send_dummy_byte = false
             opts.send_stream_meta = false
         }
         // Hydraulics-specific options
-        "list-sessions" => {
-            if eq_val is .Some(_) { return .Err("--list-sessions does not take a value") }
-            opts.list_sessions = true
-        }
-        "focus-serial" => { opts.focus_serial = .Some(take_value(args, mut idx, move eq_val, "--focus-serial")?) }
         "json" => {
             if eq_val is .Some(_) { return .Err("--json does not take a value") }
             opts.json_output = true
+        }
+        "server-jar" => {
+            let path = take_value(args, mut idx, move eq_val, "--server-jar")?
+            if path.is_empty() || !has_no_ascii_ctrl(path) {
+                return .Err("invalid --server-jar path")
+            }
+            opts.server_jar = .Some(path)
         }
         "video-backend" => {
             opts.video_backend = parse_video_backend(take_value(args, mut idx, move eq_val, "--video-backend")?)?
@@ -1004,10 +923,6 @@ priv fn apply_long_option(
             if eq_val is .Some(_) { return .Err("--probe-stream does not take a value") }
             opts.headless_probe = true
         }
-        "probe-usb" => {
-            if eq_val is .Some(_) { return .Err("--probe-usb does not take a value") }
-            opts.probe_usb = true
-        }
         "no-daemon" => {
             if eq_val is .Some(_) { return .Err("--no-daemon does not take a value") }
             opts.use_daemon = false
@@ -1024,27 +939,6 @@ priv fn apply_long_option(
                 3_600_000,
                 "daemon-idle-ms",
             )?.to_u32()
-        }
-        "daemon-status" => {
-            if eq_val is .Some(_) { return .Err("--daemon-status does not take a value") }
-            if !opts.daemon_cmd.is_empty() && opts.daemon_cmd != "status" {
-                return .Err("conflicting daemon commands")
-            }
-            opts.daemon_cmd = "status"
-        }
-        "daemon-stop" => {
-            if eq_val is .Some(_) { return .Err("--daemon-stop does not take a value") }
-            if !opts.daemon_cmd.is_empty() && opts.daemon_cmd != "stop" {
-                return .Err("conflicting daemon commands")
-            }
-            opts.daemon_cmd = "stop"
-        }
-        "daemon-start" => {
-            if eq_val is .Some(_) { return .Err("--daemon-start does not take a value") }
-            if !opts.daemon_cmd.is_empty() && opts.daemon_cmd != "start" {
-                return .Err("conflicting daemon commands")
-            }
-            opts.daemon_cmd = "start"
         }
         "peer" => {
             let host = take_value(args, mut idx, move eq_val, "--peer")?
@@ -1066,7 +960,11 @@ priv fn take_short_value(arg: str, pos: u64, args: [str], mut idx: u64, flag: st
     if idx >= args.len() {
         return .Err("missing value for $flag")
     }
-    let v = args[idx].clone()
+    let next = args[idx]
+    if is_missing_value_token(next) {
+        return .Err("missing value for $flag")
+    }
+    let v = next.clone()
     idx += 1
     .Ok(v)
 }
@@ -1119,10 +1017,6 @@ priv fn apply_short_group(
             }
             'r' => {
                 opts.record_filename = .Some(take_short_value(arg, pos, args, mut idx, "-r")?)
-                break
-            }
-            'p' => {
-                opts.port_range = parse_port_range(take_short_value(arg, pos, args, mut idx, "-p")?)?
                 break
             }
             'V' => {
@@ -1269,7 +1163,8 @@ pub fn resolve_android_keycode(spec: str) -> Option<i32> {
 
 priv fn is_subcommand_name(s: str) -> bool {
     match s {
-        "shot" | "ui" | "input" | "open" | "launch" | "device-info" | "daemon" => true
+        "mirror" | "sessions" | "focus" | "doctor" | "version"
+        | "shot" | "ui" | "input" | "open" | "launch" | "device-info" | "daemon" => true
         _ => false
     }
 }
@@ -1292,6 +1187,77 @@ priv fn apply_subcmd_long_option(
     mut opts: Options,
     mut help: bool,
 ) -> Result<(), str> {
+    if cmd == "version" {
+        if name == "help" {
+            if eq_val is .Some(_) { return .Err("--help does not take a value") }
+            help = true
+            return .Ok(())
+        }
+        return .Err("unknown option for version: --$name")
+    }
+    if cmd == "sessions" {
+        match name {
+            "help" => {
+                if eq_val is .Some(_) { return .Err("--help does not take a value") }
+                help = true
+            }
+            "json" => {
+                if eq_val is .Some(_) { return .Err("--json does not take a value") }
+                opts.json_output = true
+            }
+            _ => return .Err("unknown option for sessions: --$name")
+        }
+        return .Ok(())
+    }
+    if cmd == "doctor" {
+        match name {
+            "help" => {
+                if eq_val is .Some(_) { return .Err("--help does not take a value") }
+                help = true
+            }
+            "json" => {
+                if eq_val is .Some(_) { return .Err("--json does not take a value") }
+                opts.json_output = true
+            }
+            "server-jar" => {
+                let path = take_value(args, mut idx, move eq_val, "--server-jar")?
+                if path.is_empty() || !has_no_ascii_ctrl(path) {
+                    return .Err("invalid --server-jar path")
+                }
+                opts.server_jar = .Some(path)
+            }
+            _ => return .Err("unknown option for doctor: --$name")
+        }
+        return .Ok(())
+    }
+    if cmd == "focus" {
+        match name {
+            "help" => {
+                if eq_val is .Some(_) { return .Err("--help does not take a value") }
+                help = true
+            }
+            "serial" => {
+                let s = take_value(args, mut idx, move eq_val, "--serial")?
+                if s.is_empty() {
+                    return .Err("empty device serial")
+                }
+                opts.serial = .Some(s)
+            }
+            "peer" => {
+                let host = take_value(args, mut idx, move eq_val, "--peer")?
+                if !is_valid_ssh_peer(host) {
+                    return .Err("invalid --peer SSH host: $host")
+                }
+                opts.peer = host
+            }
+            "json" => {
+                if eq_val is .Some(_) { return .Err("--json does not take a value") }
+                opts.json_output = true
+            }
+            _ => return .Err("unknown option for focus: --$name")
+        }
+        return .Ok(())
+    }
     match name {
         "help" => {
             if eq_val is .Some(_) { return .Err("--help does not take a value") }
@@ -1417,9 +1383,12 @@ priv fn apply_subcmd_long_option(
             if eq_val is .Some(_) { return .Err("--otg does not take a value") }
             opts.otg = true
         }
-        "probe-usb" => {
-            if eq_val is .Some(_) { return .Err("--probe-usb does not take a value") }
-            opts.probe_usb = true
+        "server-jar" => {
+            let path = take_value(args, mut idx, move eq_val, "--server-jar")?
+            if path.is_empty() || !has_no_ascii_ctrl(path) {
+                return .Err("invalid --server-jar path")
+            }
+            opts.server_jar = .Some(path)
         }
         _ => return .Err("unknown option for $cmd: --$name")
     }
@@ -1443,6 +1412,27 @@ priv fn apply_subcmd_short_group(
             break
         }
         let ch = arg.byte(pos)
+        if cmd == "version" || cmd == "sessions" || cmd == "doctor" {
+            if ch == 'h' {
+                help = true
+                continue(pos + 1)
+            }
+            return .Err("unknown short option for $cmd in $arg")
+        }
+        if cmd == "focus" {
+            match ch {
+                'h' => { help = true; continue(pos + 1) }
+                's' => {
+                    let s = take_short_value(arg, pos, args, mut idx, "-s")?
+                    if s.is_empty() {
+                        return .Err("empty device serial")
+                    }
+                    opts.serial = .Some(s)
+                    break
+                }
+                _ => return .Err("unknown short option for focus in $arg")
+            }
+        }
         match ch {
             'h' => { help = true; continue(pos + 1) }
             'n' => { opts.no_control = true; continue(pos + 1) }
@@ -1465,17 +1455,54 @@ priv fn apply_subcmd_short_group(
     .Ok(())
 }
 
+priv fn parse_subcommand_flag_token(
+    cmd: str,
+    arg: str,
+    args: [str],
+    mut idx: u64,
+    mut opts: Options,
+    mut help: bool,
+) -> Result<(), str> {
+    if arg.starts_with("--") {
+        let body: view str = arg[2..]
+        match try body.find("=") {
+            .Ok(eq) => {
+                let name: view str = body[..eq]
+                let val_view: view str = body[eq + 1..]
+                let eq_val: Option<str> = .Some(val_view.to_owned())
+                apply_subcmd_long_option(cmd, name, move eq_val, args, mut idx, mut opts, mut help)
+            }
+            .Err(_) => {
+                apply_subcmd_long_option(cmd, body, .None, args, mut idx, mut opts, mut help)
+            }
+        }
+    } else if arg.len() > 1 && arg.byte(0) == '-' {
+        apply_subcmd_short_group(cmd, arg, args, mut idx, mut opts, mut help)
+    } else {
+        .Err("unexpected argument for $cmd: $arg")
+    }
+}
+
 priv fn parse_subcommand_args(
     cmd: str,
     args: [str],
     mut idx: u64,
     mut opts: Options,
     mut help: bool,
+    mut version: bool,
 ) -> Result<(), str> {
     if cmd == "daemon" {
         if !opts.rpc_cmd.is_empty() {
             return .Err("conflicting subcommand: daemon")
         }
+    } else if cmd == "sessions" {
+        opts.list_sessions = true
+    } else if cmd == "doctor" {
+        opts.doctor = true
+    } else if cmd == "focus" {
+        // Focus target serial is validated after scanning flags and positionals.
+    } else if cmd == "version" {
+        version = true
     } else {
         if !opts.daemon_cmd.is_empty() {
             return .Err("cannot combine daemon command with subcommand '$cmd'")
@@ -1521,9 +1548,31 @@ priv fn parse_subcommand_args(
     }
 
     match cmd {
-        "shot" | "ui" | "device-info" => {
+        "version" | "sessions" | "doctor" | "shot" | "ui" | "device-info" => {
             if !positionals.is_empty() {
                 return .Err("unexpected argument for $cmd: ${positionals[0]}")
+            }
+        }
+        "focus" => {
+            if positionals.len() > 1 {
+                return .Err("unexpected argument for focus: ${positionals[1]}")
+            }
+            if positionals.len() == 1 {
+                let target = positionals[0]
+                if target.is_empty() {
+                    return .Err("empty device serial")
+                }
+                if opts.serial is .Some(flag_serial) && flag_serial != target {
+                    return .Err("conflicting serials for focus: '$target' and '$flag_serial'")
+                }
+                opts.focus_serial = .Some(target.clone())
+            } else if opts.serial is .Some(flag_serial) {
+                if flag_serial.is_empty() {
+                    return .Err("empty device serial")
+                }
+                opts.focus_serial = .Some(flag_serial.clone())
+            } else {
+                return .Err("usage: hydraulics focus <serial> [--peer HOST] [--json]")
             }
         }
         "daemon" => {
@@ -1629,9 +1678,6 @@ priv fn validate_and_resolve(mut opts: Options) -> Result<(), str> {
         if opts.otg {
             return .Err("--peer cannot be combined with --otg")
         }
-        if opts.probe_usb {
-            return .Err("--peer cannot be combined with --probe-usb")
-        }
     }
 
     if !opts.rpc_cmd.is_empty() {
@@ -1641,8 +1687,8 @@ priv fn validate_and_resolve(mut opts: Options) -> Result<(), str> {
         if !opts.daemon_cmd.is_empty() {
             return .Err("cannot combine daemon command with subcommand '${opts.rpc_cmd}'")
         }
-        if opts.direct_usb || opts.otg || opts.probe_usb {
-            return .Err("subcommand '${opts.rpc_cmd}' does not support --direct-usb, --otg, or --probe-usb")
+        if opts.direct_usb || opts.otg {
+            return .Err("subcommand '${opts.rpc_cmd}' does not support --direct-usb or --otg")
         }
         let selectors: u32 = 0
         if opts.serial is .Some(_) { selectors += 1 }
@@ -1655,8 +1701,20 @@ priv fn validate_and_resolve(mut opts: Options) -> Result<(), str> {
         return .Ok(())
     }
 
-    if opts.list_sessions || opts.probe_usb || !opts.daemon_cmd.is_empty() {
+    if opts.list_sessions || opts.focus_serial is .Some(_) || opts.doctor || !opts.daemon_cmd.is_empty() {
+        let selectors: u32 = 0
+        if opts.serial is .Some(_) { selectors += 1 }
+        if opts.tcpip_dst is .Some(_) { selectors += 1 }
+        if opts.select_tcpip { selectors += 1 }
+        if opts.select_usb { selectors += 1 }
+        if selectors > 1 {
+            return .Err("at most one device selector (-s, -d, -e, --tcpip=<addr>) may be passed")
+        }
         return .Ok(())
+    }
+
+    if opts.json_output {
+        return .Err("--json is only supported on sessions, focus, doctor, daemon, and agent RPC commands (use --telemetry for mirror JSON stats)")
     }
 
     let selectors: u32 = 0
@@ -1825,12 +1883,6 @@ priv fn validate_and_resolve(mut opts: Options) -> Result<(), str> {
     }
 
     if opts.keyboard_mode != .Sdk {
-        if opts.key_inject_mode == .Text {
-            return .Err("--prefer-text is specific to --keyboard=sdk")
-        }
-        if opts.key_inject_mode == .Raw {
-            return .Err("--raw-key-events is specific to --keyboard=sdk")
-        }
         if !opts.forward_key_repeat {
             return .Err("--no-key-repeat is specific to --keyboard=sdk")
         }
@@ -1838,10 +1890,6 @@ priv fn validate_and_resolve(mut opts: Options) -> Result<(), str> {
 
     if opts.mouse_mode != .Sdk && !opts.mouse_hover {
         return .Err("--no-mouse-hover is specific to --mouse=sdk")
-    }
-
-    if (opts.tunnel_host is .Some(_) || opts.tunnel_port != 0) && !opts.force_adb_forward {
-        opts.force_adb_forward = true
     }
 
     if opts.video_source == .Camera {
@@ -2008,12 +2056,12 @@ priv fn check_opt_server_param(val: Option<str>, name: str) -> Result<(), str> {
     .Ok(())
 }
 
-/// Parses scrcpy v5.2 and hydraulics CLI flags from `args` (no program name at index 0).
+/// Parses Hydraulics v2 CLI subcommands and flags from `args` (no program name at index 0).
 pub fn parse_argv(args: [str]) -> CliResult {
     let opts = Options.default()
     let help = false
     let version = false
-    let pause_on_exit: PauseOnExit = .Undefined
+    let in_mirror = false
     let idx: u64 = 0
 
     while idx < args.len() {
@@ -2032,13 +2080,13 @@ pub fn parse_argv(args: [str]) -> CliResult {
                     let name: view str = body[..eq]
                     let val_view: view str = body[eq + 1..]
                     let eq_val: Option<str> = .Some(val_view.to_owned())
-                    match apply_long_option(name, move eq_val, args, mut idx, mut opts, mut help, mut version, mut pause_on_exit) {
+                    match apply_long_option(name, move eq_val, args, mut idx, mut opts, mut help, mut version) {
                         .Ok(()) => ()
                         .Err(msg) => return .Err(msg)
                     }
                 }
                 .Err(_) => {
-                    match apply_long_option(body, .None, args, mut idx, mut opts, mut help, mut version, mut pause_on_exit) {
+                    match apply_long_option(body, .None, args, mut idx, mut opts, mut help, mut version) {
                         .Ok(()) => ()
                         .Err(msg) => return .Err(msg)
                     }
@@ -2049,8 +2097,24 @@ pub fn parse_argv(args: [str]) -> CliResult {
                 .Ok(()) => ()
                 .Err(msg) => return .Err(msg)
             }
-        } else if is_subcommand_name(arg) {
-            match parse_subcommand_args(arg, args, mut idx, mut opts, mut help) {
+        } else if arg == "mirror" && !in_mirror && idx == 1 {
+            in_mirror = true
+        } else if !in_mirror && is_subcommand_name(arg) && arg != "mirror" {
+            let subcmd_idx = idx - 1
+            let pre_args: [str] = args[0..subcmd_idx]
+            opts = Options.default()
+            help = false
+            version = false
+            let pre_idx: u64 = 0
+            while pre_idx < pre_args.len() {
+                let pre_arg = pre_args[pre_idx]
+                pre_idx += 1
+                match parse_subcommand_flag_token(arg, pre_arg, pre_args, mut pre_idx, mut opts, mut help) {
+                    .Ok(()) => ()
+                    .Err(msg) => return .Err(msg)
+                }
+            }
+            match parse_subcommand_args(arg, args, mut idx, mut opts, mut help, mut version) {
                 .Ok(()) => break
                 .Err(msg) => return .Err(msg)
             }
@@ -2059,9 +2123,6 @@ pub fn parse_argv(args: [str]) -> CliResult {
         }
     }
 
-    if pause_on_exit == .Undefined {
-        pause_on_exit = .False
-    }
     if help {
         return .Help
     }
@@ -2069,7 +2130,7 @@ pub fn parse_argv(args: [str]) -> CliResult {
         return .Version
     }
     match validate_and_resolve(mut opts) {
-        .Ok(()) => .Ok { options: opts, pause_on_exit }
+        .Ok(()) => .Ok { options: opts }
         .Err(msg) => .Err(msg)
     }
 }
@@ -2109,9 +2170,8 @@ priv fn push_safe_param(mut out: Vec<str>, key: str, value: str) -> Result<(), s
     .Ok(())
 }
 
-/// Builds the exact `scrcpy-server` v5.2 argument vector (version token followed by `key=value` args).
-/// Matches `execute_server()` in `upstream/scrcpy/app/src/server.c`, with `tunnel_forward` driven
-/// explicitly by `tunnel_mode` and bit 31 of `scid` masked for signed Java `Integer.parseInt`.
+/// Builds the `hydraulics-server` argument vector (version token followed by `key=value` args),
+/// with `tunnel_forward` driven explicitly by `tunnel_mode` and bit 31 of `scid` masked for signed Java parsing.
 pub fn build_server_args(options: Options, scid: u32, tunnel_mode: TunnelMode) -> Result<Vec<str>, str> {
     let out: Vec<str> = []
     out.push(hydraulics.proto.PROTOCOL_VERSION.clone())
@@ -2279,7 +2339,6 @@ pub fn build_server_args(options: Options, scid: u32, tunnel_mode: TunnelMode) -
     } else {
         if !options.send_device_meta { out.push("send_device_meta=false") }
         if !options.send_frame_meta { out.push("send_frame_meta=false") }
-        if !options.send_dummy_byte { out.push("send_dummy_byte=false") }
         if !options.send_stream_meta { out.push("send_stream_meta=false") }
     }
     .Ok(out)

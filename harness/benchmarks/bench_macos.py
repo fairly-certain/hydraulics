@@ -91,10 +91,15 @@ int main(int argc, char **argv) {
     }
 
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--list-sessions") == 0 ||
+        if (strcmp(argv[i], "sessions") == 0 ||
+            strcmp(argv[i], "focus") == 0 ||
+            strcmp(argv[i], "doctor") == 0 ||
+            strcmp(argv[i], "version") == 0 ||
+            strcmp(argv[i], "--list-sessions") == 0 ||
             strcmp(argv[i], "--focus-serial") == 0 ||
             strncmp(argv[i], "--focus-serial=", 15) == 0 ||
             strcmp(argv[i], "--version") == 0 ||
+            strcmp(argv[i], "-v") == 0 ||
             strcmp(argv[i], "-V") == 0 ||
             strcmp(argv[i], "--help") == 0) {
             execv(target, argv);
@@ -589,32 +594,12 @@ def build_standalone_cmd(
         f"--time-limit={time_limit}",
     ]
     if server_path is not None:
-        cmd.append(f"--server-path={server_path}")
+        cmd.append(f"--server-jar={server_path}")
     if use_telemetry:
         cmd.append("--telemetry")
     else:
         cmd.append("--print-fps")
     return cmd
-
-
-def resolve_scrcpy_server_path(raw: str) -> Path:
-    if raw:
-        p = Path(raw).expanduser()
-        if not p.is_file():
-            raise RuntimeError(f"scrcpy-server not found: {sanitize_text(str(p))}")
-        return p.resolve()
-    candidates = [
-        Path("~/.local/share/hydraulics/scrcpy-server").expanduser(),
-        Path("~/.local/share/scrcpy/scrcpy-server").expanduser(),
-        HYD_DIR / "upstream/prebuilt/scrcpy-server-v5.2",
-        Path("/opt/homebrew/share/scrcpy/scrcpy-server"),
-        Path("/usr/local/share/scrcpy/scrcpy-server"),
-        Path("/usr/share/scrcpy/scrcpy-server"),
-    ]
-    for cand in candidates:
-        if cand.is_file():
-            return cand.resolve()
-    raise RuntimeError("scrcpy-server not found; pass --scrcpy-server=<path>")
 
 
 def resolve_native_server_path(raw: str) -> Path:
@@ -633,9 +618,10 @@ def build_standalone_env(
     env["ADB"] = adb_bin
     env.pop("HYDRAULICS_SKIP_PUSH", None)
     if resolved_server is not None:
-        env["SCRCPY_SERVER_PATH"] = str(resolved_server)
+        env["HYDRAULICS_SERVER_JAR"] = str(resolved_server)
     else:
-        env.pop("SCRCPY_SERVER_PATH", None)
+        env.pop("HYDRAULICS_SERVER_JAR", None)
+    env.pop("SCRCPY_SERVER_PATH", None)
     return env
 
 
@@ -1179,7 +1165,7 @@ def bench_cradle_suite(
 
         # Session refresh (5 warmup + refresh_iters timed)
         q_cmd = (
-            [str(real_bin.resolve()), "--list-sessions", "--json"]
+            [str(real_bin.resolve()), "sessions", "--json"]
             if query_mode == "hydraulics_ipc"
             else ["ps", "-eo", "pid=,args="]
         )
@@ -1308,7 +1294,6 @@ def run_local(args: argparse.Namespace) -> dict[str, Any]:
     }
 
     if not args.skip_standalone:
-        scrcpy_server_path = resolve_scrcpy_server_path(args.scrcpy_server)
         native_server_path = resolve_native_server_path(args.native_server)
         payload["standalone"].append(
             bench_standalone_subject(
@@ -1321,19 +1306,6 @@ def run_local(args: argparse.Namespace) -> dict[str, Any]:
                 time_limit=args.time_limit,
                 server_path=None,
                 use_telemetry=False,
-            )
-        )
-        payload["standalone"].append(
-            bench_standalone_subject(
-                subject="hydraulics-scrcpy-server",
-                bin_path=hydraulics_bin,
-                serial=serial,
-                adb_bin=adb_bin,
-                warmup=args.warmup,
-                runs=args.runs,
-                time_limit=args.time_limit,
-                server_path=scrcpy_server_path,
-                use_telemetry=True,
             )
         )
         payload["standalone"].append(
@@ -1434,7 +1406,6 @@ def build_remote_args(args: argparse.Namespace) -> list[str]:
     path_flags = [
         ("--scrcpy-bin", args.scrcpy_bin),
         ("--hydraulics-bin", args.hydraulics_bin),
-        ("--scrcpy-server", args.scrcpy_server),
         ("--native-server", args.native_server),
         ("--cradle-bin", args.cradle_bin),
         ("--cradle-gui-bin", args.cradle_gui_bin),
@@ -1551,9 +1522,7 @@ def build_tsv_rows(payload: dict[str, Any]) -> list[tuple[str, ...]]:
         backend = item.get("backend", "")
         fps_med = item.get("fps_median")
         frames_med = item.get("frames_median")
-        srv_name = item.get("server_name") or (
-            "hydraulics-server.jar" if ("native" in sub or "blood" in sub) else "scrcpy-server"
-        )
+        srv_name = item.get("server_name") or "hydraulics-server.jar"
         srv_size = item.get("server_size_bytes")
         srv_label = f"{srv_name}({srv_size}B)" if srv_size is not None else srv_name
         for metric, val in item["metrics"].items():
@@ -1745,37 +1714,28 @@ def run_self_test() -> int:
         finally:
             kill_detached_pid = orig_kill
 
-        # 2. MODERATE #11: explicit --server-path=<...> for both hydraulics subjects + fail loudly when missing.
-        scrcpy_jar = tmp / "scrcpy-server-v5.2"
-        scrcpy_jar.write_bytes(b"S" * 1234)
+        # 2. MODERATE #11: explicit --server-jar=<...> for hydraulics native subject + fail loudly when missing.
         native_jar = tmp / "hydraulics-server.jar"
         native_jar.write_bytes(b"N" * 5678)
         cmd_scrcpy_v52 = build_standalone_cmd(fake_bin, "DUMMY", 7, None, False)
-        cmd_hyd_scrcpy = build_standalone_cmd(fake_bin, "DUMMY", 7, scrcpy_jar, True)
         cmd_hyd_native = build_standalone_cmd(fake_bin, "DUMMY", 7, native_jar, True)
-        assert not any(a.startswith("--server-path=") for a in cmd_scrcpy_v52)
-        assert f"--server-path={scrcpy_jar}" in cmd_hyd_scrcpy
-        assert f"--server-path={native_jar}" in cmd_hyd_native
+        assert not any(a.startswith("--server-jar=") for a in cmd_scrcpy_v52)
+        assert f"--server-jar={native_jar}" in cmd_hyd_native
         # Ensure caller HYDRAULICS_SKIP_PUSH=1 is stripped so pinned server JARs are always pushed.
-        dirty_env = {"PATH": "/usr/bin", "HYDRAULICS_SKIP_PUSH": "1", "SCRCPY_SERVER_PATH": "/stale/jar"}
-        clean_scrcpy_env = build_standalone_env(dirty_env, "adb", scrcpy_jar)
+        dirty_env = {"PATH": "/usr/bin", "HYDRAULICS_SKIP_PUSH": "1", "HYDRAULICS_SERVER_JAR": "/stale/jar", "SCRCPY_SERVER_PATH": "/stale/scrcpy"}
         clean_native_env = build_standalone_env(dirty_env, "adb", native_jar)
         clean_none_env = build_standalone_env(dirty_env, "adb", None)
-        assert "HYDRAULICS_SKIP_PUSH" not in clean_scrcpy_env
         assert "HYDRAULICS_SKIP_PUSH" not in clean_native_env
         assert "HYDRAULICS_SKIP_PUSH" not in clean_none_env
-        assert clean_scrcpy_env["SCRCPY_SERVER_PATH"] == str(scrcpy_jar)
-        assert clean_native_env["SCRCPY_SERVER_PATH"] == str(native_jar)
+        assert clean_native_env["HYDRAULICS_SERVER_JAR"] == str(native_jar)
+        assert "HYDRAULICS_SERVER_JAR" not in clean_none_env
         assert "SCRCPY_SERVER_PATH" not in clean_none_env
-        for fn, missing in [
-            (resolve_scrcpy_server_path, str(tmp / "missing-scrcpy.jar")),
-            (resolve_native_server_path, str(tmp / "missing-native.jar")),
-        ]:
-            try:
-                fn(missing)
-                raise AssertionError(f"expected failure for missing {missing}")
-            except RuntimeError:
-                pass
+        missing = str(tmp / "missing-native.jar")
+        try:
+            resolve_native_server_path(missing)
+            raise AssertionError(f"expected failure for missing {missing}")
+        except RuntimeError:
+            pass
 
         # 3. MODERATE #12: focus evaluation + refuse-to-launch tap behavior.
         ok, _ = evaluate_focus_sample(0, json.dumps({"ok": True, "message": "focused window"}), [])
@@ -1837,7 +1797,6 @@ def run_self_test() -> int:
             cradle_baseline_commit="e6e3913",
             scrcpy_bin="/opt/custom/scrcpy",
             hydraulics_bin="/opt/custom/hydraulics",
-            scrcpy_server="/opt/custom/scrcpy-server-v5.2",
             native_server="/opt/custom/hydraulics-server.jar",
             cradle_bin="/opt/custom/cradle",
             cradle_gui_bin="/opt/custom/cradle-gui",
@@ -1851,7 +1810,6 @@ def run_self_test() -> int:
         for flag, val in [
             ("--scrcpy-bin", "/opt/custom/scrcpy"),
             ("--hydraulics-bin", "/opt/custom/hydraulics"),
-            ("--scrcpy-server", "/opt/custom/scrcpy-server-v5.2"),
             ("--native-server", "/opt/custom/hydraulics-server.jar"),
             ("--cradle-bin", "/opt/custom/cradle"),
             ("--cradle-gui-bin", "/opt/custom/cradle-gui"),
@@ -1874,12 +1832,6 @@ def run_self_test() -> int:
                 {
                     "subject": "scrcpy-v5.2",
                     "metrics": {"first_texture_ms": 900.0},
-                },
-                {
-                    "subject": "hydraulics-scrcpy-server",
-                    "server_name": "scrcpy-server-v5.2",
-                    "server_size_bytes": 1234,
-                    "metrics": {"first_texture_ms": 800.0},
                 },
                 {
                     "subject": "hydraulics-native-server",
@@ -1911,8 +1863,6 @@ def run_self_test() -> int:
         rows = build_tsv_rows(payload)
         notes_by_key = {(r[2], r[4]): r[10] for r in rows}
         assert "2w+5r 7s" in notes_by_key[("scrcpy-v5.2", "standalone_usb")]
-        assert "scrcpy-server-v5.2(1234B)" in notes_by_key[("hydraulics-scrcpy-server", "standalone_usb")]
-        assert "2w+5r 7s" in notes_by_key[("hydraulics-scrcpy-server", "standalone_usb")]
         assert "hydraulics-server.jar(5678B)" in notes_by_key[("hydraulics-native-server", "standalone_usb")]
         assert "2w+5r ok=4/5 partial" in notes_by_key[("cradle+hydraulics", "focus_single_instance")]
         assert "20-iters mode=hydraulics_ipc" in notes_by_key[("cradle+hydraulics", "gui_session_refresh")]
@@ -1940,7 +1890,6 @@ def main() -> int:
     ap.add_argument("--cradle-baseline-commit", default="e6e3913")
     ap.add_argument("--scrcpy-bin", default="/opt/homebrew/bin/scrcpy")
     ap.add_argument("--hydraulics-bin", default="~/.local/bin/hydraulics")
-    ap.add_argument("--scrcpy-server", default="", help="Explicit path to upstream scrcpy-server jar")
     ap.add_argument(
         "--native-server",
         "--blood-server-jar",

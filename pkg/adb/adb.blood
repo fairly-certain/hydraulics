@@ -1,10 +1,10 @@
 namespace hydraulics.adb
 
-/// Default local port range probed for ADB tunnels (matches scrcpy v5.2).
+/// Default local port range probed for ADB tunnels.
 pub const DEFAULT_PORT_MIN: u16 = 27183
 pub const DEFAULT_PORT_MAX: u16 = 27199
 
-/// Transport mode selected for reaching `scrcpy-server` on the Android device.
+/// Transport mode selected for reaching `hydraulics-server` on the Android device.
 @derive(Copy, Eq, Show)
 pub enum TransportKind {
     DirectUsb

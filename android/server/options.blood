@@ -1,6 +1,6 @@
 namespace hydraulics.server
 
-/// Bit flags packed into `outIntParams[23]` for `NativeBridge.nativeParseAndValidate`.
+/// Bit flags packed into `outIntParams[22]` for `NativeBridge.nativeParseAndValidate`.
 pub const LIST_FLAG_ENCODERS: i64 = 1
 pub const LIST_FLAG_DISPLAYS: i64 = 2
 pub const LIST_FLAG_CAMERAS: i64 = 4
@@ -202,11 +202,9 @@ pub struct Options {
     pub tunnel_forward: bool = false
     pub send_device_meta: bool = true
     pub send_frame_meta: bool = true
-    pub send_dummy_byte: bool = true
     pub send_stream_meta: bool = true
     pub raw_stream: bool = false
     pub cleanup: bool = true
-    pub keep_jar: bool = false
     pub power_off_on_close: bool = false
     pub stay_awake: bool = false
     pub show_touches: bool = false
@@ -754,9 +752,6 @@ pub fn parse_server_args(args: [str]) -> Result<Options, str> {
             "send_frame_meta" => {
                 match parse_bool_strict(key, val) { .Ok(v) => options.send_frame_meta = v, .Err(e) => return .Err(e) }
             }
-            "send_dummy_byte" => {
-                match parse_bool_strict(key, val) { .Ok(v) => options.send_dummy_byte = v, .Err(e) => return .Err(e) }
-            }
             "send_stream_meta" => {
                 match parse_bool_strict(key, val) { .Ok(v) => options.send_stream_meta = v, .Err(e) => return .Err(e) }
             }
@@ -767,7 +762,6 @@ pub fn parse_server_args(args: [str]) -> Result<Options, str> {
                         if v {
                             options.send_device_meta = false
                             options.send_frame_meta = false
-                            options.send_dummy_byte = false
                             options.send_stream_meta = false
                         }
                     }
@@ -776,9 +770,6 @@ pub fn parse_server_args(args: [str]) -> Result<Options, str> {
             }
             "cleanup" => {
                 match parse_bool_strict(key, val) { .Ok(v) => options.cleanup = v, .Err(e) => return .Err(e) }
-            }
-            "keep_jar" => {
-                match parse_bool_strict(key, val) { .Ok(v) => options.keep_jar = v, .Err(e) => return .Err(e) }
             }
             "power_off_on_close" => {
                 match parse_bool_strict(key, val) { .Ok(v) => options.power_off_on_close = v, .Err(e) => return .Err(e) }

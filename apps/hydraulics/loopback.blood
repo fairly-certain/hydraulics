@@ -1,6 +1,7 @@
 namespace hydraulics
 
-pub const REMOTE_SERVER_PATH: str = "/data/local/tmp/scrcpy-server.jar"
+pub const REMOTE_SERVER_PATH: str = "/data/local/tmp/hydraulics-server.jar"
+pub const SERVER_JAR_V2_MARKER: str = "META-INF/hydraulics-server-v2.marker"
 pub const SERVER_PUSH_MODE: u32 = 0o644
 pub const SERVER_STAT_TIMEOUT_NS: u64 = 2_000_000_000
 const CONNECT_TIMEOUT_NS: u64 = 10_000_000_000
@@ -56,16 +57,8 @@ priv fn probe_server_candidate(path: str) -> Result<bool, str> needs { std.sys.F
     .Ok(exists)
 }
 
-pub fn options_supported_by_native_server(options: hydraulics.core.Options) -> bool {
-    !options.list_cameras
-        && !options.list_camera_sizes
-        && !options.list_apps
-        && !options.list_displays
-        && !options.list_encoders
-}
-
 /// Builds ordered asset lookup paths for `filename` under `$HYDRAULICS_SHARE_DIR`,
-/// executable-relative Homebrew/tarball directories, `$HOME/.local/share/hydraulics`,
+/// executable-relative Homebrew/tarball/build directories, `$HOME/.local/share/hydraulics`,
 /// and system Homebrew/POSIX share directories.
 pub fn share_asset_candidates(
     exe_dir: Option<str>,
@@ -85,6 +78,9 @@ pub fn share_asset_candidates(
                 out.push(std.path.join(prefix_dir, "share/hydraulics/$filename"))
             }
             out.push(std.path.join(dir, "share/hydraulics/$filename"))
+            if filename == "hydraulics-server.jar" {
+                out.push(std.path.join(dir, "android/$filename"))
+            }
         }
     }
     if home is .Some(h) {
@@ -99,22 +95,55 @@ pub fn share_asset_candidates(
     out
 }
 
+priv fn check_discovered_server_candidate(
+    cand: str,
+    mut first_invalid: Option<str>,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    if !probe_server_candidate(cand)? {
+        return .Ok(false)
+    }
+    let raw = std.sys.Fs.read(cand) catch {
+        e => {
+            if first_invalid is .None {
+                first_invalid = .Some("failed reading hydraulics-server.jar at '$cand': ${e}")
+            }
+            return .Ok(false)
+        }
+    }
+    match validate_server_jar_bytes(cand, raw, .None) {
+        .Ok(()) => .Ok(true)
+        .Err(msg) => {
+            if first_invalid is .None {
+                first_invalid = .Some(msg)
+            }
+            .Ok(false)
+        }
+    }
+}
+
+pub fn resolve_native_server_path_from_candidates(
+    candidates: [str],
+) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let first_invalid: Option<str> = .None
+    for cand in candidates {
+        if check_discovered_server_candidate(cand, mut first_invalid)? {
+            return .Ok(.Some(cand.clone()))
+        }
+    }
+    if move first_invalid is .Some(msg) {
+        return .Err(msg)
+    }
+    .Ok(.None)
+}
+
 pub fn resolve_native_server_path_with(
     exe_dir: Option<str>,
     share_dir_override: Option<str>,
     home: Option<str>,
 ) -> Result<Option<str>, str> needs { std.sys.Fs } {
     let candidates = share_asset_candidates(exe_dir, share_dir_override, home, "hydraulics-server.jar")
-    for cand in candidates {
-        if probe_server_candidate(cand)? {
-            return .Ok(.Some(cand.clone()))
-        }
-    }
-    let repo_cand = "build/android/hydraulics-server.jar"
-    if probe_server_candidate(repo_cand)? {
-        return .Ok(.Some(repo_cand))
-    }
-    .Ok(.None)
+    candidates.push("build/android/hydraulics-server.jar")
+    resolve_native_server_path_from_candidates(candidates)
 }
 
 priv fn resolve_native_server_path() -> Result<Option<str>, str> needs {
@@ -141,10 +170,10 @@ priv fn read_u32_le(bytes: [u8], off: u64) -> u32 {
 }
 
 /// Scans a ZIP/JAR Central Directory with strict bounds checks to verify whether
-/// the exact entry `lib/<abi>/libhydraulics_server.so` exists.
-pub fn jar_contains_abi(jar_bytes: [u8], abi: str) -> bool {
+/// the exact entry `entry_name` exists.
+pub fn jar_contains_entry(jar_bytes: [u8], entry_name: str) -> bool {
     let len = jar_bytes.len()
-    if len < 22 || abi.is_empty() {
+    if len < 22 || entry_name.is_empty() {
         return false
     }
     let max_back: u64 = 65_535
@@ -176,7 +205,6 @@ pub fn jar_contains_abi(jar_bytes: [u8], abi: str) -> bool {
         return false
     }
     let cd_end = cd_offset + cd_size
-    let target = "lib/$abi/libhydraulics_server.so"
     let pos = cd_offset
     for _i in 0..total_entries {
         if cd_end - pos < 46 {
@@ -192,10 +220,10 @@ pub fn jar_contains_abi(jar_bytes: [u8], abi: str) -> bool {
         if cd_end - pos - 46 < tail {
             return false
         }
-        if name_len == target.len() {
+        if name_len == entry_name.len() {
             let name_start = pos + 46
             let matched = for k in 0..name_len {
-                if jar_bytes[name_start + k] != target.byte(k) {
+                if jar_bytes[name_start + k] != entry_name.byte(k) {
                     break false
                 }
             } else {
@@ -210,12 +238,69 @@ pub fn jar_contains_abi(jar_bytes: [u8], abi: str) -> bool {
     false
 }
 
-/// Reads `path` and checks whether it is a valid ZIP/JAR containing `lib/<abi>/libhydraulics_server.so`.
-pub fn jar_file_contains_abi(path: str, abi: str) -> bool needs { std.sys.Fs } {
-    let raw = std.sys.Fs.read(path) catch {
-        std.sys.IoError { .. } => return false
+/// Scans a ZIP/JAR Central Directory with strict bounds checks to verify whether
+/// the exact entry `lib/<abi>/libhydraulics_server.so` exists.
+pub fn jar_contains_abi(jar_bytes: [u8], abi: str) -> bool {
+    if abi.is_empty() {
+        return false
     }
-    jar_contains_abi(raw, abi)
+    jar_contains_entry(jar_bytes, "lib/$abi/libhydraulics_server.so")
+}
+
+/// Returns `true` when `jar_bytes` contains at least one supported native ABI (`arm64-v8a` or `x86_64`).
+pub fn jar_has_supported_abi(jar_bytes: [u8]) -> bool {
+    jar_contains_abi(jar_bytes, "arm64-v8a") || jar_contains_abi(jar_bytes, "x86_64")
+}
+
+/// Returns `true` when `jar_bytes` contains the v2 compatibility marker entry.
+pub fn jar_has_v2_marker(jar_bytes: [u8]) -> bool {
+    jar_contains_entry(jar_bytes, SERVER_JAR_V2_MARKER)
+}
+
+/// Validates `raw` bytes as a v2 `hydraulics-server.jar` (requiring `META-INF/hydraulics-server-v2.marker`
+/// and either `required_abi` or a supported native ABI).
+pub fn validate_server_jar_bytes(
+    path: str,
+    raw: [u8],
+    required_abi: Option<str>,
+) -> Result<(), str> {
+    if required_abi is .None && is_native_server_jar(raw) {
+        return .Ok(())
+    }
+    if !jar_has_v2_marker(raw) {
+        if jar_has_supported_abi(raw) {
+            return .Err("'$path' is an incompatible legacy/v1 hydraulics-server.jar (missing $SERVER_JAR_V2_MARKER); rebuild or install hydraulics-server.jar v2")
+        }
+        return .Err("'$path' is not a valid hydraulics-server.jar v2 (missing $SERVER_JAR_V2_MARKER and libhydraulics_server.so for arm64-v8a or x86_64)")
+    }
+    if required_abi is .Some(abi) {
+        if !jar_contains_abi(raw, abi) {
+            return .Err("hydraulics-server.jar at '$path' does not contain lib/$abi/libhydraulics_server.so")
+        }
+    } else if !jar_has_supported_abi(raw) {
+        return .Err("'$path' is not a valid hydraulics-server.jar (missing libhydraulics_server.so for arm64-v8a or x86_64)")
+    }
+    .Ok(())
+}
+
+/// Reads `path` and validates it as a v2 `hydraulics-server.jar` (optionally requiring `required_abi`).
+pub fn validate_server_jar_file(path: str, required_abi: Option<str>) -> Result<(), str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) catch {
+        e => return .Err("failed reading hydraulics-server.jar at '$path': ${e}"),
+    }
+    validate_server_jar_bytes(path, raw, required_abi)
+}
+
+/// Returns the ordered list of Android ABIs present in `jar_bytes` (`lib/<abi>/libhydraulics_server.so`).
+pub fn detect_server_jar_abis(jar_bytes: [u8]) -> Vec<str> {
+    let known: [str; 4] = ["arm64-v8a", "x86_64", "armeabi-v7a", "x86"]
+    let out: Vec<str> = []
+    for abi in known {
+        if jar_contains_abi(jar_bytes, abi) {
+            out.push(abi.clone())
+        }
+    }
+    out
 }
 
 priv const ABI_CACHE_MAX_BYTES: u64 = 65_536
@@ -373,10 +458,53 @@ priv fn resolve_abi_cache_path() -> Option<(str, str)> needs { std.sys.Env } {
     .Some((dir, file))
 }
 
-priv fn lookup_cached_abi_sdk(serial: str) -> Option<(str, u32)> needs { std.sys.Env, std.sys.Fs } {
+/// Computes a collision-free ABI cache key scoped by `(peer, endpoint, serial)`.
+/// Returns `.None` for the placeholder `direct-usb` serial or tokens containing control chars.
+pub fn abi_cache_key(
+    peer: str,
+    endpoint: hydraulics.adb.Endpoint,
+    serial: str,
+) -> Option<str> {
     if serial == DIRECT_USB_DEFAULT_SERIAL || !is_clean_cache_token(serial) {
         return .None
     }
+    if !peer.is_empty() && !is_clean_cache_token(peer) {
+        return .None
+    }
+    if !is_clean_cache_token(endpoint.host) {
+        return .None
+    }
+    let scope = if peer.is_empty() { "local" } else { "peer:$peer" }
+    let raw_key = "${scope.len()}:$scope|${endpoint.host.len()}:${endpoint.host}:${endpoint.port}|${serial.len()}:$serial"
+    let hex = full_sha256_hex(std.bytes.of_str(raw_key).view_of())
+    let short_hex: view str = hex[0..32]
+    .Some("v2-${short_hex.to_owned()}")
+}
+
+/// Evaluates whether a cached `(abi, sdk)` entry for `(peer, endpoint, serial)` matches
+/// `jar_bytes`. Returns `.NeedProbe` whenever the entry is missing, unsupported, or does
+/// not match `jar_bytes` so stale cache data never causes blind rejection.
+pub fn evaluate_abi_cache_for_jar(
+    cache_text: str,
+    peer: str,
+    endpoint: hydraulics.adb.Endpoint,
+    serial: str,
+    jar_bytes: [u8],
+    jar_path: str,
+) -> NativeServerLookup {
+    if abi_cache_key(peer, endpoint, serial) is .Some(key) {
+        if lookup_cached_abi_sdk_in_text(cache_text, key) is .Some((cached_abi, cached_sdk)) {
+            if native_server_abi_sdk_supported(cached_abi, cached_sdk)
+                && validate_server_jar_bytes(jar_path, jar_bytes, .Some(cached_abi)) is .Ok(())
+            {
+                return .Use(jar_path.clone())
+            }
+        }
+    }
+    .NeedProbe(jar_path.clone())
+}
+
+priv fn read_abi_cache_text() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     let .Some((_, file_path)) = resolve_abi_cache_path() else {
         return .None
     }
@@ -386,15 +514,20 @@ priv fn lookup_cached_abi_sdk(serial: str) -> Option<(str, u32)> needs { std.sys
     let text = std.text.from_utf8_slice(raw.view_of()) catch {
         std.Malformed { .. } => return .None
     }
-    lookup_cached_abi_sdk_in_text(text, serial)
+    .Some(text)
 }
 
 priv fn store_cached_abi_sdk(
+    peer: str,
+    endpoint: hydraulics.adb.Endpoint,
     serial: str,
     abi: str,
     sdk: u32,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, hydraulics.media.native.IoSinkSys } {
-    if serial == DIRECT_USB_DEFAULT_SERIAL || !is_clean_cache_token(serial) || !is_valid_android_abi(abi) || sdk < 1 || sdk > 99 {
+    let .Some(key) = abi_cache_key(peer, endpoint, serial) else {
+        return
+    }
+    if !is_valid_android_abi(abi) || sdk < 1 || sdk > 99 {
         return
     }
     let .Some((dir_path, file_path)) = resolve_abi_cache_path() else {
@@ -416,7 +549,7 @@ priv fn store_cached_abi_sdk(
         }
         .Err(_) => ""
     }
-    let .Some(out) = format_abi_sdk_cache_update(existing_text, serial, abi, sdk) else {
+    let .Some(out) = format_abi_sdk_cache_update(existing_text, key, abi, sdk) else {
         return
     }
     if (try std.sys.Fs.write_atomic(file_path, std.bytes.of_str(out))) is .Ok(()) {
@@ -428,57 +561,84 @@ priv fn store_cached_abi_sdk(
 
 pub enum NativeServerLookup {
     Use(str)
-    Fallback
     NeedProbe(str)
 }
 
+/// Validates an explicit `--server-jar` / `$HYDRAULICS_SERVER_JAR` path strictly as a
+/// v2 `hydraulics-server.jar` containing `META-INF/hydraulics-server-v2.marker` and
+/// `libhydraulics_server.so` (matching `required_abi` when provided), never falling back.
+pub fn validate_explicit_server_jar(path: str, required_abi: Option<str>) -> Result<str, str> needs { std.sys.Fs } {
+    if path.is_empty() {
+        return .Err("empty --server-jar path")
+    }
+    let exists = probe_server_candidate(path)?
+    if !exists {
+        return .Err("hydraulics-server.jar not found at '$path'")
+    }
+    validate_server_jar_file(path, required_abi)?
+    .Ok(path.clone())
+}
+
+/// Resolves the `hydraulics-server.jar` path from explicit `--server-jar`, `$HYDRAULICS_SERVER_JAR`,
+/// `$HYDRAULICS_SHARE_DIR`, executable-relative share/android directories, `~/.local/share/hydraulics`,
+/// system share directories, or `build/android/hydraulics-server.jar`.
+pub fn resolve_hydraulics_server_path(explicit: Option<str>) -> Result<str, str> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    hydraulics.media.native.IoSinkSys,
+} {
+    if explicit is .Some(path) {
+        return validate_explicit_server_jar(path, .None)
+    }
+    if std.sys.Env.var_non_empty("HYDRAULICS_SERVER_JAR") is .Some(path) {
+        return validate_explicit_server_jar(path, .None)
+    }
+    if resolve_native_server_path()? is .Some(path) {
+        return .Ok(path)
+    }
+    .Err("hydraulics-server.jar not found (checked $$HYDRAULICS_SERVER_JAR, $$HYDRAULICS_SHARE_DIR, executable-relative share/hydraulics/hydraulics-server.jar, executable-relative android/hydraulics-server.jar, ~/.local/share/hydraulics/hydraulics-server.jar, /opt/homebrew/share/hydraulics/hydraulics-server.jar, /home/linuxbrew/.linuxbrew/share/hydraulics/hydraulics-server.jar, /usr/local/share/hydraulics/hydraulics-server.jar, /usr/share/hydraulics/hydraulics-server.jar, build/android/hydraulics-server.jar); pass --server-jar=<path>")
+}
+
 pub fn check_native_server_candidate(
+    peer: str,
     endpoint: hydraulics.adb.Endpoint,
     serial: str,
-    options: hydraulics.core.Options,
     explicit: Option<str>,
 ) -> Result<NativeServerLookup, str> needs { std.sys.Env, std.sys.Fs, hydraulics.media.native.IoSinkSys } {
-    let _ = endpoint
-    let has_explicit = explicit is .Some(_) || std.sys.Env.var_non_empty("SCRCPY_SERVER_PATH") is .Some(_)
-    if !has_explicit && options_supported_by_native_server(options) {
-        if resolve_native_server_path()? is .Some(native_path) {
-            if lookup_cached_abi_sdk(serial) is .Some((cached_abi, cached_sdk)) {
-                if native_server_abi_sdk_supported(cached_abi, cached_sdk)
-                    && jar_file_contains_abi(native_path, cached_abi)
-                {
-                    return .Ok(.Use(native_path))
-                }
-                return .Ok(.Fallback)
-            }
-            return .Ok(.NeedProbe(native_path))
-        }
+    let jar_path = resolve_hydraulics_server_path(explicit)?
+    let jar_bytes = std.sys.Fs.read(jar_path) catch {
+        e => return .Err("failed reading hydraulics-server.jar at '$jar_path': ${e}"),
     }
-    .Ok(.Fallback)
+    validate_server_jar_bytes(jar_path, jar_bytes, .None)?
+    let cache_text = read_abi_cache_text() ?? ""
+    .Ok(evaluate_abi_cache_for_jar(cache_text, peer, endpoint, serial, jar_bytes, jar_path))
 }
 
 pub fn finish_native_server_probe(
+    peer: str,
+    endpoint: hydraulics.adb.Endpoint,
     serial: str,
     native_path: str,
     raw_info_opt: Option<str>,
-    explicit: Option<str>,
 ) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, hydraulics.media.native.IoSinkSys } {
-    if raw_info_opt is .Some(raw_info) {
-        if parse_abi_sdk_output(raw_info) is .Some((abi, sdk)) {
-            store_cached_abi_sdk(serial, abi, sdk)
-            if native_server_abi_sdk_supported(abi, sdk)
-                && jar_file_contains_abi(native_path, abi)
-            {
-                return .Ok(native_path.clone())
-            }
-        }
+    let .Some(raw_info) = raw_info_opt else {
+        return .Err("failed probing device ABI/SDK for hydraulics-server.jar validation")
     }
-    resolve_server_path(explicit)
+    let .Some((abi, sdk)) = parse_abi_sdk_output(raw_info) else {
+        return .Err("unexpected device ABI/SDK probe output for hydraulics-server.jar validation")
+    }
+    store_cached_abi_sdk(peer, endpoint, serial, abi, sdk)
+    if !native_server_abi_sdk_supported(abi, sdk) {
+        return .Err("device ABI '$abi' (SDK $sdk) is not supported by hydraulics-server.jar (requires arm64-v8a or x86_64, SDK >= 28)")
+    }
+    validate_server_jar_file(native_path, .Some(abi))?
+    .Ok(native_path.clone())
 }
 
 pub fn select_server_jar_path(
+    peer: str,
     endpoint: hydraulics.adb.Endpoint,
     serial: str,
-    options: hydraulics.core.Options,
     explicit: Option<str>,
 ) -> Result<str, str> needs {
     std.sys.Net,
@@ -489,9 +649,8 @@ pub fn select_server_jar_path(
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
 } {
-    match check_native_server_candidate(endpoint, serial, options, explicit)? {
+    match check_native_server_candidate(peer, endpoint, serial, explicit)? {
         .Use(p) => .Ok(p)
-        .Fallback => resolve_server_path(explicit)
         .NeedProbe(native_path) => {
             let raw_opt: Option<str> = match try hydraulics.adb.smart_shell_output_bounded(
                 endpoint,
@@ -503,56 +662,9 @@ pub fn select_server_jar_path(
                 .Ok(raw_info) => .Some(raw_info)
                 .Err(_) => .None
             }
-            finish_native_server_probe(serial, native_path, raw_opt, explicit)
+            finish_native_server_probe(peer, endpoint, serial, native_path, raw_opt)
         }
     }
-}
-
-pub fn resolve_server_path(explicit: Option<str>) -> Result<str, str> needs {
-    std.sys.Env,
-    std.sys.Fs,
-    hydraulics.media.native.IoSinkSys,
-} {
-    if explicit is .Some(path) {
-        if path.is_empty() {
-            return .Err("empty --server-path")
-        }
-        return .Ok(path.clone())
-    }
-    if std.sys.Env.var_non_empty("SCRCPY_SERVER_PATH") is .Some(path) {
-        return .Ok(path)
-    }
-    let home = std.sys.Env.var_non_empty("HOME")
-    let share_cands = share_asset_candidates(
-        hydraulics.media.native.current_exe_dir(),
-        std.sys.Env.var_non_empty("HYDRAULICS_SHARE_DIR"),
-        home,
-        "scrcpy-server",
-    )
-    for cand in share_cands {
-        if probe_server_candidate(cand)? {
-            return .Ok(cand.clone())
-        }
-    }
-    if home is .Some(h) {
-        let user_scrcpy = std.path.join(h, ".local/share/scrcpy/scrcpy-server")
-        if probe_server_candidate(user_scrcpy)? {
-            return .Ok(user_scrcpy)
-        }
-    }
-    let candidates: [str; 5] = [
-        "upstream/prebuilt/scrcpy-server-v5.2",
-        "/opt/homebrew/share/scrcpy/scrcpy-server",
-        "/home/linuxbrew/.linuxbrew/share/scrcpy/scrcpy-server",
-        "/usr/local/share/scrcpy/scrcpy-server",
-        "/usr/share/scrcpy/scrcpy-server",
-    ]
-    for cand in candidates {
-        if probe_server_candidate(cand)? {
-            return .Ok(cand.clone())
-        }
-    }
-    .Err("scrcpy-server not found (checked $$SCRCPY_SERVER_PATH, $$HYDRAULICS_SHARE_DIR, executable-relative share/hydraulics/scrcpy-server, ~/.local/share/hydraulics/scrcpy-server, ~/.local/share/scrcpy/scrcpy-server, upstream/prebuilt/scrcpy-server-v5.2, /opt/homebrew/share/{hydraulics,scrcpy}/scrcpy-server, /home/linuxbrew/.linuxbrew/share/{hydraulics,scrcpy}/scrcpy-server, /usr/local/share/{hydraulics,scrcpy}/scrcpy-server, /usr/share/{hydraulics,scrcpy}/scrcpy-server); pass --server-path=<path>")
 }
 
 priv fn matches_device_selector(dev_type: hydraulics.adb.DeviceType, options: hydraulics.core.Options) -> bool {
@@ -644,11 +756,9 @@ pub fn select_device_serial_deadline(
     select_serial_from_listing(listing, options)
 }
 
-/// Detects our native `hydraulics-server.jar` directly from the ZIP Central Directory.
-/// Upstream `scrcpy-server` never contains `libhydraulics_server.so`, ensuring `keep_jar=true`
-/// is never passed to upstream Java server builds.
+/// Detects a valid v2 `hydraulics-server.jar` directly from the ZIP Central Directory.
 pub fn is_native_server_jar(jar_bytes: [u8]) -> bool {
-    jar_contains_abi(jar_bytes, "arm64-v8a") || jar_contains_abi(jar_bytes, "x86_64")
+    jar_has_v2_marker(jar_bytes) && jar_has_supported_abi(jar_bytes)
 }
 
 /// Returns `true` when an ADB `sync:STAT` result matches a readable regular file of length `jar_len`.
@@ -656,20 +766,17 @@ pub fn remote_stat_matches_jar(st: hydraulics.adb.RemoteStat, jar_len: u64) -> b
     st.is_regular_file() && st.size.to_u64() == jar_len && (st.mode & 0o400u32) != 0
 }
 
-pub fn format_shell_command_with_path(remote_jar_path: str, args: [str], keep_jar: bool) -> str {
-    let out = "CLASSPATH=$remote_jar_path app_process / com.genymobile.scrcpy.Server"
+pub fn format_shell_command_with_path(remote_jar_path: str, args: [str]) -> str {
+    let out = "CLASSPATH=$remote_jar_path app_process / com.hydraulics.server.Server"
     for arg in args {
         out.push(" ")
         out.push(arg)
-    }
-    if keep_jar {
-        out.push(" keep_jar=true")
     }
     out
 }
 
 pub fn format_shell_command(args: [str]) -> str {
-    format_shell_command_with_path(REMOTE_SERVER_PATH, args, false)
+    format_shell_command_with_path(REMOTE_SERVER_PATH, args)
 }
 
 pub fn new_scid() -> u32 needs { std.sys.Clock } {
@@ -809,65 +916,17 @@ pub fn drain_shell_output(
     }
 }
 
-priv enum DummyAttempt {
-    Ready
+priv enum ConnectAttempt {
     Retry(str)
     Fatal(str)
-}
-
-priv fn wait_dummy_byte_polling_shell(
-    cand_fd: std.os.Fd,
-    shell_fd: std.os.Fd,
-    mut poller: std.sys.Poller,
-    mut shell_buf: std.bytes.Bytes,
-    mut shell_open: bool,
-    deadline_ns: u64,
-) -> DummyAttempt needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
-    loop {
-        if std.tasks.scope_cancelled() {
-            return .Fatal("video connect cancelled")
-        }
-        let step: Result<hydraulics.adb.DummyWaitEvent, hydraulics.adb.AdbSmartError> = try {
-            .Ok(hydraulics.adb.smart_wait_dummy_byte_or_shell_deadline(cand_fd, shell_fd, shell_open, deadline_ns)?)
-        } catch {
-            e => .Err(e),
-        }
-        match step {
-            .Ok(.GotDummyByte) => return .Ready
-            .Ok(.ShellReadable) => {
-                match drain_shell_output_counted(shell_fd, mut shell_buf) {
-                    .Ok((true, _)) => continue
-                    .Ok((false, _)) => {
-                        shell_open = false
-                        deregister_quiet(mut poller, shell_fd)
-                        return .Fatal("scrcpy-server exited before sending dummy byte")
-                    }
-                    .Err(msg) => return .Fatal(msg.clone())
-                }
-            }
-            .Err(hydraulics.adb.AdbSmartError.Protocol(msg)) => {
-                return .Fatal("failed to connect video socket: $msg")
-            }
-            .Err(hydraulics.adb.AdbSmartError.Io(std.sys.IoError { kind: .TimedOut, .. })) => {
-                return .Fatal("failed to connect video socket: timed out waiting for dummy byte")
-            }
-            .Err(err) => {
-                return .Retry("${err}")
-            }
-        }
-    }
 }
 
 priv fn open_video_once_deadline(
     endpoint: hydraulics.adb.Endpoint,
     spec: hydraulics.adb.TunnelSpec,
     sock_name: str,
-    shell_fd: std.os.Fd,
-    mut poller: std.sys.Poller,
-    mut shell_buf: std.bytes.Bytes,
-    mut shell_open: bool,
     deadline_ns: u64,
-) -> Result<std.os.Fd, DummyAttempt> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+) -> Result<std.os.Fd, ConnectAttempt> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let cand_fd = hydraulics.adb.smart_open_transport_deadline(endpoint, spec.serial, deadline_ns) catch {
         hydraulics.adb.AdbSmartError.Protocol(msg) => {
             return .Err(.Fatal("failed to connect video socket: $msg"))
@@ -879,37 +938,25 @@ priv fn open_video_once_deadline(
     }
     let abs_res = try hydraulics.adb.smart_open_localabstract_on_transport_deadline(cand_fd, sock_name, deadline_ns)
     match abs_res {
-        .Ok(()) => ()
+        .Ok(()) => .Ok(move cand_fd)
         .Err(hydraulics.adb.AdbSmartError.Protocol(msg)) => {
             std.sys.Net.close_quiet(move cand_fd)
-            return .Err(.Fatal("failed to connect video socket: $msg"))
+            .Err(.Fatal("failed to connect video socket: $msg"))
         }
         .Err(hydraulics.adb.AdbSmartError.Io(std.sys.IoError { kind: .TimedOut, .. })) => {
             std.sys.Net.close_quiet(move cand_fd)
-            return .Err(.Fatal("failed to connect video socket: timed out"))
+            .Err(.Fatal("failed to connect video socket: timed out"))
         }
         .Err(err) => {
             std.sys.Net.close_quiet(move cand_fd)
-            return .Err(.Retry("${err}"))
+            .Err(.Retry("${err}"))
         }
-    }
-    if spec.send_dummy_byte {
-        match wait_dummy_byte_polling_shell(cand_fd, shell_fd, mut poller, mut shell_buf, mut shell_open, deadline_ns) {
-            .Ready => .Ok(move cand_fd)
-            other => {
-                std.sys.Net.close_quiet(move cand_fd)
-                .Err(other)
-            }
-        }
-    } else {
-        .Ok(move cand_fd)
     }
 }
 
 /// Connects to `localabstract:scrcpy_<scid>` with a low-latency poll cadence (2 ms for
 /// attempts 0..15, 5 ms for 16..49, 12 ms for 50..79, 25 ms for 80..99, then 40 ms) under the
-/// caller-supplied monotonic `connect_deadline_ns` spanning transport open, `localabstract:`,
-/// and the dummy-byte wait, polling `shell_fd` concurrently and checking
+/// caller-supplied monotonic `connect_deadline_ns`, polling `shell_fd` concurrently and checking
 /// `std.tasks.scope_cancelled()`.
 pub fn connect_video_polling_shell_deadline(
     endpoint: hydraulics.adb.Endpoint,
@@ -968,7 +1015,7 @@ pub fn connect_video_polling_shell_deadline(
                             .Ok((false, _)) => {
                                 shell_open = false
                                 deregister_quiet(mut poller, shell_fd)
-                                return .Err("scrcpy-server exited before accepting video connection")
+                                return .Err("hydraulics-server exited before accepting video connection")
                             }
                             .Err(msg) => return .Err(msg.clone()),
                         }
@@ -981,21 +1028,7 @@ pub fn connect_video_polling_shell_deadline(
                         connect_deadline_ns,
                     )
                     match abs_step {
-                        .Ok(()) => {
-                            if !spec.send_dummy_byte {
-                                return .Ok(move cand_fd)
-                            }
-                            match wait_dummy_byte_polling_shell(cand_fd, shell_fd, mut poller, mut shell_buf, mut shell_open, connect_deadline_ns) {
-                                .Ready => return .Ok(move cand_fd)
-                                .Fatal(msg) => {
-                                    std.sys.Net.close_quiet(move cand_fd)
-                                    return .Err(msg)
-                                }
-                                .Retry(_) => {
-                                    std.sys.Net.close_quiet(move cand_fd)
-                                }
-                            }
-                        }
+                        .Ok(()) => return .Ok(move cand_fd)
                         .Err(hydraulics.adb.AdbSmartError.Protocol(msg)) => {
                             std.sys.Net.close_quiet(move cand_fd)
                             return .Err("failed to connect video socket: $msg")
@@ -1033,24 +1066,14 @@ pub fn connect_video_polling_shell_deadline(
                 .Ok(false) => {
                     shell_open = false
                     deregister_quiet(mut poller, shell_fd)
-                    return .Err("scrcpy-server exited before accepting video connection")
+                    return .Err("hydraulics-server exited before accepting video connection")
                 }
                 .Err(msg) => return .Err(msg.clone()),
             }
         }
-        match open_video_once_deadline(
-            endpoint,
-            spec,
-            sock_name,
-            shell_fd,
-            mut poller,
-            mut shell_buf,
-            mut shell_open,
-            connect_deadline_ns,
-        ) {
+        match open_video_once_deadline(endpoint, spec, sock_name, connect_deadline_ns) {
             .Ok(fd) => break .Ok(move fd),
             .Err(attempt_err) => match attempt_err {
-                .Ready => break .Err("unexpected video connect state"),
                 .Fatal(msg) => break .Err(msg),
                 .Retry(err_text) => {
                 if std.tasks.scope_cancelled() {
@@ -1098,14 +1121,14 @@ pub fn connect_video_polling_shell_deadline(
                             .Ok((false, _)) => {
                                 shell_open = false
                                 deregister_quiet(mut poller, shell_fd)
-                                return .Err("scrcpy-server exited before accepting video connection")
+                                return .Err("hydraulics-server exited before accepting video connection")
                             }
                             .Err(msg) => return .Err(msg.clone()),
                         }
                     }
                 }
                 if !shell_open {
-                    return .Err("scrcpy-server exited before accepting video connection")
+                    return .Err("hydraulics-server exited before accepting video connection")
                 }
                 let next_attempt = if woke_on_shell { 0 } else { attempt + 1 }
                 continue(next_attempt, err_text)
@@ -1200,7 +1223,7 @@ pub fn NbStream.new_audio() -> NbStream {
 }
 
 /// Constructs an audio stream reader for audio-only sessions (`--no-video`),
-/// where `scrcpy-server` sends the 64-byte `DeviceMeta` header on the audio socket.
+/// where `hydraulics-server` sends the 64-byte `DeviceMeta` header on the audio socket.
 pub fn NbStream.new_audio_primary() -> NbStream {
     NbStream {
         is_video: false
@@ -1484,11 +1507,10 @@ pub fn drain_control_messages(
 }
 
 /// Runs a device query command (`--list-encoders`, `--list-displays`, `--list-cameras`,
-/// `--list-camera-sizes`, `--list-apps`) by launching `scrcpy-server` and streaming its
+/// `--list-camera-sizes`, `--list-apps`) by launching `hydraulics-server` and streaming its
 /// shell output directly to host stdout without opening video/audio/control sockets.
 pub fn run_device_query(
     options: hydraulics.core.Options,
-    server_path_arg: Option<str>,
 ) -> u8 needs {
     std.sys.Net,
     std.sys.Poll,
@@ -1501,39 +1523,25 @@ pub fn run_device_query(
     let endpoint = resolve_adb_endpoint_for(options)
     let serial = match select_device_serial(endpoint, options) {
         .Ok(s) => s
-        .Err(msg) => {
-            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-            return 1
-        }
+        .Err(msg) => return emit_rpc_error_exit(options.json_output, "device_unavailable", .PreDispatch, msg, 1),
     }
 
     let remote_jar_path = REMOTE_SERVER_PATH
-    let keep_jar = false
     let skip_push = std.sys.Env.var_non_empty("HYDRAULICS_SKIP_PUSH") == .Some("1")
     if !skip_push {
-        let server_path = match resolve_server_path(server_path_arg) {
+        let server_path = match select_server_jar_path(options.peer, endpoint, serial, options.server_jar) {
             .Ok(p) => p
-            .Err(msg) => {
-                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-                return 1
-            }
+            .Err(msg) => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, msg, 1),
         }
         let jar_bytes = std.sys.Fs.read(server_path) catch {
-            e => {
-                std.sys.Stdio.eprintln("[hydraulics] error: failed to read server jar '$server_path': ${e}")
-                return 1
-            }
+            e => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, "failed to read server jar '$server_path': ${e}", 1),
         }
         let force_push = std.sys.Env.var_non_empty("HYDRAULICS_FORCE_PUSH") == .Some("1")
         match prepare_server_jar_on_device(endpoint, serial, jar_bytes, force_push, SERVER_PUSH_TIMEOUT_NS) {
             .Ok(prep) => {
                 remote_jar_path = prep.remote_path
-                keep_jar = prep.keep_jar
             }
-            .Err(msg) => {
-                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-                return 1
-            }
+            .Err(msg) => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, msg, 1),
         }
     }
 
@@ -1545,11 +1553,10 @@ pub fn run_device_query(
             return 2
         }
     }
-    let shell_cmd = format_shell_command_with_path(remote_jar_path, server_args, keep_jar)
+    let shell_cmd = format_shell_command_with_path(remote_jar_path, server_args)
     let shell_fd = hydraulics.adb.smart_open_shell(endpoint, serial, shell_cmd) catch {
         e => {
-            std.sys.Stdio.eprintln("[hydraulics] error: failed to launch scrcpy-server query: ${e}")
-            return 1
+            return emit_rpc_error_exit(options.json_output, "device_unavailable", .PreDispatch, "failed to launch hydraulics-server query: ${e}", 1)
         }
     }
     defer std.sys.Net.close_quiet(move shell_fd)
@@ -1591,14 +1598,13 @@ pub fn run_device_query(
     }
 }
 
-/// Runs a live zero-subprocess scrcpy v5.2 loopback stream session against an Android device
+/// Runs a live zero-subprocess Hydraulics loopback stream session against an Android device
 /// over the ADB Smart-Socket (`localabstract:scrcpy_%08x`), multiplexing `shell_fd`, optional
 /// `video_fd`, optional `audio_fd`, and optional `control_fd` through `std.sys.Poll`.
 /// Supports live PipeWire/SDL3 audio playback, recording (`--record`), audio-only recording
 /// (`--no-video --record=...`), screen power toggles, and headless V4L2 sink output (`--v4l2-sink`).
 pub fn run_loopback(
     options: hydraulics.core.Options,
-    server_path_arg: Option<str>,
     sig_watcher_opt: Option<std.sys.SignalWatcher>,
 ) -> u8 needs {
     std.tasks.Tasks,
@@ -1616,16 +1622,13 @@ pub fn run_loopback(
     hydraulics.media.native.UsbSys,
 } {
     if options.raw_stream {
-        std.sys.Stdio.eprintln("[hydraulics] error: --raw-stream is not supported in loopback mode")
-        return 2
+        return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, "--raw-stream is not supported in loopback mode", 2)
     }
     if options.no_video && options.no_audio {
-        std.sys.Stdio.eprintln("[hydraulics] error: both video and audio are disabled in loopback mode")
-        return 2
+        return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, "both video and audio are disabled in loopback mode", 2)
     }
     if options.direct_usb && !options.peer.is_empty() {
-        std.sys.Stdio.eprintln("[hydraulics] error: --peer cannot be combined with --direct-usb")
-        return 2
+        return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, "--peer cannot be combined with --direct-usb", 2)
     }
 
     if options.direct_usb && options.peer.is_empty() {
@@ -1642,7 +1645,7 @@ pub fn run_loopback(
                     }
                     stop_h.signal_and_release()
                     std.sys.Stdio.eprintln("[hydraulics] warn: failed handing off Direct USB bridge; falling back to ADB smart-socket")
-                    return run_loopback_on(options, server_path_arg, resolve_adb_endpoint_for(options), .None, "smart-abstract", sig_watcher_opt)
+                    return run_loopback_on(options, resolve_adb_endpoint_for(options), .None, "smart-abstract", sig_watcher_opt)
                 }
                 write_line("INFO: Direct USB active (serial=${info.serial}, endpoint=${ep.host}:${ep.port}, max_payload=${info.max_payload}, wMaxPacketSize=${info.max_packet_size})")
                 let rc: u8 = scope {
@@ -1662,7 +1665,7 @@ pub fn run_loopback(
                             std.sys.Stdio.eprintln("[hydraulics] warn: Direct USB bridge exited with error: $msg")
                         }
                     }
-                    run_loopback_on(options, server_path_arg, ep, .Some(info.serial), "direct-usb", sig_watcher_opt)
+                    run_loopback_on(options, ep, .Some(info.serial), "direct-usb", sig_watcher_opt)
                 }
                 return rc
             }
@@ -1671,7 +1674,7 @@ pub fn run_loopback(
             }
         }
     }
-    run_loopback_on(options, server_path_arg, resolve_adb_endpoint_for(options), .None, "smart-abstract", sig_watcher_opt)
+    run_loopback_on(options, resolve_adb_endpoint_for(options), .None, "smart-abstract", sig_watcher_opt)
 }
 
 priv linear enum LoopbackLaunchResult {
@@ -1699,7 +1702,7 @@ priv fn launch_and_connect_loopback(
 } {
     let deadline_ns = std.sys.Clock.now().saturating_add(HANDSHAKE_TIMEOUT_NS)
     let shell_fd = hydraulics.adb.smart_open_shell_deadline(endpoint, serial, shell_cmd, deadline_ns) catch {
-        e => return .Failed("failed to launch scrcpy-server: ${e}")
+        e => return .Failed("failed to launch hydraulics-server: ${e}")
     }
     if (try std.sys.Net.set_nonblocking(shell_fd, true)) is .Err(e) {
         std.sys.Net.close_quiet(move shell_fd)
@@ -1734,7 +1737,6 @@ priv fn launch_and_connect_loopback(
 
 priv fn run_loopback_on(
     options: hydraulics.core.Options,
-    server_path_arg: Option<str>,
     endpoint: hydraulics.adb.Endpoint,
     forced_serial: Option<str>,
     transport_label: str,
@@ -1754,10 +1756,7 @@ priv fn run_loopback_on(
 } {
     let recorder = match LiveRecorder.from_options(options) {
         .Ok(r) => move r
-        .Err(msg) => {
-            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-            return 2
-        }
+        .Err(msg) => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, msg, 2),
     }
     defer recorder.close_quiet()
 
@@ -1765,43 +1764,29 @@ priv fn run_loopback_on(
         .Some(s) => s
         .None => match select_device_serial(endpoint, options) {
             .Ok(s) => s
-            .Err(msg) => {
-                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-                return 1
-            }
+            .Err(msg) => return emit_rpc_error_exit(options.json_output, "device_unavailable", .PreDispatch, msg, 1),
         }
     }
 
     let remote_jar_path = REMOTE_SERVER_PATH
-    let keep_jar = false
     let was_cached = false
     let saved_jar_bytes: Vec<u8> = []
     let skip_push = std.sys.Env.var_non_empty("HYDRAULICS_SKIP_PUSH") == .Some("1")
     if !skip_push {
-        let server_path = match select_server_jar_path(endpoint, serial, options, server_path_arg) {
+        let server_path = match select_server_jar_path(options.peer, endpoint, serial, options.server_jar) {
             .Ok(p) => p
-            .Err(msg) => {
-                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-                return 1
-            }
+            .Err(msg) => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, msg, 1),
         }
         saved_jar_bytes = std.sys.Fs.read(server_path) catch {
-            e => {
-                std.sys.Stdio.eprintln("[hydraulics] error: failed to read server jar '$server_path': ${e}")
-                return 1
-            }
+            e => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, "failed to read server jar '$server_path': ${e}", 1),
         }
         let force_push = std.sys.Env.var_non_empty("HYDRAULICS_FORCE_PUSH") == .Some("1")
         match prepare_server_jar_on_device(endpoint, serial, saved_jar_bytes, force_push, SERVER_PUSH_TIMEOUT_NS) {
             .Ok(prep) => {
                 remote_jar_path = prep.remote_path
-                keep_jar = prep.keep_jar
                 was_cached = prep.was_cached
             }
-            .Err(msg) => {
-                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-                return 1
-            }
+            .Err(msg) => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, msg, 1),
         }
     }
 
@@ -1858,11 +1843,10 @@ priv fn run_loopback_on(
                 return 2
             }
         }
-        let shell_cmd = format_shell_command_with_path(remote_jar_path, server_args, keep_jar)
+        let shell_cmd = format_shell_command_with_path(remote_jar_path, server_args)
         let primary_spec = hydraulics.adb.TunnelSpec {
             serial: serial.clone()
             scid: attempt_scid
-            send_dummy_byte: options.send_dummy_byte
         }
         match launch_and_connect_loopback(
             endpoint,
@@ -1883,17 +1867,14 @@ priv fn run_loopback_on(
                     match prepare_server_jar_on_device(endpoint, serial, saved_jar_bytes, true, SERVER_PUSH_TIMEOUT_NS) {
                         .Ok(prep) => {
                             remote_jar_path = prep.remote_path
-                            keep_jar = prep.keep_jar
                             continue(true)
                         }
                         .Err(push_msg) => {
-                            std.sys.Stdio.eprintln("[hydraulics] error: cached server repair failed: $push_msg")
-                            return 1
+                            return emit_rpc_error_exit(options.json_output, "device_unavailable", .PreDispatch, "cached server repair failed: $push_msg", 1)
                         }
                     }
                 }
-                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-                return 1
+                return emit_rpc_error_exit(options.json_output, "device_unavailable", .PreDispatch, msg, 1)
             }
         }
     }
@@ -2119,7 +2100,7 @@ priv fn run_loopback_on(
                     shell_open = false
                     deregister_quiet(mut poller, shell_fd)
                     if !has_limit || std.sys.Clock.now() < limit_deadline_ns {
-                        std.sys.Stdio.eprintln("[hydraulics] error: scrcpy-server exited unexpectedly")
+                        std.sys.Stdio.eprintln("[hydraulics] error: hydraulics-server exited unexpectedly")
                         exit_code = 1
                     }
                     stop_loop = true

@@ -16,22 +16,22 @@ import java.util.zip.*;
  */
 final class NativeBridge {
 
-    static final int INT_PARAM_COUNT = 47, STR_PARAM_COUNT = 11;
+    static final int INT_PARAM_COUNT = 45, STR_PARAM_COUNT = 11;
     static final int P_SCID = 0, P_TUNNEL_FORWARD = 1, P_VIDEO = 2, P_AUDIO = 3, P_CONTROL = 4;
     static final int P_VIDEO_CODEC_ID = 5, P_AUDIO_CODEC_ID = 6, P_MAX_SIZE = 7, P_VIDEO_BIT_RATE = 8;
     static final int P_AUDIO_BIT_RATE = 9, P_MAX_FPS_MILLI = 10, P_DISPLAY_ID = 11, P_SEND_DEVICE_META = 12;
-    static final int P_SEND_FRAME_META = 13, P_SEND_DUMMY_BYTE = 14, P_SEND_STREAM_META = 15, P_RAW_STREAM = 16;
-    static final int P_CLEANUP = 17, P_POWER_OFF_ON_CLOSE = 18, P_STAY_AWAKE = 19, P_SHOW_TOUCHES = 20;
-    static final int P_CLIPBOARD_AUTOSYNC = 21, P_POWER_ON = 22, P_LIST_FLAGS = 23;
-    static final int P_VIDEO_SOURCE = 24, P_AUDIO_DUP = 25, P_MIN_SIZE_ALIGNMENT = 26, P_ANGLE_MILLI = 27;
-    static final int P_CAPTURE_ORIENT_ORD = 28, P_CAPTURE_ORIENT_LOCKED = 29, P_CAPTURE_ORIENT_INITIAL = 30;
-    static final int P_DOWNSIZE_ON_ERROR = 31, P_SCREEN_OFF_TIMEOUT = 32;
-    static final int P_VD_DESTROY_CONTENT = 33, P_VD_SYSTEM_DECORATIONS = 34, P_VD_DESKTOP_MODE = 35;
-    static final int P_DISPLAY_IME_POLICY = 36;
-    static final int P_CAMERA_FACING = 37, P_CAMERA_FPS = 38, P_CAMERA_HIGH_SPEED = 39;
-    static final int P_CAMERA_TORCH = 40, P_CAMERA_ZOOM_MILLI = 41;
-    static final int P_KEEP_ACTIVE = 42, P_IGNORE_VIDEO_ENCODER_CONSTRAINTS = 43;
-    static final int P_FLEX_DISPLAY = 44, P_LOG_LEVEL = 45, P_KEEP_JAR = 46;
+    static final int P_SEND_FRAME_META = 13, P_SEND_STREAM_META = 14, P_RAW_STREAM = 15;
+    static final int P_CLEANUP = 16, P_POWER_OFF_ON_CLOSE = 17, P_STAY_AWAKE = 18, P_SHOW_TOUCHES = 19;
+    static final int P_CLIPBOARD_AUTOSYNC = 20, P_POWER_ON = 21, P_LIST_FLAGS = 22;
+    static final int P_VIDEO_SOURCE = 23, P_AUDIO_DUP = 24, P_MIN_SIZE_ALIGNMENT = 25, P_ANGLE_MILLI = 26;
+    static final int P_CAPTURE_ORIENT_ORD = 27, P_CAPTURE_ORIENT_LOCKED = 28, P_CAPTURE_ORIENT_INITIAL = 29;
+    static final int P_DOWNSIZE_ON_ERROR = 30, P_SCREEN_OFF_TIMEOUT = 31;
+    static final int P_VD_DESTROY_CONTENT = 32, P_VD_SYSTEM_DECORATIONS = 33, P_VD_DESKTOP_MODE = 34;
+    static final int P_DISPLAY_IME_POLICY = 35;
+    static final int P_CAMERA_FACING = 36, P_CAMERA_FPS = 37, P_CAMERA_HIGH_SPEED = 38;
+    static final int P_CAMERA_TORCH = 39, P_CAMERA_ZOOM_MILLI = 40;
+    static final int P_KEEP_ACTIVE = 41, P_IGNORE_VIDEO_ENCODER_CONSTRAINTS = 42;
+    static final int P_FLEX_DISPLAY = 43, P_LOG_LEVEL = 44;
 
     static final int VENC_STATUS_HEADER_SENT = 1, VENC_STATUS_FRAME_SENT = 2;
 
@@ -127,7 +127,7 @@ final class NativeBridge {
     }
 
     static native int nativeParseAndValidate(String[] args, long[] outIntParams, String[] outStrParams);
-    static native long nativeOpenTransport(int scid, boolean tunnelForward, boolean video, boolean audio, boolean control, boolean sendDummyByte);
+    static native long nativeOpenTransport(int scid, boolean tunnelForward, boolean video, boolean audio, boolean control);
     static native int nativeSendDeviceMeta(long transportHandle, String deviceName);
     static native int nativeGetVideoFd(long transportHandle);
     static native int nativeGetAudioFd(long transportHandle);
@@ -151,7 +151,7 @@ final class NativeBridge {
     static native int nativeRunControlLoop(long transportHandle, Object callbacks, int displayWidth, int displayHeight);
     static native int nativeSendDeviceClipboard(long transportHandle, String text);
     static native int nativeSendAckClipboard(long transportHandle, long sequence);
-    static native long nativeStartCleanupWatchdog(String jarPath, boolean restoreStayAwake, int origStayAwake, boolean restoreShowTouches, int restoreScreenOffTimeout, boolean restorePowerOff, int restoreImeDisplayId, int restoreImePolicy, String imeClasspath, boolean unlinkJarOnExit);
+    static native long nativeStartCleanupWatchdog(boolean restoreStayAwake, int origStayAwake, boolean restoreShowTouches, int restoreScreenOffTimeout, boolean restorePowerOff, int restoreImeDisplayId, int restoreImePolicy, String imeClasspath);
     static native void nativeStopCleanupWatchdog(long wdHandle, boolean skipRestore, boolean skipImeRestore);
     static native void nativeShutdownTransport(long transportHandle);
     static native void nativeCloseTransport(long transportHandle);

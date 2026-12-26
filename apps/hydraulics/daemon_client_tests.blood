@@ -232,6 +232,18 @@ test "options_supported_by_daemon routes watchdog-managed device options to v1" 
     assert !options_supported_by_daemon(hydraulics.core.Options { list_encoders: true })
 }
 
+test "M1 should_use_daemon excludes direct_usb in both windowed and headless modes" {
+    assert should_use_daemon(hydraulics.core.Options.default())
+    assert should_use_daemon(hydraulics.core.Options { no_window: true })
+    assert !should_use_daemon(hydraulics.core.Options { direct_usb: true })
+    assert !should_use_daemon(hydraulics.core.Options { direct_usb: true, no_window: true })
+    assert !should_use_daemon(hydraulics.core.Options { use_daemon: false })
+    assert !should_use_daemon(hydraulics.core.Options { otg: true })
+    assert !should_use_daemon(hydraulics.core.Options { raw_stream: true })
+    assert !should_use_daemon(hydraulics.core.Options { no_video: true })
+    assert !should_use_daemon(hydraulics.core.Options { list_displays: true })
+}
+
 test "build_hyd1_session_tlvs encodes audio_source as UTF-8 name and preserves ShimLogic defaults" {
     let opts = hydraulics.core.Options.default()
     opts.audio_source = .Mic

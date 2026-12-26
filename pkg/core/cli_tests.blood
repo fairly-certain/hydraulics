@@ -21,25 +21,23 @@ test "cli flag version and help" {
 test "cli ported test_cli options" {
     let opts = expect_ok(parse_argv([
         "--always-on-top",
-        "--video-bit-rate", "5M",
+        "--bitrate", "5M",
         "--crop", "100:200:300:400",
         "--fullscreen",
         "--max-fps", "30",
         "--max-size", "1024",
-        "--port", "1234:1236",
         "--push-target", "/sdcard/Movies",
         "--record", "file",
         "--record-format", "mkv",
         "--serial", "0123456789abcdef",
         "--show-touches",
         "--turn-screen-off",
-        "--prefer-text",
         "--window-title", "my device",
         "--window-x", "100",
         "--window-y", "-1",
         "--window-width", "600",
         "--window-height", "0",
-        "--window-borderless",
+        "--borderless",
     ]))?
 
     assert opts.always_on_top
@@ -48,14 +46,12 @@ test "cli ported test_cli options" {
     assert opts.fullscreen
     assert opts.max_fps == .Some("30")
     assert opts.max_size == 1024
-    assert opts.port_range == PortRange { first: 1234, last: 1236 }
     assert opts.push_target == .Some("/sdcard/Movies")
     assert opts.record_filename == .Some("file")
     assert opts.record_format == .Mkv
     assert opts.serial == .Some("0123456789abcdef")
     assert opts.show_touches
     assert opts.turn_screen_off
-    assert opts.key_inject_mode == .Text
     assert opts.window_title == .Some("my device")
     assert opts.window_x == 100
     assert opts.window_y == -1
@@ -135,7 +131,6 @@ test "cli short flags and bundled flags" {
         "-s", "ABC123",
         "-m1024",
         "-b8M",
-        "-p5000:4000",
         "-KMG",
         "-Vdebug",
     ]))?
@@ -146,7 +141,6 @@ test "cli short flags and bundled flags" {
     assert opts.serial == .Some("ABC123")
     assert opts.max_size == 1024
     assert opts.video_bit_rate == 8_000_000
-    assert opts.port_range == PortRange { first: 4000, last: 5000 }
     assert opts.keyboard_mode == .Uhid
     assert opts.mouse_mode == .Uhid
     assert opts.gamepad_mode == .Uhid
@@ -157,8 +151,6 @@ test "cli conflict validation matches cli.c" {
     assert expect_err(parse_argv(["-s", "a", "-d"]))
     assert expect_err(parse_argv(["--no-control", "--turn-screen-off"]))
     assert expect_err(parse_argv(["--no-video", "--no-audio", "--no-control"]))
-    assert expect_err(parse_argv(["--keyboard=uhid", "--prefer-text"]))
-    assert expect_err(parse_argv(["--prefer-text", "--raw-key-events"]))
     assert expect_err(parse_argv(["--mouse=uhid", "--no-mouse-hover"]))
     assert expect_err(parse_argv(["--new-display", "--vd-desktop-mode", "--no-vd-system-decorations"]))
     assert expect_err(parse_argv(["--flex-display"]))
@@ -172,8 +164,9 @@ test "cli conflict validation matches cli.c" {
     assert expect_err(parse_argv(["extra-arg"]))
 }
 
-test "cli v5.2 and hydraulics flags plus build_server_args" {
+test "cli v2 flags aliases subcommands and build_server_args" {
     let opts = expect_ok(parse_argv([
+        "mirror",
         "--vd-name=WorkDesk",
         "--vd-desktop-mode",
         "--new-display=1920x1080/240",
@@ -181,16 +174,17 @@ test "cli v5.2 and hydraulics flags plus build_server_args" {
         "--hwdec=vulkan-video",
         "--audio-dup",
         "--audio-codec=flac",
-        "--video-codec=h265",
+        "--codec=h265",
+        "--bitrate=6M",
         "--capture-orientation=@90",
         "--min-size-alignment=16",
         "--background-color=#abc",
-        "--tunnel-host=127.0.0.1",
-        "--video-backend=vulkan",
+        "--video-backend=vulkan-wayland",
         "--audio-backend=pipewire",
         "--direct-usb",
         "--telemetry",
-        "--focus-serial=pixel9",
+        "--borderless",
+        "--server-jar=/tmp/hydraulics-server.jar",
     ]))?
 
     assert opts.vd_name == .Some("WorkDesk")
@@ -203,13 +197,15 @@ test "cli v5.2 and hydraulics flags plus build_server_args" {
     assert opts.audio_dup
     assert opts.audio_source == .Playback
     assert opts.audio_buffer_ms == DEFAULT_FLAC_AUDIO_BUFFER_MS
+    assert opts.video_codec == .H265
+    assert opts.video_bit_rate == 6_000_000
     assert opts.background_color == 0xAABBCC
-    assert opts.force_adb_forward
     assert opts.video_backend == .Vulkan
     assert opts.audio_backend == .PipeWire
     assert opts.direct_usb
     assert opts.telemetry
-    assert opts.focus_serial == .Some("pixel9")
+    assert opts.window_borderless
+    assert opts.server_jar == .Some("/tmp/hydraulics-server.jar")
 
     let server_args = match build_server_args(opts, 0x0123abcd, .Forward) {
         .Ok(args) => args
@@ -229,8 +225,8 @@ test "cli v5.2 and hydraulics flags plus build_server_args" {
     assert server_args.contains("flex_display=true")
     assert server_args.contains("vd_desktop_mode=true")
     assert server_args.contains("vd_name=WorkDesk")
+    assert !server_args.contains("send_dummy_byte=false")
 
-    // Reverse TunnelMode omits tunnel_forward even when force_adb_forward is true
     let rev_args = match build_server_args(opts, 0x8123abcd, .Reverse) {
         .Ok(args) => args
         .Err(_) => fail NotFound {}
@@ -238,32 +234,56 @@ test "cli v5.2 and hydraulics flags plus build_server_args" {
     assert rev_args[1] == "scid=0123abcd"
     assert !rev_args.contains("tunnel_forward=true")
 
-    // Standalone hydraulics --list-sessions --json succeeds even with streams disabled
-    let ls = expect_ok(parse_argv([
-        "--list-sessions",
-        "--json",
-        "--no-video",
-        "--no-audio",
-        "--no-control",
-    ]))?
+    // --camera shorthand sets video_source = .Camera
+    let cam = expect_ok(parse_argv(["--camera", "--camera-facing=back"]))?
+    assert cam.video_source == .Camera
+    assert cam.camera_facing == .Back
+    assert expect_err(parse_argv(["--camera=1"]))
+
+    // Hydraulics v2 subcommands: version, sessions, focus, doctor
+    assert parse_argv(["version"]) is .Version
+    assert parse_argv(["version", "--help"]) is .Help
+    assert expect_err(parse_argv(["version", "extra"]))
+
+    let ls = expect_ok(parse_argv(["sessions", "--json"]))?
     assert ls.list_sessions
     assert ls.json_output
+    assert expect_err(parse_argv(["sessions", "extra"]))
 
-    // --raw-stream clears metadata flags and emits raw_stream=true
+    let foc_pos = expect_ok(parse_argv(["focus", "pixel9", "--peer", "mac", "--json"]))?
+    assert foc_pos.focus_serial == .Some("pixel9")
+    assert foc_pos.peer == "mac"
+    assert foc_pos.json_output
+
+    let foc_flag = expect_ok(parse_argv(["focus", "-s", "pixel9", "--peer=mac"]))?
+    assert foc_flag.focus_serial == .Some("pixel9")
+    assert foc_flag.peer == "mac"
+    assert expect_err(parse_argv(["focus"]))
+    assert expect_err(parse_argv(["focus", "pixel9", "-s", "other"]))
+    assert expect_err(parse_argv(["focus", "a", "b"]))
+
+    let doc = expect_ok(parse_argv(["doctor", "--json", "--server-jar=/tmp/hydraulics-server.jar"]))?
+    assert doc.doctor
+    assert doc.json_output
+    assert doc.server_jar == .Some("/tmp/hydraulics-server.jar")
+    assert expect_err(parse_argv(["doctor", "extra"]))
+    assert expect_err(parse_argv(["mirror", "shot"]))
+
+    // --raw-stream clears metadata flags and emits raw_stream=true (no send_dummy_byte)
     let raw = expect_ok(parse_argv(["--raw-stream"]))?
     assert raw.raw_stream
     assert !raw.send_device_meta
     assert !raw.send_frame_meta
-    assert !raw.send_dummy_byte
     assert !raw.send_stream_meta
     let raw_args = match build_server_args(raw, 1, .Reverse) {
         .Ok(args) => args
         .Err(_) => fail NotFound {}
     }
     assert raw_args.contains("raw_stream=true")
+    assert !raw_args.contains("send_dummy_byte=false")
 }
 
-test "cli scid bit-31 masking unsafe param rejection and leading-zero ipv4" {
+test "cli scid bit-31 masking unsafe param rejection and removed legacy flags" {
     let base = Options.default()
     let masked = match build_server_args(base, 0xFFFF_FFFF, .Forward) {
         .Ok(args) => args
@@ -271,9 +291,6 @@ test "cli scid bit-31 masking unsafe param rejection and leading-zero ipv4" {
     }
     assert masked[1] == "scid=7fffffff"
     assert masked.contains("tunnel_forward=true")
-
-    // Decoupled Forward mode emits tunnel_forward=true even when force_adb_forward is false
-    assert !base.force_adb_forward
 
     // Unsafe params rejected by both parse_argv and build_server_args (including \t, \x7f, and ;)
     assert expect_err(parse_argv(["--vd-name=bad;cmd"]))
@@ -292,14 +309,30 @@ test "cli scid bit-31 masking unsafe param rejection and leading-zero ipv4" {
     bad_del.video_encoder = .Some("enc\x7f")
     assert build_server_args(bad_del, 1, .Reverse) is .Err(_)
 
-    // Leading-zero IPv4 octets rejected while 0.0.0.0 and 127.0.0.1 succeed
-    assert expect_ok(parse_argv(["--tunnel-host=0.0.0.0"]))?.tunnel_host == .Some("0.0.0.0")
-    assert expect_err(parse_argv(["--tunnel-host=01.2.3.4"]))
-    assert expect_err(parse_argv(["--tunnel-host=127.00.0.1"]))
-    assert expect_err(parse_argv(["--tunnel-host=192.168.01.10"]))
+    // Removed legacy scrcpy / v1 flags are all rejected cleanly.
+    assert expect_err(parse_argv(["--legacy-paste"]))
+    assert expect_err(parse_argv(["--no-mipmaps"]))
+    assert expect_err(parse_argv(["--render-driver=opengles2"]))
+    assert expect_err(parse_argv(["--pause-on-exit"]))
+    assert expect_err(parse_argv(["--kill-adb-on-close"]))
+    assert expect_err(parse_argv(["--force-adb-forward"]))
+    assert expect_err(parse_argv(["--tunnel-host=127.0.0.1"]))
+    assert expect_err(parse_argv(["--tunnel-port=27183"]))
+    assert expect_err(parse_argv(["--port=27183"]))
+    assert expect_err(parse_argv(["-p27183"]))
+    assert expect_err(parse_argv(["--prefer-text"]))
+    assert expect_err(parse_argv(["--raw-key-events"]))
+    assert expect_err(parse_argv(["--daemon-start"]))
+    assert expect_err(parse_argv(["--daemon-status"]))
+    assert expect_err(parse_argv(["--daemon-stop"]))
+    assert expect_err(parse_argv(["--list-sessions"]))
+    assert expect_err(parse_argv(["--focus-serial=pixel9"]))
+    assert expect_err(parse_argv(["--server-path=/tmp/s.jar"]))
+    assert expect_err(parse_argv(["--probe-usb"]))
+    assert expect_err(parse_argv(["--server-jar="]))
 }
 
-test "cli otg v4l2 pause-on-exit tcpip mouse-bind screen-off-timeout and time-limit" {
+test "cli otg v4l2 tcpip mouse-bind screen-off-timeout and time-limit" {
     // --otg defaults inputs to AOA and allows --no-video --no-audio
     let otg = expect_ok(parse_argv(["--otg", "--no-video", "--no-audio"]))?
     assert otg.otg
@@ -321,21 +354,6 @@ test "cli otg v4l2 pause-on-exit tcpip mouse-bind screen-off-timeout and time-li
     assert expect_err(parse_argv(["--v4l2-sink=/dev/video2", "--no-video"]))
     assert expect_err(parse_argv(["--v4l2-sink=/dev/video2", "--hwdec=vaapi"]))
     assert expect_err(parse_argv(["--v4l2-sink=/dev/video2", "--new-display", "--flex-display"]))
-
-    // --pause-on-exit
-    match parse_argv(["--pause-on-exit"]) {
-        .Ok { pause_on_exit, .. } => assert pause_on_exit == .True
-        _ => fail NotFound {}
-    }
-    match parse_argv(["--pause-on-exit=false"]) {
-        .Ok { pause_on_exit, .. } => assert pause_on_exit == .False
-        _ => fail NotFound {}
-    }
-    match parse_argv(["--pause-on-exit=if-error"]) {
-        .Ok { pause_on_exit, .. } => assert pause_on_exit == .IfError
-        _ => fail NotFound {}
-    }
-    assert expect_err(parse_argv(["--pause-on-exit=maybe"]))
 
     // --tcpip
     let tcp_bare = expect_ok(parse_argv(["--tcpip"]))?
@@ -417,15 +435,16 @@ test "cli wave 1 daemon and abr flags" {
     assert expect_err(parse_argv(["--no-daemon=true"]))
     assert expect_err(parse_argv(["--no-abr=false"]))
 
-    let status_cmd = expect_ok(parse_argv(["--daemon-status", "--no-video", "--no-audio", "--no-control"]))?
+    let status_cmd = expect_ok(parse_argv(["daemon", "status"]))?
     assert status_cmd.daemon_cmd == "status"
-    let stop_cmd = expect_ok(parse_argv(["--daemon-stop"]))?
+    let stop_cmd = expect_ok(parse_argv(["daemon", "stop"]))?
     assert stop_cmd.daemon_cmd == "stop"
-    let start_cmd = expect_ok(parse_argv(["--daemon-start"]))?
+    let start_cmd = expect_ok(parse_argv(["daemon", "start", "--server-jar=/tmp/hydraulics-server.jar"]))?
     assert start_cmd.daemon_cmd == "start"
+    assert start_cmd.server_jar == .Some("/tmp/hydraulics-server.jar")
 
-    assert expect_err(parse_argv(["--daemon-status", "--daemon-stop"]))
-    assert expect_err(parse_argv(["--daemon-start=now"]))
+    assert expect_err(parse_argv(["daemon", "status", "stop"]))
+    assert expect_err(parse_argv(["daemon", "start", "--now"]))
 }
 
 test "cli wave 2 peer option and strict ssh host validation" {
@@ -476,10 +495,6 @@ test "cli wave 2 peer option and strict ssh host validation" {
     }
     match parse_argv(["--peer=mac", "--otg"]) {
         .Err(msg) => assert msg.contains("--peer") && msg.contains("--otg")
-        _ => assert false
-    }
-    match parse_argv(["--peer", "mac", "--probe-usb"]) {
-        .Err(msg) => assert msg.contains("--peer") && msg.contains("--probe-usb")
         _ => assert false
     }
 }
@@ -713,6 +728,80 @@ test "cli wave 3 subcommand validation rejects bad args and conflicting flags" {
     assert expect_err(parse_argv(["device-info", "extra"]))
     assert expect_err(parse_argv(["daemon"]))
     assert expect_err(parse_argv(["daemon", "restart"]))
-    assert expect_err(parse_argv(["--daemon-start", "daemon", "stop"]))
-    assert expect_err(parse_argv(["--daemon-status", "shot"]))
+    assert expect_err(parse_argv(["daemon", "start", "shot"]))
+    assert expect_err(parse_argv(["shot", "--probe-usb"]))
+}
+
+test "cli M3 rejects missing option values before flags and validates pre-subcommand options" {
+    match parse_argv(["doctor", "--server-jar", "--json"]) {
+        .Err(msg) => assert msg == "missing value for --server-jar"
+        _ => assert false
+    }
+    match parse_argv(["focus", "--serial", "--json"]) {
+        .Err(msg) => assert msg == "missing value for --serial"
+        _ => assert false
+    }
+    match parse_argv(["focus", "-s", "--json"]) {
+        .Err(msg) => assert msg == "missing value for -s"
+        _ => assert false
+    }
+    match parse_argv(["shot", "--out", "--json"]) {
+        .Err(msg) => assert msg == "missing value for --out"
+        _ => assert false
+    }
+    match parse_argv(["shot", "--format", "--json"]) {
+        .Err(msg) => assert msg == "missing value for --format"
+        _ => assert false
+    }
+    match parse_argv(["--peer", "--json"]) {
+        .Err(msg) => assert msg == "missing value for --peer"
+        _ => assert false
+    }
+    match parse_argv(["--window-title", "--json"]) {
+        .Err(msg) => assert msg == "missing value for --window-title"
+        _ => assert false
+    }
+    match parse_argv(["shot", "--out", "--"]) {
+        .Err(msg) => assert msg == "missing value for --out"
+        _ => assert false
+    }
+    match parse_argv(["daemon", "status", "-s", "-d", "--json"]) {
+        .Err(msg) => assert msg == "missing value for -s"
+        _ => assert false
+    }
+    match parse_argv(["daemon", "status", "--serial", "-e", "--json"]) {
+        .Err(msg) => assert msg == "missing value for --serial"
+        _ => assert false
+    }
+    match parse_argv(["mirror", "--no-daemon", "-s", "demo", "--no-window", "--json"]) {
+        .Err(msg) => assert msg.contains("--json is only supported on")
+        _ => assert false
+    }
+    match parse_argv(["--list-displays", "--json"]) {
+        .Err(msg) => assert msg.contains("--json is only supported on")
+        _ => assert false
+    }
+
+    // Explicit --flag=value and signed negative coordinates stay accepted.
+    assert expect_ok(parse_argv(["--window-title=--custom"]))?.window_title == .Some("--custom")
+    assert expect_ok(parse_argv(["--window-title=-custom"]))?.window_title == .Some("-custom")
+    assert expect_ok(parse_argv(["--window-y", "-1"]))?.window_y == -1
+
+    // Pre-subcommand flags are validated against the resolved subcommand's rules.
+    assert expect_err(parse_argv(["--peer", "demo", "doctor", "--json"]))
+    assert expect_err(parse_argv(["-s", "emu-1", "doctor", "--json"]))
+    assert expect_err(parse_argv(["--no-daemon", "doctor", "--json"]))
+    assert expect_err(parse_argv(["sessions", "--peer", "demo", "--json"]))
+    assert expect_err(parse_argv(["--peer", "demo", "sessions", "--json"]))
+    assert expect_err(parse_argv(["--peer", "demo", "version"]))
+
+    // Valid pre-subcommand flags remain accepted.
+    let pre_focus = expect_ok(parse_argv(["--peer", "mac", "focus", "pixel9", "--json"]))?
+    assert pre_focus.peer == "mac"
+    assert pre_focus.focus_serial == .Some("pixel9")
+    assert pre_focus.json_output
+    let pre_doctor = expect_ok(parse_argv(["--server-jar", "/tmp/h.jar", "doctor", "--json"]))?
+    assert pre_doctor.doctor
+    assert pre_doctor.server_jar == .Some("/tmp/h.jar")
+    assert pre_doctor.json_output
 }
