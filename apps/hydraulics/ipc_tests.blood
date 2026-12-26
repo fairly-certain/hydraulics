@@ -114,5 +114,24 @@ test "ipc SessionIpcServer.accept_ready preserves in-flight client and serves qu
         let n2 = std.sys.Net.recv_upto(c2, mut r2, 32) catch { _ => { assert false; return } }
         assert n2 == 12
         assert r2.into_str_lossy() == "ok_fallback\n"
+
+        // Stalled silent client c3 is evicted once idle timeout expires, unblocking queued c4.
+        let c3 = std.sys.Unix.connect(sock_path) catch { _ => { assert false; return } }
+        defer std.sys.Net.close_quiet(move c3)
+        let c4 = std.sys.Unix.connect(sock_path) catch { _ => { assert false; return } }
+        defer std.sys.Net.close_quiet(move c4)
+        let _ = try std.sys.Net.set_nonblocking(c3, true)
+        let _ = try std.sys.Net.set_nonblocking(c4, true)
+        server.accept_ready(mut poller)
+        let dl = server.client_deadline_ns
+        assert dl > 0
+        assert !server.evict_stale_client(mut poller, dl - 1)
+        assert server.evict_stale_client(mut poller, dl)
+        assert server.client is .Some(_)
+        server.reply_and_close(mut poller, b"ok\n")
+        let r4 = std.bytes.Bytes.with_capacity(16)
+        let n4 = std.sys.Net.recv_upto(c4, mut r4, 16) catch { _ => { assert false; return } }
+        assert n4 == 3
+        assert r4.into_str_lossy() == "ok\n"
     }
 }

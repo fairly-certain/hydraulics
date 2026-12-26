@@ -3047,6 +3047,13 @@ priv fn run_mirror_on(
             }
         }
 
+        if ipc_server.client_timeout_remaining_ns(now_ns) is .Some(ipc_wait_ns) {
+            timeout_opt = match timeout_opt {
+                .Some(cur) => .Some(std.num.min(cur, ipc_wait_ns))
+                .None => .Some(ipc_wait_ns)
+            }
+        }
+
         events.clear()
         let _ready_count = std.sys.Poll.wait(mut poller, mut events, timeout_opt) catch {
             e => {
@@ -3433,6 +3440,9 @@ priv fn run_mirror_on(
             }
         }
 
+        if !stop_loop {
+            let _ = ipc_server.evict_stale_client(mut poller, std.sys.Clock.now())
+        }
         if !stop_loop && ipc_ready {
             ipc_server.accept_ready(mut poller)
         }
@@ -3489,6 +3499,7 @@ priv fn run_mirror_on(
                     .Ping => ipc_server.reply_and_close(mut poller, b"ok\n")
                     .Invalid => ipc_server.reply_and_close(mut poller, b"err\n")
                 }
+                ipc_server.accept_ready(mut poller)
             }
         }
 
