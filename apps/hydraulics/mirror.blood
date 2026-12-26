@@ -1743,6 +1743,64 @@ priv fn PreparedWayland.close(move p: PreparedWayland) needs { hydraulics.media.
     }
 }
 
+priv linear enum PreparedSdl3 {
+    None
+    Ready(hydraulics.media.native.Sdl3Window)
+}
+
+priv fn PreparedSdl3.close(move p: PreparedSdl3) needs { hydraulics.media.native.Sdl3Sys } {
+    match move p {
+        .None => ()
+        .Ready(w) => w.close()
+    }
+}
+
+priv fn finalize_prepared_sdl3(
+    options: hydraulics.core.Options,
+    move sdl_win: hydraulics.media.native.Sdl3Window,
+    title: str,
+    win_w: u32,
+    win_h: u32,
+) -> Result<(ActiveWindow, i32), str> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    hydraulics.media.native.Sdl3Sys,
+    hydraulics.media.native.IoSinkSys,
+} {
+    if try_load_hydraulics_icon() is .Some(icon) {
+        if (try sdl_win.set_icon_rgba(icon.rgba, icon.width, icon.height)) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] warn: failed setting SDL3 window icon: ${e}")
+        }
+    }
+    match try sdl_win.map(title, win_w, win_h) {
+        .Ok(()) => {
+            if !(options.display_orientation is .Orient0) {
+                if (try sdl_win.set_orientation(options.display_orientation.to_u8().to_u32())) is .Err(e) {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: failed setting SDL3 orientation: ${e}")
+                }
+            }
+            if options.fullscreen {
+                if (try sdl_win.set_fullscreen(true)) is .Err(e) {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: failed entering fullscreen: ${e}")
+                }
+            }
+            return .Ok((.Sdl3(move sdl_win), -1))
+        }
+        .Err(e) => {
+            sdl_win.close()
+            std.sys.Stdio.eprintln("[hydraulics] warn: SDL3 window map failed (${e}), reopening")
+        }
+    }
+    let fallback_win = open_sdl3_window_with_icon(title, win_w, win_h, options.fullscreen)?
+    if !(options.display_orientation is .Orient0) {
+        if (try fallback_win.set_orientation(options.display_orientation.to_u8().to_u32())) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] warn: failed setting SDL3 orientation: ${e}")
+        }
+    }
+    .Ok((.Sdl3(move fallback_win), -1))
+}
+
 priv fn finish_wayland_window(
     options: hydraulics.core.Options,
     move wl_win: hydraulics.media.native.WaylandWindow,
@@ -2518,6 +2576,9 @@ priv fn run_mirror_on(
     let prepared_wl: PreparedWayland = .None
     defer prepared_wl.close()
 
+    let prepared_sdl3: PreparedSdl3 = .None
+    defer prepared_sdl3.close()
+
     let want_audio = !options.no_audio
     let want_control = !options.no_control
     let terminated_by_sig: Option<std.sys.Signal> = .None
@@ -2591,6 +2652,10 @@ priv fn run_mirror_on(
         if std.os.target() is .Linux && !(options.video_backend is .Sdl3) {
             if (try hydraulics.media.native.WaylandWindow.prepare(options.window_borderless)) is .Ok(wl_win) {
                 PreparedWayland.close(std.mem.replace(mut prepared_wl, .Ready(move wl_win)))
+            }
+        } else if !options.no_window && !options.no_playback && !options.no_video_playback {
+            if (try hydraulics.media.native.Sdl3Window.prepare(options.window_borderless)) is .Ok(sdl_win) {
+                PreparedSdl3.close(std.mem.replace(mut prepared_sdl3, .Ready(move sdl_win)))
             }
         }
         if conn_waker_opt is .Some(_) {
@@ -3038,7 +3103,10 @@ priv fn run_mirror_on(
                                 win_h = init_h
                                 let opened_res: Result<(ActiveWindow, i32), str> = match move std.mem.replace(mut prepared_wl, .None) {
                                     .Ready(wl_win) => finalize_prepared_wayland(options, move wl_win, device_title, win_w, win_h, mut poller)
-                                    .None => open_window_for_session(options, device_title, win_w, win_h, mut poller)
+                                    .None => match move std.mem.replace(mut prepared_sdl3, .None) {
+                                        .Ready(sdl_win) => finalize_prepared_sdl3(options, move sdl_win, device_title, win_w, win_h)
+                                        .None => open_window_for_session(options, device_title, win_w, win_h, mut poller)
+                                    }
                                 }
                                 match opened_res {
                                     .Ok((opened_win, opened_fd)) => {

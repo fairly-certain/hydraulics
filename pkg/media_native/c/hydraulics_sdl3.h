@@ -20,6 +20,20 @@ int32_t hyd_sdl3_probe_version(void);
 uint64_t hyd_sdl3_open(const char *title, uint32_t width, uint32_t height,
                        uint32_t *out_present_backend);
 
+/* Initializes SDL_INIT_VIDEO | SDL_INIT_GAMEPAD (gamepad best-effort), creates
+ * a hidden resizable HiDPI placeholder window (borderless when non-zero) and
+ * its renderer so GPU/Metal setup overlaps startup. Does not show the window
+ * or start text input until hyd_sdl3_map() is called. Writes HYD_PRESENT_SDL3
+ * to out_present_backend if non-NULL. Returns a non-zero opaque handle on
+ * success, or 0 on failure. */
+uint64_t hyd_sdl3_prepare(uint32_t borderless, uint32_t *out_present_backend);
+
+/* Updates title and size on a prepared SDL3 window, shows and raises it,
+ * starts text input, and marks it mapped so events are emitted.
+ * Returns 0 on success, -1 for invalid handle, -2 for invalid args or already
+ * mapped, or -3 on SDL failure. */
+int32_t hyd_sdl3_map(uint64_t handle, const char *title, uint32_t width, uint32_t height);
+
 /* Uploads and presents a BGRA8 frame using a persistent streaming SDL_Texture
  * (SDL_PIXELFORMAT_ARGB8888), recreating the texture only when width or height
  * changes. Draws centered with aspect preservation over a black clear and

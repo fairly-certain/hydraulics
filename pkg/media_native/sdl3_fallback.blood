@@ -17,6 +17,8 @@ pub enum Sdl3Error {
 pub extern service Sdl3Sys {
     fn probe_version() -> i32 = "hyd_sdl3_probe_version"
     fn open(title: std.ffi.CStr, width: u32, height: u32, @ptr mut out_present_backend: [u32]) -> u64 = "hyd_sdl3_open"
+    fn prepare(borderless: u32, @ptr mut out_present_backend: [u32]) -> u64 = "hyd_sdl3_prepare"
+    fn map(handle: u64, title: std.ffi.CStr, width: u32, height: u32) -> i32 = "hyd_sdl3_map"
     fn present_bgra(handle: u64, @ptr bgra: [u8], width: u32, height: u32, stride: u32, mut out_metrics: FrameMetrics) -> i32 = "hyd_sdl3_present_bgra"
     fn present_decoder_frame(handle: u64, vdec_handle: u64, mut out_metrics: FrameMetrics) -> i32 = "hyd_sdl3_present_decoder_frame"
     fn set_icon_rgba(handle: u64, @ptr rgba: [u8], width: u32, height: u32) -> i32 = "hyd_sdl3_set_icon_rgba"
@@ -112,6 +114,40 @@ pub fn Sdl3Window.open(title: str, width: u32, height: u32) -> Sdl3Window needs 
         handle: handle
         present_backend: backend[0]
     }
+}
+
+/// Initializes SDL3, creates a hidden resizable HiDPI placeholder window
+/// (borderless when `borderless` is true) and its renderer so GPU/Metal setup
+/// overlaps startup. Call `.map()` before presenting or polling events.
+pub fn Sdl3Window.prepare(borderless: bool) -> Sdl3Window needs { Sdl3Sys } fails { Sdl3Error } {
+    let backend: Vec<u32> = [PRESENT_NONE]
+    let flag: u32 = if borderless { 1 } else { 0 }
+    let handle = Sdl3Sys.prepare(flag, mut backend)
+    if handle == 0 {
+        fail .Unavailable
+    }
+    Sdl3Window {
+        handle: handle
+        present_backend: backend[0]
+    }
+}
+
+/// Updates the title and size on a prepared SDL3 window, shows and raises it,
+/// and starts text input so events begin flowing.
+pub fn Sdl3Window.map(win: Sdl3Window, title: str, width: u32, height: u32) needs { Sdl3Sys } fails { Sdl3Error } {
+    if win.handle == 0 {
+        fail .InvalidHandle
+    }
+    if !valid_dim(width, height) {
+        fail .InvalidArg
+    }
+    let rc = provide { std.mem.Arena } {
+        let c_title = std.ffi.CStr.from_str(title) catch {
+            std.Malformed { .. } => fail .InteriorNul
+        }
+        Sdl3Sys.map(win.handle, c_title, width, height)
+    }
+    check_status(rc)?
 }
 
 /// Returns whether this window still owns an open native handle.

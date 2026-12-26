@@ -78,6 +78,8 @@ typedef struct SDL_FRect {
 #define SDL_INIT_VIDEO   0x00000020u
 #define SDL_INIT_GAMEPAD 0x00002000u
 
+#define SDL_WINDOW_HIDDEN             UINT64_C(0x0000000000000008)
+#define SDL_WINDOW_BORDERLESS         UINT64_C(0x0000000000000010)
 #define SDL_WINDOW_RESIZABLE          UINT64_C(0x0000000000000020)
 #define SDL_WINDOW_HIGH_PIXEL_DENSITY UINT64_C(0x0000000000002000)
 
@@ -381,6 +383,8 @@ typedef struct HydSdl3Api {
     void (*destroy_window)(SDL_Window *window);
     SDL_WindowID (*get_window_id)(SDL_Window *window);
     bool (*get_window_size)(SDL_Window *window, int *w, int *h);
+    bool (*set_window_size)(SDL_Window *window, int w, int h);
+    bool (*show_window)(SDL_Window *window);
     bool (*set_window_title)(SDL_Window *window, const char *title);
     bool (*set_window_fullscreen)(SDL_Window *window, bool fullscreen);
     bool (*set_window_icon)(SDL_Window *window, SDL_Surface *icon);
@@ -459,6 +463,7 @@ typedef struct HydSdl3Ctx {
     uint32_t tex_h;
     uint32_t orientation;
     SDL_InitFlags init_flags;
+    bool mapped;
     bool text_input_started;
     bool relative_mouse;
     uint32_t mouse_buttons;
@@ -524,6 +529,8 @@ static bool ensure_sdl3_loaded_locked(bool require_full) {
         ok = load_sym(g_sdl.lib, "SDL_DestroyWindow", &g_sdl.destroy_window) && ok;
         ok = load_sym(g_sdl.lib, "SDL_GetWindowID", &g_sdl.get_window_id) && ok;
         ok = load_sym(g_sdl.lib, "SDL_GetWindowSize", &g_sdl.get_window_size) && ok;
+        ok = load_sym(g_sdl.lib, "SDL_SetWindowSize", &g_sdl.set_window_size) && ok;
+        ok = load_sym(g_sdl.lib, "SDL_ShowWindow", &g_sdl.show_window) && ok;
         ok = load_sym(g_sdl.lib, "SDL_SetWindowTitle", &g_sdl.set_window_title) && ok;
         ok = load_sym(g_sdl.lib, "SDL_SetWindowFullscreen", &g_sdl.set_window_fullscreen) && ok;
         ok = load_sym(g_sdl.lib, "SDL_SetWindowIcon", &g_sdl.set_window_icon) && ok;
@@ -741,19 +748,10 @@ int32_t hyd_sdl3_probe_version(void) {
     return (ver > 0) ? (int32_t)ver : 0;
 }
 
-uint64_t hyd_sdl3_open(const char *title, uint32_t width, uint32_t height,
-                       uint32_t *out_present_backend) {
-    if (out_present_backend != NULL) {
-        *out_present_backend = HYD_PRESENT_NONE;
-    }
-    if (title == NULL || width == 0u || height == 0u ||
-        width > HYD_SDL3_MAX_DIM || height > HYD_SDL3_MAX_DIM) {
-        return 0u;
-    }
-
-    pthread_mutex_lock(&g_sdl_mu);
+static uint64_t open_ctx_locked(const char *title, uint32_t width, uint32_t height,
+                                SDL_WindowFlags extra_flags, bool map_now,
+                                uint32_t *out_present_backend) {
     if (!ensure_sdl3_loaded_locked(true)) {
-        pthread_mutex_unlock(&g_sdl_mu);
         return 0u;
     }
 
@@ -765,7 +763,6 @@ uint64_t hyd_sdl3_open(const char *title, uint32_t width, uint32_t height,
         }
     }
     if (slot < 0) {
-        pthread_mutex_unlock(&g_sdl_mu);
         return 0u;
     }
 
@@ -775,13 +772,11 @@ uint64_t hyd_sdl3_open(const char *title, uint32_t width, uint32_t height,
 
     HydSdl3Ctx *ctx = (HydSdl3Ctx *)calloc(1u, sizeof(HydSdl3Ctx));
     if (ctx == NULL) {
-        pthread_mutex_unlock(&g_sdl_mu);
         return 0u;
     }
 
     if (!g_sdl.init_subsystem(SDL_INIT_VIDEO)) {
         free(ctx);
-        pthread_mutex_unlock(&g_sdl_mu);
         return 0u;
     }
     ctx->init_flags |= SDL_INIT_VIDEO;
@@ -790,12 +785,11 @@ uint64_t hyd_sdl3_open(const char *title, uint32_t width, uint32_t height,
         ctx->init_flags |= SDL_INIT_GAMEPAD;
     }
 
-    SDL_WindowFlags win_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    SDL_WindowFlags win_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | extra_flags;
     ctx->window = g_sdl.create_window(title, (int)width, (int)height, win_flags);
     if (ctx->window == NULL) {
         bool quit_sdl = (g_open_windows == 0u && !g_external_sdl_present);
         destroy_ctx_resources(ctx, quit_sdl);
-        pthread_mutex_unlock(&g_sdl_mu);
         return 0u;
     }
     ctx->window_id = g_sdl.get_window_id(ctx->window);
@@ -804,11 +798,15 @@ uint64_t hyd_sdl3_open(const char *title, uint32_t width, uint32_t height,
     if (ctx->renderer == NULL) {
         bool quit_sdl = (g_open_windows == 0u && !g_external_sdl_present);
         destroy_ctx_resources(ctx, quit_sdl);
-        pthread_mutex_unlock(&g_sdl_mu);
         return 0u;
     }
 
-    ctx->text_input_started = g_sdl.start_text_input(ctx->window);
+    if (map_now) {
+        ctx->text_input_started = g_sdl.start_text_input(ctx->window);
+        ctx->mapped = true;
+    } else {
+        ctx->mapped = false;
+    }
 
     uint64_t id = g_next_handle_id++;
     if (g_next_handle_id == 0u) {
@@ -821,9 +819,69 @@ uint64_t hyd_sdl3_open(const char *title, uint32_t width, uint32_t height,
     if (out_present_backend != NULL) {
         *out_present_backend = HYD_PRESENT_SDL3;
     }
+    return id;
+}
 
+uint64_t hyd_sdl3_open(const char *title, uint32_t width, uint32_t height,
+                       uint32_t *out_present_backend) {
+    if (out_present_backend != NULL) {
+        *out_present_backend = HYD_PRESENT_NONE;
+    }
+    if (title == NULL || width == 0u || height == 0u ||
+        width > HYD_SDL3_MAX_DIM || height > HYD_SDL3_MAX_DIM) {
+        return 0u;
+    }
+
+    pthread_mutex_lock(&g_sdl_mu);
+    uint64_t id = open_ctx_locked(title, width, height, 0u, true, out_present_backend);
     pthread_mutex_unlock(&g_sdl_mu);
     return id;
+}
+
+uint64_t hyd_sdl3_prepare(uint32_t borderless, uint32_t *out_present_backend) {
+    if (out_present_backend != NULL) {
+        *out_present_backend = HYD_PRESENT_NONE;
+    }
+    SDL_WindowFlags extra_flags = SDL_WINDOW_HIDDEN;
+    if (borderless != 0u) {
+        extra_flags |= SDL_WINDOW_BORDERLESS;
+    }
+
+    pthread_mutex_lock(&g_sdl_mu);
+    uint64_t id = open_ctx_locked("hydraulics", 480u, 854u, extra_flags, false, out_present_backend);
+    pthread_mutex_unlock(&g_sdl_mu);
+    return id;
+}
+
+int32_t hyd_sdl3_map(uint64_t handle, const char *title, uint32_t width, uint32_t height) {
+    if (title == NULL || width == 0u || height == 0u ||
+        width > HYD_SDL3_MAX_DIM || height > HYD_SDL3_MAX_DIM) {
+        return -2;
+    }
+
+    pthread_mutex_lock(&g_sdl_mu);
+    HydSdl3Ctx *ctx = lookup_ctx_locked(handle);
+    if (ctx == NULL || ctx->window == NULL) {
+        pthread_mutex_unlock(&g_sdl_mu);
+        return -1;
+    }
+    if (ctx->mapped) {
+        pthread_mutex_unlock(&g_sdl_mu);
+        return -2;
+    }
+    if (!g_sdl.set_window_title(ctx->window, title) ||
+        !g_sdl.set_window_size(ctx->window, (int)width, (int)height) ||
+        !g_sdl.show_window(ctx->window)) {
+        pthread_mutex_unlock(&g_sdl_mu);
+        return -3;
+    }
+    if (g_sdl.raise_window != NULL) {
+        (void)g_sdl.raise_window(ctx->window);
+    }
+    ctx->text_input_started = g_sdl.start_text_input(ctx->window);
+    ctx->mapped = true;
+    pthread_mutex_unlock(&g_sdl_mu);
+    return 0;
 }
 
 #if defined(__APPLE__)
@@ -1403,7 +1461,7 @@ int32_t hyd_sdl3_poll_events(uint64_t handle, HydInputEvent *out_events,
         pthread_mutex_unlock(&g_sdl_mu);
         return -1;
     }
-    if (out_events == NULL || max_events == 0u) {
+    if (!ctx->mapped || out_events == NULL || max_events == 0u) {
         pthread_mutex_unlock(&g_sdl_mu);
         return 0;
     }

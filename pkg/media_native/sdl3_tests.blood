@@ -43,6 +43,10 @@ test "sdl3 invalid and zero handles fail safely without crashing" {
         assert Sdl3Sys.pop_drop_path(0, mut clip_buf, 0) == -2
         assert Sdl3Sys.set_title(0, c"hydraulics") == -1
         assert Sdl3Sys.set_clipboard(0, c"hello") == -1
+        assert Sdl3Sys.map(0, c"hydraulics", 64, 64) == -1
+        assert Sdl3Sys.map(0xDEAD_BEEF, c"hydraulics", 64, 64) == -1
+        assert Sdl3Sys.map(0, c"hydraulics", 0, 64) == -2
+        assert Sdl3Sys.map(0, c"hydraulics", 64, 16_385) == -2
 
         Sdl3Sys.close(0)
         Sdl3Sys.close(0xDEAD_BEEF)
