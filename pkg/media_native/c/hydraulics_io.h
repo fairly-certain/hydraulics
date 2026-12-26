@@ -179,6 +179,21 @@ int32_t hyd_ipc_read_private_file_0600(const char *path, uint8_t *out_buf, uint3
  * Returns byte length excluding NUL (> 0), or HYD_IO_ERR_* (<= 0) on error. */
 int32_t hyd_resolve_exe_dir(char *out_buf, uint32_t out_cap);
 
+/* --- Fast PNG RGBA8 Encoder (dlopen libz, zero link-time -lz dependency) --- */
+
+/* Returns the worst-case PNG byte size for `width x height` RGBA8 pixels using
+ * dynamically loaded libz (`compressBound`), or 0 on invalid/overflowing dims
+ * or when libz is unavailable. */
+uint64_t hyd_png_encode_bound(uint32_t width, uint32_t height);
+
+/* Encodes `width x height` tightly packed RGBA8 pixels (`rgba_len >= w * h * 4`)
+ * into caller-owned `out_buf` (`out_cap` bytes) as a spec-compliant 8-bit RGBA PNG
+ * using dynamically loaded libz (`Z_BEST_SPEED`, Sub filter). Returns exact PNG
+ * byte length (> 0) on success, or HYD_IO_ERR_* (<= 0) on error/unavailable. */
+int32_t hyd_png_encode_rgba(const uint8_t *rgba, uint64_t rgba_len,
+                            uint32_t width, uint32_t height,
+                            uint8_t *out_buf, uint32_t out_cap);
+
 #ifdef __cplusplus
 }
 #endif

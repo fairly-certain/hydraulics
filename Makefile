@@ -13,10 +13,20 @@ test-c:
 	mkdir -p build
 	@if [ "$$(uname -s)" = "Linux" ]; then \
 		gcc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -fsanitize=address,undefined -Ipkg/media_native/c pkg/media_native/c/tests/test_wl_csd.c pkg/media_native/c/hydraulics_wl_csd.c -o build/test_wl_csd; \
+		extra_inc=""; \
+		if [ ! -f /usr/include/libavcodec/avcodec.h ] && [ -d pkg/media_native/c/sysroot_inc ]; then \
+			extra_inc="-Ipkg/media_native/c/sysroot_inc"; \
+		fi; \
+		gcc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -fsanitize=address,undefined -pthread -Ipkg/media_native/c $$extra_inc pkg/media_native/c/tests/test_png_encode.c pkg/media_native/c/hydraulics_io.c -ldl -o build/test_png_encode; \
 	else \
 		cc -std=c11 -Wall -Wextra -Werror -Ipkg/media_native/c pkg/media_native/c/tests/test_wl_csd.c pkg/media_native/c/hydraulics_wl_csd.c -o build/test_wl_csd; \
+		extra_inc=""; \
+		[ -d /opt/homebrew/include ] && extra_inc="$$extra_inc -I/opt/homebrew/include"; \
+		[ -d /usr/local/include ] && extra_inc="$$extra_inc -I/usr/local/include"; \
+		cc -std=c11 -Wall -Wextra -Werror -pthread -Ipkg/media_native/c $$extra_inc pkg/media_native/c/tests/test_png_encode.c pkg/media_native/c/hydraulics_io.c -o build/test_png_encode; \
 	fi
 	./build/test_wl_csd
+	./build/test_png_encode
 
 test-hyd1:
 	mkdir -p build
@@ -106,4 +116,4 @@ install: build
 	fi
 
 clean:
-	rm -f build/hydraulics build/test_wl_csd build/test_hyd_hyd1
+	rm -f build/hydraulics build/test_wl_csd build/test_png_encode build/test_hyd_hyd1

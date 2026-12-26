@@ -127,6 +127,15 @@ pub extern service IoSinkSys {
     fn ipc_chmod_0600(path: std.ffi.CStr) -> i32 = "hyd_ipc_chmod_0600"
     fn ipc_read_private_file_0600(path: std.ffi.CStr, @ptr mut out_buf: [u8], out_cap: u32) -> i32 = "hyd_ipc_read_private_file_0600"
     fn resolve_exe_dir(@ptr mut out_buf: [u8], out_cap: u32) -> i32 = "hyd_resolve_exe_dir"
+    fn png_encode_bound(width: u32, height: u32) -> u64 = "hyd_png_encode_bound"
+    fn png_encode_rgba(
+        @ptr rgba: [u8],
+        rgba_len: u64,
+        width: u32,
+        height: u32,
+        @ptr mut out_buf: [u8],
+        out_cap: u32
+    ) -> i32 = "hyd_png_encode_rgba"
 }
 
 /// Shareable foreign C shim for mutex-safe libusb ADB/AOA2 HID operations.
@@ -631,4 +640,36 @@ pub fn current_exe_dir() -> Option<str> needs { IoSinkSys } {
         .Ok(s) => .Some(s)
         .Err(_) => .None
     }
+}
+
+/// Encodes `width x height` tightly packed RGBA8 pixels (`width * height * 4` bytes)
+/// to a standard 8-bit PNG (RGB when opaque, RGBA otherwise) using dynamically loaded
+/// `libz` (`Z_BEST_SPEED`, Sub filter). Returns `.None` when `libz` is unavailable or
+/// inputs are invalid so callers can fall back cleanly to pure-Blood `image.png_encode`.
+pub fn png_encode_rgba_zlib(rgba: [u8], width: u32, height: u32) -> Option<Vec<u8>> needs { IoSinkSys } {
+    if !valid_io_dim(width, height) {
+        return .None
+    }
+    let expected = width.to_u64() * height.to_u64() * 4
+    if rgba.len() != expected {
+        return .None
+    }
+    let bound = IoSinkSys.png_encode_bound(width, height)
+    if bound == 0 || bound > 0x7FFF_FFFF {
+        return .None
+    }
+    let out: Vec<u8> = Vec.filled(bound, 0)
+    let written = IoSinkSys.png_encode_rgba(
+        rgba,
+        rgba.len(),
+        width,
+        height,
+        mut out,
+        bound.to_u32(),
+    )
+    if written <= 0 || written.to_u64() > bound {
+        return .None
+    }
+    out.truncate(written.to_u64())
+    .Some(move out)
 }

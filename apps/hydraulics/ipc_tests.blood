@@ -132,7 +132,7 @@ test "ipc json formatters produce valid newline-terminated JSON objects" {
 }
 
 test "ipc encode_and_write_snapshot writes PNG and JPEG atomically and validates inputs" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, hydraulics.media.native.IoSinkSys } {
         let dir = std.r#test.TempDir.with_prefix("hyd_snap_")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let w: u32 = 8
@@ -175,6 +175,75 @@ test "ipc encode_and_write_snapshot writes PNG and JPEG atomically and validates
         assert encode_and_write_snapshot(px.clone(), w, h, "${dir.path()}/no/such/dir/a.png", "png").is_err()
         assert encode_and_write_snapshot(px.clone(), w, h, "${dir.path()}/bad.bmp", "bmp").is_err()
         assert encode_and_write_snapshot([1, 2, 3], w, h, "${dir.path()}/short.png", "png").is_err()
+    }
+}
+
+priv fn make_test_ui_rgba(w: u32, h: u32, opaque: bool) -> Vec<u8> {
+    let n = w.to_u64() * h.to_u64() * 4
+    let px: Vec<u8> = Vec.with_capacity(n)
+    for y in 0..h {
+        let in_bar = y < h / 8 || y >= (h * 7) / 8
+        for x in 0..w {
+            let in_card = x >= w / 6 && x < (w * 5) / 6 && y >= h / 4 && y < (h * 3) / 4
+            let r: u8 = if in_bar {
+                32u8
+            } else if in_card {
+                ((x * 13 + y * 5) % 256).to_u8()
+            } else {
+                ((x * 3 + y * 7) % 256).to_u8()
+            }
+            let g: u8 = if in_bar {
+                48u8
+            } else if in_card {
+                ((x * 17 + y * 11) % 256).to_u8()
+            } else {
+                ((x * 5 + y * 13) % 256).to_u8()
+            }
+            let b: u8 = if in_bar {
+                72u8
+            } else {
+                ((x * 23 + y * 19) % 256).to_u8()
+            }
+            let a: u8 = if !opaque && ((x + y) % 17) == 0 { 192u8 } else { 255u8 }
+            px.push(r)
+            px.push(g)
+            px.push(b)
+            px.push(a)
+        }
+    }
+    px
+}
+
+test "ipc png_encode_rgba_zlib round-trips byte-exact RGBA8 pixels via image.png_decode" {
+    provide { hydraulics.media.native.IoSinkSys } {
+        let dims: Vec<(u32, u32)> = [(1u32, 1u32), (13u32, 7u32), (320u32, 240u32), (1080u32, 2340u32)]
+        for (w, h) in dims {
+            for opaque in [true, false] {
+                let rgba = make_test_ui_rgba(w, h, opaque)
+                let png = match hydraulics.media.native.png_encode_rgba_zlib(rgba.view_of(), w, h) {
+                    .Some(buf) => move buf
+                    .None => {
+                        assert false
+                        return
+                    }
+                }
+                assert png.len() > 57
+                assert png[0] == 0x89 && png[1] == 'P' && png[2] == 'N' && png[3] == 'G'
+                let expected_ct: u8 = if opaque { 2u8 } else { 6u8 }
+                assert png[25] == expected_ct
+                let decoded = image.png_decode(png.view_of(), image.Caps.default(), .Libpng)?
+                assert decoded.w == w
+                assert decoded.h == h
+                assert decoded.pixels.len() == rgba.len()
+                assert std.bytes.eq(decoded.pixels.view_of(), rgba.view_of())
+            }
+        }
+
+        // Invalid dimensions and truncated buffers must return None cleanly.
+        assert hydraulics.media.native.png_encode_rgba_zlib([], 0u32, 10u32) is .None
+        assert hydraulics.media.native.png_encode_rgba_zlib([], 10u32, 0u32) is .None
+        assert hydraulics.media.native.png_encode_rgba_zlib([], 16_385u32, 1u32) is .None
+        assert hydraulics.media.native.png_encode_rgba_zlib([1, 2, 3], 2u32, 2u32) is .None
     }
 }
 

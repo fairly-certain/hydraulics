@@ -2269,3 +2269,229 @@ int32_t hyd_resolve_exe_dir(char *out_buf, uint32_t out_cap) {
     out_buf[dir_len] = '\0';
     return (int32_t)dir_len;
 }
+
+/* ==========================================================================
+ * 6. Fast PNG RGBA8 Encoder (zlib via dlopen, zero link-time -lz dependency)
+ * ========================================================================== */
+
+#define HYD_PNG_FIXED_OVERHEAD 57u /* 8 sig + 25 IHDR + 12 IDAT hdr/crc + 12 IEND */
+#define HYD_ZLIB_OK            0
+#define HYD_ZLIB_BEST_SPEED    1
+
+typedef struct HydZlibApi {
+    pthread_mutex_t mu;
+    int tried;
+    int ok;
+    void *lib;
+    unsigned long (*crc32)(unsigned long crc, const unsigned char *buf, unsigned int len);
+    unsigned long (*compressBound)(unsigned long sourceLen);
+    int (*compress2)(unsigned char *dest, unsigned long *destLen,
+                     const unsigned char *source, unsigned long sourceLen, int level);
+} HydZlibApi;
+
+static HydZlibApi g_zlib = {
+    .mu = PTHREAD_MUTEX_INITIALIZER,
+};
+
+static int hyd_zlib_load(void) {
+    pthread_mutex_lock(&g_zlib.mu);
+    if (g_zlib.tried) {
+        int ok = g_zlib.ok;
+        pthread_mutex_unlock(&g_zlib.mu);
+        return ok;
+    }
+    g_zlib.tried = 1;
+
+#if defined(__APPLE__)
+    static const char *const k_zlib_candidates[] = {
+        "/usr/lib/libz.1.dylib",
+        "libz.dylib",
+        NULL,
+    };
+    void *lib = hyd_dlopen_first(k_zlib_candidates);
+#else
+    void *lib = dlopen("libz.so.1", RTLD_LAZY | RTLD_LOCAL);
+#endif
+    if (!lib) {
+        pthread_mutex_unlock(&g_zlib.mu);
+        return 0;
+    }
+
+    void *s_crc = dlsym(lib, "crc32");
+    void *s_bound = dlsym(lib, "compressBound");
+    void *s_comp2 = dlsym(lib, "compress2");
+    if (!s_crc || !s_bound || !s_comp2) {
+        dlclose(lib);
+        pthread_mutex_unlock(&g_zlib.mu);
+        return 0;
+    }
+
+    g_zlib.lib = lib;
+    memcpy(&g_zlib.crc32, &s_crc, sizeof(s_crc));
+    memcpy(&g_zlib.compressBound, &s_bound, sizeof(s_bound));
+    memcpy(&g_zlib.compress2, &s_comp2, sizeof(s_comp2));
+    g_zlib.ok = 1;
+    pthread_mutex_unlock(&g_zlib.mu);
+    return 1;
+}
+
+static void hyd_png_put_be32(uint8_t *dst, uint32_t v) {
+    dst[0] = (uint8_t)((v >> 24) & 0xFFu);
+    dst[1] = (uint8_t)((v >> 16) & 0xFFu);
+    dst[2] = (uint8_t)((v >> 8) & 0xFFu);
+    dst[3] = (uint8_t)(v & 0xFFu);
+}
+
+static uint32_t hyd_png_chunk_crc(const uint8_t type[4], const uint8_t *data, uint32_t len) {
+    unsigned long crc = g_zlib.crc32(0UL, NULL, 0u);
+    crc = g_zlib.crc32(crc, type, 4u);
+    if (len > 0u) {
+        crc = g_zlib.crc32(crc, data, (unsigned int)len);
+    }
+    return (uint32_t)(crc & 0xFFFFFFFFUL);
+}
+
+uint64_t hyd_png_encode_bound(uint32_t width, uint32_t height) {
+    if (width == 0u || height == 0u || width > HYD_IO_MAX_DIM || height > HYD_IO_MAX_DIM) {
+        return 0u;
+    }
+    uint64_t row_bytes = (uint64_t)width * 4u;
+    uint64_t filtered_len = (1u + row_bytes) * (uint64_t)height;
+    if (filtered_len == 0u || filtered_len > (uint64_t)ULONG_MAX || filtered_len > (uint64_t)SIZE_MAX) {
+        return 0u;
+    }
+    if (!hyd_zlib_load()) {
+        return 0u;
+    }
+    unsigned long bound = g_zlib.compressBound((unsigned long)filtered_len);
+    if ((uint64_t)bound > (uint64_t)UINT_MAX - 4u ||
+        (uint64_t)bound > (uint64_t)INT32_MAX - HYD_PNG_FIXED_OVERHEAD) {
+        return 0u;
+    }
+    return (uint64_t)HYD_PNG_FIXED_OVERHEAD + (uint64_t)bound;
+}
+
+int32_t hyd_png_encode_rgba(const uint8_t *rgba, uint64_t rgba_len,
+                            uint32_t width, uint32_t height,
+                            uint8_t *out_buf, uint32_t out_cap) {
+    if (!rgba || !out_buf) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    if (width == 0u || height == 0u || width > HYD_IO_MAX_DIM || height > HYD_IO_MAX_DIM) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    uint64_t row_bytes = (uint64_t)width * 4u;
+    uint64_t expected_rgba = row_bytes * (uint64_t)height;
+    if (rgba_len < expected_rgba || out_cap > (uint32_t)INT32_MAX) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    if (!hyd_zlib_load()) {
+        return HYD_IO_ERR_UNAVAILABLE;
+    }
+    uint64_t rgba_filtered_len = (1u + row_bytes) * (uint64_t)height;
+    if (rgba_filtered_len == 0u || rgba_filtered_len > (uint64_t)ULONG_MAX || rgba_filtered_len > (uint64_t)SIZE_MAX) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    unsigned long comp_bound = g_zlib.compressBound((unsigned long)rgba_filtered_len);
+    if ((uint64_t)comp_bound > (uint64_t)UINT_MAX - 4u ||
+        (uint64_t)comp_bound > (uint64_t)INT32_MAX - HYD_PNG_FIXED_OVERHEAD) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    if ((uint64_t)out_cap < (uint64_t)HYD_PNG_FIXED_OVERHEAD + (uint64_t)comp_bound) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+
+    /* Emit 3-byte RGB (color type 2) when every pixel is opaque; cuts scanline
+     * volume by 25% while decoding to identical RGBA8 (A=255). */
+    int is_opaque = 1;
+    uint64_t pixel_count = (uint64_t)width * (uint64_t)height;
+    for (uint64_t i = 0u; i < pixel_count; i++) {
+        if (rgba[i * 4u + 3u] != 0xFFu) {
+            is_opaque = 0;
+            break;
+        }
+    }
+
+    uint64_t dst_row_bytes = is_opaque ? ((uint64_t)width * 3u) : row_bytes;
+    uint64_t filtered_len = (1u + dst_row_bytes) * (uint64_t)height;
+    uint8_t *filtered = (uint8_t *)malloc((size_t)filtered_len);
+    if (!filtered) {
+        return HYD_IO_ERR_FAILED;
+    }
+
+    /* Apply PNG Sub filter (type 1) per scanline. */
+    uint8_t *dst_row = filtered;
+    const uint8_t *src_row = rgba;
+    if (is_opaque) {
+        for (uint32_t y = 0u; y < height; y++) {
+            dst_row[0] = 1u;
+            dst_row[1] = src_row[0];
+            dst_row[2] = src_row[1];
+            dst_row[3] = src_row[2];
+            for (uint32_t x = 1u; x < width; x++) {
+                const uint8_t *cur = src_row + (uint64_t)x * 4u;
+                const uint8_t *prev = cur - 4u;
+                uint8_t *out_px = dst_row + 1u + (uint64_t)x * 3u;
+                out_px[0] = (uint8_t)(cur[0] - prev[0]);
+                out_px[1] = (uint8_t)(cur[1] - prev[1]);
+                out_px[2] = (uint8_t)(cur[2] - prev[2]);
+            }
+            dst_row += 1u + dst_row_bytes;
+            src_row += row_bytes;
+        }
+    } else {
+        for (uint32_t y = 0u; y < height; y++) {
+            dst_row[0] = 1u;
+            memcpy(dst_row + 1u, src_row, 4u);
+            for (uint64_t x = 4u; x < row_bytes; x++) {
+                dst_row[1u + x] = (uint8_t)(src_row[x] - src_row[x - 4u]);
+            }
+            dst_row += 1u + dst_row_bytes;
+            src_row += row_bytes;
+        }
+    }
+
+    unsigned long comp_len = (unsigned long)(out_cap - HYD_PNG_FIXED_OVERHEAD);
+    int zrc = g_zlib.compress2(out_buf + 41u, &comp_len,
+                               filtered, (unsigned long)filtered_len,
+                               HYD_ZLIB_BEST_SPEED);
+    free(filtered);
+    if (zrc != HYD_ZLIB_OK ||
+        (uint64_t)comp_len > (uint64_t)UINT_MAX - 4u ||
+        (uint64_t)comp_len > (uint64_t)out_cap - HYD_PNG_FIXED_OVERHEAD) {
+        return HYD_IO_ERR_FAILED;
+    }
+
+    static const uint8_t k_png_sig[8] = {
+        0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au,
+    };
+    static const uint8_t k_ihdr[4] = {'I', 'H', 'D', 'R'};
+    static const uint8_t k_idat[4] = {'I', 'D', 'A', 'T'};
+    static const uint8_t k_iend[4] = {'I', 'E', 'N', 'D'};
+
+    memcpy(out_buf, k_png_sig, sizeof(k_png_sig));
+
+    hyd_png_put_be32(out_buf + 8u, 13u);
+    memcpy(out_buf + 12u, k_ihdr, 4u);
+    hyd_png_put_be32(out_buf + 16u, width);
+    hyd_png_put_be32(out_buf + 20u, height);
+    out_buf[24] = 8u; /* bit depth */
+    out_buf[25] = is_opaque ? 2u : 6u; /* color type: RGB if opaque else RGBA */
+    out_buf[26] = 0u; /* compression method: deflate */
+    out_buf[27] = 0u; /* filter method: adaptive 0 */
+    out_buf[28] = 0u; /* interlace method: none */
+    hyd_png_put_be32(out_buf + 29u, hyd_png_chunk_crc(k_ihdr, out_buf + 16u, 13u));
+
+    uint32_t idat_len = (uint32_t)comp_len;
+    hyd_png_put_be32(out_buf + 33u, idat_len);
+    memcpy(out_buf + 37u, k_idat, 4u);
+    hyd_png_put_be32(out_buf + 41u + (uint64_t)idat_len,
+                     hyd_png_chunk_crc(k_idat, out_buf + 41u, idat_len));
+
+    uint64_t iend_off = 45u + (uint64_t)idat_len;
+    hyd_png_put_be32(out_buf + iend_off, 0u);
+    memcpy(out_buf + iend_off + 4u, k_iend, 4u);
+    hyd_png_put_be32(out_buf + iend_off + 8u, hyd_png_chunk_crc(k_iend, NULL, 0u));
+
+    return (int32_t)(iend_off + 12u);
+}

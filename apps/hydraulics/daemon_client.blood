@@ -3175,7 +3175,7 @@ pub fn run_rpc_shot(options: hydraulics.core.Options) -> u8 needs {
         options.rpc_out_path.clone()
     }
     let byte_count: u64 = if parsed.format == "rgba" {
-        let encoded = match encode_snapshot_bytes(
+        let encoded = match encode_snapshot_bytes_native(
             move parsed.image_bytes,
             parsed.width,
             parsed.height,
