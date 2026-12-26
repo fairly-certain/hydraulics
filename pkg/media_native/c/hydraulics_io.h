@@ -168,6 +168,12 @@ int32_t hyd_ipc_harden_dir(const char *path);
  * then sets its permissions to 0600. Returns 0 or HYD_IO_ERR_*. */
 int32_t hyd_ipc_chmod_0600(const char *path);
 
+/* Atomically opens `path` with O_RDONLY | O_NOFOLLOW | O_CLOEXEC, verifies via
+ * fstat that it is a regular file owned by geteuid() with exact mode 0600 and
+ * size in [1, out_cap], and reads its exact contents into `out_buf`.
+ * Returns bytes read (> 0) on success, or HYD_IO_ERR_* (<= 0) on rejection. */
+int32_t hyd_ipc_read_private_file_0600(const char *path, uint8_t *out_buf, uint32_t out_cap);
+
 /* Resolves the symlink-resolved directory containing the running executable
  * into `out_buf` (NUL-terminated; `out_cap` must include space for the NUL).
  * Returns byte length excluding NUL (> 0), or HYD_IO_ERR_* (<= 0) on error. */

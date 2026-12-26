@@ -90,6 +90,16 @@ priv fn budget_hyd1_decode_rpc_header(raw: [u8]) -> Hyd1RpcHeader fails { WireEr
     decode_hyd1_rpc_header(raw)?
 }
 
+@budget(max_heap_allocs: 0)
+priv fn budget_hyd1_encode_snapshot_header(hdr: Hyd1SnapshotHeader, mut out: std.bytes.Bytes) {
+    encode_hyd1_snapshot_header(hdr, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_hyd1_decode_snapshot_header(raw: [u8]) -> Hyd1SnapshotHeader fails { WireError } {
+    decode_hyd1_snapshot_header(raw)?
+}
+
 // ---------------------------------------------------------------------------
 // Locked constant assertions
 // ---------------------------------------------------------------------------
@@ -156,6 +166,11 @@ test "hyd1 locked constants and TLV tag numbering match spec" {
     assert HYD1_RPC_OPEN_URL == 13
     assert HYD1_RPC_LAUNCH_APP == 14
     assert HYD1_RPC_DEVICE_INFO == 15
+
+    assert HYD1_SNAP_HEADER_LEN == 12
+    assert HYD1_SNAP_FMT_PNG == 1
+    assert HYD1_SNAP_FMT_JPEG == 2
+    assert HYD1_SNAP_FMT_RGBA == 3
 
     assert HYD1_TLV_VIDEO == 0x0001
     assert HYD1_TLV_AUDIO == 0x0002
@@ -535,6 +550,38 @@ test "hyd1 media meta, reset, stream ctrl, ping, pong, rpc header round-trip zer
     buf.push_bytes(b"pngdata")
     assert budget_hyd1_decode_rpc_header(buf.view_of())? == rpc
     assert (try decode_hyd1_rpc_header(buf.view_of()[0..3])) is .Err(.Truncated)
+}
+
+test "hyd1 snapshot header round-trips big-endian zero-alloc and rejects malformed bytes" {
+    let buf = std.bytes.Bytes.with_capacity(32)
+    let png = Hyd1SnapshotHeader { width: 1080, height: 2400, format: HYD1_SNAP_FMT_PNG }
+    budget_hyd1_encode_snapshot_header(png, mut buf)
+    let want: [u8; 12] = [0x00, 0x00, 0x04, 0x38, 0x00, 0x00, 0x09, 0x60, 0x01, 0x00, 0x00, 0x00]
+    assert buf.view_of().eq(want)
+    assert budget_hyd1_decode_snapshot_header(buf.view_of())? == png
+
+    // Trailing image bytes allowed after 12-byte header
+    buf.push_bytes([0x89, 0x50, 0x4e, 0x47])
+    assert budget_hyd1_decode_snapshot_header(buf.view_of())? == png
+
+    // JPEG variant
+    buf.clear()
+    let jpg = Hyd1SnapshotHeader { width: 720, height: 1280, format: HYD1_SNAP_FMT_JPEG }
+    budget_hyd1_encode_snapshot_header(jpg, mut buf)
+    assert budget_hyd1_decode_snapshot_header(buf.view_of())? == jpg
+
+    // RGBA8 variant
+    buf.clear()
+    let rgba = Hyd1SnapshotHeader { width: 1080, height: 2400, format: HYD1_SNAP_FMT_RGBA }
+    budget_hyd1_encode_snapshot_header(rgba, mut buf)
+    assert budget_hyd1_decode_snapshot_header(buf.view_of())? == rgba
+
+    // Truncated, bad format code, non-zero reserved bytes
+    assert (try decode_hyd1_snapshot_header(want[0..11])) is .Err(.Truncated)
+    assert (try decode_hyd1_snapshot_header([0, 0, 4, 56, 0, 0, 9, 96, 0, 0, 0, 0])) is .Err(.InvalidHeader)
+    assert (try decode_hyd1_snapshot_header([0, 0, 4, 56, 0, 0, 9, 96, 4, 0, 0, 0])) is .Err(.InvalidHeader)
+    assert (try decode_hyd1_snapshot_header([0, 0, 4, 56, 0, 0, 9, 96, 1, 1, 0, 0])) is .Err(.InvalidHeader)
+    assert (try decode_hyd1_snapshot_header([0, 0, 4, 56, 0, 0, 9, 96, 1, 0, 0, 1])) is .Err(.InvalidHeader)
 }
 
 // ---------------------------------------------------------------------------

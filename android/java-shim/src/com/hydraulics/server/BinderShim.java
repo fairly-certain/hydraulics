@@ -718,22 +718,39 @@ final class BinderShim {
             } catch (ReflectiveOperationException e) { Log.w("removeContentProviderExternal failed", e); }
         }
 
+        int startActivityWithResult(Intent intent, Bundle opts) throws Throwable {
+            if (startActM == null) {
+                startActM = mgr.getClass().getMethod("startActivityAsUser", Class.forName("android.app.IApplicationThread"),
+                        String.class, Intent.class, String.class, IBinder.class, String.class,
+                        int.class, int.class, Class.forName("android.app.ProfilerInfo"), Bundle.class, int.class);
+            }
+            try {
+                Object res = startActM.invoke(mgr, null, FakeContext.PACKAGE_NAME, intent, null, null, null, 0, 0, null, opts, -2);
+                return (res instanceof Integer) ? (Integer) res : -1;
+            } catch (InvocationTargetException e) {
+                throw e.getCause() != null ? e.getCause() : e;
+            }
+        }
+
         void startActivity(Intent intent, Bundle opts) {
             try {
-                if (startActM == null) {
-                    startActM = mgr.getClass().getMethod("startActivityAsUser", Class.forName("android.app.IApplicationThread"),
-                            String.class, Intent.class, String.class, IBinder.class, String.class,
-                            int.class, int.class, Class.forName("android.app.ProfilerInfo"), Bundle.class, int.class);
-                }
-                startActM.invoke(mgr, null, FakeContext.PACKAGE_NAME, intent, null, null, null, 0, 0, null, opts, -2);
+                startActivityWithResult(intent, opts);
             } catch (Throwable t) { Log.e("startActivity failed", t); }
         }
 
-        void forceStopPackage(String pkg) {
+        boolean forceStopPackageChecked(String pkg) {
             try {
                 if (stopPkgM == null) { stopPkgM = mgr.getClass().getMethod("forceStopPackage", String.class, int.class); }
                 stopPkgM.invoke(mgr, pkg, -2);
-            } catch (Throwable t) { Log.e("forceStopPackage failed", t); }
+                return true;
+            } catch (Throwable t) {
+                Log.e("forceStopPackage failed", t);
+                return false;
+            }
+        }
+
+        void forceStopPackage(String pkg) {
+            forceStopPackageChecked(pkg);
         }
 
         void sendBroadcast(Intent intent) {

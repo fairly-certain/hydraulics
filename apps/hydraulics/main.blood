@@ -1,7 +1,7 @@
 namespace hydraulics
 
 priv fn usage_text() -> str {
-    "Usage: hydraulics [OPTIONS]\n  -h, --help                   Show this help message\n  -v, --version                Show version information\n      --list-sessions          List live hydraulics sessions\n      --focus-serial <serial>  Raise window of live session for <serial>\n      --json                   Format --list-sessions output as JSON\n      --list-encoders          List device video/audio encoders and exit\n      --list-displays          List device displays and exit\n      --list-cameras           List device cameras and exit\n      --list-camera-sizes      List device camera sizes and exit\n      --list-apps              List installed device apps and exit\n      --bench <name> <iters> [--time]\n                               Run paired C-oracle benchmark workload\n      --no-window              Run headless stream loopback\n      --no-playback            Disable video and audio playback\n      --no-video-playback      Disable video playback\n      --no-audio-playback      Disable audio playback\n      --no-video               Disable video capture (audio-only)\n      --no-audio               Disable audio stream\n      --no-control             Disable control socket\n      --probe-stream           Headless stream probe without window playback\n      --probe-usb              Probe libusb direct-USB ADB readiness (JSON) and exit\n  -s, --serial <serial>        Target ADB device serial\n  -d, --select-usb             Target the single online USB device\n  -e, --select-tcpip           Target the single online TCP/IP/mDNS/emulator device\n      --peer <ssh-host>        Forward remote ADB (127.0.0.1:5037) over OpenSSH ControlMaster\n      --direct-usb             Use direct USB ADB bulk transport (libusb) with ADB fallback\n      --otg                    Run AOA2 HID keyboard/mouse over direct USB\n      --video-backend=<name>   auto|vulkan|vulkan-wayland|sdl3\n      --video-codec=<codec>    h264|h265|av1|vp8|vp9\n      --audio-backend=<name>   auto|pipewire|sdl3|null\n      --audio-buffer=<ms>      Target audio playback buffer in ms\n      --hwdec=<mode>           auto|vulkan-video|vaapi|disabled\n      --record=<file>          Record stream to file\n      --record-format=<fmt>    auto|mkv|mp4|mka|m4a|opus|flac|wav\n      --v4l2-sink=<path>       Output decoded frames to Linux V4L2 device\n  -x, --flex-display           Resize virtual display with host window\n  -S, --turn-screen-off        Turn device screen off after connecting\n      --power-off-on-close     Turn device screen off on clean exit\n      --telemetry              Print JSON latency summary on exit\n      --time-limit=<secs>      Stop streaming after <secs> seconds\n      --print-fps              Print FPS samples while streaming\n      --no-daemon              Bypass resident HYD1 daemon (legacy v1 direct launch)\n      --no-abr                 Disable closed-loop adaptive bitrate control\n      --daemon-idle-ms=<ms>    Resident daemon idle exit timeout (5000..3600000)\n      --daemon-start           Ensure resident HYD1 daemon is running (JSON)\n      --daemon-status          Query resident HYD1 daemon status (JSON)\n      --daemon-stop            Stop resident HYD1 daemon cleanly (JSON)\n      --server-path=<path>     Path to scrcpy-server jar (or $$SCRCPY_SERVER_PATH)\n"
+    "Usage: hydraulics [SUBCOMMAND] [OPTIONS]\n\nSubcommands:\n  shot [--out PATH] [--format png|jpeg] [--quality N] [--max-size N] [--display-id N] [--json]\n  ui [--display-id N] [--max-depth N] [--max-nodes N] [--include-invisible] [--json]\n  input tap <X> <Y> [--display-id N] [--json]\n  input swipe <X1> <Y1> <X2> <Y2> [DURATION_MS] [--display-id N] [--json]\n  input text <TEXT> [--display-id N] [--json]\n  input key <KEY_NAME_OR_CODE> [--display-id N] [--json]\n  open <URL> [--display-id N] [--json]\n  launch <PACKAGE> [--force-stop] [--display-id N] [--json]\n  device-info [--json]\n  daemon <status|start|stop> [--daemon-idle-ms N] [--json]\n\nOptions:\n  -h, --help                   Show this help message\n  -v, --version                Show version information\n      --list-sessions          List live hydraulics sessions\n      --focus-serial <serial>  Raise window of live session for <serial>\n      --json                   Format output as JSON\n      --list-encoders          List device video/audio encoders and exit\n      --list-displays          List device displays and exit\n      --list-cameras           List device cameras and exit\n      --list-camera-sizes      List device camera sizes and exit\n      --list-apps              List installed device apps and exit\n      --bench <name> <iters> [--time]\n                               Run paired C-oracle benchmark workload\n      --no-window              Run headless stream loopback\n      --no-playback            Disable video and audio playback\n      --no-video-playback      Disable video playback\n      --no-audio-playback      Disable audio playback\n      --no-video               Disable video capture (audio-only)\n      --no-audio               Disable audio stream\n      --no-control             Disable control socket\n      --probe-stream           Headless stream probe without window playback\n      --probe-usb              Probe libusb direct-USB ADB readiness (JSON) and exit\n  -s, --serial <serial>        Target ADB device serial\n  -d, --select-usb             Target the single online USB device\n  -e, --select-tcpip           Target the single online TCP/IP/mDNS/emulator device\n      --peer <ssh-host>        Forward remote ADB (127.0.0.1:5037) over OpenSSH ControlMaster\n      --direct-usb             Use direct USB ADB bulk transport (libusb) with ADB fallback\n      --otg                    Run AOA2 HID keyboard/mouse over direct USB\n      --video-backend=<name>   auto|vulkan|vulkan-wayland|sdl3\n      --video-codec=<codec>    h264|h265|av1|vp8|vp9\n      --audio-backend=<name>   auto|pipewire|sdl3|null\n      --audio-buffer=<ms>      Target audio playback buffer in ms\n      --hwdec=<mode>           auto|vulkan-video|vaapi|disabled\n      --record=<file>          Record stream to file\n      --record-format=<fmt>    auto|mkv|mp4|mka|m4a|opus|flac|wav\n      --v4l2-sink=<path>       Output decoded frames to Linux V4L2 device\n  -x, --flex-display           Resize virtual display with host window\n  -S, --turn-screen-off        Turn device screen off after connecting\n      --power-off-on-close     Turn device screen off on clean exit\n      --telemetry              Print JSON latency summary on exit\n      --time-limit=<secs>      Stop streaming after <secs> seconds\n      --print-fps              Print FPS samples while streaming\n      --no-daemon              Bypass resident HYD1 daemon (legacy v1 direct launch)\n      --no-abr                 Disable closed-loop adaptive bitrate control\n      --daemon-idle-ms=<ms>    Resident daemon idle exit timeout (5000..3600000)\n      --daemon-start           Ensure resident HYD1 daemon is running (JSON)\n      --daemon-status          Query resident HYD1 daemon status (JSON)\n      --daemon-stop            Stop resident HYD1 daemon cleanly (JSON)\n      --server-path=<path>     Path to scrcpy-server jar (or $$SCRCPY_SERVER_PATH)\n"
 }
 
 pub fn bytes_contains(haystack: [u8], needle: [u8]) -> bool {
@@ -288,6 +288,18 @@ priv fn close_peer_tunnel_opt(move opt: Option<hydraulics.adb.SshPeerTunnel>) ne
     }
 }
 
+priv fn args_want_json(args: [str]) -> bool {
+    for a in args {
+        if a == "--" {
+            break
+        }
+        if a == "--json" {
+            return true
+        }
+    }
+    false
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -298,7 +310,11 @@ pub fn main() -> u8 {
         let (cli_args, server_path) = match extract_server_path(args) {
             .Ok(pair) => pair
             .Err(msg) => {
-                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                if args_want_json(args.view_of()) {
+                    let _ = emit_rpc_error(true, "invalid_config", .PreDispatch, msg)
+                } else {
+                    std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                }
                 return 2
             }
         }
@@ -315,7 +331,11 @@ pub fn main() -> u8 {
                 0
             }
             .Err(msg) => {
-                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                if args_want_json(cli_args.view_of()) {
+                    let _ = emit_rpc_error(true, "invalid_config", .PreDispatch, msg)
+                } else {
+                    std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                }
                 2
             }
             .Ok { options, .. } => {
@@ -331,6 +351,7 @@ pub fn main() -> u8 {
                     }
                 }
                 let will_mirror = options.daemon_cmd.is_empty()
+                    && options.rpc_cmd.is_empty()
                     && options.list_flags() == 0
                     && !options.otg
                     && !options.no_window
@@ -338,6 +359,7 @@ pub fn main() -> u8 {
                     && !options.no_playback
                     && !options.no_video_playback
                 let will_headless = options.daemon_cmd.is_empty()
+                    && options.rpc_cmd.is_empty()
                     && options.list_flags() == 0
                     && !options.otg
                     && (options.no_window || options.headless_probe || options.no_playback || options.no_video_playback)
@@ -368,7 +390,11 @@ pub fn main() -> u8 {
                             if cancelled_by is .Some(sig) {
                                 return (128 + sig.number()).to_u8()
                             }
-                            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                            if !options.rpc_cmd.is_empty() && options.json_output {
+                                let _ = emit_rpc_error(true, "daemon_unavailable", .PreDispatch, msg)
+                            } else {
+                                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                            }
                             return 1
                         }
                     }
@@ -397,6 +423,26 @@ pub fn main() -> u8 {
                 if options.daemon_cmd == "start" {
                     let rc = provide { hydraulics.media.native.IoSinkSys } {
                         run_daemon_start(options)
+                    }
+                    if poll_signal_opt(sig_watcher_opt) is .Some(sig) {
+                        return (128 + sig.number()).to_u8()
+                    }
+                    return rc
+                }
+                if !options.rpc_cmd.is_empty() {
+                    let rc = provide { hydraulics.media.native.IoSinkSys } {
+                        match options.rpc_cmd {
+                            "shot" => run_rpc_shot(options)
+                            "ui" => run_rpc_ui(options)
+                            "input" => run_rpc_input(options)
+                            "open" => run_rpc_open_url(options)
+                            "launch" => run_rpc_launch_app(options)
+                            "device-info" => run_rpc_device_info(options)
+                            _ => {
+                                std.sys.Stdio.eprintln("[hydraulics] error: unknown subcommand: ${options.rpc_cmd}")
+                                2
+                            }
+                        }
                     }
                     if poll_signal_opt(sig_watcher_opt) is .Some(sig) {
                         return (128 + sig.number()).to_u8()

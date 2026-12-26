@@ -275,6 +275,12 @@ HYD1_SHARED_CONST_NAMES: dict[str, tuple[str, str, str]] = {
     "HYD1_RPC_PING": ("HYD1_RPC_PING", "HYD1_RPC_PING", "HYD1_RPC_PING"),
     "HYD1_RPC_STATUS": ("HYD1_RPC_STATUS", "HYD1_RPC_STATUS", "HYD1_RPC_STATUS"),
     "HYD1_RPC_SHUTDOWN": ("HYD1_RPC_SHUTDOWN", "HYD1_RPC_SHUTDOWN", "HYD1_RPC_SHUTDOWN"),
+    "HYD1_RPC_SNAPSHOT": ("HYD1_RPC_SNAPSHOT", "HYD1_RPC_SNAPSHOT", "HYD1_RPC_SNAPSHOT"),
+    "HYD1_RPC_UI_TREE": ("HYD1_RPC_UI_TREE", "HYD1_RPC_UI_TREE", "HYD1_RPC_UI_TREE"),
+    "HYD1_RPC_INPUT": ("HYD1_RPC_INPUT", "HYD1_RPC_INPUT", "HYD1_RPC_INPUT"),
+    "HYD1_RPC_OPEN_URL": ("HYD1_RPC_OPEN_URL", "HYD1_RPC_OPEN_URL", "HYD1_RPC_OPEN_URL"),
+    "HYD1_RPC_LAUNCH_APP": ("HYD1_RPC_LAUNCH_APP", "HYD1_RPC_LAUNCH_APP", "HYD1_RPC_LAUNCH_APP"),
+    "HYD1_RPC_DEVICE_INFO": ("HYD1_RPC_DEVICE_INFO", "HYD1_RPC_DEVICE_INFO", "HYD1_RPC_DEVICE_INFO"),
     # 41 TLV config tags (0x0001..0x0029)
     **{
         name: (name, name, name)
@@ -324,15 +330,8 @@ HYD1_SHARED_CONST_NAMES: dict[str, tuple[str, str, str]] = {
     },
 }
 
-# RPC opcodes currently locked in pkg/proto/hyd1.blood; checked for cross-file parity if defined in C/Java.
-HYD1_EXTENDED_RPC_OPCODES: dict[str, int] = {
-    "HYD1_RPC_SNAPSHOT": 10,
-    "HYD1_RPC_UI_TREE": 11,
-    "HYD1_RPC_INPUT": 12,
-    "HYD1_RPC_OPEN_URL": 13,
-    "HYD1_RPC_LAUNCH_APP": 14,
-    "HYD1_RPC_DEVICE_INFO": 15,
-}
+# RPC opcodes currently locked only in pkg/proto/hyd1.blood (all 9 opcodes are now 3-way synced).
+HYD1_EXTENDED_RPC_OPCODES: dict[str, int] = {}
 
 # Pairwise fixed-length constants that exist in two of the three files.
 HYD1_PAIRWISE_CONSTS: tuple[tuple[str, str, str, str, str], ...] = (
@@ -481,8 +480,7 @@ def check_hyd1_contract(
     if not errors:
         print(
             f"[check-contracts] HYD1 sync OK "
-            f"({len(HYD1_SHARED_CONST_NAMES)} 3-way constants, {len(tlv_names)} TLV tags, "
-            f"{len(HYD1_EXTENDED_RPC_OPCODES)} extended Blood RPC opcodes)"
+            f"({len(HYD1_SHARED_CONST_NAMES)} 3-way constants, {len(tlv_names)} TLV tags)"
         )
     return errors
 

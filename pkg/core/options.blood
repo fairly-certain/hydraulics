@@ -485,6 +485,24 @@ pub struct Options {
     pub daemon_cmd: str = ""
     pub peer: str = ""
     pub peer_adb_port: u16 = 0
+
+    // Wave 3 subcommand options (HYD1 RPC commands)
+    pub rpc_cmd: str = ""
+    pub rpc_out_path: str = ""
+    pub rpc_format: str = "png"
+    pub rpc_quality: u32 = 90
+    pub rpc_max_depth: u32 = 48
+    pub rpc_max_nodes: u32 = 2000
+    pub rpc_include_invisible: bool = false
+    pub rpc_input_kind: str = ""
+    pub rpc_x1: i32 = 0
+    pub rpc_y1: i32 = 0
+    pub rpc_x2: i32 = 0
+    pub rpc_y2: i32 = 0
+    pub rpc_duration_ms: u32 = 250
+    pub rpc_keycode: i32 = 0
+    pub rpc_text: str = ""
+    pub rpc_force_stop: bool = false
 }
 
 /// Returns default scrcpy v5.2 + hydraulics options.

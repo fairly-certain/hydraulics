@@ -72,9 +72,15 @@ extern "C" {
 #define HYD1_CAP_PAUSE_RESUME 0x0020u
 
 /* RPC opcodes */
-#define HYD1_RPC_PING     1u
-#define HYD1_RPC_STATUS   2u
-#define HYD1_RPC_SHUTDOWN 3u
+#define HYD1_RPC_PING        1u
+#define HYD1_RPC_STATUS      2u
+#define HYD1_RPC_SHUTDOWN    3u
+#define HYD1_RPC_SNAPSHOT    10u
+#define HYD1_RPC_UI_TREE     11u
+#define HYD1_RPC_INPUT       12u
+#define HYD1_RPC_OPEN_URL    13u
+#define HYD1_RPC_LAUNCH_APP  14u
+#define HYD1_RPC_DEVICE_INFO 15u
 
 /* TLV config tags (u16 tag + u16 len + value) */
 #define HYD1_TLV_VIDEO              0x0001u

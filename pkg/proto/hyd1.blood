@@ -29,6 +29,10 @@ pub const HYD1_STREAM_CTRL_LEN: u64 = 9
 pub const HYD1_PING_LEN: u64 = 8
 pub const HYD1_PONG_LEN: u64 = 16
 pub const HYD1_RPC_HEADER_LEN: u64 = 4
+pub const HYD1_SNAP_HEADER_LEN: u64 = 12
+pub const HYD1_SNAP_FMT_PNG: u8 = 1
+pub const HYD1_SNAP_FMT_JPEG: u8 = 2
+pub const HYD1_SNAP_FMT_RGBA: u8 = 3
 
 priv const HYD1_CLIENT_HELLO_FIXED_LEN: u64 = 30
 priv const HYD1_SERVER_HELLO_FIXED_LEN: u64 = 32
@@ -853,6 +857,43 @@ pub fn decode_hyd1_rpc_header(raw: [u8]) -> Hyd1RpcHeader fails { WireError } {
         opcode: std.bytes.load_u16_be(raw, 0)
         status: std.bytes.load_u16_be(raw, 2)
     }
+}
+
+/// 12-byte big-endian snapshot RPC response header:
+/// `[width: u32 BE, height: u32 BE, format_code: u8, reserved0: u8, reserved1: u16 BE]`.
+@derive(Copy, Eq, Show)
+pub struct Hyd1SnapshotHeader {
+    pub width: u32
+    pub height: u32
+    pub format: u8
+}
+
+/// Encodes `Hyd1SnapshotHeader` (12B BE) into `out` without allocating when reserved.
+@budget(max_heap_allocs: 0)
+pub fn encode_hyd1_snapshot_header(hdr: Hyd1SnapshotHeader, mut out: std.bytes.Bytes) {
+    out.push_u32_be(hdr.width)
+    out.push_u32_be(hdr.height)
+    out.push_byte(hdr.format)
+    out.push_byte(0)
+    out.push_u16_be(0)
+}
+
+/// Decodes `Hyd1SnapshotHeader` (12B BE) from the start of `raw` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn decode_hyd1_snapshot_header(raw: [u8]) -> Hyd1SnapshotHeader fails { WireError } {
+    if raw.len() < HYD1_SNAP_HEADER_LEN {
+        fail .Truncated
+    }
+    let width = std.bytes.load_u32_be(raw, 0)
+    let height = std.bytes.load_u32_be(raw, 4)
+    let format = raw[8]
+    if format != HYD1_SNAP_FMT_PNG && format != HYD1_SNAP_FMT_JPEG && format != HYD1_SNAP_FMT_RGBA {
+        fail .InvalidHeader
+    }
+    if raw[9] != 0 || std.bytes.load_u16_be(raw, 10) != 0 {
+        fail .InvalidHeader
+    }
+    Hyd1SnapshotHeader { width, height, format }
 }
 
 // ---------------------------------------------------------------------------

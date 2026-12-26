@@ -483,3 +483,236 @@ test "cli wave 2 peer option and strict ssh host validation" {
         _ => assert false
     }
 }
+
+test "cli wave 3 resolve_android_keycode covers decimals, names, KEYCODE_ prefix, and rejects invalid" {
+    assert resolve_android_keycode("0") == .Some(0)
+    assert resolve_android_keycode("66") == .Some(66)
+    assert resolve_android_keycode("2147483647") == .Some(2_147_483_647)
+    assert resolve_android_keycode("2147483648") is .None
+    assert resolve_android_keycode("-1") is .None
+    assert resolve_android_keycode("+3") is .None
+    assert resolve_android_keycode("") is .None
+
+    assert resolve_android_keycode("home") == .Some(3)
+    assert resolve_android_keycode("HOME") == .Some(3)
+    assert resolve_android_keycode("KEYCODE_HOME") == .Some(3)
+    assert resolve_android_keycode("keycode_back") == .Some(4)
+    assert resolve_android_keycode("call") == .Some(5)
+    assert resolve_android_keycode("endcall") == .Some(6)
+    assert resolve_android_keycode("up") == .Some(19)
+    assert resolve_android_keycode("dpad_up") == .Some(19)
+    assert resolve_android_keycode("down") == .Some(20)
+    assert resolve_android_keycode("dpad_down") == .Some(20)
+    assert resolve_android_keycode("left") == .Some(21)
+    assert resolve_android_keycode("dpad_left") == .Some(21)
+    assert resolve_android_keycode("right") == .Some(22)
+    assert resolve_android_keycode("dpad_right") == .Some(22)
+    assert resolve_android_keycode("center") == .Some(23)
+    assert resolve_android_keycode("dpad_center") == .Some(23)
+    assert resolve_android_keycode("vol_up") == .Some(24)
+    assert resolve_android_keycode("volume_up") == .Some(24)
+    assert resolve_android_keycode("vol_down") == .Some(25)
+    assert resolve_android_keycode("volume_down") == .Some(25)
+    assert resolve_android_keycode("power") == .Some(26)
+    assert resolve_android_keycode("camera") == .Some(27)
+    assert resolve_android_keycode("clear") == .Some(28)
+    assert resolve_android_keycode("tab") == .Some(61)
+    assert resolve_android_keycode("space") == .Some(62)
+    assert resolve_android_keycode("enter") == .Some(66)
+    assert resolve_android_keycode("del") == .Some(67)
+    assert resolve_android_keycode("backspace") == .Some(67)
+    assert resolve_android_keycode("menu") == .Some(82)
+    assert resolve_android_keycode("search") == .Some(84)
+    assert resolve_android_keycode("play_pause") == .Some(85)
+    assert resolve_android_keycode("media_next") == .Some(87)
+    assert resolve_android_keycode("media_prev") == .Some(88)
+    assert resolve_android_keycode("page_up") == .Some(92)
+    assert resolve_android_keycode("page_down") == .Some(93)
+    assert resolve_android_keycode("esc") == .Some(111)
+    assert resolve_android_keycode("escape") == .Some(111)
+    assert resolve_android_keycode("forward_del") == .Some(112)
+    assert resolve_android_keycode("move_home") == .Some(122)
+    assert resolve_android_keycode("move_end") == .Some(123)
+    assert resolve_android_keycode("mute") == .Some(164)
+    assert resolve_android_keycode("volume_mute") == .Some(164)
+    assert resolve_android_keycode("recent") == .Some(187)
+    assert resolve_android_keycode("app_switch") == .Some(187)
+    assert resolve_android_keycode("overview") == .Some(187)
+    assert resolve_android_keycode("sleep") == .Some(223)
+    assert resolve_android_keycode("wakeup") == .Some(224)
+    assert resolve_android_keycode("KEYCODE_UNKNOWN_XYZ") is .None
+}
+
+test "cli wave 3 subcommands parse cleanly with defaults and explicit flags" {
+    let shot_def = expect_ok(parse_argv(["shot"]))?
+    assert shot_def.rpc_cmd == "shot"
+    assert shot_def.rpc_out_path == ""
+    assert shot_def.rpc_format == "png"
+    assert shot_def.rpc_quality == 90
+    assert shot_def.max_size == 0
+    assert shot_def.display_id == 0
+    assert !shot_def.json_output
+
+    let shot_full = expect_ok(parse_argv([
+        "shot", "-s", "emu-5554", "--peer", "mac",
+        "--out", "/tmp/screen.jpg", "--format", "JPEG",
+        "--quality", "82", "--max-size", "1280",
+        "--display-id", "2", "--json",
+    ]))?
+    assert shot_full.rpc_cmd == "shot"
+    assert shot_full.serial == .Some("emu-5554")
+    assert shot_full.peer == "mac"
+    assert shot_full.rpc_out_path == "/tmp/screen.jpg"
+    assert shot_full.rpc_format == "jpeg"
+    assert shot_full.rpc_quality == 82
+    assert shot_full.max_size == 1280
+    assert shot_full.display_id == 2
+    assert shot_full.json_output
+
+    let ui = expect_ok(parse_argv([
+        "-s", "abc", "ui", "--display-id", "1",
+        "--max-depth", "32", "--max-nodes", "500",
+        "--include-invisible", "--json",
+    ]))?
+    assert ui.rpc_cmd == "ui"
+    assert ui.serial == .Some("abc")
+    assert ui.display_id == 1
+    assert ui.rpc_max_depth == 32
+    assert ui.rpc_max_nodes == 500
+    assert ui.rpc_include_invisible
+    assert ui.json_output
+
+    let tap = expect_ok(parse_argv(["input", "tap", "120", "450", "--display-id", "0", "--json"]))?
+    assert tap.rpc_cmd == "input"
+    assert tap.rpc_input_kind == "tap"
+    assert tap.rpc_x1 == 120
+    assert tap.rpc_y1 == 450
+    assert tap.json_output
+
+    let swipe_def = expect_ok(parse_argv(["input", "swipe", "10", "20", "300", "400"]))?
+    assert swipe_def.rpc_input_kind == "swipe"
+    assert swipe_def.rpc_x1 == 10
+    assert swipe_def.rpc_y1 == 20
+    assert swipe_def.rpc_x2 == 300
+    assert swipe_def.rpc_y2 == 400
+    assert swipe_def.rpc_duration_ms == 250
+
+    let swipe_dur = expect_ok(parse_argv(["input", "swipe", "10", "20", "300", "400", "850", "--peer", "mac"]))?
+    assert swipe_dur.rpc_duration_ms == 850
+    assert swipe_dur.peer == "mac"
+
+    let text = expect_ok(parse_argv(["input", "text", "hello\nworld \"quoted\" \\"]))?
+    assert text.rpc_input_kind == "text"
+    assert text.rpc_text == "hello\nworld \"quoted\" \\"
+
+    let text_dash = expect_ok(parse_argv(["input", "text", "--", "-flaglike"]))?
+    assert text_dash.rpc_input_kind == "text"
+    assert text_dash.rpc_text == "-flaglike"
+
+    let key = expect_ok(parse_argv(["input", "key", "KEYCODE_OVERVIEW", "-s", "dev1"]))?
+    assert key.rpc_input_kind == "key"
+    assert key.rpc_keycode == 187
+    assert key.serial == .Some("dev1")
+
+    let open = expect_ok(parse_argv(["open", "https://example.com/a?tok=1", "--display-id", "3", "--json"]))?
+    assert open.rpc_cmd == "open"
+    assert open.rpc_text == "https://example.com/a?tok=1"
+    assert open.display_id == 3
+    assert open.json_output
+
+    let launch = expect_ok(parse_argv(["launch", "com.example.app_1", "--force-stop", "--display-id", "0", "--json"]))?
+    assert launch.rpc_cmd == "launch"
+    assert launch.rpc_text == "com.example.app_1"
+    assert launch.rpc_force_stop
+    assert launch.json_output
+
+    let info = expect_ok(parse_argv(["device-info", "--peer", "mac", "--json"]))?
+    assert info.rpc_cmd == "device-info"
+    assert info.peer == "mac"
+    assert info.json_output
+
+    let d_status = expect_ok(parse_argv(["daemon", "status", "-s", "dev1", "--peer", "mac", "--daemon-idle-ms", "60000", "--json"]))?
+    assert d_status.daemon_cmd == "status"
+    assert d_status.rpc_cmd == ""
+    assert d_status.serial == .Some("dev1")
+    assert d_status.peer == "mac"
+    assert d_status.daemon_idle_ms == 60_000
+    assert d_status.json_output
+
+    assert expect_ok(parse_argv(["daemon", "start"]))?.daemon_cmd == "start"
+    assert expect_ok(parse_argv(["daemon", "stop"]))?.daemon_cmd == "stop"
+
+    assert parse_argv(["shot", "--help"]) is .Help
+    assert parse_argv(["daemon", "-h"]) is .Help
+}
+
+test "cli wave 3 subcommand validation rejects bad args and conflicting flags" {
+    assert expect_err(parse_argv(["shot", "--format", "webp"]))
+    assert expect_err(parse_argv(["shot", "--quality", "0"]))
+    assert expect_err(parse_argv(["shot", "--quality", "101"]))
+    assert expect_err(parse_argv(["shot", "--out", ""]))
+    assert expect_err(parse_argv(["shot", "--out", "/tmp/bad\nname.png"]))
+    assert expect_err(parse_argv(["shot", "--peer", "mac", "--direct-usb"]))
+    assert expect_err(parse_argv(["--direct-usb", "--peer", "mac", "shot"]))
+    assert expect_err(parse_argv(["shot", "--peer", "mac", "--otg"]))
+    assert expect_err(parse_argv(["shot", "-s", "a", "-d"]))
+    assert expect_err(parse_argv(["shot", "extra"]))
+
+    assert expect_err(parse_argv(["ui", "--max-depth", "0"]))
+    assert expect_err(parse_argv(["ui", "--max-depth", "61"]))
+    assert expect_err(parse_argv(["ui", "--max-nodes", "0"]))
+    assert expect_err(parse_argv(["ui", "--max-nodes", "10001"]))
+    let ui_max = expect_ok(parse_argv(["ui", "--max-depth", "60", "--max-nodes", "10000"]))?
+    assert ui_max.rpc_max_depth == 60
+    assert ui_max.rpc_max_nodes == 10_000
+
+    assert expect_err(parse_argv(["--no-control", "input", "tap", "10", "20"]))
+    assert expect_err(parse_argv(["input", "tap", "10", "20", "--no-control"]))
+    assert expect_err(parse_argv(["-n", "input", "tap", "10", "20"]))
+    assert expect_err(parse_argv(["input", "tap", "10", "20", "-n"]))
+    assert expect_err(parse_argv(["--no-control", "open", "https://example.com"]))
+    assert expect_err(parse_argv(["open", "https://example.com", "--no-control"]))
+    assert expect_err(parse_argv(["--no-control", "launch", "com.example.app"]))
+    assert expect_err(parse_argv(["launch", "com.example.app", "--no-control"]))
+
+    assert expect_ok(parse_argv(["--no-control", "shot"]))?.no_control
+    assert expect_ok(parse_argv(["shot", "--no-control"]))?.no_control
+    assert expect_ok(parse_argv(["--no-control", "ui"]))?.no_control
+    assert expect_ok(parse_argv(["ui", "--no-control"]))?.no_control
+    assert expect_ok(parse_argv(["--no-control", "device-info"]))?.no_control
+    assert expect_ok(parse_argv(["device-info", "--no-control"]))?.no_control
+    assert expect_ok(parse_argv(["--no-control", "daemon", "status"]))?.no_control
+    assert expect_ok(parse_argv(["daemon", "status", "--no-control"]))?.no_control
+
+    assert expect_err(parse_argv(["input"]))
+    assert expect_err(parse_argv(["input", "tap", "10"]))
+    assert expect_err(parse_argv(["input", "tap", "-5", "10"]))
+    assert expect_err(parse_argv(["input", "tap", "--", "-5", "10"]))
+    assert expect_err(parse_argv(["input", "swipe", "0", "0", "10", "10", "0"]))
+    assert expect_err(parse_argv(["input", "swipe", "0", "0", "10", "10", "5001"]))
+    assert expect_err(parse_argv(["input", "swipe", "0", "-1", "10", "10"]))
+    assert expect_err(parse_argv(["input", "text", ""]))
+    assert expect_err(parse_argv(["input", "key", "-3"]))
+    assert expect_err(parse_argv(["input", "key", "--", "-3"]))
+    assert expect_err(parse_argv(["input", "key", "not_a_real_key"]))
+    assert expect_err(parse_argv(["input", "pinch", "1", "2"]))
+
+    assert expect_err(parse_argv(["open"]))
+    assert expect_err(parse_argv(["open", ""]))
+    assert expect_err(parse_argv(["open", "https://example.com/a\nb"]))
+    assert expect_err(parse_argv(["open", "https://example.com/a\x7f"]))
+
+    assert expect_err(parse_argv(["launch"]))
+    assert expect_err(parse_argv(["launch", ""]))
+    assert expect_err(parse_argv(["launch", "com.bad/pkg"]))
+    assert expect_err(parse_argv(["launch", "com.bad;pkg"]))
+    assert expect_err(parse_argv(["launch", ".leading.dot"]))
+    assert expect_err(parse_argv(["launch", "trailing.dot."]))
+    assert expect_err(parse_argv(["launch", "com..double"]))
+
+    assert expect_err(parse_argv(["device-info", "extra"]))
+    assert expect_err(parse_argv(["daemon"]))
+    assert expect_err(parse_argv(["daemon", "restart"]))
+    assert expect_err(parse_argv(["--daemon-start", "daemon", "stop"]))
+    assert expect_err(parse_argv(["--daemon-status", "shot"]))
+}

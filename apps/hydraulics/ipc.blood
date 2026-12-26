@@ -217,8 +217,38 @@ priv fn normalize_snapshot_format(fmt_opt: Option<str>, path: str) -> Result<str
     .Ok("png")
 }
 
+/// Encodes an RGBA8 framebuffer (`w * h * 4` bytes) to PNG or JPEG (q=90) bytes using
+/// Blood's `pkg/image`.
+pub fn encode_snapshot_bytes(
+    move rgba: Vec<u8>,
+    w: u32,
+    h: u32,
+    path: str,
+    format: str,
+) -> Result<Vec<u8>, str> {
+    if w == 0 || h == 0 || w > IPC_MAX_DIM || h > IPC_MAX_DIM {
+        return .Err("invalid snapshot dimensions ${w}x${h}")
+    }
+    let expected = w.to_u64() * h.to_u64() * 4
+    if rgba.len() != expected {
+        return .Err("snapshot buffer size mismatch: got ${rgba.len()}, expected $expected")
+    }
+    let norm_fmt = normalize_snapshot_format(.Some(format.clone()), path)?
+    let img = image.Image { w, h, pixels: move rgba }
+    let encoded: Vec<u8> = if norm_fmt == "jpeg" {
+        image.jpeg_encode(img, 90) catch {
+            e => return .Err("JPEG encode failed: ${e}"),
+        }
+    } else {
+        image.png_encode(img) catch {
+            e => return .Err("PNG encode failed: ${e}"),
+        }
+    }
+    .Ok(move encoded)
+}
+
 /// Encodes an RGBA8 framebuffer (`w * h * 4` bytes) to PNG or JPEG (q=90) using
-/// Blood's `pkg/image` and writes it atomically to `path`.
+/// Blood's `pkg/image` and writes it atomically to absolute `path`.
 pub fn encode_and_write_snapshot(
     move rgba: Vec<u8>,
     w: u32,
@@ -229,14 +259,6 @@ pub fn encode_and_write_snapshot(
     if !is_valid_ipc_path(path) {
         return .Err("invalid snapshot path")
     }
-    if w == 0 || h == 0 || w > IPC_MAX_DIM || h > IPC_MAX_DIM {
-        return .Err("invalid snapshot dimensions ${w}x${h}")
-    }
-    let expected = w.to_u64() * h.to_u64() * 4
-    if rgba.len() != expected {
-        return .Err("snapshot buffer size mismatch: got ${rgba.len()}, expected $expected")
-    }
-    let norm_fmt = normalize_snapshot_format(.Some(format.clone()), path)?
     match try std.path.parent(path) {
         .Ok(parent) => {
             if !parent.is_empty() && parent != "." {
@@ -250,16 +272,7 @@ pub fn encode_and_write_snapshot(
         }
         .Err(_) => ()
     }
-    let img = image.Image { w, h, pixels: move rgba }
-    let encoded: Vec<u8> = if norm_fmt == "jpeg" {
-        image.jpeg_encode(img, 90) catch {
-            e => return .Err("JPEG encode failed: ${e}"),
-        }
-    } else {
-        image.png_encode(img) catch {
-            e => return .Err("PNG encode failed: ${e}"),
-        }
-    }
+    let encoded = encode_snapshot_bytes(move rgba, w, h, path, format)?
     let written = encoded.len()
     std.sys.Fs.write_atomic(path, encoded.view_of()) catch {
         e => return .Err("failed writing snapshot '$path': ${e}"),

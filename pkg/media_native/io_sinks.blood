@@ -125,6 +125,7 @@ pub extern service IoSinkSys {
 
     fn ipc_harden_dir(path: std.ffi.CStr) -> i32 = "hyd_ipc_harden_dir"
     fn ipc_chmod_0600(path: std.ffi.CStr) -> i32 = "hyd_ipc_chmod_0600"
+    fn ipc_read_private_file_0600(path: std.ffi.CStr, @ptr mut out_buf: [u8], out_cap: u32) -> i32 = "hyd_ipc_read_private_file_0600"
     fn resolve_exe_dir(@ptr mut out_buf: [u8], out_cap: u32) -> i32 = "hyd_resolve_exe_dir"
 }
 
@@ -595,6 +596,28 @@ pub fn ipc_chmod_0600(path: str) needs { IoSinkSys } fails { IoSinkError } {
         IoSinkSys.ipc_chmod_0600(c_path)
     }
     check_io_status(rc)?
+}
+
+/// Atomically opens `path` with `O_NOFOLLOW`, verifies via `fstat` that it is a regular file
+/// owned by the effective UID with exact mode `0600` and size in `1..=max_bytes` (`<= 8192`),
+/// and returns its exact contents. Returns `.None` on any validation or I/O failure.
+pub fn ipc_read_private_file_0600(path: str, max_bytes: u64) -> Option<std.bytes.Bytes> needs { IoSinkSys } {
+    if path.is_empty() || max_bytes == 0 || max_bytes > 8192 {
+        return .None
+    }
+    let buf: [u8; 8192] = [0; 8192]
+    let n = provide { std.mem.Arena } {
+        let c_path = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => return .None
+        }
+        IoSinkSys.ipc_read_private_file_0600(c_path, mut buf, max_bytes.to_u32())
+    }
+    if n <= 0 || n.to_u64() > max_bytes {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(n.to_u64())
+    out.push_bytes(buf[0..n.to_u64()])
+    .Some(out)
 }
 
 /// Resolves the symlink-resolved directory containing the running executable.

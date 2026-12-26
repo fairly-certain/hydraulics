@@ -26,6 +26,7 @@ public final class ShimUnitTests {
         testHyd1TlvConfigParsing();
         testHyd1HandshakeAndControlCodecs();
         testDaemonStateAndArgs();
+        testAgentRpcCodecsAndValidators();
         System.out.println("ShimUnitTests: " + passed + " checks passed");
     }
 
@@ -591,6 +592,182 @@ public final class ShimUnitTests {
         assertEquals(60000, dargs.idleTimeoutMs, "dargs timeout");
         expectThrows(() -> ShimLogic.parseDaemonArgs(new String[]{"jar_sha256=nothex"}), "reject bad jar_sha256");
         expectThrows(() -> ShimLogic.parseDaemonArgs(new String[]{"idle_timeout_ms=50"}), "reject too-small timeout");
+    }
+
+    private static byte[] utf8(String s) {
+        return s.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    private static void testAgentRpcCodecsAndValidators() {
+        // Locked RPC opcodes & snapshot header constants
+        assertEquals(10, ShimLogic.HYD1_RPC_SNAPSHOT, "opcode snapshot");
+        assertEquals(11, ShimLogic.HYD1_RPC_UI_TREE, "opcode ui_tree");
+        assertEquals(12, ShimLogic.HYD1_RPC_INPUT, "opcode input");
+        assertEquals(13, ShimLogic.HYD1_RPC_OPEN_URL, "opcode open_url");
+        assertEquals(14, ShimLogic.HYD1_RPC_LAUNCH_APP, "opcode launch_app");
+        assertEquals(15, ShimLogic.HYD1_RPC_DEVICE_INFO, "opcode device_info");
+        assertEquals(12, ShimLogic.HYD1_SNAP_HEADER_LEN, "snap header len");
+        assertEquals(1, ShimLogic.HYD1_SNAP_FMT_PNG, "snap fmt png");
+        assertEquals(2, ShimLogic.HYD1_SNAP_FMT_JPEG, "snap fmt jpeg");
+        assertEquals(3, ShimLogic.HYD1_SNAP_FMT_RGBA, "snap fmt rgba");
+        assertEquals(ShimLogic.HYD1_MAX_PAYLOAD_LEN - 4, ShimLogic.HYD1_MAX_RPC_BODY_LEN, "max rpc body len");
+        assertEquals(ShimLogic.HYD1_MAX_PAYLOAD_LEN, ShimLogic.HYD1_MAX_RPC_BODY_LEN + 4, "max payload len budget");
+
+        // Snapshot request defaults and explicit fields
+        ShimLogic.SnapshotReq sDef = ShimLogic.parseSnapshotReq(new byte[0]);
+        assertEquals(0, sDef.displayId, "snap default displayId");
+        assertEquals(ShimLogic.HYD1_SNAP_FMT_PNG, sDef.formatCode, "snap default png");
+        assertEquals(90, sDef.quality, "snap default quality");
+        assertEquals(0, sDef.maxSize, "snap default maxSize");
+
+        ShimLogic.SnapshotReq sEmptyObj = ShimLogic.parseSnapshotReq(utf8("  {}  "));
+        assertEquals(ShimLogic.HYD1_SNAP_FMT_PNG, sEmptyObj.formatCode, "snap empty obj png");
+
+        ShimLogic.SnapshotReq sJpg = ShimLogic.parseSnapshotReq(
+                utf8("{\"display_id\":2,\"format\":\"jpg\",\"quality\":75,\"max_size\":1024}"));
+        assertEquals(2, sJpg.displayId, "snap jpg displayId");
+        assertEquals(ShimLogic.HYD1_SNAP_FMT_JPEG, sJpg.formatCode, "snap jpg code");
+        assertEquals(75, sJpg.quality, "snap jpg quality");
+        assertEquals(1024, sJpg.maxSize, "snap jpg maxSize");
+
+        ShimLogic.SnapshotReq sJpeg = ShimLogic.parseSnapshotReq(utf8("{\"format\":\"JPEG\"}"));
+        assertEquals(ShimLogic.HYD1_SNAP_FMT_JPEG, sJpeg.formatCode, "snap JPEG case-insensitive");
+
+        ShimLogic.SnapshotReq sRgba = ShimLogic.parseSnapshotReq(utf8("{\"format\":\"rgba\"}"));
+        assertEquals(ShimLogic.HYD1_SNAP_FMT_RGBA, sRgba.formatCode, "snap rgba code");
+        ShimLogic.SnapshotReq sRgbaUpper = ShimLogic.parseSnapshotReq(utf8("{\"format\":\"RGBA\"}"));
+        assertEquals(ShimLogic.HYD1_SNAP_FMT_RGBA, sRgbaUpper.formatCode, "snap RGBA case-insensitive");
+
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"format\":\"webp\"}")), "snap reject webp");
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"quality\":0}")), "snap reject quality 0");
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"quality\":101}")), "snap reject quality 101");
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"display_id\":-1}")), "snap reject negative display_id");
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"max_size\":-5}")), "snap reject negative max_size");
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{\"quality\":90.5}")), "snap reject float quality");
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("[]")), "snap reject json array");
+        expectThrows(() -> ShimLogic.parseSnapshotReq(utf8("{} trailing")), "snap reject trailing garbage");
+
+        // Snapshot 12-byte big-endian response header encoding
+        byte[] img = new byte[]{(byte) 0x89, 0x50, 0x4E, 0x47};
+        byte[] encoded = ShimLogic.encodeSnapshotResponse(1080, 2400, ShimLogic.HYD1_SNAP_FMT_PNG, img);
+        assertEquals(16, encoded.length, "snap resp len");
+        assertEquals(1080, ShimLogic.getI32Be(encoded, 0), "snap resp width BE");
+        assertEquals(2400, ShimLogic.getI32Be(encoded, 4), "snap resp height BE");
+        assertEquals(1, encoded[8] & 0xFF, "snap resp format");
+        assertEquals(0, encoded[9] & 0xFF, "snap resp reserved0");
+        assertEquals(0, ShimLogic.getU16Be(encoded, 10), "snap resp reserved1");
+        assertEquals(0x89, encoded[12] & 0xFF, "snap resp payload byte 0");
+        byte[] rgbaEncoded = ShimLogic.encodeSnapshotResponse(1, 1, ShimLogic.HYD1_SNAP_FMT_RGBA, new byte[]{1, 2, 3, 4});
+        assertEquals(16, rgbaEncoded.length, "snap rgba resp len");
+        assertEquals(ShimLogic.HYD1_SNAP_FMT_RGBA, rgbaEncoded[8] & 0xFF, "snap rgba resp format");
+        expectThrows(() -> ShimLogic.encodeSnapshotResponse(-1, 100, 1, img), "snap encode negative width");
+        expectThrows(() -> ShimLogic.encodeSnapshotResponse(100, 100, 4, img), "snap encode bad fmt");
+
+        // M6: HYD1_MAX_RPC_BODY_LEN boundary (HYD1_MAX_PAYLOAD_LEN - 4 succeeds, - 3 fails).
+        int maxSnapImgLen = ShimLogic.HYD1_MAX_RPC_BODY_LEN - ShimLogic.HYD1_SNAP_HEADER_LEN;
+        byte[] maxOk = ShimLogic.encodeSnapshotResponse(1, 1, ShimLogic.HYD1_SNAP_FMT_RGBA, new byte[maxSnapImgLen]);
+        assertEquals(ShimLogic.HYD1_MAX_RPC_BODY_LEN, maxOk.length, "snap encode max rpc body boundary");
+        assertTrue(4L + maxOk.length <= ShimLogic.HYD1_MAX_PAYLOAD_LEN, "snap max rpc body fits HYD1_MAX_PAYLOAD_LEN");
+        expectThrows(() -> ShimLogic.encodeSnapshotResponse(1, 1, ShimLogic.HYD1_SNAP_FMT_RGBA, new byte[maxSnapImgLen + 1]),
+                "snap encode rejects HYD1_MAX_PAYLOAD_LEN - 3");
+
+        // Scaled size calculation
+        int[] sc0 = ShimLogic.computeScaledSize(1080, 2400, 0);
+        assertTrue(sc0[0] == 1080 && sc0[1] == 2400, "scale maxSize=0 unchanged");
+        int[] sc1 = ShimLogic.computeScaledSize(1080, 2400, 1200);
+        assertTrue(sc1[0] == 540 && sc1[1] == 1200, "scale 1080x2400 -> 540x1200");
+        int[] sc2 = ShimLogic.computeScaledSize(800, 600, 1200);
+        assertTrue(sc2[0] == 800 && sc2[1] == 600, "scale already smaller unchanged");
+
+        // UI tree request parsing
+        ShimLogic.UiTreeReq uDef = ShimLogic.parseUiTreeReq(utf8("{}"));
+        assertEquals(0, uDef.displayId, "ui default displayId");
+        assertEquals(48, uDef.maxDepth, "ui default maxDepth");
+        assertEquals(2000, uDef.maxNodes, "ui default maxNodes");
+        assertFalse(uDef.includeInvisible, "ui default includeInvisible");
+
+        ShimLogic.UiTreeReq uCustom = ShimLogic.parseUiTreeReq(
+                utf8("{\"display_id\":1,\"max_depth\":60,\"max_nodes\":10000,\"include_invisible\":true}"));
+        assertEquals(1, uCustom.displayId, "ui custom displayId");
+        assertEquals(60, uCustom.maxDepth, "ui custom maxDepth");
+        assertEquals(10000, uCustom.maxNodes, "ui custom maxNodes");
+        assertTrue(uCustom.includeInvisible, "ui custom includeInvisible");
+
+        expectThrows(() -> ShimLogic.parseUiTreeReq(utf8("{\"max_depth\":0}")), "ui reject depth 0");
+        expectThrows(() -> ShimLogic.parseUiTreeReq(utf8("{\"max_depth\":61}")), "ui reject depth 61");
+        expectThrows(() -> ShimLogic.parseUiTreeReq(utf8("{\"max_nodes\":0}")), "ui reject nodes 0");
+        expectThrows(() -> ShimLogic.parseUiTreeReq(utf8("{\"max_nodes\":10001}")), "ui reject nodes 10001");
+        expectThrows(() -> ShimLogic.parseUiTreeReq(utf8("{\"include_invisible\":\"yes\"}")), "ui reject string bool");
+
+        // Input RPC parsing
+        ShimLogic.InputReq tap = ShimLogic.parseInputReq(utf8("{\"kind\":\"tap\",\"x\":540,\"y\":1200,\"display_id\":0}"));
+        assertEquals("tap", tap.kind, "input tap kind");
+        assertTrue(tap.x == 540 && tap.y == 1200 && tap.displayId == 0, "input tap coords");
+
+        ShimLogic.InputReq swipe = ShimLogic.parseInputReq(
+                utf8("{\"kind\":\"swipe\",\"x1\":100,\"y1\":1800,\"x2\":100,\"y2\":400,\"duration_ms\":300}"));
+        assertEquals("swipe", swipe.kind, "input swipe kind");
+        assertTrue(swipe.x1 == 100 && swipe.y1 == 1800 && swipe.x2 == 100 && swipe.y2 == 400, "input swipe coords");
+        assertEquals(300, swipe.durationMs, "input swipe duration");
+
+        ShimLogic.InputReq swipeDef = ShimLogic.parseInputReq(
+                utf8("{\"kind\":\"swipe\",\"x1\":0,\"y1\":0,\"x2\":50,\"y2\":50}"));
+        assertEquals(250, swipeDef.durationMs, "input swipe default duration");
+
+        ShimLogic.InputReq key = ShimLogic.parseInputReq(utf8("{\"kind\":\"key\",\"keycode\":4}"));
+        assertEquals("key", key.kind, "input key kind");
+        assertEquals(4, key.keycode, "input key keycode");
+
+        ShimLogic.InputReq txt = ShimLogic.parseInputReq(utf8("{\"kind\":\"text\",\"text\":\"hello\\nworld\"}"));
+        assertEquals("text", txt.kind, "input text kind");
+        assertEquals("hello\nworld", txt.text, "input text unescaped");
+
+        expectThrows(() -> ShimLogic.parseInputReq(new byte[0]), "input reject empty");
+        expectThrows(() -> ShimLogic.parseInputReq(utf8("{\"kind\":\"pinch\"}")), "input reject unknown kind");
+        expectThrows(() -> ShimLogic.parseInputReq(utf8("{\"kind\":\"tap\",\"x\":-1,\"y\":10}")), "input reject negative x");
+        expectThrows(() -> ShimLogic.parseInputReq(utf8("{\"kind\":\"tap\",\"x\":10}")), "input reject missing y");
+        expectThrows(() -> ShimLogic.parseInputReq(utf8("{\"kind\":\"swipe\",\"x1\":0,\"y1\":0,\"x2\":1,\"y2\":1,\"duration_ms\":0}")), "input reject duration 0");
+        expectThrows(() -> ShimLogic.parseInputReq(utf8("{\"kind\":\"swipe\",\"x1\":0,\"y1\":0,\"x2\":1,\"y2\":1,\"duration_ms\":5001}")), "input reject duration 5001");
+        expectThrows(() -> ShimLogic.parseInputReq(utf8("{\"kind\":\"key\",\"keycode\":-4}")), "input reject negative keycode");
+        expectThrows(() -> ShimLogic.parseInputReq(utf8("{\"kind\":\"text\",\"text\":\"\"}")), "input reject empty text");
+        expectThrows(() -> ShimLogic.parseInputReq(utf8("{\"kind\":\"text\",\"text\":\"a\\u0000b\"}")), "input reject NUL text");
+        StringBuilder tooLong = new StringBuilder(4120);
+        tooLong.append("{\"kind\":\"text\",\"text\":\"");
+        for (int i = 0; i < 4097; i++) { tooLong.append('x'); }
+        tooLong.append("\"}");
+        expectThrows(() -> ShimLogic.parseInputReq(utf8(tooLong.toString())), "input reject text > 4096");
+
+        // Open URL parsing and redaction
+        ShimLogic.OpenUrlReq url = ShimLogic.parseOpenUrlReq(
+                utf8("{\"url\":\"https://example.com/path?token=secret#frag\",\"display_id\":1}"));
+        assertEquals("https://example.com/path?token=secret#frag", url.url, "open_url value");
+        assertEquals(1, url.displayId, "open_url displayId");
+        assertEquals("https://example.com/path", ShimLogic.redactUrl(url.url), "redactUrl strips query and fragment");
+        assertEquals("https://example.com/a", ShimLogic.redactUrl("https://example.com/a#frag?q=1"), "redactUrl strips fragment before query");
+        assertEquals("https://example.com", ShimLogic.redactUrl("https://example.com"), "redactUrl preserves clean url");
+        expectThrows(() -> ShimLogic.parseOpenUrlReq(utf8("{\"url\":\"\"}")), "open_url reject empty");
+        expectThrows(() -> ShimLogic.parseOpenUrlReq(utf8("{\"url\":\"https://a\\nb\"}")), "open_url reject control char");
+        expectThrows(() -> ShimLogic.parseOpenUrlReq(utf8("{\"url\":\"https://a\\u007fb\"}")), "open_url reject DEL");
+
+        // Launch App parsing
+        ShimLogic.LaunchAppReq app = ShimLogic.parseLaunchAppReq(
+                utf8("{\"package\":\"com.android.settings_2\",\"force_stop\":true,\"display_id\":0}"));
+        assertEquals("com.android.settings_2", app.pkg, "launch_app pkg");
+        assertTrue(app.forceStop, "launch_app forceStop");
+        expectThrows(() -> ShimLogic.parseLaunchAppReq(utf8("{\"package\":\"\"}")), "launch_app reject empty pkg");
+        expectThrows(() -> ShimLogic.parseLaunchAppReq(utf8("{\"package\":\"com.evil;rm\"}")), "launch_app reject semicolon");
+        expectThrows(() -> ShimLogic.parseLaunchAppReq(utf8("{\"package\":\"com/evil\"}")), "launch_app reject slash");
+        StringBuilder longPkg = new StringBuilder(300);
+        longPkg.append("{\"package\":\"");
+        for (int i = 0; i < 257; i++) { longPkg.append('a'); }
+        longPkg.append("\"}");
+        expectThrows(() -> ShimLogic.parseLaunchAppReq(utf8(longPkg.toString())), "launch_app reject pkg > 256");
+
+        // Device Info parsing + invalid UTF-8 / malformed JSON
+        ShimLogic.parseDeviceInfoReq(new byte[0]);
+        ShimLogic.parseDeviceInfoReq(utf8("{}"));
+        expectThrows(() -> ShimLogic.parseDeviceInfoReq(new byte[]{(byte) 0xFF, (byte) 0xFE}), "reject invalid UTF-8");
+        expectThrows(() -> ShimLogic.parseDeviceInfoReq(utf8("{\"a\":1,}")), "reject trailing comma");
     }
 
     private static void expectThrows(Runnable r, String msg) {

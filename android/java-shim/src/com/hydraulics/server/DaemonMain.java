@@ -38,6 +38,7 @@ public final class DaemonMain {
     private final long daemonHandle;
     private final ShimLogic.DaemonArgs args;
     private final long startMonoUs;
+    private final AgentRpcBridge agentRpc = new AgentRpcBridge();
     private final Object stateLock = new Object();
     private final AtomicInteger activeClients = new AtomicInteger();
     private final AtomicLong lastIdleSinceMs = new AtomicLong();
@@ -103,6 +104,7 @@ public final class DaemonMain {
             Looper.loop();
         } finally {
             daemon.shutdownRequested.set(true);
+            daemon.agentRpc.signalShutdown();
             NativeBridge.nativeDaemonShutdown(dh);
             boolean acceptExited;
             try {
@@ -143,6 +145,7 @@ public final class DaemonMain {
                 Log.w("hydraulicsd shutdown: skipping nativeDaemonClose (acceptExited=" + acceptExited
                         + ", allClientsExited=" + allClientsExited + ")");
             }
+            daemon.agentRpc.close();
             Log.i("hydraulicsd stopped");
         }
         return 0;
@@ -564,6 +567,28 @@ public final class DaemonMain {
                         streamId, ok, 0, ok.length);
                 NativeBridge.nativeDaemonShutdown(daemonHandle);
                 return false;
+            }
+            case ShimLogic.HYD1_RPC_SNAPSHOT:
+            case ShimLogic.HYD1_RPC_UI_TREE:
+            case ShimLogic.HYD1_RPC_INPUT:
+            case ShimLogic.HYD1_RPC_OPEN_URL:
+            case ShimLogic.HYD1_RPC_LAUNCH_APP:
+            case ShimLogic.HYD1_RPC_DEVICE_INFO: {
+                AgentRpcBridge.RpcOutcome outcome = agentRpc.dispatch(req.opcode, req.body);
+                byte[] resp;
+                if (4L + outcome.payload.length > ShimLogic.HYD1_MAX_PAYLOAD_LEN) {
+                    resp = ShimLogic.encodeRpcResp(req.opcode, ShimLogic.HYD1_ERR_RPC_FAILED,
+                            "rpc response exceeds HYD1_MAX_PAYLOAD_LEN".getBytes(StandardCharsets.UTF_8));
+                } else {
+                    resp = ShimLogic.encodeRpcResp(req.opcode, outcome.status, outcome.payload);
+                }
+                int wrc = NativeBridge.nativeHyd1WriteFrame(conn, ShimLogic.HYD1_FRAME_RPC_RESP, 0,
+                        streamId, resp, 0, resp.length);
+                if (wrc != 0) {
+                    Log.w("Failed writing RPC response for opcode=" + req.opcode + " rc=" + wrc);
+                    return false;
+                }
+                return true;
             }
             default: {
                 byte[] err = ShimLogic.encodeRpcResp(req.opcode, ShimLogic.HYD1_ERR_RPC_FAILED,

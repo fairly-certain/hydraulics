@@ -1223,3 +1223,672 @@ test "std.sim.NetEnv ABR simulation: multiplicative backoff on WAN/SSH burst and
         assert recovered
     }
 }
+
+test "parse_snapshot_response validates 12-byte header and PNG/JPEG magic" {
+    let png_buf = std.bytes.Bytes.with_capacity(32)
+    png_buf.push_u32_be(1080)
+    png_buf.push_u32_be(2400)
+    png_buf.push_byte(1)
+    png_buf.push_byte(0)
+    png_buf.push_u16_be(0)
+    png_buf.push_bytes(b"\x89PNG\r\n\x1a\nDATA")
+    let .Ok(png) = parse_snapshot_response(png_buf.view_of()) else {
+        assert false
+        return
+    }
+    assert png.width == 1080
+    assert png.height == 2400
+    assert png.format == "png"
+    assert png.ext == "png"
+    assert std.bytes.eq(png.image_bytes, b"\x89PNG\r\n\x1a\nDATA")
+
+    let jpg_buf = std.bytes.Bytes.with_capacity(32)
+    jpg_buf.push_u32_be(640)
+    jpg_buf.push_u32_be(480)
+    jpg_buf.push_byte(2)
+    jpg_buf.push_byte(0)
+    jpg_buf.push_u16_be(0)
+    jpg_buf.push_bytes(b"\xff\xd8\xff\xe0JFIF")
+    let .Ok(jpg) = parse_snapshot_response(jpg_buf.view_of()) else {
+        assert false
+        return
+    }
+    assert jpg.width == 640
+    assert jpg.height == 480
+    assert jpg.format == "jpeg"
+    assert jpg.ext == "jpg"
+    assert std.bytes.eq(jpg.image_bytes, b"\xff\xd8\xff\xe0JFIF")
+
+    // Truncated header
+    assert parse_snapshot_response(b"\x00\x00\x00\x01").is_err()
+
+    // Empty payload after valid 12-byte header
+    let empty_img = std.bytes.Bytes.with_capacity(12)
+    empty_img.push_u32_be(100)
+    empty_img.push_u32_be(100)
+    empty_img.push_byte(1)
+    empty_img.push_byte(0)
+    empty_img.push_u16_be(0)
+    assert parse_snapshot_response(empty_img.view_of()).is_err()
+
+    // Invalid PNG magic
+    let bad_png = std.bytes.Bytes.with_capacity(20)
+    bad_png.push_u32_be(100)
+    bad_png.push_u32_be(100)
+    bad_png.push_byte(1)
+    bad_png.push_byte(0)
+    bad_png.push_u16_be(0)
+    bad_png.push_bytes(b"NOPE1234")
+    assert parse_snapshot_response(bad_png.view_of()).is_err()
+
+    // Invalid JPEG magic
+    let bad_jpg = std.bytes.Bytes.with_capacity(20)
+    bad_jpg.push_u32_be(100)
+    bad_jpg.push_u32_be(100)
+    bad_jpg.push_byte(2)
+    bad_jpg.push_byte(0)
+    bad_jpg.push_u16_be(0)
+    bad_jpg.push_bytes(b"\x89PNG")
+    assert parse_snapshot_response(bad_jpg.view_of()).is_err()
+
+    // Unknown format code
+    let bad_fmt = std.bytes.Bytes.with_capacity(20)
+    bad_fmt.push_u32_be(100)
+    bad_fmt.push_u32_be(100)
+    bad_fmt.push_byte(9)
+    bad_fmt.push_byte(0)
+    bad_fmt.push_u16_be(0)
+    bad_fmt.push_bytes(b"\x89PNG")
+    assert parse_snapshot_response(bad_fmt.view_of()).is_err()
+
+    // Non-zero reserved bytes
+    let bad_rsv = std.bytes.Bytes.with_capacity(20)
+    bad_rsv.push_u32_be(100)
+    bad_rsv.push_u32_be(100)
+    bad_rsv.push_byte(1)
+    bad_rsv.push_byte(1)
+    bad_rsv.push_u16_be(0)
+    bad_rsv.push_bytes(b"\x89PNG")
+    assert parse_snapshot_response(bad_rsv.view_of()).is_err()
+
+    // Zero dimensions
+    let zero_dim = std.bytes.Bytes.with_capacity(20)
+    zero_dim.push_u32_be(0)
+    zero_dim.push_u32_be(100)
+    zero_dim.push_byte(1)
+    zero_dim.push_byte(0)
+    zero_dim.push_u16_be(0)
+    zero_dim.push_bytes(b"\x89PNG")
+    assert parse_snapshot_response(zero_dim.view_of()).is_err()
+}
+
+test "wave 3 RPC JSON request builders format fields and escape special characters" {
+    assert build_rpc_snapshot_json(2, "jpeg", 85, 720)
+        == "{\"display_id\":2,\"format\":\"jpeg\",\"quality\":85,\"max_size\":720}"
+
+    assert build_rpc_ui_tree_json(1, 32, 500, true)
+        == "{\"display_id\":1,\"max_depth\":32,\"max_nodes\":500,\"include_invisible\":true}"
+
+    let tap_opts = hydraulics.core.Options { rpc_input_kind: "tap", rpc_x1: 120, rpc_y1: 340, display_id: 2 }
+    assert build_rpc_input_json(tap_opts)
+        == .Ok("{\"kind\":\"tap\",\"x\":120,\"y\":340,\"display_id\":2}")
+
+    let swipe_opts = hydraulics.core.Options {
+        rpc_input_kind: "swipe"
+        rpc_x1: 10
+        rpc_y1: 20
+        rpc_x2: 300
+        rpc_y2: 400
+        rpc_duration_ms: 500
+        display_id: 0
+    }
+    assert build_rpc_input_json(swipe_opts)
+        == .Ok("{\"kind\":\"swipe\",\"x1\":10,\"y1\":20,\"x2\":300,\"y2\":400,\"duration_ms\":500,\"display_id\":0}")
+
+    let text_opts = hydraulics.core.Options {
+        rpc_input_kind: "text"
+        rpc_text: "hi \"there\" \\ line1\nline2"
+        display_id: 1
+    }
+    assert build_rpc_input_json(text_opts)
+        == .Ok("{\"kind\":\"text\",\"text\":\"hi \\\"there\\\" \\\\ line1\\nline2\",\"display_id\":1}")
+
+    let key_opts = hydraulics.core.Options { rpc_input_kind: "key", rpc_keycode: 187, display_id: 0 }
+    assert build_rpc_input_json(key_opts)
+        == .Ok("{\"kind\":\"key\",\"keycode\":187,\"display_id\":0}")
+
+    assert build_rpc_input_json(hydraulics.core.Options { rpc_input_kind: "bogus" }).is_err()
+    assert build_rpc_input_json(hydraulics.core.Options { rpc_input_kind: "tap", rpc_x1: -1 }).is_err()
+    assert build_rpc_input_json(hydraulics.core.Options { rpc_input_kind: "key", rpc_keycode: -4 }).is_err()
+
+    assert build_rpc_open_url_json("https://example.com/a?q=\"x\\y\"\nz", 3)
+        == "{\"url\":\"https://example.com/a?q=\\\"x\\\\y\\\"\\nz\",\"display_id\":3}"
+
+    assert build_rpc_launch_app_json("com.example.app", true, 2)
+        == "{\"package\":\"com.example.app\",\"force_stop\":true,\"display_id\":2}"
+
+    assert build_rpc_device_info_json() == "{}"
+}
+
+priv fn fake_daemon_large_rpc_and_mismatch(listener: std.os.Fd) -> Result<(), str> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    let sfd = std.sys.Net.accept(listener) catch {
+        e => return .Err("accept: ${e}"),
+    }
+    defer std.sys.Net.close_quiet(move sfd)
+    let dl = test_deadline_ns()
+    let rx = std.bytes.Bytes.with_capacity(4_096)
+    let hdr = hydraulics.proto.Hyd1FrameHeader { frame_type: 0, flags: 0, stream_id: 0, payload_len: 0 }
+    let pay = std.bytes.Bytes.with_capacity(4_096)
+
+    // Request 1: large (> 256 KiB) HYD1_RPC_SNAPSHOT response
+    hyd1_recv_frame(sfd, mut rx, mut hdr, mut pay, dl)?
+    let rh1 = hydraulics.proto.decode_hyd1_rpc_header(pay.view_of()) catch {
+        e => return .Err("decode rh1: ${e}"),
+    }
+    if rh1.opcode != hydraulics.proto.HYD1_RPC_SNAPSHOT {
+        return .Err("expected HYD1_RPC_SNAPSHOT")
+    }
+    let big_len: u64 = 300_000
+    let big = std.bytes.Bytes.with_capacity(hydraulics.proto.HYD1_RPC_HEADER_LEN + 12 + big_len)
+    hydraulics.proto.encode_hyd1_rpc_header(
+        hydraulics.proto.Hyd1RpcHeader { opcode: hydraulics.proto.HYD1_RPC_SNAPSHOT, status: 0 },
+        mut big,
+    )
+    big.push_u32_be(100)
+    big.push_u32_be(100)
+    big.push_byte(1)
+    big.push_byte(0)
+    big.push_u16_be(0)
+    big.push_bytes(b"\x89PNG\r\n\x1a\n")
+    for _ in 8..big_len {
+        big.push_byte(0x42)
+    }
+    hyd1_send_frame(
+        sfd,
+        hydraulics.proto.HYD1_FRAME_RPC_RESP,
+        0,
+        hydraulics.proto.HYD1_STREAM_RPC_MIN_ID,
+        big.view_of(),
+        dl,
+    )?
+
+    // Request 2: mismatched opcode in RPC_RESP
+    hyd1_recv_frame(sfd, mut rx, mut hdr, mut pay, dl)?
+    let bad = std.bytes.Bytes.with_capacity(4)
+    hydraulics.proto.encode_hyd1_rpc_header(
+        hydraulics.proto.Hyd1RpcHeader { opcode: hydraulics.proto.HYD1_RPC_STATUS, status: 0 },
+        mut bad,
+    )
+    hyd1_send_frame(
+        sfd,
+        hydraulics.proto.HYD1_FRAME_RPC_RESP,
+        0,
+        hydraulics.proto.HYD1_STREAM_RPC_MIN_ID,
+        bad.view_of(),
+        dl,
+    )
+}
+
+priv fn client_large_rpc_and_mismatch(port: u16) -> Result<(), str> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    let cfd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+        e => return .Err("connect: ${e}"),
+    }
+    defer std.sys.Net.close_quiet(move cfd)
+    let dl = test_deadline_ns()
+    let (st1, body1) = hyd1_rpc_call_bytes(
+        cfd,
+        hydraulics.proto.HYD1_RPC_SNAPSHOT,
+        std.bytes.of_str("{}").view_of(),
+        dl,
+    )?
+    if st1 != 0 {
+        return .Err("expected status 0")
+    }
+    let .Ok(snap) = parse_snapshot_response(body1) else {
+        return .Err("failed parsing 300KB snapshot")
+    }
+    if snap.image_bytes.len() != 300_000 {
+        return .Err("unexpected snapshot size ${snap.image_bytes.len()}")
+    }
+    let mismatch_res = hyd1_rpc_call_bytes(
+        cfd,
+        hydraulics.proto.HYD1_RPC_DEVICE_INFO,
+        std.bytes.of_str("{}").view_of(),
+        dl,
+    )
+    if mismatch_res.is_ok() {
+        return .Err("expected opcode mismatch error")
+    }
+    .Ok(())
+}
+
+test "hyd1_rpc_call_bytes supports >256KiB snapshot payload and rejects opcode mismatch" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { reuse_addr: true, backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let res: Result<(), str> = scope {
+            let server_task = fork {
+                fake_daemon_large_rpc_and_mismatch(listener)
+            }
+            let cres = client_large_rpc_and_mismatch(port)
+            let sres = std.tasks.Task.join_ok(move server_task)
+            match cres {
+                .Ok(()) => sres
+                .Err(e) => .Err(e)
+            }
+        }
+        assert res is .Ok(())
+    }
+}
+
+priv fn fake_daemon_eof_after_input_dispatch(
+    listener: std.os.Fd,
+    sha: str,
+    accept_count: std.sync.Atomic<u64>,
+    rpc_count: std.sync.Atomic<u64>,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let sfd = std.sys.Net.accept(listener) catch {
+        e => return .Err("accept: ${e}"),
+    }
+    defer std.sys.Net.close_quiet(move sfd)
+    let _ = accept_count.fetch_add(1, .AcqRel)
+    let dl = test_deadline_ns()
+    let rx = std.bytes.Bytes.with_capacity(512)
+    let hdr = hydraulics.proto.Hyd1FrameHeader { frame_type: 0, flags: 0, stream_id: 0, payload_len: 0 }
+    let pay = std.bytes.Bytes.with_capacity(512)
+
+    hyd1_recv_frame(sfd, mut rx, mut hdr, mut pay, dl)?
+    if hdr.frame_type != hydraulics.proto.HYD1_FRAME_CLIENT_HELLO {
+        return .Err("expected CLIENT_HELLO")
+    }
+    let sh_buf = std.bytes.Bytes.with_capacity(128)
+    hydraulics.proto.encode_hyd1_server_hello(
+        hydraulics.proto.Hyd1ServerHello {
+            proto_ver: hydraulics.proto.HYD1_PROTO_VERSION
+            status: 0
+            server_caps: hydraulics.proto.HYD1_CAP_RPC_ONLY
+            device_sdk: 35
+            display_w: 0
+            display_h: 0
+            video_codec: 0
+            audio_codec: 0
+            model: "Pixel-Sim"
+            abi: "arm64-v8a"
+            jar_hash: sha.clone()
+        },
+        mut sh_buf,
+    ) catch {
+        e => return .Err("encode sh: ${e}"),
+    }
+    hyd1_send_frame(
+        sfd,
+        hydraulics.proto.HYD1_FRAME_SERVER_HELLO,
+        0,
+        hydraulics.proto.HYD1_STREAM_CTRL_ID,
+        sh_buf.view_of(),
+        dl,
+    )?
+
+    hyd1_recv_frame(sfd, mut rx, mut hdr, mut pay, dl)?
+    if hdr.frame_type != hydraulics.proto.HYD1_FRAME_RPC_REQ {
+        return .Err("expected HYD1_FRAME_RPC_REQ")
+    }
+    let rh = hydraulics.proto.decode_hyd1_rpc_header(pay.view_of()) catch {
+        e => return .Err("decode rpc req: ${e}"),
+    }
+    if rh.opcode != hydraulics.proto.HYD1_RPC_INPUT {
+        return .Err("expected HYD1_RPC_INPUT")
+    }
+    let _ = rpc_count.fetch_add(1, .AcqRel)
+    // Close without sending RPC_RESP (EOF after dispatch).
+    .Ok(())
+}
+
+priv fn client_rpc_with_pre_dispatch_retry(
+    port: u16,
+    tok_hex: str,
+    sha: str,
+    opcode: u16,
+    req_bytes: [u8],
+) -> Hyd1RpcCallOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let dl = test_deadline_ns()
+    let c1 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+        e => return .PreDispatchErr { code: "daemon_unavailable", message: "${e}" },
+    }
+    let first = hyd1_connect_and_rpc_on_fd(move c1, tok_hex, sha, opcode, req_bytes, dl)
+    if !is_retryable_pre_dispatch_err(first) {
+        return first
+    }
+    let c2 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+        e => return .PreDispatchErr { code: "daemon_unavailable", message: "${e}" },
+    }
+    hyd1_connect_and_rpc_on_fd(move c2, tok_hex, sha, opcode, req_bytes, dl)
+}
+
+test "B1 loopback: EOF after HYD1_RPC_INPUT returns PostDispatchErr with zero replay" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tok_hex = "00112233445566778899aabbccddeeff"
+        let sha = make_test_hash64('b')
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { reuse_addr: true, backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let accept_count = std.sync.Atomic.new<u64>(0)
+        let rpc_count = std.sync.Atomic.new<u64>(0)
+        let req = std.bytes.of_str("{\"kind\":\"tap\",\"x\":10,\"y\":20,\"display_id\":0}")
+
+        let (cres, sres): (Hyd1RpcCallOutcome, Result<(), str>) = scope {
+            let server_task = fork {
+                fake_daemon_eof_after_input_dispatch(listener, sha, accept_count, rpc_count)
+            }
+            let c = client_rpc_with_pre_dispatch_retry(
+                port,
+                tok_hex,
+                sha,
+                hydraulics.proto.HYD1_RPC_INPUT,
+                req.view_of(),
+            )
+            let s = std.tasks.Task.join_ok(move server_task)
+            (c, s)
+        }
+        assert sres is .Ok(())
+        assert accept_count.load(.Acquire) == 1
+        assert rpc_count.load(.Acquire) == 1
+        match cres {
+            .PostDispatchErr { code, message } => {
+                assert code == "io_error"
+                assert message.contains("EOF")
+                let env = format_rpc_error_json(code, true, message)
+                let cur = std.json.Cursor.new(std.bytes.of_str(env.trim()))
+                assert !cur.bool_or("ok", true)?
+                assert cur.str_or("code", "")? == "io_error"
+                assert cur.bool_or("dispatched", false)?
+            }
+            _ => assert false,
+        }
+    }
+}
+
+priv fn fake_daemon_pre_dispatch_drop_then_ok(
+    listener: std.os.Fd,
+    sha: str,
+    accept_count: std.sync.Atomic<u64>,
+    rpc_count: std.sync.Atomic<u64>,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let dl = test_deadline_ns()
+    // Attempt 1: accept and drop before SERVER_HELLO (strictly pre-dispatch).
+    let s1 = std.sys.Net.accept(listener) catch {
+        e => return .Err("accept1: ${e}"),
+    }
+    let _ = accept_count.fetch_add(1, .AcqRel)
+    let rx1 = std.bytes.Bytes.with_capacity(256)
+    let h1 = hydraulics.proto.Hyd1FrameHeader { frame_type: 0, flags: 0, stream_id: 0, payload_len: 0 }
+    let p1 = std.bytes.Bytes.with_capacity(256)
+    let _ = hyd1_recv_frame(s1, mut rx1, mut h1, mut p1, dl)
+    std.sys.Net.close_quiet(move s1)
+
+    // Attempt 2: succeed cleanly.
+    let s2 = std.sys.Net.accept(listener) catch {
+        e => return .Err("accept2: ${e}"),
+    }
+    defer std.sys.Net.close_quiet(move s2)
+    let _ = accept_count.fetch_add(1, .AcqRel)
+    let rx2 = std.bytes.Bytes.with_capacity(256)
+    let h2 = hydraulics.proto.Hyd1FrameHeader { frame_type: 0, flags: 0, stream_id: 0, payload_len: 0 }
+    let p2 = std.bytes.Bytes.with_capacity(256)
+    hyd1_recv_frame(s2, mut rx2, mut h2, mut p2, dl)?
+    let sh_buf = std.bytes.Bytes.with_capacity(128)
+    hydraulics.proto.encode_hyd1_server_hello(
+        hydraulics.proto.Hyd1ServerHello {
+            proto_ver: hydraulics.proto.HYD1_PROTO_VERSION
+            status: 0
+            server_caps: hydraulics.proto.HYD1_CAP_RPC_ONLY
+            device_sdk: 35
+            display_w: 0
+            display_h: 0
+            video_codec: 0
+            audio_codec: 0
+            model: "Pixel-Sim"
+            abi: "arm64-v8a"
+            jar_hash: sha.clone()
+        },
+        mut sh_buf,
+    ) catch {
+        e => return .Err("encode sh: ${e}"),
+    }
+    hyd1_send_frame(
+        s2,
+        hydraulics.proto.HYD1_FRAME_SERVER_HELLO,
+        0,
+        hydraulics.proto.HYD1_STREAM_CTRL_ID,
+        sh_buf.view_of(),
+        dl,
+    )?
+    hyd1_recv_frame(s2, mut rx2, mut h2, mut p2, dl)?
+    let _ = rpc_count.fetch_add(1, .AcqRel)
+    let resp = std.bytes.Bytes.with_capacity(16)
+    hydraulics.proto.encode_hyd1_rpc_header(
+        hydraulics.proto.Hyd1RpcHeader { opcode: hydraulics.proto.HYD1_RPC_INPUT, status: 0 },
+        mut resp,
+    )
+    resp.push_str("{\"ok\":true}")
+    hyd1_send_frame(
+        s2,
+        hydraulics.proto.HYD1_FRAME_RPC_RESP,
+        0,
+        hydraulics.proto.HYD1_STREAM_RPC_MIN_ID,
+        resp.view_of(),
+        dl,
+    )
+}
+
+test "B1 loopback: pre-dispatch EOF retries once and succeeds" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tok_hex = "00112233445566778899aabbccddeeff"
+        let sha = make_test_hash64('c')
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { reuse_addr: true, backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let accept_count = std.sync.Atomic.new<u64>(0)
+        let rpc_count = std.sync.Atomic.new<u64>(0)
+        let req = std.bytes.of_str("{\"kind\":\"tap\",\"x\":10,\"y\":20,\"display_id\":0}")
+
+        let (cres, sres): (Hyd1RpcCallOutcome, Result<(), str>) = scope {
+            let server_task = fork {
+                fake_daemon_pre_dispatch_drop_then_ok(listener, sha, accept_count, rpc_count)
+            }
+            let c = client_rpc_with_pre_dispatch_retry(
+                port,
+                tok_hex,
+                sha,
+                hydraulics.proto.HYD1_RPC_INPUT,
+                req.view_of(),
+            )
+            let s = std.tasks.Task.join_ok(move server_task)
+            (c, s)
+        }
+        assert sres is .Ok(())
+        assert accept_count.load(.Acquire) == 2
+        assert rpc_count.load(.Acquire) == 1
+        assert cres is .Ok { status: 0, .. }
+    }
+}
+
+test "B2 format_rpc_error_json emits newline-terminated redacted envelope" {
+    let raw = format_rpc_error_json("daemon_unavailable", false, "failed opening https://example.com/p?token=secret#frag")
+    assert raw.ends_with("\n")
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw.trim()))
+    assert !cur.bool_or("ok", true)?
+    assert cur.str_or("code", "")? == "daemon_unavailable"
+    assert !cur.bool_or("dispatched", true)?
+    let err = cur.str_or("error", "")?
+    assert !err.contains("secret")
+    assert !err.contains("frag")
+    assert err.contains("https://example.com/p?<redacted>")
+
+    let post = format_rpc_error_json("timeout", true, "timed out waiting")
+    let cp = std.json.Cursor.new(std.bytes.of_str(post.trim()))
+    assert !cp.bool_or("ok", true)?
+    assert cp.str_or("code", "")? == "timeout"
+    assert cp.bool_or("dispatched", false)?
+}
+
+test "B3 compute_input_rpc_timeout_ns extends swipe budget by duration_ms" {
+    assert compute_input_rpc_timeout_ns("swipe", 5_000, false) == 10_000_000_000
+    assert compute_input_rpc_timeout_ns("swipe", 5_000, true) == 15_000_000_000
+    assert compute_input_rpc_timeout_ns("swipe", 250, false) == 5_250_000_000
+    assert compute_input_rpc_timeout_ns("tap", 5_000, false) == 5_000_000_000
+    assert compute_input_rpc_timeout_ns("tap", 5_000, true) == 10_000_000_000
+}
+
+test "N2 validate_rpc_json_payload strictly validates single RFC 8259 JSON object" {
+    assert validate_rpc_json_payload(std.bytes.of_str("{}").view_of()) == .Ok("{}")
+    assert validate_rpc_json_payload(std.bytes.of_str("  {\"roots\":[],\"truncated\":false}\n").view_of())
+        == .Ok("{\"roots\":[],\"truncated\":false}")
+    assert validate_rpc_json_payload(std.bytes.of_str("").view_of()).is_err()
+    assert validate_rpc_json_payload(std.bytes.of_str("{broken}").view_of()).is_err()
+    assert validate_rpc_json_payload(std.bytes.of_str("{}{}").view_of()).is_err()
+    assert validate_rpc_json_payload(std.bytes.of_str("{\"a\":1} trailing").view_of()).is_err()
+    assert validate_rpc_json_payload(std.bytes.of_str("[]").view_of()).is_err()
+    assert validate_rpc_json_payload(b"\xff\xfe").is_err()
+}
+
+test "Speedup 1 local 0600 daemon token cache round-trip, isolation, and validation" {
+    provide { std.sys.Host, hydraulics.media.native.IoSinkSys } {
+        let dir = std.r#test.TempDir.with_prefix("hyd_dcache_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let sessions_dir = std.path.join(dir.path(), "sessions")
+        let cache_dir = resolve_daemon_cache_dir_from(sessions_dir)
+        assert cache_dir == std.path.join(dir.path(), "daemon-cache")
+
+        let p_local = daemon_cache_file_path(cache_dir, "emu-5554", "")
+        let p_peer = daemon_cache_file_path(cache_dir, "emu-5554", "mac")
+        let p_col1 = daemon_cache_file_path(cache_dir, "a:b", "")
+        let p_col2 = daemon_cache_file_path(cache_dir, "a", "b")
+        assert p_local != p_peer
+        assert p_col1 != p_col2
+        assert p_local.ends_with(".json")
+
+        assert read_daemon_cache_file(p_local).is_none()
+        let st = DaemonState {
+            version: 1
+            pid: 4242
+            jar_sha256: make_test_hash64('a')
+            token_hex: make_test_tok32('b')
+            socket: "hydraulicsd"
+        }
+        assert write_daemon_cache_file(cache_dir, p_local, st).is_ok()
+        let dir_meta = std.sys.Fs.lstat(cache_dir)?
+        assert (dir_meta.mode & 0o777) == 0o700
+        let file_meta = std.sys.Fs.lstat(p_local)?
+        assert (file_meta.mode & 0o777) == 0o600
+        assert read_daemon_cache_file(p_local) == .Some(st.clone())
+
+        // Reject modes other than exact 0600 (e.g. 0400, 0700, 0644) and symlinks
+        let bad_modes: Vec<str> = ["0400", "0700", "0644"]
+        for mode_str in bad_modes {
+            let cmd = std.sys.command("chmod")
+            std.sys.arg(mut cmd, mode_str)
+            std.sys.arg(mut cmd, p_local)
+            cmd.timeout_ns = 2_000_000_000
+            let _ = std.sys.Process.run(cmd)?
+            assert read_daemon_cache_file(p_local).is_none()
+        }
+        hydraulics.media.native.ipc_chmod_0600(p_local)?
+        assert read_daemon_cache_file(p_local) == .Some(st.clone())
+
+        let sym_path = daemon_cache_file_path(cache_dir, "sym-dev", "")
+        std.sys.Fs.symlink(p_local, sym_path)?
+        assert read_daemon_cache_file(sym_path).is_none()
+
+        // Reject corrupt cache contents
+        let bad_path = daemon_cache_file_path(cache_dir, "bad-dev", "")
+        std.sys.Fs.write_atomic(bad_path, std.bytes.of_str("{\"proto_version\":2,\"pid\":1,\"jar_sha256\":\"${make_test_hash64('a')}\",\"token_hex\":\"${make_test_tok32('b')}\"}").view_of())?
+        hydraulics.media.native.ipc_chmod_0600(bad_path)?
+        assert read_daemon_cache_file(bad_path).is_none()
+        std.sys.Fs.write_atomic(bad_path, std.bytes.of_str("{broken").view_of())?
+        hydraulics.media.native.ipc_chmod_0600(bad_path)?
+        assert read_daemon_cache_file(bad_path).is_none()
+
+        remove_daemon_cache_file(p_local)
+        assert read_daemon_cache_file(p_local).is_none()
+        // Removing again is a clean no-op
+        remove_daemon_cache_file(p_local)
+        remove_daemon_cache_file(bad_path)
+    }
+}
+
+test "Speedup 2 parse_snapshot_response validates fmt_code=3 RGBA8 exact length and overflow" {
+    let ok_rgba = std.bytes.Bytes.with_capacity(12 + 2 * 3 * 4)
+    ok_rgba.push_u32_be(2)
+    ok_rgba.push_u32_be(3)
+    ok_rgba.push_byte(hydraulics.proto.HYD1_SNAP_FMT_RGBA)
+    ok_rgba.push_byte(0)
+    ok_rgba.push_u16_be(0)
+    for i in 0..24 {
+        ok_rgba.push_byte(i.to_u8())
+    }
+    let .Ok(parsed) = parse_snapshot_response(ok_rgba.view_of()) else {
+        assert false
+        return
+    }
+    assert parsed.width == 2
+    assert parsed.height == 3
+    assert parsed.format == "rgba"
+    assert parsed.ext == "rgba"
+    assert parsed.image_bytes.len() == 24
+
+    // Short RGBA payload
+    let short_rgba = std.bytes.Bytes.with_capacity(12 + 23)
+    short_rgba.push_u32_be(2)
+    short_rgba.push_u32_be(3)
+    short_rgba.push_byte(hydraulics.proto.HYD1_SNAP_FMT_RGBA)
+    short_rgba.push_byte(0)
+    short_rgba.push_u16_be(0)
+    for _ in 0..23 {
+        short_rgba.push_byte(0)
+    }
+    assert parse_snapshot_response(short_rgba.view_of()).is_err()
+
+    // Extra trailing RGBA byte
+    let long_rgba = std.bytes.Bytes.with_capacity(12 + 25)
+    long_rgba.push_u32_be(2)
+    long_rgba.push_u32_be(3)
+    long_rgba.push_byte(hydraulics.proto.HYD1_SNAP_FMT_RGBA)
+    long_rgba.push_byte(0)
+    long_rgba.push_u16_be(0)
+    for _ in 0..25 {
+        long_rgba.push_byte(0)
+    }
+    assert parse_snapshot_response(long_rgba.view_of()).is_err()
+
+    // Overflowing dimensions
+    let ovf_rgba = std.bytes.Bytes.with_capacity(16)
+    ovf_rgba.push_u32_be(0xFFFF_FFFF)
+    ovf_rgba.push_u32_be(0xFFFF_FFFF)
+    ovf_rgba.push_byte(hydraulics.proto.HYD1_SNAP_FMT_RGBA)
+    ovf_rgba.push_byte(0)
+    ovf_rgba.push_u16_be(0)
+    ovf_rgba.push_bytes(b"\x01\x02\x03\x04")
+    assert parse_snapshot_response(ovf_rgba.view_of()).is_err()
+}

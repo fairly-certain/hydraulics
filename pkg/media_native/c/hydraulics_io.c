@@ -2174,6 +2174,61 @@ int32_t hyd_ipc_chmod_0600(const char *path) {
     return 0;
 }
 
+int32_t hyd_ipc_read_private_file_0600(const char *path, uint8_t *out_buf, uint32_t out_cap) {
+    if (!path || path[0] == '\0' || !out_buf || out_cap == 0u || out_cap > (uint32_t)INT32_MAX) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return HYD_IO_ERR_FAILED;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        close(fd);
+        return HYD_IO_ERR_FAILED;
+    }
+    if (!S_ISREG(st.st_mode)
+        || st.st_uid != geteuid()
+        || (st.st_mode & 07777u) != 0600u
+        || st.st_size <= 0
+        || (uint64_t)st.st_size > (uint64_t)out_cap) {
+        close(fd);
+        return HYD_IO_ERR_FAILED;
+    }
+    size_t total = 0;
+    while (total < (size_t)out_cap) {
+        ssize_t n = read(fd, out_buf + total, (size_t)out_cap - total);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            close(fd);
+            return HYD_IO_ERR_FAILED;
+        }
+        if (n == 0) {
+            break;
+        }
+        total += (size_t)n;
+    }
+    if (total == 0) {
+        close(fd);
+        return HYD_IO_ERR_FAILED;
+    }
+    if (total == (size_t)out_cap) {
+        uint8_t extra = 0;
+        ssize_t more = 0;
+        do {
+            more = read(fd, &extra, 1u);
+        } while (more < 0 && errno == EINTR);
+        if (more != 0) {
+            close(fd);
+            return HYD_IO_ERR_FAILED;
+        }
+    }
+    close(fd);
+    return (int32_t)total;
+}
+
 /* ==========================================================================
  * 5. Executable Directory Resolution (symlink-resolved)
  * ========================================================================== */

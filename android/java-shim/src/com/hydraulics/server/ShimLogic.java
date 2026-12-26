@@ -1,8 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.hydraulics.server;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 
 /**
  * Pure zero-Android-dependency production helpers shared by {@code Server},
@@ -19,6 +28,7 @@ public final class ShimLogic {
     public static final int HYD1_FRAME_HEADER_LEN = 8;
     public static final int HYD1_AUTH_TOKEN_LEN = 16;
     public static final int HYD1_MAX_PAYLOAD_LEN = 67108864;
+    public static final int HYD1_MAX_RPC_BODY_LEN = HYD1_MAX_PAYLOAD_LEN - 4;
     public static final int HYD1_MAX_CTRL_LEN = 262144;
     public static final int HYD1_MAX_TLV_COUNT = 128;
     public static final int HYD1_CLIENT_HELLO_FIXED_LEN = 30;
@@ -78,6 +88,25 @@ public final class ShimLogic {
     public static final int HYD1_RPC_PING = 1;
     public static final int HYD1_RPC_STATUS = 2;
     public static final int HYD1_RPC_SHUTDOWN = 3;
+    public static final int HYD1_RPC_SNAPSHOT = 10;
+    public static final int HYD1_RPC_UI_TREE = 11;
+    public static final int HYD1_RPC_INPUT = 12;
+    public static final int HYD1_RPC_OPEN_URL = 13;
+    public static final int HYD1_RPC_LAUNCH_APP = 14;
+    public static final int HYD1_RPC_DEVICE_INFO = 15;
+
+    // Snapshot RPC response header constants
+    public static final int HYD1_SNAP_HEADER_LEN = 12;
+    public static final int HYD1_SNAP_FMT_PNG = 1;
+    public static final int HYD1_SNAP_FMT_JPEG = 2;
+    public static final int HYD1_SNAP_FMT_RGBA = 3;
+
+    // Agent RPC JSON validation limits
+    public static final int MAX_RPC_JSON_BYTES = 65536;
+    public static final int MAX_RPC_JSON_DEPTH = 16;
+    public static final int MAX_RPC_TEXT_CHARS = 4096;
+    public static final int MAX_RPC_URL_BYTES = 4096;
+    public static final int MAX_RPC_PACKAGE_BYTES = 256;
 
     // TLV config tags (u16 tag + u16 len + value)
     public static final int HYD1_TLV_VIDEO = 0x0001;
@@ -949,5 +978,622 @@ public final class ShimLogic {
             }
         }
         return new DaemonArgs(jarSha256, socketName, statePath, idleTimeoutMs);
+    }
+
+    // ---------- Agent RPC codecs & strict JSON parsers ----------
+
+    public static final class SnapshotReq {
+        public final int displayId;
+        public final int formatCode;
+        public final int quality;
+        public final int maxSize;
+
+        SnapshotReq(int displayId, int formatCode, int quality, int maxSize) {
+            this.displayId = displayId;
+            this.formatCode = formatCode;
+            this.quality = quality;
+            this.maxSize = maxSize;
+        }
+    }
+
+    public static final class UiTreeReq {
+        public final int displayId;
+        public final int maxDepth;
+        public final int maxNodes;
+        public final boolean includeInvisible;
+
+        UiTreeReq(int displayId, int maxDepth, int maxNodes, boolean includeInvisible) {
+            this.displayId = displayId;
+            this.maxDepth = maxDepth;
+            this.maxNodes = maxNodes;
+            this.includeInvisible = includeInvisible;
+        }
+    }
+
+    public static final class InputReq {
+        public final String kind;
+        public final int displayId;
+        public final int x;
+        public final int y;
+        public final int x1;
+        public final int y1;
+        public final int x2;
+        public final int y2;
+        public final int durationMs;
+        public final int keycode;
+        public final String text;
+
+        InputReq(String kind, int displayId, int x, int y, int x1, int y1, int x2, int y2,
+                 int durationMs, int keycode, String text) {
+            this.kind = kind;
+            this.displayId = displayId;
+            this.x = x;
+            this.y = y;
+            this.x1 = x1;
+            this.y1 = y1;
+            this.x2 = x2;
+            this.y2 = y2;
+            this.durationMs = durationMs;
+            this.keycode = keycode;
+            this.text = text;
+        }
+    }
+
+    public static final class OpenUrlReq {
+        public final String url;
+        public final int displayId;
+
+        OpenUrlReq(String url, int displayId) {
+            this.url = url;
+            this.displayId = displayId;
+        }
+    }
+
+    public static final class LaunchAppReq {
+        public final String pkg;
+        public final boolean forceStop;
+        public final int displayId;
+
+        LaunchAppReq(String pkg, boolean forceStop, int displayId) {
+            this.pkg = pkg;
+            this.forceStop = forceStop;
+            this.displayId = displayId;
+        }
+    }
+
+    public static SnapshotReq parseSnapshotReq(byte[] body) {
+        Map<String, Object> obj = parseJsonObject(body, true);
+        int displayId = getOptionalInt(obj, "display_id", 0);
+        if (displayId < 0) {
+            throw new IllegalArgumentException("display_id must be >= 0");
+        }
+        String fmt = getOptionalString(obj, "format", "png").toLowerCase(Locale.ROOT);
+        int formatCode;
+        if ("png".equals(fmt)) {
+            formatCode = HYD1_SNAP_FMT_PNG;
+        } else if ("jpeg".equals(fmt) || "jpg".equals(fmt)) {
+            formatCode = HYD1_SNAP_FMT_JPEG;
+        } else if ("rgba".equals(fmt)) {
+            formatCode = HYD1_SNAP_FMT_RGBA;
+        } else {
+            throw new IllegalArgumentException("unsupported snapshot format: " + fmt);
+        }
+        int quality = getOptionalInt(obj, "quality", 90);
+        if (quality < 1 || quality > 100) {
+            throw new IllegalArgumentException("quality must be in 1..100");
+        }
+        int maxSize = getOptionalInt(obj, "max_size", 0);
+        if (maxSize < 0) {
+            throw new IllegalArgumentException("max_size must be >= 0");
+        }
+        return new SnapshotReq(displayId, formatCode, quality, maxSize);
+    }
+
+    public static byte[] encodeSnapshotResponse(int width, int height, int formatCode, byte[] imgBytes) {
+        if (width < 0 || height < 0) {
+            throw new IllegalArgumentException("snapshot dimensions must be >= 0");
+        }
+        if (formatCode != HYD1_SNAP_FMT_PNG
+                && formatCode != HYD1_SNAP_FMT_JPEG
+                && formatCode != HYD1_SNAP_FMT_RGBA) {
+            throw new IllegalArgumentException("invalid snapshot format code: " + formatCode);
+        }
+        if (imgBytes == null) {
+            throw new IllegalArgumentException("snapshot image bytes must not be null");
+        }
+        if ((long) HYD1_SNAP_HEADER_LEN + imgBytes.length > HYD1_MAX_RPC_BODY_LEN) {
+            throw new IllegalArgumentException("snapshot payload exceeds HYD1_MAX_RPC_BODY_LEN");
+        }
+        byte[] out = new byte[HYD1_SNAP_HEADER_LEN + imgBytes.length];
+        putU32Be(out, 0, width);
+        putU32Be(out, 4, height);
+        out[8] = (byte) (formatCode & 0xFF);
+        out[9] = 0;
+        putU16Be(out, 10, 0);
+        if (imgBytes.length > 0) {
+            System.arraycopy(imgBytes, 0, out, HYD1_SNAP_HEADER_LEN, imgBytes.length);
+        }
+        return out;
+    }
+
+    public static int[] computeScaledSize(int srcW, int srcH, int maxSize) {
+        if (srcW <= 0 || srcH <= 0) {
+            throw new IllegalArgumentException("source dimensions must be > 0");
+        }
+        if (maxSize <= 0) {
+            return new int[]{srcW, srcH};
+        }
+        int maxDim = Math.max(srcW, srcH);
+        if (maxDim <= maxSize) {
+            return new int[]{srcW, srcH};
+        }
+        double scale = (double) maxSize / (double) maxDim;
+        int outW = Math.max(1, Math.min(maxSize, (int) Math.round(srcW * scale)));
+        int outH = Math.max(1, Math.min(maxSize, (int) Math.round(srcH * scale)));
+        return new int[]{outW, outH};
+    }
+
+    public static UiTreeReq parseUiTreeReq(byte[] body) {
+        Map<String, Object> obj = parseJsonObject(body, true);
+        int displayId = getOptionalInt(obj, "display_id", 0);
+        if (displayId < 0) {
+            throw new IllegalArgumentException("display_id must be >= 0");
+        }
+        int maxDepth = getOptionalInt(obj, "max_depth", 48);
+        if (maxDepth < 1 || maxDepth > 60) {
+            throw new IllegalArgumentException("max_depth must be in 1..60");
+        }
+        int maxNodes = getOptionalInt(obj, "max_nodes", 2000);
+        if (maxNodes < 1 || maxNodes > 10000) {
+            throw new IllegalArgumentException("max_nodes must be in 1..10000");
+        }
+        boolean includeInvisible = getOptionalBool(obj, "include_invisible", false);
+        return new UiTreeReq(displayId, maxDepth, maxNodes, includeInvisible);
+    }
+
+    public static InputReq parseInputReq(byte[] body) {
+        Map<String, Object> obj = parseJsonObject(body, false);
+        String kind = getRequiredString(obj, "kind");
+        int displayId = getOptionalInt(obj, "display_id", 0);
+        if (displayId < 0) {
+            throw new IllegalArgumentException("display_id must be >= 0");
+        }
+        switch (kind) {
+            case "tap": {
+                int x = getRequiredInt(obj, "x");
+                int y = getRequiredInt(obj, "y");
+                if (x < 0 || y < 0) {
+                    throw new IllegalArgumentException("tap coordinates must be >= 0");
+                }
+                return new InputReq("tap", displayId, x, y, 0, 0, 0, 0, 0, 0, "");
+            }
+            case "swipe": {
+                int x1 = getRequiredInt(obj, "x1");
+                int y1 = getRequiredInt(obj, "y1");
+                int x2 = getRequiredInt(obj, "x2");
+                int y2 = getRequiredInt(obj, "y2");
+                if (x1 < 0 || y1 < 0 || x2 < 0 || y2 < 0) {
+                    throw new IllegalArgumentException("swipe coordinates must be >= 0");
+                }
+                int durationMs = getOptionalInt(obj, "duration_ms", 250);
+                if (durationMs < 1 || durationMs > 5000) {
+                    throw new IllegalArgumentException("duration_ms must be in 1..5000");
+                }
+                return new InputReq("swipe", displayId, 0, 0, x1, y1, x2, y2, durationMs, 0, "");
+            }
+            case "key": {
+                int keycode = getRequiredInt(obj, "keycode");
+                if (keycode < 0) {
+                    throw new IllegalArgumentException("keycode must be >= 0");
+                }
+                return new InputReq("key", displayId, 0, 0, 0, 0, 0, 0, 0, keycode, "");
+            }
+            case "text": {
+                String text = getRequiredString(obj, "text");
+                if (text.isEmpty() || text.length() > MAX_RPC_TEXT_CHARS) {
+                    throw new IllegalArgumentException("text length must be in 1.." + MAX_RPC_TEXT_CHARS);
+                }
+                if (text.indexOf('\0') >= 0) {
+                    throw new IllegalArgumentException("text must not contain NUL bytes");
+                }
+                return new InputReq("text", displayId, 0, 0, 0, 0, 0, 0, 0, 0, text);
+            }
+            default:
+                throw new IllegalArgumentException("unsupported input kind: " + kind);
+        }
+    }
+
+    public static OpenUrlReq parseOpenUrlReq(byte[] body) {
+        Map<String, Object> obj = parseJsonObject(body, false);
+        String url = getRequiredString(obj, "url");
+        if (url.isEmpty()) {
+            throw new IllegalArgumentException("url must not be empty");
+        }
+        int utf8Len = url.getBytes(StandardCharsets.UTF_8).length;
+        if (utf8Len > MAX_RPC_URL_BYTES) {
+            throw new IllegalArgumentException("url exceeds " + MAX_RPC_URL_BYTES + " bytes");
+        }
+        if (hasControlChar(url)) {
+            throw new IllegalArgumentException("url must not contain control characters");
+        }
+        int displayId = getOptionalInt(obj, "display_id", 0);
+        if (displayId < 0) {
+            throw new IllegalArgumentException("display_id must be >= 0");
+        }
+        return new OpenUrlReq(url, displayId);
+    }
+
+    public static String redactUrl(String url) {
+        if (url == null || url.isEmpty()) {
+            return "";
+        }
+        int q = url.indexOf('?');
+        int h = url.indexOf('#');
+        int cut = url.length();
+        if (q >= 0 && q < cut) { cut = q; }
+        if (h >= 0 && h < cut) { cut = h; }
+        String base = url.substring(0, cut);
+        StringBuilder sb = new StringBuilder(base.length());
+        for (int i = 0; i < base.length(); i++) {
+            char c = base.charAt(i);
+            if (c >= 0x20 && c != 0x7F) {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
+    }
+
+    public static LaunchAppReq parseLaunchAppReq(byte[] body) {
+        Map<String, Object> obj = parseJsonObject(body, false);
+        String pkg = getRequiredString(obj, "package");
+        if (pkg.isEmpty()) {
+            throw new IllegalArgumentException("package must not be empty");
+        }
+        if (pkg.getBytes(StandardCharsets.UTF_8).length > MAX_RPC_PACKAGE_BYTES) {
+            throw new IllegalArgumentException("package exceeds " + MAX_RPC_PACKAGE_BYTES + " bytes");
+        }
+        for (int i = 0; i < pkg.length(); i++) {
+            char c = pkg.charAt(i);
+            boolean ok = (c >= 'A' && c <= 'Z')
+                    || (c >= 'a' && c <= 'z')
+                    || (c >= '0' && c <= '9')
+                    || c == '.'
+                    || c == '_';
+            if (!ok) {
+                throw new IllegalArgumentException("invalid character in package name");
+            }
+        }
+        boolean forceStop = getOptionalBool(obj, "force_stop", false);
+        int displayId = getOptionalInt(obj, "display_id", 0);
+        if (displayId < 0) {
+            throw new IllegalArgumentException("display_id must be >= 0");
+        }
+        return new LaunchAppReq(pkg, forceStop, displayId);
+    }
+
+    public static void parseDeviceInfoReq(byte[] body) {
+        parseJsonObject(body, true);
+    }
+
+    public static Map<String, Object> parseJsonObject(byte[] body, boolean allowEmpty) {
+        if (body == null || body.length == 0) {
+            if (allowEmpty) {
+                return new LinkedHashMap<>();
+            }
+            throw new IllegalArgumentException("JSON object body required");
+        }
+        if (body.length > MAX_RPC_JSON_BYTES) {
+            throw new IllegalArgumentException("JSON body exceeds " + MAX_RPC_JSON_BYTES + " bytes");
+        }
+        String text = decodeStrictUtf8(body);
+        JsonParser p = new JsonParser(text);
+        p.skipWs();
+        if (p.eof()) {
+            if (allowEmpty) {
+                return new LinkedHashMap<>();
+            }
+            throw new IllegalArgumentException("JSON object body required");
+        }
+        Map<String, Object> obj = p.readObject(0);
+        p.skipWs();
+        if (!p.eof()) {
+            throw new IllegalArgumentException("unexpected trailing JSON content at offset " + p.pos);
+        }
+        return obj;
+    }
+
+    private static String decodeStrictUtf8(byte[] body) {
+        CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT);
+        try {
+            return decoder.decode(ByteBuffer.wrap(body)).toString();
+        } catch (CharacterCodingException e) {
+            throw new IllegalArgumentException("invalid UTF-8 JSON payload");
+        }
+    }
+
+    private static int getRequiredInt(Map<String, Object> obj, String key) {
+        if (!obj.containsKey(key)) {
+            throw new IllegalArgumentException("missing required integer field: " + key);
+        }
+        Object v = obj.get(key);
+        if (!(v instanceof Long)) {
+            throw new IllegalArgumentException("field " + key + " must be an integer");
+        }
+        long lv = (Long) v;
+        if (lv < Integer.MIN_VALUE || lv > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("field " + key + " out of 32-bit int range");
+        }
+        return (int) lv;
+    }
+
+    private static int getOptionalInt(Map<String, Object> obj, String key, int defaultVal) {
+        if (!obj.containsKey(key) || obj.get(key) == null) {
+            return defaultVal;
+        }
+        return getRequiredInt(obj, key);
+    }
+
+    private static boolean getOptionalBool(Map<String, Object> obj, String key, boolean defaultVal) {
+        if (!obj.containsKey(key) || obj.get(key) == null) {
+            return defaultVal;
+        }
+        Object v = obj.get(key);
+        if (!(v instanceof Boolean)) {
+            throw new IllegalArgumentException("field " + key + " must be a boolean");
+        }
+        return (Boolean) v;
+    }
+
+    private static String getRequiredString(Map<String, Object> obj, String key) {
+        if (!obj.containsKey(key)) {
+            throw new IllegalArgumentException("missing required string field: " + key);
+        }
+        Object v = obj.get(key);
+        if (!(v instanceof String)) {
+            throw new IllegalArgumentException("field " + key + " must be a string");
+        }
+        return (String) v;
+    }
+
+    private static String getOptionalString(Map<String, Object> obj, String key, String defaultVal) {
+        if (!obj.containsKey(key) || obj.get(key) == null) {
+            return defaultVal;
+        }
+        return getRequiredString(obj, key);
+    }
+
+    private static final class JsonParser {
+        private final String s;
+        private int pos;
+
+        JsonParser(String s) {
+            this.s = s;
+        }
+
+        boolean eof() {
+            return pos >= s.length();
+        }
+
+        void skipWs() {
+            while (pos < s.length()) {
+                char c = s.charAt(pos);
+                if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+                    pos++;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        Map<String, Object> readObject(int depth) {
+            if (depth > MAX_RPC_JSON_DEPTH) {
+                throw new IllegalArgumentException("JSON nesting exceeds " + MAX_RPC_JSON_DEPTH);
+            }
+            expect('{');
+            Map<String, Object> map = new LinkedHashMap<>();
+            skipWs();
+            if (!eof() && s.charAt(pos) == '}') {
+                pos++;
+                return map;
+            }
+            while (true) {
+                skipWs();
+                if (eof() || s.charAt(pos) != '"') {
+                    throw new IllegalArgumentException("expected JSON string key at offset " + pos);
+                }
+                String key = readString();
+                skipWs();
+                expect(':');
+                skipWs();
+                Object val = readValue(depth + 1);
+                map.put(key, val);
+                skipWs();
+                if (eof()) {
+                    throw new IllegalArgumentException("unterminated JSON object");
+                }
+                char c = s.charAt(pos++);
+                if (c == '}') {
+                    return map;
+                }
+                if (c != ',') {
+                    throw new IllegalArgumentException("expected ',' or '}' at offset " + (pos - 1));
+                }
+            }
+        }
+
+        private List<Object> readArray(int depth) {
+            if (depth > MAX_RPC_JSON_DEPTH) {
+                throw new IllegalArgumentException("JSON nesting exceeds " + MAX_RPC_JSON_DEPTH);
+            }
+            expect('[');
+            List<Object> list = new ArrayList<>();
+            skipWs();
+            if (!eof() && s.charAt(pos) == ']') {
+                pos++;
+                return list;
+            }
+            while (true) {
+                skipWs();
+                list.add(readValue(depth + 1));
+                skipWs();
+                if (eof()) {
+                    throw new IllegalArgumentException("unterminated JSON array");
+                }
+                char c = s.charAt(pos++);
+                if (c == ']') {
+                    return list;
+                }
+                if (c != ',') {
+                    throw new IllegalArgumentException("expected ',' or ']' at offset " + (pos - 1));
+                }
+            }
+        }
+
+        private Object readValue(int depth) {
+            if (eof()) {
+                throw new IllegalArgumentException("unexpected end of JSON value");
+            }
+            char c = s.charAt(pos);
+            if (c == '"') { return readString(); }
+            if (c == '{') { return readObject(depth); }
+            if (c == '[') { return readArray(depth); }
+            if (c == 't') { expectLiteral("true"); return Boolean.TRUE; }
+            if (c == 'f') { expectLiteral("false"); return Boolean.FALSE; }
+            if (c == 'n') { expectLiteral("null"); return null; }
+            if (c == '-' || (c >= '0' && c <= '9')) { return readNumber(); }
+            throw new IllegalArgumentException("unexpected JSON token at offset " + pos);
+        }
+
+        private String readString() {
+            expect('"');
+            StringBuilder sb = new StringBuilder();
+            while (!eof()) {
+                char c = s.charAt(pos++);
+                if (c == '"') {
+                    return sb.toString();
+                }
+                if (c < 0x20) {
+                    throw new IllegalArgumentException("unescaped control character in JSON string");
+                }
+                if (c == '\\') {
+                    if (eof()) {
+                        throw new IllegalArgumentException("unterminated escape sequence in JSON string");
+                    }
+                    char e = s.charAt(pos++);
+                    switch (e) {
+                        case '"': sb.append('"'); break;
+                        case '\\': sb.append('\\'); break;
+                        case '/': sb.append('/'); break;
+                        case 'b': sb.append('\b'); break;
+                        case 'f': sb.append('\f'); break;
+                        case 'n': sb.append('\n'); break;
+                        case 'r': sb.append('\r'); break;
+                        case 't': sb.append('\t'); break;
+                        case 'u':
+                            if (pos + 4 > s.length()) {
+                                throw new IllegalArgumentException("truncated \\u escape in JSON string");
+                            }
+                            int cp = parseHex4(s, pos);
+                            pos += 4;
+                            sb.append((char) cp);
+                            break;
+                        default:
+                            throw new IllegalArgumentException("invalid escape sequence \\" + e);
+                    }
+                } else {
+                    sb.append(c);
+                }
+            }
+            throw new IllegalArgumentException("unterminated JSON string");
+        }
+
+        private static int parseHex4(String s, int off) {
+            int val = 0;
+            for (int i = 0; i < 4; i++) {
+                char c = s.charAt(off + i);
+                int d;
+                if (c >= '0' && c <= '9') { d = c - '0'; }
+                else if (c >= 'a' && c <= 'f') { d = 10 + (c - 'a'); }
+                else if (c >= 'A' && c <= 'F') { d = 10 + (c - 'A'); }
+                else { throw new IllegalArgumentException("invalid hex digit in \\u escape"); }
+                val = (val << 4) | d;
+            }
+            return val;
+        }
+
+        private Number readNumber() {
+            int start = pos;
+            if (s.charAt(pos) == '-') {
+                pos++;
+                if (eof()) {
+                    throw new IllegalArgumentException("invalid JSON number");
+                }
+            }
+            char first = s.charAt(pos);
+            if (first == '0') {
+                pos++;
+            } else if (first >= '1' && first <= '9') {
+                pos++;
+                while (!eof() && isDigit(s.charAt(pos))) { pos++; }
+            } else {
+                throw new IllegalArgumentException("invalid JSON number at offset " + start);
+            }
+            boolean isFloat = false;
+            if (!eof() && s.charAt(pos) == '.') {
+                isFloat = true;
+                pos++;
+                if (eof() || !isDigit(s.charAt(pos))) {
+                    throw new IllegalArgumentException("invalid JSON fractional number");
+                }
+                while (!eof() && isDigit(s.charAt(pos))) { pos++; }
+            }
+            if (!eof() && (s.charAt(pos) == 'e' || s.charAt(pos) == 'E')) {
+                isFloat = true;
+                pos++;
+                if (!eof() && (s.charAt(pos) == '+' || s.charAt(pos) == '-')) { pos++; }
+                if (eof() || !isDigit(s.charAt(pos))) {
+                    throw new IllegalArgumentException("invalid JSON exponent");
+                }
+                while (!eof() && isDigit(s.charAt(pos))) { pos++; }
+            }
+            String token = s.substring(start, pos);
+            if (isFloat) {
+                double d;
+                try {
+                    d = Double.parseDouble(token);
+                } catch (NumberFormatException e) {
+                    throw new IllegalArgumentException("invalid JSON number: " + token);
+                }
+                if (!Double.isFinite(d)) {
+                    throw new IllegalArgumentException("non-finite JSON number");
+                }
+                return d;
+            }
+            try {
+                return Long.parseLong(token);
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException("JSON integer out of range: " + token);
+            }
+        }
+
+        private static boolean isDigit(char c) {
+            return c >= '0' && c <= '9';
+        }
+
+        private void expect(char expected) {
+            if (eof() || s.charAt(pos) != expected) {
+                throw new IllegalArgumentException("expected '" + expected + "' at offset " + pos);
+            }
+            pos++;
+        }
+
+        private void expectLiteral(String lit) {
+            if (!s.startsWith(lit, pos)) {
+                throw new IllegalArgumentException("expected '" + lit + "' at offset " + pos);
+            }
+            pos += lit.length();
+        }
     }
 }

@@ -1135,6 +1135,492 @@ priv fn apply_short_group(
     .Ok(())
 }
 
+priv fn is_valid_package_name(s: str) -> bool {
+    let n = s.len()
+    if n == 0 || n > 255 {
+        return false
+    }
+    if s.byte(0) == '.' || s.byte(n - 1) == '.' {
+        return false
+    }
+    let prev_dot = false
+    for i in 0..n {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '.'
+        if !ok {
+            return false
+        }
+        if b == '.' {
+            if prev_dot {
+                return false
+            }
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+    }
+    true
+}
+
+priv fn has_no_ascii_ctrl(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7f {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ascii_lower_owned(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    out.into_str_lossy()
+}
+
+priv fn parse_non_neg_i32(s: str, name: str) -> Result<i32, str> {
+    if s.is_empty() {
+        return .Err("invalid $name: empty integer")
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .Err("invalid $name: expected non-negative integer, got '$s'")
+        }
+    }
+    let val = parse_integer_arg(s, false, 0, 0x7FFF_FFFF, name)?
+    .Ok(val.to_i32())
+}
+
+/// Resolves an Android keycode from a non-negative decimal integer (`"0"`..`"2147483647"`)
+/// or a case-insensitive canonical key name with an optional `"KEYCODE_"` prefix.
+pub fn resolve_android_keycode(spec: str) -> Option<i32> {
+    if spec.is_empty() {
+        return .None
+    }
+    let all_digits = for i in 0..spec.len() {
+        let b = spec.byte(i)
+        if b < '0' || b > '9' {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_digits {
+        let acc: u64 = 0
+        for i in 0..spec.len() {
+            let d = (spec.byte(i) - '0').to_u64()
+            if acc > (0x7FFF_FFFFu64 - d) / 10 {
+                return .None
+            }
+            acc = acc * 10 + d
+        }
+        return .Some(acc.to_i32())
+    }
+    let lower = ascii_lower_owned(spec)
+    let name: view str = if lower.starts_with("keycode_") {
+        lower[8..]
+    } else {
+        lower[..]
+    }
+    match name {
+        "home" => .Some(3)
+        "back" => .Some(4)
+        "call" => .Some(5)
+        "endcall" => .Some(6)
+        "up" | "dpad_up" => .Some(19)
+        "down" | "dpad_down" => .Some(20)
+        "left" | "dpad_left" => .Some(21)
+        "right" | "dpad_right" => .Some(22)
+        "center" | "dpad_center" => .Some(23)
+        "vol_up" | "volume_up" => .Some(24)
+        "vol_down" | "volume_down" => .Some(25)
+        "power" => .Some(26)
+        "camera" => .Some(27)
+        "clear" => .Some(28)
+        "tab" => .Some(61)
+        "space" => .Some(62)
+        "enter" => .Some(66)
+        "del" | "backspace" => .Some(67)
+        "menu" => .Some(82)
+        "search" => .Some(84)
+        "play_pause" => .Some(85)
+        "media_next" => .Some(87)
+        "media_prev" => .Some(88)
+        "page_up" => .Some(92)
+        "page_down" => .Some(93)
+        "esc" | "escape" => .Some(111)
+        "forward_del" => .Some(112)
+        "move_home" => .Some(122)
+        "move_end" => .Some(123)
+        "mute" | "volume_mute" => .Some(164)
+        "recent" | "app_switch" | "overview" => .Some(187)
+        "sleep" => .Some(223)
+        "wakeup" => .Some(224)
+        _ => .None
+    }
+}
+
+priv fn is_subcommand_name(s: str) -> bool {
+    match s {
+        "shot" | "ui" | "input" | "open" | "launch" | "device-info" | "daemon" => true
+        _ => false
+    }
+}
+
+priv fn parse_shot_format(s: str) -> Result<str, str> {
+    let lower = ascii_lower_owned(s)
+    match lower {
+        "png" => .Ok("png")
+        "jpeg" => .Ok("jpeg")
+        _ => .Err("unsupported snapshot format '$s' (expected png or jpeg)")
+    }
+}
+
+priv fn apply_subcmd_long_option(
+    cmd: str,
+    name: view str,
+    move eq_val: Option<str>,
+    args: [str],
+    mut idx: u64,
+    mut opts: Options,
+    mut help: bool,
+) -> Result<(), str> {
+    match name {
+        "help" => {
+            if eq_val is .Some(_) { return .Err("--help does not take a value") }
+            help = true
+        }
+        "serial" => { opts.serial = .Some(take_value(args, mut idx, move eq_val, "--serial")?) }
+        "select-usb" => {
+            if eq_val is .Some(_) { return .Err("--select-usb does not take a value") }
+            opts.select_usb = true
+        }
+        "select-tcpip" => {
+            if eq_val is .Some(_) { return .Err("--select-tcpip does not take a value") }
+            opts.select_tcpip = true
+        }
+        "peer" => {
+            let host = take_value(args, mut idx, move eq_val, "--peer")?
+            if !is_valid_ssh_peer(host) {
+                return .Err("invalid --peer SSH host: $host")
+            }
+            opts.peer = host
+        }
+        "json" => {
+            if eq_val is .Some(_) { return .Err("--json does not take a value") }
+            opts.json_output = true
+        }
+        "daemon-idle-ms" => {
+            opts.daemon_idle_ms = parse_integer_arg(
+                take_value(args, mut idx, move eq_val, "--daemon-idle-ms")?,
+                false,
+                5_000,
+                3_600_000,
+                "daemon-idle-ms",
+            )?.to_u32()
+        }
+        "display-id" => {
+            if cmd == "device-info" || cmd == "daemon" {
+                return .Err("unknown option for $cmd: --display-id")
+            }
+            let v = parse_integer_arg(take_value(args, mut idx, move eq_val, "--display-id")?, false, 0, 0x7FFF_FFFF, "display-id")?
+            opts.display_id = v.to_u32()
+        }
+        "out" => {
+            if cmd != "shot" {
+                return .Err("unknown option for $cmd: --out")
+            }
+            let path = take_value(args, mut idx, move eq_val, "--out")?
+            if path.is_empty() || !has_no_ascii_ctrl(path) {
+                return .Err("invalid --out path")
+            }
+            opts.rpc_out_path = path
+        }
+        "format" => {
+            if cmd != "shot" {
+                return .Err("unknown option for $cmd: --format")
+            }
+            opts.rpc_format = parse_shot_format(take_value(args, mut idx, move eq_val, "--format")?)?
+        }
+        "quality" => {
+            if cmd != "shot" {
+                return .Err("unknown option for $cmd: --quality")
+            }
+            opts.rpc_quality = parse_integer_arg(
+                take_value(args, mut idx, move eq_val, "--quality")?,
+                false,
+                1,
+                100,
+                "quality",
+            )?.to_u32()
+        }
+        "max-size" => {
+            if cmd != "shot" {
+                return .Err("unknown option for $cmd: --max-size")
+            }
+            opts.max_size = parse_max_size(take_value(args, mut idx, move eq_val, "--max-size")?)?
+        }
+        "max-depth" => {
+            if cmd != "ui" {
+                return .Err("unknown option for $cmd: --max-depth")
+            }
+            opts.rpc_max_depth = parse_integer_arg(
+                take_value(args, mut idx, move eq_val, "--max-depth")?,
+                false,
+                1,
+                60,
+                "max-depth",
+            )?.to_u32()
+        }
+        "max-nodes" => {
+            if cmd != "ui" {
+                return .Err("unknown option for $cmd: --max-nodes")
+            }
+            opts.rpc_max_nodes = parse_integer_arg(
+                take_value(args, mut idx, move eq_val, "--max-nodes")?,
+                false,
+                1,
+                10_000,
+                "max-nodes",
+            )?.to_u32()
+        }
+        "include-invisible" => {
+            if cmd != "ui" {
+                return .Err("unknown option for $cmd: --include-invisible")
+            }
+            if eq_val is .Some(_) { return .Err("--include-invisible does not take a value") }
+            opts.rpc_include_invisible = true
+        }
+        "force-stop" => {
+            if cmd != "launch" {
+                return .Err("unknown option for $cmd: --force-stop")
+            }
+            if eq_val is .Some(_) { return .Err("--force-stop does not take a value") }
+            opts.rpc_force_stop = true
+        }
+        "no-control" => {
+            if eq_val is .Some(_) { return .Err("--no-control does not take a value") }
+            opts.no_control = true
+        }
+        "direct-usb" => {
+            if eq_val is .Some(_) { return .Err("--direct-usb does not take a value") }
+            opts.direct_usb = true
+        }
+        "otg" => {
+            if eq_val is .Some(_) { return .Err("--otg does not take a value") }
+            opts.otg = true
+        }
+        "probe-usb" => {
+            if eq_val is .Some(_) { return .Err("--probe-usb does not take a value") }
+            opts.probe_usb = true
+        }
+        _ => return .Err("unknown option for $cmd: --$name")
+    }
+    .Ok(())
+}
+
+priv fn apply_subcmd_short_group(
+    cmd: str,
+    arg: str,
+    args: [str],
+    mut idx: u64,
+    mut opts: Options,
+    mut help: bool,
+) -> Result<(), str> {
+    if arg.len() >= 2 && arg.byte(1) >= '0' && arg.byte(1) <= '9' {
+        return .Err("negative value not allowed: $arg")
+    }
+    let n = arg.len()
+    loop (pos: u64 = 1) {
+        if pos >= n {
+            break
+        }
+        let ch = arg.byte(pos)
+        match ch {
+            'h' => { help = true; continue(pos + 1) }
+            'n' => { opts.no_control = true; continue(pos + 1) }
+            'd' => { opts.select_usb = true; continue(pos + 1) }
+            'e' => { opts.select_tcpip = true; continue(pos + 1) }
+            's' => {
+                opts.serial = .Some(take_short_value(arg, pos, args, mut idx, "-s")?)
+                break
+            }
+            'm' => {
+                if cmd != "shot" {
+                    return .Err("unknown short option for $cmd in $arg")
+                }
+                opts.max_size = parse_max_size(take_short_value(arg, pos, args, mut idx, "-m")?)?
+                break
+            }
+            _ => return .Err("unknown short option for $cmd in $arg")
+        }
+    }
+    .Ok(())
+}
+
+priv fn parse_subcommand_args(
+    cmd: str,
+    args: [str],
+    mut idx: u64,
+    mut opts: Options,
+    mut help: bool,
+) -> Result<(), str> {
+    if cmd == "daemon" {
+        if !opts.rpc_cmd.is_empty() {
+            return .Err("conflicting subcommand: daemon")
+        }
+    } else {
+        if !opts.daemon_cmd.is_empty() {
+            return .Err("cannot combine daemon command with subcommand '$cmd'")
+        }
+        opts.rpc_cmd = cmd.clone()
+    }
+
+    let positionals: Vec<str> = []
+    let past_double_dash = false
+    while idx < args.len() {
+        let arg = args[idx]
+        idx += 1
+        if past_double_dash {
+            positionals.push(arg.clone())
+            continue
+        }
+        if arg == "--" {
+            past_double_dash = true
+            continue
+        }
+        if arg.starts_with("--") {
+            let body: view str = arg[2..]
+            match try body.find("=") {
+                .Ok(eq) => {
+                    let name: view str = body[..eq]
+                    let val_view: view str = body[eq + 1..]
+                    let eq_val: Option<str> = .Some(val_view.to_owned())
+                    apply_subcmd_long_option(cmd, name, move eq_val, args, mut idx, mut opts, mut help)?
+                }
+                .Err(_) => {
+                    apply_subcmd_long_option(cmd, body, .None, args, mut idx, mut opts, mut help)?
+                }
+            }
+        } else if arg.len() > 1 && arg.byte(0) == '-' {
+            apply_subcmd_short_group(cmd, arg, args, mut idx, mut opts, mut help)?
+        } else {
+            positionals.push(arg.clone())
+        }
+    }
+
+    if help {
+        return .Ok(())
+    }
+
+    match cmd {
+        "shot" | "ui" | "device-info" => {
+            if !positionals.is_empty() {
+                return .Err("unexpected argument for $cmd: ${positionals[0]}")
+            }
+        }
+        "daemon" => {
+            if positionals.len() != 1 {
+                return .Err("usage: hydraulics daemon <status|start|stop>")
+            }
+            let action = positionals[0]
+            if action != "status" && action != "start" && action != "stop" {
+                return .Err("unknown daemon action '$action' (expected status, start, or stop)")
+            }
+            if !opts.daemon_cmd.is_empty() && opts.daemon_cmd != action {
+                return .Err("conflicting daemon commands")
+            }
+            opts.daemon_cmd = action.clone()
+        }
+        "open" => {
+            if positionals.len() != 1 {
+                return .Err("usage: hydraulics open <URL>")
+            }
+            let url = positionals[0]
+            if url.is_empty() || url.len() > 4_096 || !has_no_ascii_ctrl(url) {
+                return .Err("invalid URL for open")
+            }
+            opts.rpc_text = url.clone()
+        }
+        "launch" => {
+            if positionals.len() != 1 {
+                return .Err("usage: hydraulics launch <PACKAGE>")
+            }
+            let pkg = positionals[0]
+            if !is_valid_package_name(pkg) {
+                return .Err("invalid Android package name: $pkg")
+            }
+            opts.rpc_text = pkg.clone()
+        }
+        "input" => {
+            if positionals.is_empty() {
+                return .Err("usage: hydraulics input <tap|swipe|text|key> ...")
+            }
+            let kind = positionals[0]
+            match kind {
+                "tap" => {
+                    if positionals.len() != 3 {
+                        return .Err("usage: hydraulics input tap <X> <Y>")
+                    }
+                    opts.rpc_input_kind = "tap"
+                    opts.rpc_x1 = parse_non_neg_i32(positionals[1], "x")?
+                    opts.rpc_y1 = parse_non_neg_i32(positionals[2], "y")?
+                }
+                "swipe" => {
+                    if positionals.len() != 5 && positionals.len() != 6 {
+                        return .Err("usage: hydraulics input swipe <X1> <Y1> <X2> <Y2> [DURATION_MS]")
+                    }
+                    opts.rpc_input_kind = "swipe"
+                    opts.rpc_x1 = parse_non_neg_i32(positionals[1], "x1")?
+                    opts.rpc_y1 = parse_non_neg_i32(positionals[2], "y1")?
+                    opts.rpc_x2 = parse_non_neg_i32(positionals[3], "x2")?
+                    opts.rpc_y2 = parse_non_neg_i32(positionals[4], "y2")?
+                    if positionals.len() == 6 {
+                        opts.rpc_duration_ms = parse_integer_arg(
+                            positionals[5],
+                            false,
+                            1,
+                            5_000,
+                            "swipe duration_ms",
+                        )?.to_u32()
+                    }
+                }
+                "text" => {
+                    if positionals.len() != 2 {
+                        return .Err("usage: hydraulics input text <TEXT>")
+                    }
+                    let txt = positionals[1]
+                    if txt.is_empty() || txt.len() > 4_096 {
+                        return .Err("invalid input text length (expected 1..=4096 bytes)")
+                    }
+                    opts.rpc_input_kind = "text"
+                    opts.rpc_text = txt.clone()
+                }
+                "key" => {
+                    if positionals.len() != 2 {
+                        return .Err("usage: hydraulics input key <KEY_NAME_OR_CODE>")
+                    }
+                    let .Some(kc) = resolve_android_keycode(positionals[1]) else {
+                        return .Err("invalid Android keycode: ${positionals[1]}")
+                    }
+                    opts.rpc_input_kind = "key"
+                    opts.rpc_keycode = kc
+                }
+                _ => return .Err("unknown input action '$kind' (expected tap, swipe, text, or key)")
+            }
+        }
+        _ => return .Err("unknown subcommand: $cmd")
+    }
+    .Ok(())
+}
+
 priv fn validate_and_resolve(mut opts: Options) -> Result<(), str> {
     if !opts.peer.is_empty() {
         if opts.direct_usb {
@@ -1146,6 +1632,27 @@ priv fn validate_and_resolve(mut opts: Options) -> Result<(), str> {
         if opts.probe_usb {
             return .Err("--peer cannot be combined with --probe-usb")
         }
+    }
+
+    if !opts.rpc_cmd.is_empty() {
+        if opts.no_control && (opts.rpc_cmd == "input" || opts.rpc_cmd == "open" || opts.rpc_cmd == "launch") {
+            return .Err("--no-control cannot be combined with mutating RPC '${opts.rpc_cmd}'")
+        }
+        if !opts.daemon_cmd.is_empty() {
+            return .Err("cannot combine daemon command with subcommand '${opts.rpc_cmd}'")
+        }
+        if opts.direct_usb || opts.otg || opts.probe_usb {
+            return .Err("subcommand '${opts.rpc_cmd}' does not support --direct-usb, --otg, or --probe-usb")
+        }
+        let selectors: u32 = 0
+        if opts.serial is .Some(_) { selectors += 1 }
+        if opts.tcpip_dst is .Some(_) { selectors += 1 }
+        if opts.select_tcpip { selectors += 1 }
+        if opts.select_usb { selectors += 1 }
+        if selectors > 1 {
+            return .Err("at most one device selector (-s, -d, -e, --tcpip=<addr>) may be passed")
+        }
+        return .Ok(())
     }
 
     if opts.list_sessions || opts.probe_usb || !opts.daemon_cmd.is_empty() {
@@ -1540,6 +2047,11 @@ pub fn parse_argv(args: [str]) -> CliResult {
         } else if arg.len() > 1 && arg.byte(0) == '-' {
             match apply_short_group(arg, args, mut idx, mut opts, mut help, mut version) {
                 .Ok(()) => ()
+                .Err(msg) => return .Err(msg)
+            }
+        } else if is_subcommand_name(arg) {
+            match parse_subcommand_args(arg, args, mut idx, mut opts, mut help) {
+                .Ok(()) => break
                 .Err(msg) => return .Err(msg)
             }
         } else {
