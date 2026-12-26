@@ -1378,13 +1378,13 @@ priv fn hyd1_handshake_on_fd_typed(
         tx.view_of(),
         deadline_ns,
     ) is .Err(msg) {
-        return if warm_hit { .Err(.StaleOrMismatch(msg)) } else { .Err(.Other(msg)) }
+        return .Err(.Other(msg))
     }
     let rx_buf = std.bytes.Bytes.with_capacity(256)
     let hdr = hydraulics.proto.Hyd1FrameHeader { frame_type: 0, flags: 0, stream_id: 0, payload_len: 0 }
     let payload = std.bytes.Bytes.with_capacity(256)
     if hyd1_recv_frame(fd, mut rx_buf, mut hdr, mut payload, deadline_ns) is .Err(msg) {
-        return if warm_hit { .Err(.StaleOrMismatch(msg)) } else { .Err(.Other(msg)) }
+        return .Err(.Other(msg))
     }
     if hdr.frame_type == hydraulics.proto.HYD1_FRAME_ERROR {
         let err_frame = hydraulics.proto.decode_hyd1_error(payload.view_of()) catch {
@@ -1731,6 +1731,21 @@ pub fn hyd1_rpc_call(
 // Daemon discovery, warm probe, cold bootstrap, and CLI commands
 // ---------------------------------------------------------------------------
 
+/// Returns `true` only when `adbd` explicitly reports that the target `localabstract:`
+/// socket has no active listener (distinct from transient timeouts or transport errors).
+pub fn is_localabstract_socket_missing(err: hydraulics.adb.AdbSmartError) -> bool {
+    match err {
+        .ServerFail(reason) => {
+            reason == "closed"
+                || reason.contains("Connection refused")
+                || reason.contains("connection refused")
+                || reason.contains("No such file")
+                || reason.contains("no such file")
+        }
+        .Io(_) | .Protocol(_) | .Truncated | .TooLarge => false,
+    }
+}
+
 priv fn smart_open_localabstract_deadline_typed(
     endpoint: hydraulics.adb.Endpoint,
     serial: str,
@@ -1744,7 +1759,11 @@ priv fn smart_open_localabstract_deadline_typed(
     if (try hydraulics.adb.smart_open_localabstract_on_transport_deadline(fd, socket_name, deadline_ns)) is .Err(e) {
         std.sys.Net.close_quiet(move fd)
         let msg = "adb localabstract:$socket_name failed: ${e}"
-        return if warm_hit { .Err(.StaleOrMismatch(msg)) } else { .Err(.Other(msg)) }
+        return if warm_hit && is_localabstract_socket_missing(e) {
+            .Err(.StaleOrMismatch(msg))
+        } else {
+            .Err(.Other(msg))
+        }
     }
     .Ok(move fd)
 }

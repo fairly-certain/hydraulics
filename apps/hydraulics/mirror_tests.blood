@@ -59,3 +59,259 @@ test "M3 video_batch_budget_exhausted bounds frames and elapsed time per poll it
     assert video_batch_budget_exhausted(1, 8_000_001)
     assert video_batch_budget_exhausted(4, 8_000_000)
 }
+
+priv fn build_synthetic_legacy_video_stream(frame_count: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256 + frame_count.to_u64() * 32)
+    // 64-byte device name header.
+    let name = b"synthetic-device"
+    out.push_bytes(name)
+    for _ in name.len()..64 {
+        out.push_byte(0)
+    }
+    // 4-byte codec id + 12-byte initial Session packet header (64x64).
+    out.push_u32_be(hydraulics.proto.VIDEO_CODEC_H264)
+    hydraulics.proto.encode_packet_header(
+        .Session { client_resized: false, width: 64, height: 64 },
+        mut out,
+    )
+    // N non-config video packets (12-byte header + 4-byte payload each).
+    for i in 0..frame_count {
+        let pts_flags: u64 = ((i.to_u64() + 1) * 16_666)
+        out.push_u64_be(pts_flags)
+        out.push_u32_be(4)
+        out.push_u32_be(i)
+    }
+    out.into_vec()
+}
+
+priv fn build_synthetic_hyd1_stream(frame_count: u32, append_error: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(frame_count.to_u64() * 40 + 64)
+    for i in 0..frame_count {
+        let meta = hydraulics.proto.Hyd1VideoMeta {
+            pts_us: (i.to_u64() + 1) * 16_666
+            capture_mono_us: 100
+            encode_done_mono_us: 200
+        }
+        let body = std.bytes.Bytes.with_capacity(hydraulics.proto.HYD1_VIDEO_META_LEN + 4)
+        hydraulics.proto.encode_hyd1_video_meta(meta, mut body)
+        body.push_u32_be(i)
+        let hdr = hydraulics.proto.Hyd1FrameHeader {
+            frame_type: hydraulics.proto.HYD1_FRAME_VIDEO
+            flags: 0
+            stream_id: hydraulics.proto.HYD1_STREAM_VIDEO_ID
+            payload_len: body.len().to_u32()
+        }
+        hydraulics.proto.encode_hyd1_frame_header(hdr, mut out)
+        out.push_bytes(body.view_of())
+    }
+    if append_error {
+        let err_body = std.bytes.Bytes.with_capacity(48)
+        let _ = try hydraulics.proto.encode_hyd1_error(
+            hydraulics.proto.Hyd1ErrorFrame {
+                code: hydraulics.proto.HYD1_ERR_ENCODER_FAILED
+                message: "synthetic encoder failure"
+            },
+            mut err_body,
+        )
+        let ehdr = hydraulics.proto.Hyd1FrameHeader {
+            frame_type: hydraulics.proto.HYD1_FRAME_ERROR
+            flags: 0
+            stream_id: hydraulics.proto.HYD1_STREAM_VIDEO_ID
+            payload_len: err_body.len().to_u32()
+        }
+        hydraulics.proto.encode_hyd1_frame_header(ehdr, mut out)
+        out.push_bytes(err_body.view_of())
+    }
+    out.into_vec()
+}
+
+priv fn send_all_and_close(listener: std.os.Fd, payload: Vec<u8>) -> Result<(), str> needs { std.sys.Net } {
+    let sfd = std.sys.Net.accept(listener) catch {
+        e => return .Err("accept: ${e}"),
+    }
+    defer std.sys.Net.close_quiet(move sfd)
+    std.sys.Net.send(sfd, payload.view_of()) catch {
+        e => return .Err("send: ${e}"),
+    }
+    .Ok(())
+}
+
+test "M3 bounded drain-first NbStream processes all 40 frames despite immediate EOF" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let payload = build_synthetic_legacy_video_stream(40)
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { reuse_addr: true, backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let cfd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move cfd)
+        std.sys.Net.set_nonblocking(cfd, true)?
+        let poller = std.sys.Poll.open()?
+        defer {
+            let _ = try std.sys.Poll.deregister_fd(mut poller, cfd.borrow())
+            let _ = try std.sys.Poll.close(mut poller)
+        }
+        std.sys.Poll.register_fd(mut poller, cfd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+
+        let (processed, batches, sres): (u32, u32, Result<(), str>) = scope {
+            let srv = fork {
+                send_all_and_close(listener, payload)
+            }
+            let stream = NbStream.new_video()
+            let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+            let frames: u32 = 0
+            let batch_iters: u32 = 0
+            let done = false
+            while !done {
+                batch_iters += 1
+                let batch_frames: u32 = 0
+                let budget_hit = false
+                loop {
+                    loop {
+                        let ev_opt = match stream.poll_event() {
+                            .Ok(o) => o
+                            .Err(_) => break
+                        }
+                        let .Some(ev) = ev_opt else { break }
+                        if ev is .Packet { .. } {
+                            frames += 1
+                            batch_frames += 1
+                            if video_batch_budget_exhausted(batch_frames, 0) {
+                                budget_hit = true
+                                break
+                            }
+                        }
+                    }
+                    if budget_hit {
+                        break
+                    }
+                    if !stream.open {
+                        done = true
+                        break
+                    }
+                    let got = match stream.read_once(cfd) {
+                        .Ok(b) => b
+                        .Err(_) => false
+                    }
+                    if !stream.open {
+                        done = true
+                        break
+                    }
+                    if !got {
+                        events.clear()
+                        let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(500_000_000))
+                        break
+                    }
+                }
+            }
+            let sr = std.tasks.Task.join_ok(move srv)
+            (frames, batch_iters, sr)
+        }
+        assert sres is .Ok(())
+        assert processed == 40
+        assert batches >= 10
+    }
+}
+
+test "M3 bounded drain-first HYD1 processes 16 frames and preserves trailing ERROR on immediate EOF" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let payload = build_synthetic_hyd1_stream(16, true)
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { reuse_addr: true, backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let cfd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move cfd)
+        std.sys.Net.set_nonblocking(cfd, true)?
+        let poller = std.sys.Poll.open()?
+        defer {
+            let _ = try std.sys.Poll.deregister_fd(mut poller, cfd.borrow())
+            let _ = try std.sys.Poll.close(mut poller)
+        }
+        std.sys.Poll.register_fd(mut poller, cfd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+
+        let (processed, got_error_msg, sres): (u32, str, Result<(), str>) = scope {
+            let srv = fork {
+                send_all_and_close(listener, payload)
+            }
+            let rx_buf = std.bytes.Bytes.with_capacity(65_536)
+            let hdr = hydraulics.proto.Hyd1FrameHeader { frame_type: 0, flags: 0, stream_id: 0, payload_len: 0 }
+            let frame_payload = std.bytes.Bytes.with_capacity(256)
+            let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+            let frames: u32 = 0
+            let err_msg = ""
+            let eof_reached = false
+            let done = false
+            while !done {
+                let batch_frames: u32 = 0
+                let budget_hit = false
+                loop {
+                    loop {
+                        let popped = match hyd1_try_pop_frame(mut rx_buf, mut hdr, mut frame_payload) {
+                            .Ok(b) => b
+                            .Err(_) => false
+                        }
+                        if !popped {
+                            break
+                        }
+                        if hdr.frame_type == hydraulics.proto.HYD1_FRAME_ERROR {
+                            if (try hydraulics.proto.decode_hyd1_error(frame_payload.view_of())) is .Ok(ef) {
+                                err_msg = ef.message
+                            }
+                            done = true
+                            break
+                        }
+                        if hdr.frame_type == hydraulics.proto.HYD1_FRAME_VIDEO {
+                            frames += 1
+                            batch_frames += 1
+                            if video_batch_budget_exhausted(batch_frames, 0) {
+                                budget_hit = true
+                                break
+                            }
+                        }
+                    }
+                    if done || budget_hit {
+                        break
+                    }
+                    if eof_reached {
+                        done = true
+                        break
+                    }
+                    let step: Result<u64, std.sys.IoError> = try {
+                        .Ok(std.sys.Net.recv_upto(cfd, mut rx_buf, 65_536)?)
+                    } catch {
+                        e => .Err(e),
+                    }
+                    match step {
+                        .Ok(0) => {
+                            eof_reached = true
+                            done = true
+                            break
+                        }
+                        .Ok(_) => ()
+                        .Err(std.sys.IoError { kind, .. }) => {
+                            if kind is .WouldBlock {
+                                events.clear()
+                                let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(500_000_000))
+                                break
+                            }
+                            done = true
+                            break
+                        }
+                    }
+                }
+            }
+            let sr = std.tasks.Task.join_ok(move srv)
+            (frames, err_msg, sr)
+        }
+        assert sres is .Ok(())
+        assert processed == 16
+        assert got_error_msg == "synthetic encoder failure"
+    }
+}

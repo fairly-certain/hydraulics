@@ -2418,3 +2418,151 @@ test "B4 malformed daemon state error never leaks raw state or auth token" {
         }
     }
 }
+
+priv fn fake_adb_transient_handshake_timeout(
+    listener: std.os.Fd,
+    tok_hex: str,
+    sha: str,
+    total_conns: std.sync.Atomic<u64>,
+    extra_after_timeout: std.sync.Atomic<u64>,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Clock } {
+    // Connection 0: device ABI/SDK probe for hydraulics-server.jar validation.
+    {
+        let fd_abi = std.sys.Net.accept(listener) catch {
+            e => return .Err("accept_abi: ${e}"),
+        }
+        defer std.sys.Net.close_quiet(move fd_abi)
+        let _ = total_conns.fetch_add(1, .AcqRel)
+        let _tr_abi = mock_adb_read_cmd(fd_abi)?
+        send_raw_bytes(fd_abi, b"OKAY") catch {
+            e => return .Err("send_abi_a: ${e}"),
+        }
+        let svc_abi = mock_adb_read_cmd(fd_abi)?
+        if !svc_abi.contains("ro.product.cpu.abi") {
+            return .Err("expected ABI probe, got $svc_abi")
+        }
+        send_raw_bytes(fd_abi, b"OKAY") catch {
+            e => return .Err("send_abi_b: ${e}"),
+        }
+        send_raw_bytes(fd_abi, b"arm64-v8a\n35\n") catch {
+            e => return .Err("send_abi_c: ${e}"),
+        }
+    }
+
+    // Connection 1: warm daemon state probe returning a healthy matching daemon.
+    {
+        let fd0 = std.sys.Net.accept(listener) catch {
+            e => return .Err("accept0: ${e}"),
+        }
+        defer std.sys.Net.close_quiet(move fd0)
+        let _ = total_conns.fetch_add(1, .AcqRel)
+        let _tr0 = mock_adb_read_cmd(fd0)?
+        send_raw_bytes(fd0, b"OKAY") catch {
+            e => return .Err("send0a: ${e}"),
+        }
+        let _svc0 = mock_adb_read_cmd(fd0)?
+        send_raw_bytes(fd0, b"OKAY") catch {
+            e => return .Err("send0b: ${e}"),
+        }
+        let probe_body = "version=1\npid=7777\njar_sha256=$sha\ntoken=$tok_hex\nsocket=hydraulicsd\n__ALIVE__\n1\n"
+        send_raw_bytes(fd0, std.bytes.of_str(probe_body).view_of()) catch {
+            e => return .Err("send0c: ${e}"),
+        }
+    }
+
+    // Connection 2: localabstract:hydraulicsd accepts ClientHello then stalls past the client timeout.
+    {
+        let fd1 = std.sys.Net.accept(listener) catch {
+            e => return .Err("accept1: ${e}"),
+        }
+        defer std.sys.Net.close_quiet(move fd1)
+        let _ = total_conns.fetch_add(1, .AcqRel)
+        let _tr1 = mock_adb_read_cmd(fd1)?
+        send_raw_bytes(fd1, b"OKAY") catch {
+            e => return .Err("send1a: ${e}"),
+        }
+        let svc1 = mock_adb_read_cmd(fd1)?
+        if svc1 != "localabstract:hydraulicsd" {
+            return .Err("expected localabstract:hydraulicsd, got $svc1")
+        }
+        send_raw_bytes(fd1, b"OKAY") catch {
+            e => return .Err("send1b: ${e}"),
+        }
+        // Hold fd1 open past the 150 ms client timeout without replying, then check if the client
+        // erroneously opens any follow-up shutdown or kill connection.
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    if (try std.sys.Net.accept(listener)) is .Ok(extra_fd) {
+        let _ = extra_after_timeout.fetch_add(1, .AcqRel)
+        std.sys.Net.close_quiet(move extra_fd)
+    }
+    .Ok(())
+}
+
+test "B2 transient handshake timeout never sends HYD1_RPC_SHUTDOWN or kills healthy daemon" {
+    assert is_localabstract_socket_missing(.ServerFail("closed"))
+    assert is_localabstract_socket_missing(.ServerFail("Connection refused"))
+    assert !is_localabstract_socket_missing(.ServerFail("device offline"))
+    assert !is_localabstract_socket_missing(.Io(std.sys.io(.TimedOut, "adb localabstract")))
+    assert !is_localabstract_socket_missing(.Protocol("cancelled"))
+    assert !is_localabstract_socket_missing(.Truncated)
+
+    provide { std.sys.Host, std.tasks.PoolTasks, hydraulics.media.native.IoSinkSys } {
+        let entries: Vec<(str, [u8])> = [
+            (SERVER_JAR_V2_MARKER, b"v2"),
+            ("lib/arm64-v8a/libhydraulics_server.so", b"elf"),
+        ]
+        let fake_jar = build_test_zip(entries)
+        let sha = full_sha256_hex(fake_jar)
+        let tok_hex = make_test_tok32('7')
+
+        let tmp_dir = "/tmp/hydraulics-b2-timeout-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(tmp_dir)?
+        let jar_path = "$tmp_dir/hydraulics-server.jar"
+        std.sys.Fs.write(jar_path, fake_jar)?
+        defer {
+            let _ = try std.sys.Fs.remove(jar_path)
+            let _ = try std.sys.Fs.remove(tmp_dir)
+        }
+
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { reuse_addr: true, backlog: 8 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let ep = hydraulics.adb.Endpoint { host: "127.0.0.1", port }
+
+        let total_conns = std.sync.Atomic.new<u64>(0)
+        let extra_after_timeout = std.sync.Atomic.new<u64>(0)
+        let opts = hydraulics.core.Options.default()
+        opts.server_jar = .Some(jar_path.clone())
+
+        let (outcome, sres): (Hyd1RpcOutcome, Result<(), str>) = scope {
+            let srv = fork {
+                fake_adb_transient_handshake_timeout(listener, tok_hex, sha, total_conns, extra_after_timeout)
+            }
+            let out = ensure_and_run_hyd1_rpc_on(
+                ep,
+                "emu-b2-timeout",
+                opts,
+                hydraulics.proto.HYD1_RPC_DEVICE_INFO,
+                "{}",
+                150_000_000,
+                150_000_000,
+            )
+            let sr = std.tasks.Task.join_ok(move srv)
+            (out, sr)
+        }
+        assert sres is .Ok(())
+        match outcome {
+            .PreDispatchErr { code, .. } => assert code == "daemon_unavailable",
+            .Ok { .. } | .PostDispatchErr { .. } => assert false,
+        }
+        // Only ABI probe + daemon state probe + timed-out handshake opened; zero shutdown/kill connections.
+        assert total_conns.load(.Acquire) == 3
+        assert extra_after_timeout.load(.Acquire) == 0
+    }
+}

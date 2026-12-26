@@ -3895,6 +3895,7 @@ priv fn run_mirror_on(
                 _ => ()
             }
         }
+        let video_had_backlog = video_backlog_pending
         if video_backlog_pending {
             video_ready = true
             video_backlog_pending = false
@@ -3931,7 +3932,7 @@ priv fn run_mirror_on(
 
         let window_opened_this_iter = false
         let got_video_this_iter = false
-        if video_ready && video_stream.open {
+        if video_ready && (video_stream.open || video_had_backlog) {
             let batch_start_ns = std.sys.Clock.now()
             let batch_video_frames: u32 = 0
             let batch_budget_hit = false
@@ -3940,15 +3941,8 @@ priv fn run_mirror_on(
                     stop_loop = true
                     break
                 }
-                let got_bytes = match video_stream.read_once(video_fd) {
-                    .Ok(b) => b
-                    .Err(msg) => {
-                        std.sys.Stdio.eprintln("[hydraulics] error: video $msg")
-                        exit_code = 1
-                        stop_loop = true
-                        break
-                    }
-                }
+                // Drain already-buffered complete events before reading more socket bytes so
+                // EOF never discards frames queued from an earlier bounded batch.
                 loop {
                     let ev_opt = match video_stream.poll_event() {
                         .Ok(opt) => opt
@@ -4201,6 +4195,27 @@ priv fn run_mirror_on(
                 if stop_loop {
                     break
                 }
+                if batch_budget_hit || video_batch_budget_exhausted(batch_video_frames, std.sys.Clock.now().saturating_sub(batch_start_ns)) {
+                    video_backlog_pending = true
+                    break
+                }
+                if !video_stream.open {
+                    if !video_stream.at_clean_eof() {
+                        std.sys.Stdio.eprintln("[hydraulics] error: unexpected EOF on video stream")
+                        exit_code = 1
+                    }
+                    stop_loop = true
+                    break
+                }
+                let got_bytes = match video_stream.read_once(video_fd) {
+                    .Ok(b) => b
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln("[hydraulics] error: video $msg")
+                        exit_code = 1
+                        stop_loop = true
+                        break
+                    }
+                }
                 if !video_stream.open {
                     deregister_quiet(mut poller, video_fd)
                     if !video_stream.at_clean_eof() {
@@ -4210,15 +4225,7 @@ priv fn run_mirror_on(
                     stop_loop = true
                     break
                 }
-                if batch_budget_hit {
-                    video_backlog_pending = true
-                    break
-                }
                 if !got_bytes {
-                    break
-                }
-                if video_batch_budget_exhausted(batch_video_frames, std.sys.Clock.now().saturating_sub(batch_start_ns)) {
-                    video_backlog_pending = true
                     break
                 }
             }
@@ -5026,6 +5033,7 @@ priv fn run_mirror_hyd1(
         std.tasks.Task.cancel(move drop_worker)
     }
     let video_backlog_pending = false
+    let hyd1_eof_reached = false
     if poll_pending_signal(sig_watcher_opt) is .Some(sig) {
         terminated_by_sig = .Some(sig)
         stop_loop = true
@@ -5186,25 +5194,8 @@ priv fn run_mirror_hyd1(
                     stop_loop = true
                     break
                 }
-                let step: Result<u64, std.sys.IoError> = try {
-                    .Ok(std.sys.Net.recv_upto(hyd_fd, mut rx_buf, HYD1_RX_CHUNK)?)
-                } catch {
-                    e => .Err(e),
-                }
-                let got_eof = false
-                let got_bytes = false
-                match step {
-                    .Ok(0) => got_eof = true
-                    .Ok(_) => got_bytes = true
-                    .Err(std.sys.IoError { kind, path }) => {
-                        if !(kind is .WouldBlock) {
-                            std.sys.Stdio.eprintln("[hydraulics] error: HYD1 read failed: ${kind.message()} ($path)")
-                            exit_code = 1
-                            stop_loop = true
-                            break
-                        }
-                    }
-                }
+                // Drain already-buffered complete HYD1 frames before reading again so EOF
+                // never discards queued video frames or a trailing HYD1_FRAME_ERROR.
                 loop {
                     let popped = match hyd1_try_pop_frame(mut rx_buf, mut hdr, mut rx_frame_payload_buf) {
                         .Ok(b) => b
@@ -5607,7 +5598,11 @@ priv fn run_mirror_hyd1(
                 if stop_loop {
                     break
                 }
-                if got_eof {
+                if batch_budget_hit || video_batch_budget_exhausted(batch_video_frames, std.sys.Clock.now().saturating_sub(batch_start_ns)) {
+                    video_backlog_pending = true
+                    break
+                }
+                if hyd1_eof_reached {
                     if !has_limit || std.sys.Clock.now() < limit_deadline_ns {
                         std.sys.Stdio.eprintln("[hydraulics] error: unexpected EOF on HYD1 daemon connection")
                         exit_code = 1
@@ -5615,16 +5610,32 @@ priv fn run_mirror_hyd1(
                     stop_loop = true
                     break
                 }
-                if batch_budget_hit {
-                    video_backlog_pending = true
-                    break
+                let step: Result<u64, std.sys.IoError> = try {
+                    .Ok(std.sys.Net.recv_upto(hyd_fd, mut rx_buf, HYD1_RX_CHUNK)?)
+                } catch {
+                    e => .Err(e),
                 }
-                if !got_bytes {
-                    break
-                }
-                if video_batch_budget_exhausted(batch_video_frames, std.sys.Clock.now().saturating_sub(batch_start_ns)) {
-                    video_backlog_pending = true
-                    break
+                match step {
+                    .Ok(0) => {
+                        hyd1_eof_reached = true
+                        deregister_quiet(mut poller, hyd_fd)
+                        if !has_limit || std.sys.Clock.now() < limit_deadline_ns {
+                            std.sys.Stdio.eprintln("[hydraulics] error: unexpected EOF on HYD1 daemon connection")
+                            exit_code = 1
+                        }
+                        stop_loop = true
+                        break
+                    }
+                    .Ok(_) => ()
+                    .Err(std.sys.IoError { kind, path }) => {
+                        if kind is .WouldBlock {
+                            break
+                        }
+                        std.sys.Stdio.eprintln("[hydraulics] error: HYD1 read failed: ${kind.message()} ($path)")
+                        exit_code = 1
+                        stop_loop = true
+                        break
+                    }
                 }
             }
         }
