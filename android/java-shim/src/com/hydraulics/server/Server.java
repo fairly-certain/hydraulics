@@ -66,6 +66,7 @@ public final class Server {
         String[] s = new String[NativeBridge.STR_PARAM_COUNT];
         int parseRc = NativeBridge.nativeParseAndValidate(args, p, s);
         if (parseRc != 0) { Log.e("Invalid server arguments (native code " + parseRc + ")"); return 1; }
+        Log.setLevel((int) p[NativeBridge.P_LOG_LEVEL]);
 
         Log.i("Device: [" + Build.MANUFACTURER + "] " + Build.BRAND + " " + Build.MODEL
                 + " (Android " + Build.VERSION.RELEASE + ")");
@@ -88,23 +89,57 @@ public final class Server {
         boolean sendFrameMeta = !raw && p[NativeBridge.P_SEND_FRAME_META] != 0;
         boolean sendDummy = !raw && p[NativeBridge.P_SEND_DUMMY_BYTE] != 0;
         boolean sendStreamMeta = !raw && p[NativeBridge.P_SEND_STREAM_META] != 0;
-        int displayId = (int) p[NativeBridge.P_DISPLAY_ID], maxSize = (int) p[NativeBridge.P_MAX_SIZE];
+        boolean isCamera = p[NativeBridge.P_VIDEO_SOURCE] == NativeBridge.VIDEO_SOURCE_CAMERA;
+        int displayId = (int) p[NativeBridge.P_DISPLAY_ID];
+        int displayImePolicy = (int) p[NativeBridge.P_DISPLAY_IME_POLICY];
 
         Workarounds.apply();
 
-        boolean restoreStay = false, restoreTouches = false;
-        int origStay = 0, origTouches = 0;
+        boolean restoreStay = false, restoreTouches = false, restoreScreenOff = false;
+        int origStay = 0, origTouches = 0, origScreenOff = -1, origImePolicy = -1;
         if (p[NativeBridge.P_SHOW_TOUCHES] != 0) {
             String old = BinderShim.Settings.getValue(BinderShim.TABLE_SYSTEM, "show_touches");
-            BinderShim.Settings.putValue(BinderShim.TABLE_SYSTEM, "show_touches", "1");
-            if (!"1".equals(old)) { restoreTouches = true; origTouches = parseIntOrZero(old); }
+            Integer oldVal = parseIntOrNull(old);
+            if (oldVal == null || (oldVal != 0 && oldVal != 1)) {
+                Log.w("Could not read current show_touches (value=" + old + "); leaving unchanged");
+            } else if (oldVal != 1) {
+                BinderShim.Settings.putValue(BinderShim.TABLE_SYSTEM, "show_touches", "1");
+                restoreTouches = true;
+                origTouches = oldVal;
+            }
         }
         if (p[NativeBridge.P_STAY_AWAKE] != 0) {
             int mask = BatteryManager.BATTERY_PLUGGED_AC | BatteryManager.BATTERY_PLUGGED_USB | BatteryManager.BATTERY_PLUGGED_WIRELESS;
             String old = BinderShim.Settings.getValue(BinderShim.TABLE_GLOBAL, "stay_on_while_plugged_in");
-            BinderShim.Settings.putValue(BinderShim.TABLE_GLOBAL, "stay_on_while_plugged_in", String.valueOf(mask));
-            int oldVal = parseIntOrZero(old);
-            if (oldVal != mask) { restoreStay = true; origStay = oldVal; }
+            Integer oldVal = parseIntOrNull(old);
+            if (oldVal == null || oldVal < 0) {
+                Log.w("Could not read current stay_on_while_plugged_in (value=" + old + "); leaving unchanged");
+            } else if (oldVal != mask) {
+                BinderShim.Settings.putValue(BinderShim.TABLE_GLOBAL, "stay_on_while_plugged_in", String.valueOf(mask));
+                restoreStay = true;
+                origStay = oldVal;
+            }
+        }
+        long reqScreenOff = p[NativeBridge.P_SCREEN_OFF_TIMEOUT];
+        if (reqScreenOff >= 0) {
+            String old = BinderShim.Settings.getValue(BinderShim.TABLE_SYSTEM, "screen_off_timeout");
+            Integer oldVal = parseIntOrNull(old);
+            if (oldVal == null || oldVal < 0) {
+                Log.w("Could not read current screen_off_timeout (value=" + old + "); leaving unchanged");
+            } else if (oldVal != reqScreenOff) {
+                BinderShim.Settings.putValue(BinderShim.TABLE_SYSTEM, "screen_off_timeout", String.valueOf(reqScreenOff));
+                restoreScreenOff = true;
+                origScreenOff = oldVal;
+            }
+        }
+        if (!isCamera && displayId > 0 && displayImePolicy >= 0) {
+            int curIme = BinderShim.windowManager().getDisplayImePolicy(displayId);
+            if (curIme < 0) {
+                Log.w("Could not read current display_ime_policy for display " + displayId + "; leaving unchanged");
+            } else if (curIme != displayImePolicy) {
+                BinderShim.windowManager().setDisplayImePolicy(displayId, displayImePolicy);
+                origImePolicy = curIme;
+            }
         }
 
         long wdHandle = p[NativeBridge.P_CLEANUP] != 0
@@ -113,11 +148,12 @@ public final class Server {
                         restoreStay,
                         restoreStay ? origStay : -1,
                         restoreTouches,
-                        -1,
+                        restoreScreenOff ? origScreenOff : -1,
                         p[NativeBridge.P_POWER_OFF_ON_CLOSE] != 0)
                 : 0;
         long transport = 0;
         VideoAudioBridge bridge = new VideoAudioBridge();
+        VideoAudioBridge.VideoConfig videoCfg = new VideoAudioBridge.VideoConfig(p, s, sendStreamMeta, sendFrameMeta);
         BinderCallbacks cb = null;
         List<Thread> threads = new ArrayList<>();
         try {
@@ -127,32 +163,34 @@ public final class Server {
             if (sendDevMeta && NativeBridge.nativeSendDeviceMeta(transport, Build.MODEL) != 0) {
                 Log.e("nativeSendDeviceMeta failed"); return 1;
             }
-            int[] initSize = bridge.computeInitialSize(displayId, maxSize, s[NativeBridge.S_CROP], s[NativeBridge.S_NEW_DISPLAY]);
+            int[] initSize = bridge.computeInitialSize(videoCfg);
             int displayW = initSize != null ? initSize[0] : 0, displayH = initSize != null ? initSize[1] : 0;
             int workers = (video ? 1 : 0) + (audio ? 1 : 0) + (control ? 1 : 0);
             if (workers == 0) { return 0; }
             Completion done = new Completion(workers);
             cb = control
-                    ? new BinderCallbacks(transport, displayId, p[NativeBridge.P_CLIPBOARD_AUTOSYNC] != 0, p[NativeBridge.P_POWER_ON] != 0, displayW, displayH, bridge)
+                    ? new BinderCallbacks(
+                            transport,
+                            isCamera ? BinderShim.DISPLAY_ID_NONE : displayId,
+                            !isCamera && p[NativeBridge.P_CLIPBOARD_AUTOSYNC] != 0,
+                            !isCamera && p[NativeBridge.P_POWER_ON] != 0,
+                            !isCamera && p[NativeBridge.P_KEEP_ACTIVE] != 0,
+                            displayW, displayH, bridge)
                     : null;
             final BinderCallbacks cbRef = cb;
             if (cb != null) { cb.initMainThreadServices(); }
 
             if (video) {
                 int vfd = NativeBridge.nativeGetVideoFd(transport);
-                startWorker(threads, "hydraulics-video", done, true, () -> bridge.runVideo(
-                        vfd, (int) p[NativeBridge.P_VIDEO_CODEC_ID], displayId, maxSize,
-                        (int) p[NativeBridge.P_VIDEO_BIT_RATE], p[NativeBridge.P_MAX_FPS_MILLI] / 1000.0f,
-                        sendStreamMeta, sendFrameMeta, s[NativeBridge.S_VIDEO_ENCODER],
-                        s[NativeBridge.S_VIDEO_CODEC_OPTIONS], s[NativeBridge.S_CROP],
-                        s[NativeBridge.S_NEW_DISPLAY], s[NativeBridge.S_VD_NAME], cbRef));
+                startWorker(threads, "hydraulics-video", done, true, () -> bridge.runVideo(vfd, videoCfg, cbRef));
             }
             if (audio) {
                 int afd = NativeBridge.nativeGetAudioFd(transport);
+                boolean audioDup = p[NativeBridge.P_AUDIO_DUP] != 0;
                 startWorker(threads, "hydraulics-audio", done, false, () -> bridge.runAudio(
                         afd, (int) p[NativeBridge.P_AUDIO_CODEC_ID], (int) p[NativeBridge.P_AUDIO_BIT_RATE],
                         sendStreamMeta, sendFrameMeta, s[NativeBridge.S_AUDIO_ENCODER],
-                        s[NativeBridge.S_AUDIO_CODEC_OPTIONS], s[NativeBridge.S_AUDIO_SOURCE]));
+                        s[NativeBridge.S_AUDIO_CODEC_OPTIONS], s[NativeBridge.S_AUDIO_SOURCE], audioDup));
             }
             if (control) {
                 final long tRef = transport;
@@ -171,10 +209,14 @@ public final class Server {
                 if (t.isAlive()) { allExited = false; }
             }
             if (cb != null && !cb.awaitCallbacks(1000)) { allExited = false; }
+            if (origImePolicy >= 0) {
+                BinderShim.windowManager().setDisplayImePolicy(displayId, origImePolicy);
+            }
             if (wdHandle != 0) { NativeBridge.nativeStopCleanupWatchdog(wdHandle, false); }
             else {
                 if (restoreTouches) { BinderShim.Settings.putValue(BinderShim.TABLE_SYSTEM, "show_touches", String.valueOf(origTouches)); }
                 if (restoreStay) { BinderShim.Settings.putValue(BinderShim.TABLE_GLOBAL, "stay_on_while_plugged_in", String.valueOf(origStay)); }
+                if (restoreScreenOff) { BinderShim.Settings.putValue(BinderShim.TABLE_SYSTEM, "screen_off_timeout", String.valueOf(origScreenOff)); }
             }
             if (transport != 0 && allExited) { NativeBridge.nativeCloseTransport(transport); }
             else if (transport != 0) { Log.w("Skipping nativeCloseTransport: worker or callback still active"); }
@@ -200,9 +242,9 @@ public final class Server {
         if ((flags & NativeBridge.LIST_APPS) != 0) { Log.print(BinderShim.buildAppsReport()); }
     }
 
-    private static int parseIntOrZero(String s) {
-        if (s == null || s.isEmpty()) { return 0; }
-        try { return Integer.parseInt(s.trim()); } catch (NumberFormatException e) { return 0; }
+    private static Integer parseIntOrNull(String s) {
+        if (s == null || s.isEmpty()) { return null; }
+        try { return Integer.parseInt(s.trim()); } catch (NumberFormatException e) { return null; }
     }
 
     @SuppressLint("DiscouragedPrivateApi")

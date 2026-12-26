@@ -147,6 +147,11 @@ int32_t hyd_ipc_harden_dir(const char *path);
  * then sets its permissions to 0600. Returns 0 or HYD_IO_ERR_*. */
 int32_t hyd_ipc_chmod_0600(const char *path);
 
+/* Resolves the symlink-resolved directory containing the running executable
+ * into `out_buf` (NUL-terminated; `out_cap` must include space for the NUL).
+ * Returns byte length excluding NUL (> 0), or HYD_IO_ERR_* (<= 0) on error. */
+int32_t hyd_resolve_exe_dir(char *out_buf, uint32_t out_cap);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1616,7 +1616,7 @@ uint64_t hyd_srv_venc_open(
     g_media.AMediaFormat_setString(fmt, "mime", mime);
     g_media.AMediaFormat_setInt32(fmt, "width", width);
     g_media.AMediaFormat_setInt32(fmt, "height", height);
-    g_media.AMediaFormat_setInt32(fmt, "bit-rate", bit_rate);
+    g_media.AMediaFormat_setInt32(fmt, "bitrate", bit_rate);
     g_media.AMediaFormat_setInt32(fmt, "frame-rate", 60);
     g_media.AMediaFormat_setInt32(fmt, "color-format", 0x7F000789); /* COLOR_FormatSurface */
     g_media.AMediaFormat_setInt32(fmt, "color-range", 2);           /* COLOR_RANGE_LIMITED */
@@ -1672,7 +1672,11 @@ int32_t hyd_srv_venc_run_loop(
     bool send_frame_meta,
     int32_t width,
     int32_t height,
-    bool is_client_resize) {
+    bool is_client_resize,
+    int32_t *out_status_flags) {
+    if (out_status_flags) {
+        *out_status_flags = 0;
+    }
     HydVenc *enc = (HydVenc *)(uintptr_t)handle;
     if (!enc || !enc->codec || fd < 0) {
         return -EINVAL;
@@ -1691,10 +1695,16 @@ int32_t hyd_srv_venc_run_loop(
     if (send_stream_meta && codec_id != 0u) {
         int32_t rc = hyd_srv_write_codec_header(fd, codec_id);
         if (rc < 0) return rc;
+        if (out_status_flags) {
+            *out_status_flags |= HYD_VENC_STATUS_HEADER_SENT;
+        }
     }
     if (send_stream_meta && width > 0 && height > 0) {
         int32_t rc = hyd_srv_write_session_header(fd, is_client_resize, (uint32_t)width, (uint32_t)height);
         if (rc < 0) return rc;
+        if (out_status_flags) {
+            *out_status_flags |= HYD_VENC_STATUS_HEADER_SENT;
+        }
     }
 
     AMediaCodecBufferInfo info;
@@ -1727,6 +1737,9 @@ int32_t hyd_srv_venc_run_loop(
                 is_config,
                 is_key,
                 send_frame_meta);
+            if (write_rc == 0 && !is_config && out_status_flags) {
+                *out_status_flags |= HYD_VENC_STATUS_FRAME_SENT;
+            }
         }
         g_media.AMediaCodec_releaseOutputBuffer(enc->codec, (size_t)idx, false);
         if (write_rc < 0) {
@@ -1808,7 +1821,11 @@ int32_t hyd_srv_venc_run_loop(
     bool send_frame_meta,
     int32_t width,
     int32_t height,
-    bool is_client_resize) {
+    bool is_client_resize,
+    int32_t *out_status_flags) {
+    if (out_status_flags) {
+        *out_status_flags = 0;
+    }
     (void)handle;
     (void)fd;
     (void)codec_id;

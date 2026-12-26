@@ -108,6 +108,10 @@ final class BinderShim {
         return am != null ? am : (am = ActivityManager.create());
     }
 
+    static CameraManager cameraManager() throws ReflectiveOperationException {
+        return CameraManager.class.getDeclaredConstructor(Context.class).newInstance(FakeContext.get());
+    }
+
     static boolean injectEvent(InputEvent event, int displayId, int mode) {
         return (displayId == 0 || InputManager.setDisplayId(event, displayId))
                 && inputManager().injectInputEvent(event, mode);
@@ -484,8 +488,9 @@ final class BinderShim {
     }
 
     static final class WindowManager {
+        private static final int DISPLAY_IME_POLICY_LOCAL = 0, DISPLAY_IME_POLICY_FALLBACK_DISPLAY = 1, DISPLAY_IME_POLICY_HIDE = 2;
         private final IInterface mgr;
-        private Method rotM, frozenM, freezeM, thawM;
+        private Method rotM, frozenM, freezeM, thawM, getImeM, setImeM;
         WindowManager(IInterface mgr) { this.mgr = mgr; }
 
         int getRotation() {
@@ -533,11 +538,53 @@ final class BinderShim {
                 else if (displayId == 0) { thawM.invoke(mgr); }
             } catch (ReflectiveOperationException e) { Log.e("thawRotation failed", e); }
         }
+
+        int getDisplayImePolicy(int displayId) {
+            try {
+                if (getImeM == null) {
+                    if (Build.VERSION.SDK_INT >= 31) {
+                        getImeM = mgr.getClass().getMethod("getDisplayImePolicy", int.class);
+                    } else {
+                        getImeM = mgr.getClass().getMethod("shouldShowIme", int.class);
+                    }
+                }
+                if (Build.VERSION.SDK_INT >= 31) {
+                    return (int) getImeM.invoke(mgr, displayId);
+                }
+                return ((boolean) getImeM.invoke(mgr, displayId))
+                        ? DISPLAY_IME_POLICY_LOCAL : DISPLAY_IME_POLICY_FALLBACK_DISPLAY;
+            } catch (ReflectiveOperationException e) {
+                Log.w("getDisplayImePolicy unavailable for display " + displayId + ": " + e.getMessage());
+                return -1;
+            }
+        }
+
+        void setDisplayImePolicy(int displayId, int policy) {
+            try {
+                if (setImeM == null) {
+                    if (Build.VERSION.SDK_INT >= 31) {
+                        setImeM = mgr.getClass().getMethod("setDisplayImePolicy", int.class, int.class);
+                    } else {
+                        setImeM = mgr.getClass().getMethod("setShouldShowIme", int.class, boolean.class);
+                    }
+                }
+                if (Build.VERSION.SDK_INT >= 31) {
+                    setImeM.invoke(mgr, displayId, policy);
+                } else if (policy != DISPLAY_IME_POLICY_HIDE) {
+                    setImeM.invoke(mgr, displayId, policy == DISPLAY_IME_POLICY_LOCAL);
+                } else {
+                    Log.w("DISPLAY_IME_POLICY_HIDE is not supported before Android 12");
+                }
+            } catch (ReflectiveOperationException e) {
+                Log.w("setDisplayImePolicy unavailable for display " + displayId + ": " + e.getMessage());
+            }
+        }
     }
 
     static final class PowerManager {
+        private static final int USER_ACTIVITY_EVENT_OTHER = 0;
         private final IInterface mgr;
-        private Method screenOnM;
+        private Method screenOnM, userActivityM;
         PowerManager(IInterface mgr) { this.mgr = mgr; }
 
         boolean isScreenOn(int displayId) {
@@ -552,6 +599,24 @@ final class BinderShim {
                 return screenOnM.getParameterTypes().length == 1
                         ? (boolean) screenOnM.invoke(mgr, displayId) : (boolean) screenOnM.invoke(mgr);
             } catch (ReflectiveOperationException e) { Log.e("isScreenOn failed", e); return false; }
+        }
+
+        void userActivity(int displayId) {
+            try {
+                if (userActivityM == null) {
+                    if (Build.VERSION.SDK_INT >= 31) {
+                        userActivityM = mgr.getClass().getMethod("userActivity", int.class, long.class, int.class, int.class);
+                    } else {
+                        userActivityM = mgr.getClass().getMethod("userActivity", long.class, int.class, int.class);
+                    }
+                }
+                long now = SystemClock.uptimeMillis();
+                if (Build.VERSION.SDK_INT >= 31) {
+                    userActivityM.invoke(mgr, displayId, now, USER_ACTIVITY_EVENT_OTHER, 0);
+                } else {
+                    userActivityM.invoke(mgr, now, USER_ACTIVITY_EVENT_OTHER, 0);
+                }
+            } catch (ReflectiveOperationException e) { Log.w("userActivity failed: " + e.getMessage()); }
         }
     }
 
@@ -764,7 +829,7 @@ final class BinderShim {
     static String buildCamerasReport(boolean includeSizes) {
         StringBuilder sb = new StringBuilder("List of cameras:");
         try {
-            CameraManager cmgr = CameraManager.class.getDeclaredConstructor(Context.class).newInstance(FakeContext.get());
+            CameraManager cmgr = cameraManager();
             String[] ids = cmgr.getCameraIdList();
             if (ids.length == 0) { return sb.append("\n    (none)").toString(); }
             DecimalFormat df = new DecimalFormat("#.##");

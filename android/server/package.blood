@@ -11,7 +11,7 @@ Package {
         Dep { name: "hydraulics.core" },
     ]
     ffi: .Some { value: Ffi {
-        symbols: ["hyd_srv_*"]
+        symbols: ["hyd_srv_*", "JNI_OnLoad", "JNI_OnUnload"]
         common: Link {
             c_sources: [
                 "c/hyd_android_sys.c",

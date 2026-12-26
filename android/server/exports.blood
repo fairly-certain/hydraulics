@@ -20,6 +20,24 @@ priv fn write_packed_str(
     .Some(cursor + n)
 }
 
+priv fn round_milli(v: f32) -> i64 {
+    let scaled = v.to_f64() * 1000.0
+    if !scaled.is_finite() {
+        return 0
+    }
+    if scaled >= 9_000_000_000_000_000_000.0 {
+        return 9_000_000_000_000_000_000
+    }
+    if scaled <= -9_000_000_000_000_000_000.0 {
+        return -9_000_000_000_000_000_000
+    }
+    if scaled >= 0.0 {
+        (scaled + 0.5).to_i64()
+    } else {
+        (scaled - 0.5).to_i64()
+    }
+}
+
 priv fn pack_options_into_buffers(
     options: Options,
     mut out_ints: [i64],
@@ -27,7 +45,7 @@ priv fn pack_options_into_buffers(
     mut out_str_offsets: [u32],
     mut out_str_lens: [u32],
 ) -> i32 {
-    if out_ints.len() < 24 || out_str_offsets.len() < 8 || out_str_lens.len() < 8 {
+    if out_ints.len() < 46 || out_str_offsets.len() < 11 || out_str_lens.len() < 11 {
         return -22
     }
     out_ints[0] = options.scid.to_i64()
@@ -55,6 +73,55 @@ priv fn pack_options_into_buffers(
     out_ints[22] = if options.power_on { 1 } else { 0 }
     out_ints[23] = options.list_flags()
 
+    let (co_ord, co_locked, co_initial): (i64, i64, i64) = match options.capture_orientation {
+        .None => (-1, 0, 0)
+        .LockedInitial => (-1, 1, 1)
+        .Exact { orientation, locked } => (orientation.to_u8().to_i64(), if locked { 1 } else { 0 }, 0)
+    }
+    let ime_policy: i64 = match options.display_ime_policy {
+        .Unset => -1
+        .Local => 0
+        .Fallback => 1
+        .Hide => 2
+    }
+    let cam_facing: i64 = match options.camera_facing {
+        .None => -1
+        .Some(.Front) => 0
+        .Some(.Back) => 1
+        .Some(.External) => 2
+    }
+    out_ints[24] = match options.video_source {
+        .Display => 0
+        .Camera => 1
+    }
+    out_ints[25] = if options.audio_dup { 1 } else { 0 }
+    out_ints[26] = options.min_size_alignment.to_i64()
+    out_ints[27] = round_milli(options.angle)
+    out_ints[28] = co_ord
+    out_ints[29] = co_locked
+    out_ints[30] = co_initial
+    out_ints[31] = if options.downsize_on_error { 1 } else { 0 }
+    out_ints[32] = options.screen_off_timeout.to_i64()
+    out_ints[33] = if options.vd_destroy_content { 1 } else { 0 }
+    out_ints[34] = if options.vd_system_decorations { 1 } else { 0 }
+    out_ints[35] = if options.vd_desktop_mode { 1 } else { 0 }
+    out_ints[36] = ime_policy
+    out_ints[37] = cam_facing
+    out_ints[38] = options.camera_fps.to_i64()
+    out_ints[39] = if options.camera_high_speed { 1 } else { 0 }
+    out_ints[40] = if options.camera_torch { 1 } else { 0 }
+    out_ints[41] = round_milli(options.camera_zoom)
+    out_ints[42] = if options.keep_active { 1 } else { 0 }
+    out_ints[43] = if options.ignore_video_encoder_constraints { 1 } else { 0 }
+    out_ints[44] = if options.flex_display { 1 } else { 0 }
+    out_ints[45] = match options.log_level {
+        .Verbose => 0
+        .Debug => 1
+        .Info => 2
+        .Warn => 3
+        .Error => 4
+    }
+
     let cur: u64 = 0
     let .Some(c1) = write_packed_str(0, options.video_encoder, mut out_strs, mut out_str_offsets, mut out_str_lens, cur) else { return -12 }
     let .Some(c2) = write_packed_str(1, options.audio_encoder, mut out_strs, mut out_str_offsets, mut out_str_lens, c1) else { return -12 }
@@ -63,12 +130,15 @@ priv fn pack_options_into_buffers(
     let .Some(c5) = write_packed_str(4, options.crop_raw, mut out_strs, mut out_str_offsets, mut out_str_lens, c4) else { return -12 }
     let .Some(c6) = write_packed_str(5, options.new_display_raw, mut out_strs, mut out_str_offsets, mut out_str_lens, c5) else { return -12 }
     let .Some(c7) = write_packed_str(6, options.vd_name, mut out_strs, mut out_str_offsets, mut out_str_lens, c6) else { return -12 }
-    let .Some(_) = write_packed_str(7, options.audio_source.to_name(), mut out_strs, mut out_str_offsets, mut out_str_lens, c7) else { return -12 }
+    let .Some(c8) = write_packed_str(7, options.audio_source.to_name(), mut out_strs, mut out_str_offsets, mut out_str_lens, c7) else { return -12 }
+    let .Some(c9) = write_packed_str(8, options.camera_id, mut out_strs, mut out_str_offsets, mut out_str_lens, c8) else { return -12 }
+    let .Some(c10) = write_packed_str(9, options.camera_size_raw, mut out_strs, mut out_str_offsets, mut out_str_lens, c9) else { return -12 }
+    let .Some(_) = write_packed_str(10, options.camera_ar_raw, mut out_strs, mut out_str_offsets, mut out_str_lens, c10) else { return -12 }
     0
 }
 
 /// Parses length-prefixed (`[u32_be len][utf8 bytes]...`) server args and fills the
-/// exact 24-int / 8-string JNI contract for `NativeBridge.nativeParseAndValidate`.
+/// exact 46-int / 11-string JNI contract for `NativeBridge.nativeParseAndValidate`.
 @export("hyd_srv_parse_options_flat")
 pub fn hyd_srv_parse_options_flat(
     args_packed: [u8],

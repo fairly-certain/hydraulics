@@ -221,8 +221,10 @@ pub struct Options {
     pub audio_codec_options: Vec<CodecOption> = []
     pub camera_id: str = ""
     pub camera_size: Option<DimSpec> = .None
+    pub camera_size_raw: str = ""
     pub camera_facing: Option<CameraFacing> = .None
     pub camera_ar: Option<CameraAspectRatio> = .None
+    pub camera_ar_raw: str = ""
     pub camera_zoom: f32 = 1.0
     pub camera_fps: i32 = 0
     pub camera_high_speed: bool = false
@@ -830,7 +832,13 @@ pub fn parse_server_args(args: [str]) -> Result<Options, str> {
             }
             "camera_size" => {
                 if !val.is_empty() {
-                    match parse_size(key, val) { .Ok(sz) => options.camera_size = .Some(sz), .Err(e) => return .Err(e) }
+                    match parse_size(key, val) {
+                        .Ok(sz) => {
+                            options.camera_size = .Some(sz)
+                            options.camera_size_raw = val.clone()
+                        }
+                        .Err(e) => return .Err(e)
+                    }
                 }
             }
             "camera_facing" => {
@@ -840,7 +848,13 @@ pub fn parse_server_args(args: [str]) -> Result<Options, str> {
             }
             "camera_ar" => {
                 if !val.is_empty() {
-                    match parse_camera_ar(val) { .Ok(ar) => options.camera_ar = .Some(ar), .Err(e) => return .Err(e) }
+                    match parse_camera_ar(val) {
+                        .Ok(ar) => {
+                            options.camera_ar = .Some(ar)
+                            options.camera_ar_raw = val.clone()
+                        }
+                        .Err(e) => return .Err(e)
+                    }
                 }
             }
             "camera_zoom" => {

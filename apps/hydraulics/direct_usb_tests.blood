@@ -1119,30 +1119,37 @@ test "drain_clients_io_and_proto visits all 3 simultaneous clients without skipp
 test "native server eligibility, ABI/SDK cache hardening, and APK install output validation" {
     let base = hydraulics.core.Options {}
     assert options_supported_by_native_server(base)
-    assert !options_supported_by_native_server(hydraulics.core.Options { screen_off_timeout_ms: 5_000 })
-    assert !options_supported_by_native_server(hydraulics.core.Options { screen_off_timeout_ms: 0 })
-    assert !options_supported_by_native_server(hydraulics.core.Options { downsize_on_error: false })
-    assert !options_supported_by_native_server(hydraulics.core.Options { min_size_alignment: 16 })
-    assert !options_supported_by_native_server(hydraulics.core.Options { ignore_video_encoder_constraints: true })
+    assert options_supported_by_native_server(hydraulics.core.Options { screen_off_timeout_ms: 5_000 })
+    assert options_supported_by_native_server(hydraulics.core.Options { screen_off_timeout_ms: 0 })
+    assert options_supported_by_native_server(hydraulics.core.Options { downsize_on_error: false })
+    assert options_supported_by_native_server(hydraulics.core.Options { min_size_alignment: 16 })
+    assert options_supported_by_native_server(hydraulics.core.Options { ignore_video_encoder_constraints: true })
+    assert options_supported_by_native_server(hydraulics.core.Options { flex_display: true })
     assert !options_supported_by_native_server(hydraulics.core.Options { display_ime_policy: .Local })
-    assert !options_supported_by_native_server(hydraulics.core.Options { vd_destroy_content: false })
-    assert !options_supported_by_native_server(hydraulics.core.Options { vd_system_decorations: false })
-    assert !options_supported_by_native_server(hydraulics.core.Options { video_source: .Camera })
-    assert !options_supported_by_native_server(hydraulics.core.Options { camera_id: .Some("0") })
-    assert !options_supported_by_native_server(hydraulics.core.Options { camera_size: .Some("1280x720") })
-    assert !options_supported_by_native_server(hydraulics.core.Options { camera_facing: .Back })
-    assert !options_supported_by_native_server(hydraulics.core.Options { camera_ar: .Some("16:9") })
-    assert !options_supported_by_native_server(hydraulics.core.Options { camera_fps: 60 })
-    assert !options_supported_by_native_server(hydraulics.core.Options { camera_high_speed: true })
-    assert !options_supported_by_native_server(hydraulics.core.Options { camera_torch: true })
-    assert !options_supported_by_native_server(hydraulics.core.Options { camera_zoom: .Some("2.0") })
-    assert !options_supported_by_native_server(hydraulics.core.Options { audio_dup: true })
-    assert !options_supported_by_native_server(hydraulics.core.Options { crop: .Some("100:100:0:0") })
-    assert !options_supported_by_native_server(hydraulics.core.Options { angle: .Some("90") })
-    assert !options_supported_by_native_server(hydraulics.core.Options { capture_orientation: hydraulics.core.CaptureOrientation.Exact { orientation: .Orient90, locked: false } })
-    assert !options_supported_by_native_server(hydraulics.core.Options { vd_desktop_mode: true })
-    assert !options_supported_by_native_server(hydraulics.core.Options { keep_active: true })
+    assert !options_supported_by_native_server(hydraulics.core.Options { display_ime_policy: .Fallback })
+    assert !options_supported_by_native_server(hydraulics.core.Options { display_ime_policy: .Hide })
+    assert options_supported_by_native_server(hydraulics.core.Options { vd_destroy_content: false })
+    assert options_supported_by_native_server(hydraulics.core.Options { vd_system_decorations: false })
+    assert options_supported_by_native_server(hydraulics.core.Options { video_source: .Camera })
+    assert options_supported_by_native_server(hydraulics.core.Options { camera_id: .Some("0") })
+    assert options_supported_by_native_server(hydraulics.core.Options { camera_size: .Some("1280x720") })
+    assert options_supported_by_native_server(hydraulics.core.Options { camera_facing: .Back })
+    assert options_supported_by_native_server(hydraulics.core.Options { camera_ar: .Some("16:9") })
+    assert options_supported_by_native_server(hydraulics.core.Options { camera_fps: 60 })
+    assert options_supported_by_native_server(hydraulics.core.Options { camera_high_speed: true })
+    assert options_supported_by_native_server(hydraulics.core.Options { camera_torch: true })
+    assert options_supported_by_native_server(hydraulics.core.Options { camera_zoom: .Some("2.0") })
+    assert options_supported_by_native_server(hydraulics.core.Options { audio_dup: true })
+    assert options_supported_by_native_server(hydraulics.core.Options { crop: .Some("100:100:0:0") })
+    assert options_supported_by_native_server(hydraulics.core.Options { angle: .Some("90") })
+    assert options_supported_by_native_server(hydraulics.core.Options { capture_orientation: hydraulics.core.CaptureOrientation.Exact { orientation: .Orient90, locked: false } })
+    assert options_supported_by_native_server(hydraulics.core.Options { vd_desktop_mode: true })
+    assert options_supported_by_native_server(hydraulics.core.Options { keep_active: true })
     assert !options_supported_by_native_server(hydraulics.core.Options { list_encoders: true })
+    assert !options_supported_by_native_server(hydraulics.core.Options { list_displays: true })
+    assert !options_supported_by_native_server(hydraulics.core.Options { list_cameras: true })
+    assert !options_supported_by_native_server(hydraulics.core.Options { list_camera_sizes: true })
+    assert !options_supported_by_native_server(hydraulics.core.Options { list_apps: true })
 
     assert is_valid_android_abi("arm64-v8a")
     assert is_valid_android_abi("x86_64")
@@ -1161,7 +1168,11 @@ test "native server eligibility, ABI/SDK cache hardening, and APK install output
     assert native_server_abi_sdk_supported("arm64-v8a", 28)
     assert native_server_abi_sdk_supported("arm64-v8a", 35)
     assert !native_server_abi_sdk_supported("arm64-v8a", 27)
-    assert !native_server_abi_sdk_supported("x86_64", 35)
+    assert native_server_abi_sdk_supported("x86_64", 28)
+    assert native_server_abi_sdk_supported("x86_64", 35)
+    assert !native_server_abi_sdk_supported("x86_64", 27)
+    assert !native_server_abi_sdk_supported("armeabi-v7a", 35)
+    assert !native_server_abi_sdk_supported("x86", 35)
 
     assert parse_abi_sdk_output("arm64-v8a\n34\n") == .Some(("arm64-v8a", 34))
     assert parse_abi_sdk_output("x86_64\r\n28\r\n") == .Some(("x86_64", 28))
@@ -1191,4 +1202,208 @@ test "native server eligibility, ABI/SDK cache hardening, and APK install output
     assert !apk_install_output_ok("Success\nEXIT:1\n")
     assert !apk_install_output_ok("Failure [NotSuccess]\nEXIT:0\n")
     assert !apk_install_output_ok("Success\nEXIT:01\n")
+}
+
+priv fn build_test_zip(entries: [(str, [u8])]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let cd = std.bytes.Bytes.new()
+    for (name, data) in entries {
+        let local_off = out.len().to_u32()
+        let name_len = name.len().to_u16()
+        let data_len = data.len().to_u32()
+        // Local file header (STORE, method 0).
+        out.push_u32_le(0x0403_4b50u32)
+        out.push_u16_le(20u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(0u32)
+        out.push_u32_le(data_len)
+        out.push_u32_le(data_len)
+        out.push_u16_le(name_len)
+        out.push_u16_le(0u16)
+        if !name.is_empty() {
+            out.push_str_range(name, 0, name.len())
+        }
+        if !data.is_empty() {
+            out.push_bytes(data)
+        }
+        // Central directory file header.
+        cd.push_u32_le(0x0201_4b50u32)
+        cd.push_u16_le(20u16)
+        cd.push_u16_le(20u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u32_le(0u32)
+        cd.push_u32_le(data_len)
+        cd.push_u32_le(data_len)
+        cd.push_u16_le(name_len)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u32_le(0u32)
+        cd.push_u32_le(local_off)
+        if !name.is_empty() {
+            cd.push_str_range(name, 0, name.len())
+        }
+    }
+    let cd_offset = out.len().to_u32()
+    let cd_size = cd.len().to_u32()
+    out.push_bytes(cd.view_of())
+    let count = entries.len().to_u16()
+    // End of central directory record.
+    out.push_u32_le(0x0605_4b50u32)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(count)
+    out.push_u16_le(count)
+    out.push_u32_le(cd_size)
+    out.push_u32_le(cd_offset)
+    out.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "jar_contains_abi verifies exact native lib entries and rejects corrupt zips" {
+    let dex: [u8; 4] = [0x64, 0x65, 0x78, 0x0a]
+    let so_bytes: [u8; 4] = [0x7f, 0x45, 0x4c, 0x46]
+    let arm64_only = build_test_zip([
+        ("classes.dex", dex),
+        ("lib/arm64-v8a/libhydraulics_server.so", so_bytes),
+    ])
+    assert jar_contains_abi(arm64_only, "arm64-v8a")
+    assert !jar_contains_abi(arm64_only, "x86_64")
+    assert !jar_contains_abi(arm64_only, "armeabi-v7a")
+    assert !jar_contains_abi(arm64_only, "arm64")
+
+    let dual = build_test_zip([
+        ("classes.dex", dex),
+        ("lib/arm64-v8a/libhydraulics_server.so", so_bytes),
+        ("lib/x86_64/libhydraulics_server.so", so_bytes),
+    ])
+    assert jar_contains_abi(dual, "arm64-v8a")
+    assert jar_contains_abi(dual, "x86_64")
+    assert !jar_contains_abi(dual, "x86")
+
+    // Empty, truncated, corrupt, and ZIP64-sentinel buffers must return false cleanly.
+    assert !jar_contains_abi([], "arm64-v8a")
+    assert !jar_contains_abi(arm64_only[0..10], "arm64-v8a")
+    assert !jar_contains_abi(arm64_only[0..(arm64_only.len() - 1)], "arm64-v8a")
+    let bad_cd = dual.clone()
+    let cd_pos: u64 = 0
+    for i in 0..(bad_cd.len() - 4) {
+        if bad_cd[i] == 0x50 && bad_cd[i + 1] == 0x4b && bad_cd[i + 2] == 0x01 && bad_cd[i + 3] == 0x02 {
+            cd_pos = i
+            break
+        }
+    }
+    assert cd_pos > 0
+    bad_cd[cd_pos] = 0xff
+    assert !jar_contains_abi(bad_cd, "arm64-v8a")
+
+    let zip64 = std.bytes.Bytes.new()
+    zip64.push_u32_le(0x0605_4b50u32)
+    zip64.push_u16_le(0u16)
+    zip64.push_u16_le(0u16)
+    zip64.push_u16_le(1u16)
+    zip64.push_u16_le(1u16)
+    zip64.push_u32_le(0xffff_ffffu32)
+    zip64.push_u32_le(0xffff_ffffu32)
+    zip64.push_u16_le(0u16)
+    assert !jar_contains_abi(zip64.view_of(), "arm64-v8a")
+}
+
+test "exe-relative symlink-resolved asset lookup and jar_file_contains_abi" {
+    provide {
+        std.sys.Env.Snapshot,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        hydraulics.media.native.IoSinkSys,
+    } {
+        let exe_dir_opt = hydraulics.media.native.current_exe_dir()
+        let .Some(live_exe_dir) = exe_dir_opt else {
+            assert false
+            return
+        }
+        assert !live_exe_dir.is_empty()
+        assert std.sys.Fs.exists(live_exe_dir)?
+
+        let tmp = std.r#test.TempDir.with_prefix("hyd_assets_")?
+        defer {
+            let _ = try tmp.close()
+        }
+
+        let cellar_bin = std.path.join(tmp.path(), "cellar/bin")
+        let cellar_share = std.path.join(tmp.path(), "cellar/share/hydraulics")
+        let link_bin = std.path.join(tmp.path(), "link/bin")
+        let tar_dir = std.path.join(tmp.path(), "tar")
+        let tar_share = std.path.join(tmp.path(), "tar/share/hydraulics")
+        let override_dir = std.path.join(tmp.path(), "override")
+        std.sys.Fs.make_dir_all(cellar_bin)?
+        std.sys.Fs.make_dir_all(cellar_share)?
+        std.sys.Fs.make_dir_all(link_bin)?
+        std.sys.Fs.make_dir_all(tar_share)?
+        std.sys.Fs.make_dir_all(override_dir)?
+
+        let real_exe = std.path.join(cellar_bin, "hydraulics")
+        let link_exe = std.path.join(link_bin, "hydraulics")
+        let tar_exe = std.path.join(tar_dir, "hydraulics")
+        let cellar_jar = std.path.join(cellar_share, "hydraulics-server.jar")
+        let tar_jar = std.path.join(tar_share, "hydraulics-server.jar")
+        let override_jar = std.path.join(override_dir, "hydraulics-server.jar")
+
+        let arm64_jar = build_test_zip([
+            ("classes.dex", [0x64, 0x65, 0x78, 0x0a]),
+            ("lib/arm64-v8a/libhydraulics_server.so", [0x7f, 0x45, 0x4c, 0x46]),
+        ])
+        std.sys.Fs.write(real_exe, b"bin")?
+        std.sys.Fs.write(tar_exe, b"bin")?
+        std.sys.Fs.write(cellar_jar, arm64_jar)?
+        std.sys.Fs.write(tar_jar, arm64_jar)?
+        std.sys.Fs.write(override_jar, arm64_jar)?
+
+        let ln_cmd = std.sys.command("ln")
+        std.sys.arg(mut ln_cmd, "-s")
+        std.sys.arg(mut ln_cmd, "../../cellar/bin/hydraulics")
+        std.sys.arg(mut ln_cmd, link_exe)
+        let _ln_out = std.sys.Process.run(ln_cmd)?
+
+        // Verify symlink-resolved Cellar layout with empty HOME.
+        let resolved_exe = std.path.resolve(link_exe)?
+        let resolved_dir = std.path.parent(resolved_exe) catch {
+            NotFound {} => {
+                assert false
+                return
+            }
+        }
+        let found_cellar = resolve_native_server_path_with(.Some(resolved_dir), .None, .None)
+        assert found_cellar == .Ok(.Some(cellar_jar.clone()))
+
+        // Verify extracted release tarball root layout with empty HOME.
+        let found_tar = resolve_native_server_path_with(.Some(tar_dir.clone()), .None, .None)
+        assert found_tar == .Ok(.Some(tar_jar))
+
+        // Verify explicit HYDRAULICS_SHARE_DIR override takes precedence.
+        let found_override = resolve_native_server_path_with(.Some(tar_dir), .Some(override_dir), .None)
+        assert found_override == .Ok(.Some(override_jar))
+
+        // Verify candidate ordering includes Homebrew and system paths.
+        let cands = share_asset_candidates(.Some("/opt/cellar/bin"), .Some("/ovr"), .Some("/home/u"), "icon.png")
+        assert cands[0] == "/ovr/icon.png"
+        assert cands[1] == "/opt/cellar/share/hydraulics/icon.png"
+        assert cands[2] == "/opt/cellar/bin/share/hydraulics/icon.png"
+        assert cands[3] == "/home/u/.local/share/hydraulics/icon.png"
+        assert cands.contains("/opt/homebrew/share/hydraulics/icon.png")
+        assert cands.contains("/home/linuxbrew/.linuxbrew/share/hydraulics/icon.png")
+        assert cands.contains("/usr/local/share/hydraulics/icon.png")
+        assert cands.contains("/usr/share/hydraulics/icon.png")
+
+        // Verify on-disk ABI check accepts arm64-v8a and rejects x86_64.
+        assert jar_file_contains_abi(cellar_jar, "arm64-v8a")
+        assert !jar_file_contains_abi(cellar_jar, "x86_64")
+        assert !jar_file_contains_abi(std.path.join(tmp.path(), "missing.jar"), "arm64-v8a")
+    }
 }

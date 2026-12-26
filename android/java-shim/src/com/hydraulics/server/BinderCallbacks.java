@@ -7,6 +7,7 @@ import android.os.Build;
 import android.os.SystemClock;
 import android.view.*;
 import java.io.File;
+import java.util.Arrays;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -16,23 +17,27 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 final class BinderCallbacks {
 
-    private static final long POINTER_ID_MOUSE = -1L, SEQUENCE_INVALID = 0L;
+    private static final long POINTER_ID_MOUSE = -1L, SEQUENCE_INVALID = 0L, KEEP_ACTIVE_INTERVAL_MS = 4000L;
     private static final int MAX_POINTERS = 10, COPY_KEY_NONE = 0, COPY_KEY_COPY = 1;
     private static final ScheduledExecutorService POWER_SCHED = Executors.newSingleThreadScheduledExecutor();
     private static final ExecutorService APP_EXEC = Executors.newSingleThreadExecutor();
 
     private final long transportHandle;
     private final int configuredDisplayId;
-    private final boolean clipboardAutosync, powerOn;
+    private final boolean clipboardAutosync, powerOn, keepActive;
     private final VideoAudioBridge videoBridge;
     private final KeyCharacterMap charMap = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
     private final AtomicBoolean settingClipboard = new AtomicBoolean();
+    private Thread keepActiveThread;
 
     private final Object cbLock = new Object();
     private volatile boolean closed, displayPowerTurnedOff, keepDisplayPowerOff;
     private int inFlightCallbacks;
     private android.content.ClipboardManager.OnPrimaryClipChangedListener clipboardListener;
     private volatile int virtualDisplayId = BinderShim.DISPLAY_ID_NONE, targetWidth, targetHeight, videoWidth, videoHeight;
+    private float[] videoToTargetMatrix;
+    private final float[] mappedOut = new float[2];
+    private static final double BOUNDS_EPS_PX = 1e-3;
     private long lastTouchDownMs;
     private final long[] pointerIds = new long[MAX_POINTERS];
     private final int[] localIds = new int[MAX_POINTERS], pointerTool = new int[MAX_POINTERS];
@@ -43,11 +48,12 @@ final class BinderCallbacks {
     private final MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[MAX_POINTERS];
 
     BinderCallbacks(long transportHandle, int configuredDisplayId, boolean clipboardAutosync,
-                    boolean powerOn, int initialWidth, int initialHeight, VideoAudioBridge videoBridge) {
+                    boolean powerOn, boolean keepActive, int initialWidth, int initialHeight, VideoAudioBridge videoBridge) {
         this.transportHandle = transportHandle;
         this.configuredDisplayId = configuredDisplayId;
         this.clipboardAutosync = clipboardAutosync;
         this.powerOn = powerOn;
+        this.keepActive = keepActive;
         this.targetWidth = initialWidth;
         this.targetHeight = initialHeight;
         this.videoWidth = initialWidth;
@@ -76,11 +82,33 @@ final class BinderCallbacks {
             BinderShim.pressReleaseKey(KeyEvent.KEYCODE_POWER, 0, BinderShim.INJECT_ASYNC);
             SystemClock.sleep(500);
         }
+        if (keepActive && keepActiveThread == null) {
+            keepActiveThread = new Thread(() -> {
+                try {
+                    while (!closed && !Thread.currentThread().isInterrupted()) {
+                        Thread.sleep(KEEP_ACTIVE_INTERVAL_MS);
+                        if (closed) { break; }
+                        int id = actionDisplayId();
+                        if (id != BinderShim.DISPLAY_ID_NONE) {
+                            BinderShim.powerManager().userActivity(id);
+                        }
+                    }
+                } catch (InterruptedException ignored) {
+                } catch (Throwable t) {
+                    Log.w("Keep-active thread error: " + t.getMessage());
+                }
+            }, "hydraulics-keep-active");
+            keepActiveThread.setDaemon(true);
+            keepActiveThread.start();
+        }
     }
 
     void close() {
         synchronized (cbLock) { closed = true; }
         keepDisplayPowerOff = false;
+        Thread kat = keepActiveThread;
+        keepActiveThread = null;
+        if (kat != null) { kat.interrupt(); }
         android.content.ClipboardManager.OnPrimaryClipChangedListener l = clipboardListener;
         clipboardListener = null;
         if (l != null) {
@@ -114,13 +142,84 @@ final class BinderCallbacks {
     private void sendDeviceClipboard(String text) { runTransportCall(() -> NativeBridge.nativeSendDeviceClipboard(transportHandle, text)); }
     private void sendAckClipboard(long sequence) { runTransportCall(() -> NativeBridge.nativeSendAckClipboard(transportHandle, sequence)); }
 
-    synchronized void setTargetDisplay(int vdId, int targetW, int targetH, int videoW, int videoH) {
-        virtualDisplayId = vdId; targetWidth = targetW; targetHeight = targetH; videoWidth = videoW; videoHeight = videoH;
+    synchronized void setTargetDisplay(int vdId, int targetW, int targetH, int videoW, int videoH, float[] userMatrix) {
+        float[] nextMat = (userMatrix != null && userMatrix.length >= 16) ? Arrays.copyOf(userMatrix, 16) : null;
+        boolean changed = virtualDisplayId != vdId
+                || targetWidth != targetW
+                || targetHeight != targetH
+                || videoWidth != videoW
+                || videoHeight != videoH
+                || !Arrays.equals(videoToTargetMatrix, nextMat);
+        if (changed && pointerCount > 0) {
+            cancelActivePointers();
+        }
+        virtualDisplayId = vdId;
+        targetWidth = targetW;
+        targetHeight = targetH;
+        videoWidth = videoW;
+        videoHeight = videoH;
+        videoToTargetMatrix = nextMat;
+    }
+
+    private void cancelActivePointers() {
+        int id = touchDisplayId();
+        int count = pointerCount;
+        if (count <= 0) { return; }
+        boolean isMouse = count == 1 && pointerTool[0] == MotionEvent.TOOL_TYPE_MOUSE;
+        int src = isMouse ? InputDevice.SOURCE_MOUSE : InputDevice.SOURCE_TOUCHSCREEN;
+        for (int i = 0; i < count; i++) {
+            props[i].id = localIds[i];
+            props[i].toolType = pointerTool[i];
+            coords[i].x = pointerX[i];
+            coords[i].y = pointerY[i];
+            coords[i].pressure = 0f;
+            pointerUp[i] = true;
+        }
+        pointerCount = 0;
+        if (id != BinderShim.DISPLAY_ID_NONE) {
+            injectMotion(SystemClock.uptimeMillis(), MotionEvent.ACTION_CANCEL, count, 0, src, id, 0);
+        }
     }
 
     private int actionDisplayId() { return configuredDisplayId != BinderShim.DISPLAY_ID_NONE ? configuredDisplayId : virtualDisplayId; }
     private int touchDisplayId() { int vd = virtualDisplayId; return vd != BinderShim.DISPLAY_ID_NONE ? vd : configuredDisplayId; }
     private float mapCoord(int c, int src, int dst) { return (src > 0 && dst > 0 && src != dst) ? ((float) c * dst / src) : c; }
+
+    /**
+     * Maps video pixel {@code (x, y)} in top-left origin {@code [0, screenW] x [0, screenH]} to
+     * target display pixel coordinates in {@code [0, targetWidth] x [0, targetHeight]} using the
+     * exact inverse column-major affine matrix from {@code nativeComputeAffineMatrix}.
+     */
+    private boolean mapPoint(int x, int y, int screenW, int screenH, float[] out) {
+        if (screenW <= 0 || screenH <= 0) { return false; }
+        int dstW = targetWidth, dstH = targetHeight;
+        float[] m = videoToTargetMatrix;
+        if (m == null) {
+            out[0] = mapCoord(x, screenW, dstW);
+            out[1] = mapCoord(y, screenH, dstH);
+            return true;
+        }
+        if (dstW <= 0 || dstH <= 0) { return false; }
+        // gl_filter.blood uses OpenGL bottom-left normalized coordinates: u = x / videoW, v = 1 - y / videoH.
+        double u = (double) x / screenW;
+        double v = 1.0 - ((double) y / screenH);
+        double u2 = m[0] * u + m[4] * v + m[12];
+        double v2 = m[1] * u + m[5] * v + m[13];
+        if (!Double.isFinite(u2) || !Double.isFinite(v2)) { return false; }
+        double tx = u2 * dstW;
+        double ty = (1.0 - v2) * dstH;
+        if (tx < -BOUNDS_EPS_PX || ty < -BOUNDS_EPS_PX || tx > dstW + BOUNDS_EPS_PX || ty > dstH + BOUNDS_EPS_PX) {
+            return false;
+        }
+        out[0] = (float) Math.max(0.0, Math.min(dstW, tx));
+        out[1] = (float) Math.max(0.0, Math.min(dstH, ty));
+        return true;
+    }
+
+    private int findPointer(long id) {
+        for (int i = 0; i < pointerCount; i++) { if (pointerIds[i] == id) { return i; } }
+        return -1;
+    }
 
     public void onInjectKey(int action, int keycode, int repeat, int metastate) {
         if (keepDisplayPowerOff && action == KeyEvent.ACTION_UP && (keycode == KeyEvent.KEYCODE_POWER || keycode == KeyEvent.KEYCODE_WAKEUP)) {
@@ -148,19 +247,29 @@ final class BinderCallbacks {
                                            int pressureU16, int actionButton, int buttons) {
         int id = touchDisplayId();
         if (id == BinderShim.DISPLAY_ID_NONE || (videoWidth > 0 && videoHeight > 0 && (screenW != videoWidth || screenH != videoHeight))) { return; }
+        boolean mappedOk = mapPoint(x, y, screenW, screenH, mappedOut);
+        int existingIdx = findPointer(pointerId);
+        if (!mappedOk && !(existingIdx >= 0 && (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL))) {
+            return;
+        }
         long now = SystemClock.uptimeMillis();
-        int idx = findOrAllocPointer(pointerId);
+        int idx = existingIdx >= 0 ? existingIdx : findOrAllocPointer(pointerId);
         if (idx < 0) { Log.w("Too many concurrent pointers"); return; }
         int u16 = pressureU16 & 0xffff;
-        pointerX[idx] = mapCoord(x, screenW, targetWidth);
-        pointerY[idx] = mapCoord(y, screenH, targetHeight);
+        if (mappedOk) {
+            pointerX[idx] = mappedOut[0];
+            pointerY[idx] = mappedOut[1];
+        }
         pointerPressure[idx] = u16 == 0xffff ? 1f : (u16 / 65536f);
         boolean sec = ((actionButton | buttons) & ~MotionEvent.BUTTON_PRIMARY) != 0;
         int src;
         if (pointerId == POINTER_ID_MOUSE && (action == MotionEvent.ACTION_HOVER_MOVE || sec)) {
-            pointerTool[idx] = MotionEvent.TOOL_TYPE_MOUSE; src = InputDevice.SOURCE_MOUSE; pointerUp[idx] = buttons == 0;
+            pointerTool[idx] = MotionEvent.TOOL_TYPE_MOUSE; src = InputDevice.SOURCE_MOUSE; pointerUp[idx] = buttons == 0 || action == MotionEvent.ACTION_CANCEL;
         } else {
-            pointerTool[idx] = MotionEvent.TOOL_TYPE_FINGER; src = InputDevice.SOURCE_TOUCHSCREEN; buttons = 0; pointerUp[idx] = action == MotionEvent.ACTION_UP;
+            pointerTool[idx] = MotionEvent.TOOL_TYPE_FINGER; src = InputDevice.SOURCE_TOUCHSCREEN; buttons = 0; pointerUp[idx] = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL;
+        }
+        if (action == MotionEvent.ACTION_CANCEL) {
+            for (int i = 0; i < pointerCount; i++) { pointerUp[i] = true; }
         }
         int count = fillPointersAndCleanup();
         int mapped = action;
@@ -183,9 +292,10 @@ final class BinderCallbacks {
     public synchronized void onInjectScroll(int x, int y, int screenW, int screenH, int hscrollI16, int vscrollI16, int buttons) {
         int id = touchDisplayId();
         if (id == BinderShim.DISPLAY_ID_NONE || (videoWidth > 0 && videoHeight > 0 && (screenW != videoWidth || screenH != videoHeight))) { return; }
+        if (!mapPoint(x, y, screenW, screenH, mappedOut)) { return; }
         short hs = (short) hscrollI16, vs = (short) vscrollI16;
         props[0].id = 0; props[0].toolType = MotionEvent.TOOL_TYPE_MOUSE;
-        coords[0].x = mapCoord(x, screenW, targetWidth); coords[0].y = mapCoord(y, screenH, targetHeight);
+        coords[0].x = mappedOut[0]; coords[0].y = mappedOut[1];
         coords[0].setAxisValue(MotionEvent.AXIS_HSCROLL, (hs == 0x7fff ? 1f : hs / 32768f) * 16f);
         coords[0].setAxisValue(MotionEvent.AXIS_VSCROLL, (vs == 0x7fff ? 1f : vs / 32768f) * 16f);
         MotionEvent ev = MotionEvent.obtain(lastTouchDownMs, SystemClock.uptimeMillis(), MotionEvent.ACTION_SCROLL,
@@ -259,8 +369,8 @@ final class BinderCallbacks {
     }
 
     public void onResetVideo() { if (videoBridge != null) { videoBridge.requestReset(); } }
-    public void onCameraTorch(int mode) { Log.w("Camera torch not supported in display shim (mode=" + mode + ")"); }
-    public void onCameraZoom(boolean zoomIn) { Log.w("Camera zoom not supported in display shim (zoomIn=" + zoomIn + ")"); }
+    public void onCameraTorch(int mode) { if (videoBridge != null) { videoBridge.onCameraTorch(mode); } }
+    public void onCameraZoom(boolean zoomIn) { if (videoBridge != null) { videoBridge.onCameraZoom(zoomIn); } }
     public void onResizeDisplay(int width, int height) { if (videoBridge != null) { videoBridge.requestResize(width, height); } }
 
     public void onScanFile(String path) {

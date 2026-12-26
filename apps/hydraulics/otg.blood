@@ -135,6 +135,7 @@ pub fn run_otg(
     hydraulics.media.native.VkWlSys,
     hydraulics.media.native.Sdl3Sys,
     hydraulics.media.native.UsbSys,
+    hydraulics.media.native.IoSinkSys,
 } {
     if options.no_window {
         std.sys.Stdio.eprintln("[hydraulics] error: --otg requires an input window unless interactive")

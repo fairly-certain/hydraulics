@@ -168,6 +168,10 @@ uint64_t hyd_srv_venc_open(
     const char *encoder_name,
     const char *codec_options);
 void *hyd_srv_venc_get_native_window(uint64_t handle);
+/* Status bit flags written by hyd_srv_venc_run_loop via out_status_flags. */
+#define HYD_VENC_STATUS_HEADER_SENT 1
+#define HYD_VENC_STATUS_FRAME_SENT  2
+
 int32_t hyd_srv_venc_run_loop(
     uint64_t handle,
     int32_t fd,
@@ -176,7 +180,8 @@ int32_t hyd_srv_venc_run_loop(
     bool send_frame_meta,
     int32_t width,
     int32_t height,
-    bool is_client_resize);
+    bool is_client_resize,
+    int32_t *out_status_flags);
 void hyd_srv_venc_stop(uint64_t handle);
 void hyd_srv_venc_close(uint64_t handle);
 

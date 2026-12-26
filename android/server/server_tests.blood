@@ -119,7 +119,20 @@ test "parse_codec_options preserves non-ASCII UTF-8 strings" {
     }
 }
 
-test "flat options export packs 24 ints and 8 strings" {
+priv fn packed_str_eq(buf: [u8], off: u32, len: u32, expected: str) -> bool {
+    if len.to_u64() != expected.len() {
+        return false
+    }
+    let start = off.to_u64()
+    for i in 0..expected.len() {
+        if buf[start + i] != expected.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+test "flat options export packs 46 ints and 11 strings" {
     let packed = std.bytes.Bytes.new()
     pack_arg(mut packed, "5.2")
     pack_arg(mut packed, "scid=00000042")
@@ -131,11 +144,34 @@ test "flat options export packs 24 ints and 8 strings" {
     pack_arg(mut packed, "audio_source=mic")
     pack_arg(mut packed, "vd_name=desk")
     pack_arg(mut packed, "list_displays=true")
+    pack_arg(mut packed, "video_source=camera")
+    pack_arg(mut packed, "audio_dup=true")
+    pack_arg(mut packed, "min_size_alignment=16")
+    pack_arg(mut packed, "angle=-45.125")
+    pack_arg(mut packed, "capture_orientation=@flip90")
+    pack_arg(mut packed, "downsize_on_error=false")
+    pack_arg(mut packed, "screen_off_timeout=15000")
+    pack_arg(mut packed, "vd_destroy_content=false")
+    pack_arg(mut packed, "vd_system_decorations=false")
+    pack_arg(mut packed, "vd_desktop_mode=true")
+    pack_arg(mut packed, "display_ime_policy=fallback")
+    pack_arg(mut packed, "camera_id=cam1")
+    pack_arg(mut packed, "camera_size=1920x1080")
+    pack_arg(mut packed, "camera_facing=external")
+    pack_arg(mut packed, "camera_ar=16:9")
+    pack_arg(mut packed, "camera_fps=60")
+    pack_arg(mut packed, "camera_high_speed=true")
+    pack_arg(mut packed, "camera_torch=true")
+    pack_arg(mut packed, "camera_zoom=2.5")
+    pack_arg(mut packed, "keep_active=true")
+    pack_arg(mut packed, "ignore_video_encoder_constraints=true")
+    pack_arg(mut packed, "flex_display=true")
+    pack_arg(mut packed, "log_level=warn")
 
-    let ints: [i64; 24] = [0; 24]
+    let ints: [i64; 46] = [0; 46]
     let strs: [u8; 512] = [0; 512]
-    let offs: [u32; 8] = [0; 8]
-    let lens: [u32; 8] = [0; 8]
+    let offs: [u32; 11] = [0; 11]
+    let lens: [u32; 11] = [0; 11]
     let rc = hyd_srv_parse_options_flat(packed.view_of(), mut ints, mut strs, mut offs, mut lens)
     assert rc == 0
     assert ints[0] == 0x42
@@ -144,9 +180,117 @@ test "flat options export packs 24 ints and 8 strings" {
     assert ints[6] == hydraulics.proto.AUDIO_CODEC_AAC.to_i64()
     assert ints[10] == 29_970
     assert ints[23] == LIST_FLAG_DISPLAYS
-    assert lens[0] == 6
-    assert lens[6] == 4
-    assert lens[7] == 3
+    assert ints[24] == 1
+    assert ints[25] == 1
+    assert ints[26] == 16
+    assert ints[27] == -45_125
+    assert ints[28] == hydraulics.core.Orientation.Flip90.to_u8().to_i64()
+    assert ints[29] == 1
+    assert ints[30] == 0
+    assert ints[31] == 0
+    assert ints[32] == 15_000
+    assert ints[33] == 0
+    assert ints[34] == 0
+    assert ints[35] == 1
+    assert ints[36] == 1
+    assert ints[37] == 2
+    assert ints[38] == 60
+    assert ints[39] == 1
+    assert ints[40] == 1
+    assert ints[41] == 2_500
+    assert ints[42] == 1
+    assert ints[43] == 1
+    assert ints[44] == 1
+    assert ints[45] == 3
+    assert packed_str_eq(strs, offs[0], lens[0], "c2.av1")
+    assert packed_str_eq(strs, offs[6], lens[6], "desk")
+    assert packed_str_eq(strs, offs[7], lens[7], "mic")
+    assert packed_str_eq(strs, offs[8], lens[8], "cam1")
+    assert packed_str_eq(strs, offs[9], lens[9], "1920x1080")
+    assert packed_str_eq(strs, offs[10], lens[10], "16:9")
+
+    // Verify undersized buffers are rejected cleanly.
+    let small_ints: [i64; 45] = [0; 45]
+    let small_offs: [u32; 8] = [0; 8]
+    let small_lens: [u32; 8] = [0; 8]
+    assert hyd_srv_parse_options_flat(packed.view_of(), mut small_ints, mut strs, mut offs, mut lens) == -22
+    assert hyd_srv_parse_options_flat(packed.view_of(), mut ints, mut strs, mut small_offs, mut lens) == -22
+    assert hyd_srv_parse_options_flat(packed.view_of(), mut ints, mut strs, mut offs, mut small_lens) == -22
+
+    // Verify defaults plus LockedInitial, unlocked Exact orientation, front/back facing, and local/hide IME.
+    let def_packed = std.bytes.Bytes.new()
+    pack_arg(mut def_packed, "5.2")
+    let def_ints: [i64; 46] = [0; 46]
+    let def_offs: [u32; 11] = [0; 11]
+    let def_lens: [u32; 11] = [0; 11]
+    assert hyd_srv_parse_options_flat(def_packed.view_of(), mut def_ints, mut strs, mut def_offs, mut def_lens) == 0
+    assert def_ints[24] == 0
+    assert def_ints[25] == 0
+    assert def_ints[26] == 1
+    assert def_ints[27] == 0
+    assert def_ints[28] == -1
+    assert def_ints[29] == 0
+    assert def_ints[30] == 0
+    assert def_ints[31] == 1
+    assert def_ints[32] == -1
+    assert def_ints[33] == 1
+    assert def_ints[34] == 1
+    assert def_ints[35] == 0
+    assert def_ints[36] == -1
+    assert def_ints[37] == -1
+    assert def_ints[38] == 0
+    assert def_ints[39] == 0
+    assert def_ints[40] == 0
+    assert def_ints[41] == 1_000
+    assert def_ints[42] == 0
+    assert def_ints[43] == 0
+    assert def_ints[44] == 0
+    assert def_ints[45] == 1
+    assert def_lens[8] == 0 && def_lens[9] == 0 && def_lens[10] == 0
+
+    let init_packed = std.bytes.Bytes.new()
+    pack_arg(mut init_packed, "5.2")
+    pack_arg(mut init_packed, "capture_orientation=@")
+    pack_arg(mut init_packed, "display_ime_policy=local")
+    pack_arg(mut init_packed, "camera_facing=front")
+    pack_arg(mut init_packed, "angle=-0.0006")
+    assert hyd_srv_parse_options_flat(init_packed.view_of(), mut def_ints, mut strs, mut def_offs, mut def_lens) == 0
+    assert def_ints[27] == -1
+    assert def_ints[28] == -1
+    assert def_ints[29] == 1
+    assert def_ints[30] == 1
+    assert def_ints[36] == 0
+    assert def_ints[37] == 0
+
+    let unlocked_packed = std.bytes.Bytes.new()
+    pack_arg(mut unlocked_packed, "5.2")
+    pack_arg(mut unlocked_packed, "capture_orientation=180")
+    pack_arg(mut unlocked_packed, "display_ime_policy=hide")
+    pack_arg(mut unlocked_packed, "camera_facing=back")
+    pack_arg(mut unlocked_packed, "angle=0.0006")
+    assert hyd_srv_parse_options_flat(unlocked_packed.view_of(), mut def_ints, mut strs, mut def_offs, mut def_lens) == 0
+    assert def_ints[27] == 1
+    assert def_ints[28] == hydraulics.core.Orientation.Orient180.to_u8().to_i64()
+    assert def_ints[29] == 0
+    assert def_ints[30] == 0
+    assert def_ints[36] == 2
+    assert def_ints[37] == 1
+
+    // Verify all 5 log_level variants pack into slot 45.
+    let levels: [(str, i64); 5] = [
+        ("log_level=verbose", 0),
+        ("log_level=debug", 1),
+        ("log_level=info", 2),
+        ("log_level=warn", 3),
+        ("log_level=error", 4),
+    ]
+    for (arg, expected) in levels {
+        let lp = std.bytes.Bytes.new()
+        pack_arg(mut lp, "5.2")
+        pack_arg(mut lp, arg)
+        assert hyd_srv_parse_options_flat(lp.view_of(), mut def_ints, mut strs, mut def_offs, mut def_lens) == 0
+        assert def_ints[45] == expected
+    }
 }
 
 test "abstract socket names and live loopback handshake + writev framing" {

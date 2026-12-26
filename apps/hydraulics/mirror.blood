@@ -212,11 +212,17 @@ priv fn try_load_hydraulics_icon() -> Option<hydraulics.media.DecodedIcon> needs
     std.sys.Env,
     std.sys.Fs,
     std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
 } {
-    let candidates: Vec<str> = []
-    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
-        candidates.push("$home/.local/share/hydraulics/icon.png")
-        candidates.push("$home/.local/share/icons/hicolor/256x256/apps/hydraulics.png")
+    let home = std.sys.Env.var_non_empty("HOME")
+    let candidates = share_asset_candidates(
+        hydraulics.media.native.current_exe_dir(),
+        std.sys.Env.var_non_empty("HYDRAULICS_SHARE_DIR"),
+        home,
+        "icon.png",
+    )
+    if home is .Some(h) {
+        candidates.push("$h/.local/share/icons/hicolor/256x256/apps/hydraulics.png")
     }
     candidates.push("docs/assets/icon.png")
     candidates.push("/usr/local/share/icons/hicolor/256x256/apps/hydraulics.png")
@@ -1334,6 +1340,7 @@ priv fn open_sdl3_window_with_icon(
     std.sys.Fs,
     std.sys.Stdio,
     hydraulics.media.native.Sdl3Sys,
+    hydraulics.media.native.IoSinkSys,
 } {
     let win = hydraulics.media.native.Sdl3Window.open(title, win_w, win_h) catch {
         e => return .Err("failed opening SDL3 window: ${e}")
@@ -1780,6 +1787,7 @@ priv fn finalize_prepared_wayland(
     std.sys.Stdio,
     hydraulics.media.native.VkWlSys,
     hydraulics.media.native.Sdl3Sys,
+    hydraulics.media.native.IoSinkSys,
 } {
     match try wl_win.map(title, win_w, win_h) {
         .Ok(()) => return .Ok(finish_wayland_window(options, move wl_win, mut poller))
@@ -1813,6 +1821,7 @@ pub fn open_window_for_session(
     std.sys.Stdio,
     hydraulics.media.native.VkWlSys,
     hydraulics.media.native.Sdl3Sys,
+    hydraulics.media.native.IoSinkSys,
 } {
     if std.os.target() is .Linux && !(options.video_backend is .Sdl3) {
         match try hydraulics.media.native.WaylandWindow.open_with_options(title, win_w, win_h, options.window_borderless) {

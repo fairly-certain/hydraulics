@@ -19,6 +19,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#if defined(__APPLE__)
+#  include <mach-o/dyld.h>
+#endif
 #if defined(__linux__)
 #  include <linux/videodev2.h>
 #  include <sys/ioctl.h>
@@ -2077,4 +2080,45 @@ int32_t hyd_ipc_chmod_0600(const char *path) {
         return HYD_IO_ERR_FAILED;
     }
     return 0;
+}
+
+/* ==========================================================================
+ * 5. Executable Directory Resolution (symlink-resolved)
+ * ========================================================================== */
+
+int32_t hyd_resolve_exe_dir(char *out_buf, uint32_t out_cap) {
+    if (!out_buf || out_cap < 2u) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    char raw[PATH_MAX];
+    char resolved[PATH_MAX];
+#if defined(__linux__)
+    ssize_t n = readlink("/proc/self/exe", raw, sizeof(raw) - 1u);
+    if (n <= 0 || (size_t)n >= sizeof(raw)) {
+        return HYD_IO_ERR_FAILED;
+    }
+    raw[n] = '\0';
+#elif defined(__APPLE__)
+    uint32_t sz = (uint32_t)sizeof(raw);
+    if (_NSGetExecutablePath(raw, &sz) != 0) {
+        return HYD_IO_ERR_FAILED;
+    }
+    raw[sizeof(raw) - 1u] = '\0';
+#else
+    return HYD_IO_ERR_UNAVAILABLE;
+#endif
+    if (!realpath(raw, resolved)) {
+        return HYD_IO_ERR_FAILED;
+    }
+    char *slash = strrchr(resolved, '/');
+    if (!slash) {
+        return HYD_IO_ERR_FAILED;
+    }
+    size_t dir_len = (slash == resolved) ? 1u : (size_t)(slash - resolved);
+    if (dir_len == 0 || dir_len >= (size_t)out_cap || dir_len > (size_t)INT32_MAX) {
+        return HYD_IO_ERR_FAILED;
+    }
+    memcpy(out_buf, resolved, dir_len);
+    out_buf[dir_len] = '\0';
+    return (int32_t)dir_len;
 }

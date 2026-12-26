@@ -266,13 +266,16 @@ pub fn main() -> u8 {
                     return focus_serial_cmd(serial)
                 }
                 if options.list_flags() != 0 {
-                    return run_device_query(options, server_path)
+                    return provide { hydraulics.media.native.IoSinkSys } {
+                        run_device_query(options, server_path)
+                    }
                 }
                 if options.otg {
                     return provide {
                         hydraulics.media.native.VkWlSys,
                         hydraulics.media.native.Sdl3Sys,
                         hydraulics.media.native.UsbSys,
+                        hydraulics.media.native.IoSinkSys,
                     } {
                         run_otg(options)
                     }

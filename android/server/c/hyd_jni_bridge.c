@@ -231,7 +231,7 @@ static jint jni_parse_and_validate(
     }
     jsize int_len = (*env)->GetArrayLength(env, out_ints);
     jsize str_len = (*env)->GetArrayLength(env, out_strs);
-    if (int_len < 24 || str_len < 8) {
+    if (int_len < 46 || str_len < 11) {
         return -EINVAL;
     }
     jsize argc = (*env)->GetArrayLength(env, args);
@@ -278,22 +278,22 @@ static jint jni_parse_and_validate(
         free(bytes);
     }
 
-    int64_t ints_buf[24];
+    int64_t ints_buf[46];
     memset(ints_buf, 0, sizeof(ints_buf));
     uint8_t strs_buf[8192];
     memset(strs_buf, 0, sizeof(strs_buf));
-    uint32_t str_offs[8];
-    uint32_t str_lens[8];
+    uint32_t str_offs[11];
+    uint32_t str_lens[11];
     memset(str_offs, 0, sizeof(str_offs));
     memset(str_lens, 0, sizeof(str_lens));
 
     (void)blood_thread_enter();
     int32_t rc = hyd_srv_parse_options_flat(
         packed, packed_len,
-        ints_buf, 24u,
+        ints_buf, 46u,
         strs_buf, sizeof(strs_buf),
-        str_offs, 8u,
-        str_lens, 8u);
+        str_offs, 11u,
+        str_lens, 11u);
     if (hyd_check_blood_trap("hyd_srv_parse_options_flat") != 0) {
         rc = -EFAULT;
     }
@@ -303,12 +303,12 @@ static jint jni_parse_and_validate(
         return rc;
     }
 
-    jlong jints[24];
-    for (int i = 0; i < 24; i++) {
+    jlong jints[46];
+    for (int i = 0; i < 46; i++) {
         jints[i] = (jlong)ints_buf[i];
     }
-    (*env)->SetLongArrayRegion(env, out_ints, 0, 24, jints);
-    for (int i = 0; i < 8; i++) {
+    (*env)->SetLongArrayRegion(env, out_ints, 0, 46, jints);
+    for (int i = 0; i < 11; i++) {
         if ((size_t)str_offs[i] + (size_t)str_lens[i] > sizeof(strs_buf)) {
             return -EPROTO;
         }
@@ -538,9 +538,11 @@ static jint jni_venc_run_loop(
     jboolean send_frame_meta,
     jint width,
     jint height,
-    jboolean is_client_resize) {
-    (void)env; (void)cls;
-    return hyd_srv_venc_run_loop(
+    jboolean is_client_resize,
+    jintArray out_status) {
+    (void)cls;
+    int32_t status_flags = 0;
+    int32_t rc = hyd_srv_venc_run_loop(
         (uint64_t)handle,
         fd,
         (uint32_t)codec_id,
@@ -548,7 +550,14 @@ static jint jni_venc_run_loop(
         send_frame_meta == JNI_TRUE,
         width,
         height,
-        is_client_resize == JNI_TRUE);
+        is_client_resize == JNI_TRUE,
+        &status_flags);
+    if (out_status != NULL && (*env)->GetArrayLength(env, out_status) >= 1) {
+        jint jstatus = (jint)status_flags;
+        (*env)->SetIntArrayRegion(env, out_status, 0, 1, &jstatus);
+        hyd_jni_clear_exc(env, "nativeVencRunLoop out_status write");
+    }
+    return rc;
 }
 
 static void jni_venc_stop(JNIEnv *env, jclass cls, jlong handle) {
@@ -597,6 +606,28 @@ static jlong jni_gl_filter_open(
         return 0;
     }
     return (jlong)h;
+}
+
+static jint jni_gl_filter_get_texture_id(JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    return (jint)hyd_srv_gl_get_texture_id((uint64_t)handle);
+}
+
+static jint jni_gl_filter_set_tex_matrix(
+    JNIEnv *env,
+    jclass cls,
+    jlong handle,
+    jfloatArray tex_matrix16) {
+    (void)cls;
+    if (!tex_matrix16 || (*env)->GetArrayLength(env, tex_matrix16) < 16) {
+        return -EINVAL;
+    }
+    float mat[16];
+    (*env)->GetFloatArrayRegion(env, tex_matrix16, 0, 16, mat);
+    if (hyd_jni_clear_exc(env, "nativeGlFilterSetTexMatrix GetFloatArrayRegion")) {
+        return -EIO;
+    }
+    return hyd_srv_gl_set_tex_matrix((uint64_t)handle, mat);
 }
 
 static jint jni_gl_filter_draw_frame(JNIEnv *env, jclass cls, jlong handle, jlong timestamp_ns) {
@@ -1164,7 +1195,7 @@ static jint jni_compute_affine_matrix(
 }
 
 /* ==========================================================================
- * JNI_OnLoad — Register all 24 com/hydraulics/server/NativeBridge methods
+ * JNI_OnLoad — Register all 26 com/hydraulics/server/NativeBridge methods
  * ========================================================================== */
 
 static const JNINativeMethod k_native_methods[] = {
@@ -1178,10 +1209,12 @@ static const JNINativeMethod k_native_methods[] = {
     { "nativeWriteSessionHeader",   "(IZII)I",                                                        (void *)jni_write_session_header },
     { "nativeWritePacketDirect",    "(ILjava/nio/ByteBuffer;IIJZZZ)I",                                (void *)jni_write_packet_direct },
     { "nativeVencOpen",             "(IIIIFIJLjava/lang/String;Ljava/lang/String;[Ljava/lang/Object;)J", (void *)jni_venc_open },
-    { "nativeVencRunLoop",          "(JIIZZIIZ)I",                                                    (void *)jni_venc_run_loop },
+    { "nativeVencRunLoop",          "(JIIZZIIZ[I)I",                                                  (void *)jni_venc_run_loop },
     { "nativeVencStop",             "(J)V",                                                           (void *)jni_venc_stop },
     { "nativeVencClose",            "(J)V",                                                           (void *)jni_venc_close },
     { "nativeGlFilterOpen",         "(Ljava/lang/Object;IIII[F)J",                                    (void *)jni_gl_filter_open },
+    { "nativeGlFilterGetTextureId", "(J)I",                                                           (void *)jni_gl_filter_get_texture_id },
+    { "nativeGlFilterSetTexMatrix", "(J[F)I",                                                         (void *)jni_gl_filter_set_tex_matrix },
     { "nativeGlFilterDrawFrame",    "(JJ)I",                                                          (void *)jni_gl_filter_draw_frame },
     { "nativeGlFilterClose",        "(J)V",                                                           (void *)jni_gl_filter_close },
     { "nativeRunControlLoop",       "(JLjava/lang/Object;II)I",                                       (void *)jni_run_control_loop },

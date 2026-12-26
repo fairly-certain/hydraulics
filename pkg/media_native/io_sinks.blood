@@ -65,6 +65,7 @@ pub extern service IoSinkSys {
 
     fn ipc_harden_dir(path: std.ffi.CStr) -> i32 = "hyd_ipc_harden_dir"
     fn ipc_chmod_0600(path: std.ffi.CStr) -> i32 = "hyd_ipc_chmod_0600"
+    fn resolve_exe_dir(@ptr mut out_buf: [u8], out_cap: u32) -> i32 = "hyd_resolve_exe_dir"
 }
 
 /// Shareable foreign C shim for mutex-safe libusb ADB/AOA2 HID operations.
@@ -508,4 +509,17 @@ pub fn ipc_chmod_0600(path: str) needs { IoSinkSys } fails { IoSinkError } {
         IoSinkSys.ipc_chmod_0600(c_path)
     }
     check_io_status(rc)?
+}
+
+/// Resolves the symlink-resolved directory containing the running executable.
+pub fn current_exe_dir() -> Option<str> needs { IoSinkSys } {
+    let buf: [u8; 4096] = [0; 4096]
+    let n = IoSinkSys.resolve_exe_dir(mut buf, 4096u32)
+    if n <= 0 || n.to_u64() >= 4096 {
+        return .None
+    }
+    match try std.text.from_utf8_slice(buf[0..n.to_u64()]) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
 }

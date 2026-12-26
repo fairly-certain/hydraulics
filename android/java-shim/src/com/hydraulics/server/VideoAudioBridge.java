@@ -14,10 +14,85 @@ import java.util.*;
 import java.util.concurrent.atomic.*;
 
 /**
- * Wires Android virtual displays and {@code AudioRecord} into Blood's native
- * {@code AMediaCodec} encoder loop and zero-copy {@code writev()} packet framing.
+ * Wires Android virtual displays, Camera2, optional GLES 2.0 affine filters, and
+ * {@code AudioRecord} into Blood's native {@code AMediaCodec} encoder loop and
+ * zero-copy {@code writev()} packet framing.
  */
 final class VideoAudioBridge {
+
+    static final class VideoConfig {
+        final int codecId;
+        final int videoSource;
+        final int displayId;
+        final int maxSize;
+        final int minSizeAlignment;
+        final boolean ignoreVideoEncoderConstraints;
+        final int bitRate;
+        final float maxFps;
+        final float angleDeg;
+        final int captureOrientOrd;
+        final boolean captureOrientLocked;
+        final boolean captureOrientInitial;
+        final boolean downsizeOnError;
+        final boolean vdDestroyContent;
+        final boolean vdSystemDecorations;
+        final boolean vdDesktopMode;
+        final boolean flexDisplay;
+        final int displayImePolicy;
+        final boolean sendStreamMeta;
+        final boolean sendFrameMeta;
+        final String encoderName;
+        final String codecOptions;
+        final String cropSpec;
+        final String newDisplaySpec;
+        final String vdName;
+        final String cameraId;
+        final int cameraFacing;
+        final String cameraSize;
+        final String cameraAr;
+        final int cameraFps;
+        final boolean cameraHighSpeed;
+        final boolean cameraTorch;
+        final float cameraZoom;
+
+        VideoConfig(long[] p, String[] s, boolean sendStreamMeta, boolean sendFrameMeta) {
+            this.codecId = (int) p[NativeBridge.P_VIDEO_CODEC_ID];
+            this.videoSource = (int) p[NativeBridge.P_VIDEO_SOURCE];
+            this.displayId = (int) p[NativeBridge.P_DISPLAY_ID];
+            this.maxSize = (int) p[NativeBridge.P_MAX_SIZE];
+            int align = (int) p[NativeBridge.P_MIN_SIZE_ALIGNMENT];
+            this.minSizeAlignment = (align >= 1 && (align & (align - 1)) == 0) ? align : 1;
+            this.ignoreVideoEncoderConstraints = p[NativeBridge.P_IGNORE_VIDEO_ENCODER_CONSTRAINTS] != 0;
+            this.bitRate = (int) p[NativeBridge.P_VIDEO_BIT_RATE];
+            this.maxFps = p[NativeBridge.P_MAX_FPS_MILLI] / 1000.0f;
+            this.angleDeg = p[NativeBridge.P_ANGLE_MILLI] / 1000.0f;
+            this.captureOrientOrd = (int) p[NativeBridge.P_CAPTURE_ORIENT_ORD];
+            this.captureOrientLocked = p[NativeBridge.P_CAPTURE_ORIENT_LOCKED] != 0;
+            this.captureOrientInitial = p[NativeBridge.P_CAPTURE_ORIENT_INITIAL] != 0;
+            this.downsizeOnError = p[NativeBridge.P_DOWNSIZE_ON_ERROR] != 0;
+            this.vdDestroyContent = p[NativeBridge.P_VD_DESTROY_CONTENT] != 0;
+            this.vdSystemDecorations = p[NativeBridge.P_VD_SYSTEM_DECORATIONS] != 0;
+            this.vdDesktopMode = p[NativeBridge.P_VD_DESKTOP_MODE] != 0;
+            this.flexDisplay = p[NativeBridge.P_FLEX_DISPLAY] != 0;
+            this.displayImePolicy = (int) p[NativeBridge.P_DISPLAY_IME_POLICY];
+            this.sendStreamMeta = sendStreamMeta;
+            this.sendFrameMeta = sendFrameMeta;
+            this.encoderName = s[NativeBridge.S_VIDEO_ENCODER];
+            this.codecOptions = s[NativeBridge.S_VIDEO_CODEC_OPTIONS];
+            this.cropSpec = s[NativeBridge.S_CROP];
+            this.newDisplaySpec = s[NativeBridge.S_NEW_DISPLAY];
+            this.vdName = s[NativeBridge.S_VD_NAME];
+            this.cameraId = s[NativeBridge.S_CAMERA_ID];
+            this.cameraFacing = (int) p[NativeBridge.P_CAMERA_FACING];
+            this.cameraSize = s[NativeBridge.S_CAMERA_SIZE];
+            this.cameraAr = s[NativeBridge.S_CAMERA_AR];
+            this.cameraFps = (int) p[NativeBridge.P_CAMERA_FPS];
+            this.cameraHighSpeed = p[NativeBridge.P_CAMERA_HIGH_SPEED] != 0;
+            this.cameraTorch = p[NativeBridge.P_CAMERA_TORCH] != 0;
+            long zoomMilli = p[NativeBridge.P_CAMERA_ZOOM_MILLI];
+            this.cameraZoom = zoomMilli > 0 ? zoomMilli / 1000.0f : 1.0f;
+        }
+    }
 
     private static final int SAMPLE_RATE = 48000, CHANNELS = 2, BYTES_PER_SAMPLE = 2;
     private static final int AUDIO_ENCODING = AudioFormat.ENCODING_PCM_16BIT;
@@ -26,22 +101,34 @@ final class VideoAudioBridge {
     private static final int DEFAULT_IFRAME_INTERVAL_SEC = 10;
     private static final long REPEAT_PREV_FRAME_US = 100_000L;
     private static final int[] MAX_SIZE_FALLBACK = { 2560, 1920, 1600, 1280, 1024, 800 };
-    private static final int VD_FLAGS_NEW_BASE =
-            android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
-                    | android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION
-                    | android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
-                    | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9);
+    private static final int MAX_CONSECUTIVE_ERRORS = 3;
+    private static final int FLEX_DEFAULT_WIDTH = 1280, FLEX_DEFAULT_HEIGHT = 960, FLEX_DEFAULT_DPI = 160;
+    private static final int DEFAULT_CODEC_ALIGNMENT_FALLBACK = 8;
+
+    private static final int VD_FLAG_SUPPORTS_TOUCH = 1 << 6;
+    private static final int VD_FLAG_ROTATES_WITH_CONTENT = 1 << 7;
+    private static final int VD_FLAG_DESTROY_CONTENT_ON_REMOVAL = 1 << 8;
+    private static final int VD_FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS = 1 << 9;
+    private static final int VD_FLAG_TRUSTED = 1 << 10;
+    private static final int VD_FLAG_OWN_DISPLAY_GROUP = 1 << 11;
+    private static final int VD_FLAG_ALWAYS_UNLOCKED = 1 << 12;
+    private static final int VD_FLAG_TOUCH_FEEDBACK_DISABLED = 1 << 13;
+    private static final int VD_FLAG_OWN_FOCUS = 1 << 14;
+    private static final int VD_FLAG_DEVICE_DISPLAY_GROUP = 1 << 15;
+    private static final int VD_FLAG_ALLOWS_CONTENT_MODE_SWITCH = 1 << 17;
+    private static final int API_37_ANDROID_17 = 37;
 
     private final AtomicBoolean stopped = new AtomicBoolean();
     private final AtomicBoolean resetRequested = new AtomicBoolean();
-    private final AtomicBoolean clientResized = new AtomicBoolean();
-    private final AtomicInteger pendingResizeW = new AtomicInteger();
-    private final AtomicInteger pendingResizeH = new AtomicInteger();
+    private final AtomicReference<int[]> pendingResize = new AtomicReference<>();
     private final Object vencLock = new Object(), audioLock = new Object();
     private long activeVenc;
     private MediaCodec activeFallbackVideoCodec;
     private AudioRecord activeAudioRecord;
+    private volatile CameraCaptureBridge activeCamera;
     private volatile BinderShim.DisplayInfo activeDisplayInfo;
+    private boolean initialOrientCaptured;
+    private int initialOrientOrd;
 
     void stop() {
         stopped.set(true);
@@ -50,7 +137,20 @@ final class VideoAudioBridge {
             if (activeAudioRecord != null) { try { activeAudioRecord.stop(); } catch (IllegalStateException ignored) {} }
         }
     }
+
     void requestReset() { resetRequested.set(true); signalStop(); }
+
+    void onCameraTorch(int mode) {
+        CameraCaptureBridge cam = activeCamera;
+        if (cam != null) { cam.setTorch(mode); }
+        else { Log.w("Camera torch ignored: camera capture not active (mode=" + mode + ")"); }
+    }
+
+    void onCameraZoom(boolean zoomIn) {
+        CameraCaptureBridge cam = activeCamera;
+        if (cam != null) { cam.zoom(zoomIn); }
+        else { Log.w("Camera zoom ignored: camera capture not active (zoomIn=" + zoomIn + ")"); }
+    }
 
     private void signalStop() {
         synchronized (vencLock) {
@@ -63,119 +163,430 @@ final class VideoAudioBridge {
 
     void requestResize(int width, int height) {
         if (width <= 0 || height <= 0) { return; }
-        pendingResizeW.set(width);
-        pendingResizeH.set(height);
-        clientResized.set(true);
+        pendingResize.set(new int[]{width, height});
         requestReset();
     }
 
-    int[] computeInitialSize(int displayId, int maxSize, String cropSpec, String newDisplaySpec) {
-        if (displayId == BinderShim.DISPLAY_ID_NONE) {
-            int[] p = parseNewDisplay(newDisplaySpec);
-            if (p[0] > 0 && p[1] > 0) { return constrainSize(p[0], p[1], maxSize); }
-            BinderShim.DisplayInfo main = BinderShim.displayManager().getDisplayInfo(0);
-            return constrainSize(main != null ? main.width : 1920, main != null ? main.height : 1080, maxSize);
+    int[] computeInitialSize(VideoConfig cfg) {
+        if (cfg.videoSource == NativeBridge.VIDEO_SOURCE_CAMERA) {
+            return new int[]{0, 0};
         }
-        BinderShim.DisplayInfo info = BinderShim.displayManager().getDisplayInfo(displayId);
+        int align = resolveVideoAlignment(cfg);
+        if (cfg.displayId == BinderShim.DISPLAY_ID_NONE) {
+            int[] p = parseNewDisplay(cfg.newDisplaySpec);
+            int w, h;
+            if (p[0] > 0 && p[1] > 0) { w = p[0]; h = p[1]; }
+            else if (cfg.flexDisplay) { w = FLEX_DEFAULT_WIDTH; h = FLEX_DEFAULT_HEIGHT; }
+            else {
+                BinderShim.DisplayInfo main = BinderShim.displayManager().getDisplayInfo(0);
+                if (main != null) {
+                    w = (main.rotation & 1) != 0 ? main.height : main.width;
+                    h = (main.rotation & 1) != 0 ? main.width : main.height;
+                } else { w = 1920; h = 1080; }
+            }
+            if (!cfg.flexDisplay && cfg.cropSpec != null && !cfg.cropSpec.isEmpty()) {
+                Rect crop = parseCrop(cfg.cropSpec);
+                if (crop != null) { w = crop.width(); h = crop.height(); }
+            }
+            return constrainSize(w, h, cfg.maxSize, align);
+        }
+        BinderShim.DisplayInfo info = BinderShim.displayManager().getDisplayInfo(cfg.displayId);
         if (info == null) { return null; }
-        Rect crop = (cropSpec != null && !cropSpec.isEmpty()) ? parseCrop(cropSpec) : null;
-        return constrainSize(crop != null ? crop.width() : info.width, crop != null ? crop.height() : info.height, maxSize);
+        int w = info.width, h = info.height;
+        if (cfg.cropSpec != null && !cfg.cropSpec.isEmpty()) {
+            Rect crop = parseCrop(cfg.cropSpec);
+            if (crop != null) {
+                boolean transposed = (info.rotation & 1) != 0;
+                w = transposed ? crop.height() : crop.width();
+                h = transposed ? crop.width() : crop.height();
+            }
+        }
+        return constrainSize(w, h, cfg.maxSize, align);
     }
 
-    void runVideo(int videoFd, int codecId, int displayId, int maxSize, int bitRate, float maxFps,
-                  boolean sendStreamMeta, boolean sendFrameMeta, String encoderName, String codecOptions,
-                  String cropSpec, String newDisplaySpec, String vdName, BinderCallbacks callbacks) throws IOException {
+    void runVideo(int videoFd, VideoConfig cfg, BinderCallbacks callbacks) throws IOException {
         Looper.prepare();
-        String displayName = (vdName == null || vdName.isEmpty()) ? "scrcpy" : vdName;
-        int effCodec = codecId == 0 ? NativeBridge.CODEC_ID_H264 : codecId;
-        int effBitRate = bitRate > 0 ? bitRate : 8_000_000;
-        boolean isNew = displayId == BinderShim.DISPLAY_ID_NONE;
-        int newDpi = isNew ? parseNewDisplay(newDisplaySpec)[2] : 0;
-        VirtualDisplay vd = null;
-        IBinder sc = null;
+        if (cfg.videoSource == NativeBridge.VIDEO_SOURCE_CAMERA) {
+            runCameraVideo(videoFd, cfg);
+            return;
+        }
+        runDisplayVideo(videoFd, cfg, callbacks);
+    }
+
+    private void runCameraVideo(int videoFd, VideoConfig cfg) throws IOException {
+        int effCodec = cfg.codecId == 0 ? NativeBridge.CODEC_ID_H264 : cfg.codecId;
+        int effBitRate = cfg.bitRate > 0 ? cfg.bitRate : 8_000_000;
+        int effAlign = resolveVideoAlignment(cfg);
+        int effMaxSize = cfg.maxSize;
         boolean sentCodecHeader = false;
-        int effMaxSize = maxSize;
+        boolean firstFrameSent = false;
         int consecutiveErrors = 0;
-        Looper mainLooper = Looper.getMainLooper();
-        Object listener = (isNew || mainLooper == null) ? null : BinderShim.displayManager().registerDisplayListener(displayId, () -> {
-            if (stopped.get()) { return; }
-            BinderShim.DisplayInfo cur = BinderShim.displayManager().getDisplayInfo(displayId);
-            BinderShim.DisplayInfo prev = activeDisplayInfo;
-            if (cur != null && prev != null && prev.width > 0 && prev.height > 0
-                    && (cur.width != prev.width || cur.height != prev.height || cur.rotation != prev.rotation)) {
-                requestReset();
-            }
-        }, new Handler(mainLooper));
+        int[] vencStatus = new int[1];
+
+        CameraCaptureBridge cam = new CameraCaptureBridge(cfg, this::requestReset);
+        cam.open(effMaxSize);
+        activeCamera = cam;
         try {
-            while (!stopped.get()) {
+            while (!stopped.get() && !cam.isClosed()) {
                 resetRequested.set(false);
-                boolean isResized = clientResized.getAndSet(false);
-                int rw = pendingResizeW.getAndSet(0), rh = pendingResizeH.getAndSet(0);
-                BinderShim.DisplayInfo info = isNew ? null : BinderShim.displayManager().getDisplayInfo(displayId);
-                if (info != null) { activeDisplayInfo = info; }
-                int[] size = (isNew && rw > 0 && rh > 0) ? constrainSize(rw, rh, effMaxSize) : computeInitialSize(displayId, effMaxSize, cropSpec, newDisplaySpec);
-                if (size == null) { throw new IOException("Display " + displayId + " not found"); }
-                int w = size[0], h = size[1], dpi = newDpi > 0 ? newDpi : (info != null && info.dpi > 1 ? info.dpi : 240);
+                int[] size = cam.prepare(effMaxSize, effAlign);
+                int w = size[0], h = size[1];
 
                 Object[] surfaceBox = new Object[1];
-                long venc = NativeBridge.nativeVencOpen(effCodec, w, h, effBitRate, maxFps,
-                        DEFAULT_IFRAME_INTERVAL_SEC, REPEAT_PREV_FRAME_US, encoderName, codecOptions, surfaceBox);
+                long venc = NativeBridge.nativeVencOpen(effCodec, w, h, effBitRate, cfg.maxFps,
+                        DEFAULT_IFRAME_INTERVAL_SEC, REPEAT_PREV_FRAME_US, cfg.encoderName, cfg.codecOptions, surfaceBox);
                 Surface surface = (venc != 0 && surfaceBox[0] instanceof Surface) ? (Surface) surfaceBox[0] : null;
                 if (venc != 0 && surface == null) { NativeBridge.nativeVencClose(venc); venc = 0; }
-                if (venc == 0 && !sentCodecHeader) {
-                    int nextMax = chooseMaxSizeFallback(w, h);
-                    if (nextMax > 0) {
-                        Log.i("Retrying native encoder with -m" + nextMax + "...");
-                        effMaxSize = nextMax;
+                if (venc == 0) {
+                    int next = handleEncoderError(firstFrameSent, cfg.downsizeOnError, consecutiveErrors, w, h);
+                    if (next > 0 && cam.applyNewMaxSize(next)) {
+                        Log.i("Retrying native camera encoder with -m" + next + "...");
+                        effMaxSize = next;
+                        continue;
+                    }
+                    if (next == 0) {
+                        consecutiveErrors++;
+                        SystemClock.sleep(50);
+                        Log.i("Retrying native camera encoder after transient open failure...");
                         continue;
                     }
                 }
                 int loopCodecId = sentCodecHeader ? 0 : effCodec;
                 if (venc != 0) {
                     int rc = 0;
+                    boolean camStarted = false;
+                    vencStatus[0] = 0;
                     try {
-                        DisplayAtt att = attachSurface(displayName, w, h, dpi, displayId, isNew, info, surface, vd, sc);
-                        vd = att.vd; sc = att.sc;
-                        notifyTarget(callbacks, displayId, isNew, vd, info, w, h);
+                        cam.start(surface);
+                        camStarted = true;
+                        boolean shouldRun;
+                        synchronized (vencLock) {
+                            shouldRun = !stopped.get() && !resetRequested.get() && !cam.isClosed();
+                            if (shouldRun) { activeVenc = venc; }
+                        }
+                        if (shouldRun) {
+                            rc = NativeBridge.nativeVencRunLoop(venc, videoFd, loopCodecId, cfg.sendStreamMeta, cfg.sendFrameMeta, w, h, false, vencStatus);
+                        }
+                    } finally {
+                        if ((vencStatus[0] & NativeBridge.VENC_STATUS_HEADER_SENT) != 0) { sentCodecHeader = true; }
+                        if ((vencStatus[0] & NativeBridge.VENC_STATUS_FRAME_SENT) != 0) { firstFrameSent = true; consecutiveErrors = 0; }
+                        if (camStarted) { cam.stopCapture(); }
+                        synchronized (vencLock) {
+                            if (activeVenc == venc) { activeVenc = 0; }
+                            NativeBridge.nativeVencClose(venc);
+                        }
+                        if (camStarted) { cam.closeGlFilter(); }
+                        surface.release();
+                    }
+                    if ((rc == -5 || rc == -19) && !resetRequested.get() && !stopped.get() && !cam.isClosed()) {
+                        int next = handleEncoderError(firstFrameSent, cfg.downsizeOnError, consecutiveErrors, w, h);
+                        if (next > 0 && cam.applyNewMaxSize(next)) {
+                            Log.i("Retrying camera with -m" + next + "...");
+                            effMaxSize = next;
+                            continue;
+                        }
+                        if (next == 0) {
+                            consecutiveErrors++;
+                            SystemClock.sleep(50);
+                            Log.i("Retrying native camera encoder after transient codec error...");
+                            continue;
+                        }
+                    }
+                    if (rc != 0 && !resetRequested.get() && !stopped.get() && !cam.isClosed()) {
+                        throw new IOException("nativeVencRunLoop failed (camera): " + rc);
+                    }
+                } else {
+                    Log.w("nativeVencOpen returned 0; using Java MediaCodec camera fallback");
+                    vencStatus[0] = 0;
+                    try {
+                        runFallbackCameraVideo(videoFd, effCodec, !sentCodecHeader, cam, w, h, effBitRate, cfg, vencStatus);
+                    } finally {
+                        if ((vencStatus[0] & NativeBridge.VENC_STATUS_HEADER_SENT) != 0) { sentCodecHeader = true; }
+                        if ((vencStatus[0] & NativeBridge.VENC_STATUS_FRAME_SENT) != 0) { firstFrameSent = true; consecutiveErrors = 0; }
+                    }
+                }
+                if (!resetRequested.get() || cam.isClosed()) { break; }
+            }
+        } finally {
+            activeCamera = null;
+            cam.close();
+        }
+    }
+
+    private void runFallbackCameraVideo(int videoFd, int codecId, boolean writeCodecHdr, CameraCaptureBridge cam,
+                                        int w, int h, int bitRate, VideoConfig cfg, int[] outStatus) throws IOException {
+        String mime = videoMime(codecId);
+        MediaCodec codec = (cfg.encoderName != null && !cfg.encoderName.isEmpty())
+                ? MediaCodec.createByCodecName(cfg.encoderName) : MediaCodec.createEncoderByType(mime);
+        Surface surface = null;
+        boolean started = false;
+        boolean camStarted = false;
+        ByteBuffer[] scratch = new ByteBuffer[1];
+        try {
+            MediaFormat fmt = createVideoFormat(mime, w, h, bitRate, cfg.maxFps, cfg.codecOptions);
+            codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            surface = codec.createInputSurface();
+            cam.start(surface);
+            camStarted = true;
+            codec.start();
+            started = true;
+            synchronized (vencLock) {
+                if (stopped.get() || resetRequested.get() || cam.isClosed()) { return; }
+                activeFallbackVideoCodec = codec;
+            }
+            if (cfg.sendStreamMeta) {
+                if (writeCodecHdr) {
+                    checkRc(NativeBridge.nativeWriteCodecHeader(videoFd, codecId), "nativeWriteCodecHeader(camera)");
+                    outStatus[0] |= NativeBridge.VENC_STATUS_HEADER_SENT;
+                }
+                checkRc(NativeBridge.nativeWriteSessionHeader(videoFd, false, w, h), "nativeWriteSessionHeader(camera)");
+            }
+            drainFallbackEncoder(codec, videoFd, cfg.sendFrameMeta, scratch, outStatus);
+        } finally {
+            if (camStarted) { cam.stopCapture(); }
+            synchronized (vencLock) {
+                if (activeFallbackVideoCodec == codec) { activeFallbackVideoCodec = null; }
+                if (started) { try { codec.stop(); } catch (IllegalStateException ignored) {} }
+                codec.release();
+            }
+            if (camStarted) { cam.closeGlFilter(); }
+            if (surface != null) { surface.release(); }
+        }
+    }
+
+    private void runDisplayVideo(int videoFd, VideoConfig cfg, BinderCallbacks callbacks) throws IOException {
+        String displayName = (cfg.vdName == null || cfg.vdName.isEmpty()) ? "scrcpy" : cfg.vdName;
+        int effCodec = cfg.codecId == 0 ? NativeBridge.CODEC_ID_H264 : cfg.codecId;
+        int effBitRate = cfg.bitRate > 0 ? cfg.bitRate : 8_000_000;
+        int effAlign = resolveVideoAlignment(cfg);
+        boolean isNew = cfg.displayId == BinderShim.DISPLAY_ID_NONE;
+        if (isNew && cfg.flexDisplay && cfg.cropSpec != null && !cfg.cropSpec.isEmpty()) {
+            throw new IOException("Flex display does not support cropping");
+        }
+        int[] ndSpec = isNew ? parseNewDisplay(cfg.newDisplaySpec) : null;
+        int mainDpi = cfg.flexDisplay ? FLEX_DEFAULT_DPI : 240;
+        int mainW = cfg.flexDisplay ? FLEX_DEFAULT_WIDTH : 1920;
+        int mainH = cfg.flexDisplay ? FLEX_DEFAULT_HEIGHT : 1080;
+        if (isNew && !cfg.flexDisplay && (ndSpec[0] <= 0 || ndSpec[1] <= 0 || ndSpec[2] <= 0)) {
+            BinderShim.DisplayInfo main = BinderShim.displayManager().getDisplayInfo(0);
+            if (main != null) {
+                mainW = (main.rotation & 1) != 0 ? main.height : main.width;
+                mainH = (main.rotation & 1) != 0 ? main.width : main.height;
+                if (main.dpi > 1) { mainDpi = main.dpi; }
+            }
+        }
+        if (cfg.vdDesktopMode && Build.VERSION.SDK_INT < API_37_ANDROID_17) {
+            Log.w("Virtual display desktop mode requires Android 17 (API 37+); ignored");
+        }
+
+        VirtualDisplay vd = null;
+        IBinder sc = null;
+        boolean sentCodecHeader = false;
+        boolean firstFrameSent = false;
+        boolean retainedClientResized = false;
+        int retainedResizeW = 0, retainedResizeH = 0;
+        int effMaxSize = cfg.maxSize;
+        int consecutiveErrors = 0;
+        int[] vencStatus = new int[1];
+        int activeVdDisplayId = BinderShim.DISPLAY_ID_NONE;
+        Looper mainLooper = Looper.getMainLooper();
+        Object listener = (isNew || mainLooper == null) ? null : registerDisplayChangeListener(cfg.displayId, mainLooper);
+        try {
+            while (!stopped.get()) {
+                resetRequested.set(false);
+                int[] req = pendingResize.getAndSet(null);
+                boolean isResized = (req != null) || retainedClientResized;
+                int rw = req != null ? req[0] : retainedResizeW;
+                int rh = req != null ? req[1] : retainedResizeH;
+                retainedClientResized = false;
+                retainedResizeW = 0;
+                retainedResizeH = 0;
+                if (isResized && !(isNew && cfg.flexDisplay)) {
+                    Log.w("Ignoring client resize request for non-flex display");
+                    isResized = false;
+                    rw = 0;
+                    rh = 0;
+                }
+
+                DisplayPlan plan;
+                BinderShim.DisplayInfo info = null;
+                if (isNew) {
+                    int dispW, dispH, dispDpi, dispRot;
+                    if (vd != null) {
+                        int vdId = vd.getDisplay().getDisplayId();
+                        info = BinderShim.displayManager().getDisplayInfo(vdId);
+                        dispRot = info != null ? (info.rotation & 3) : 0;
+                        dispDpi = (info != null && info.dpi > 1) ? info.dpi
+                                : (ndSpec[2] > 0 ? ndSpec[2] : (cfg.flexDisplay ? FLEX_DEFAULT_DPI : mainDpi));
+                        if (rw > 0 && rh > 0) {
+                            int reqW = ((cfg.captureOrientOrd & 1) != 0) ? rh : rw;
+                            int reqH = ((cfg.captureOrientOrd & 1) != 0) ? rw : rh;
+                            if (cfg.flexDisplay) {
+                                int[] c = constrainSize(reqW, reqH, effMaxSize, effAlign);
+                                dispW = c[0]; dispH = c[1];
+                            } else {
+                                dispW = alignDown(reqW, effAlign); dispH = alignDown(reqH, effAlign);
+                            }
+                        } else if (info != null && info.width > 0 && info.height > 0) {
+                            if (cfg.flexDisplay) {
+                                int[] c = constrainSize(info.width, info.height, effMaxSize, effAlign);
+                                dispW = c[0]; dispH = c[1];
+                            } else {
+                                dispW = alignDown(info.width, effAlign); dispH = alignDown(info.height, effAlign);
+                            }
+                        } else {
+                            int rawW = ndSpec[0] > 0 ? ndSpec[0] : mainW;
+                            int rawH = ndSpec[1] > 0 ? ndSpec[1] : mainH;
+                            if (cfg.flexDisplay) {
+                                int[] c = constrainSize(rawW, rawH, effMaxSize, effAlign);
+                                dispW = c[0]; dispH = c[1];
+                            } else {
+                                dispW = alignDown(rawW, effAlign); dispH = alignDown(rawH, effAlign);
+                            }
+                        }
+                    } else {
+                        dispRot = 0;
+                        int rawW = rw > 0 ? rw : (ndSpec[0] > 0 ? ndSpec[0] : mainW);
+                        int rawH = rh > 0 ? rh : (ndSpec[1] > 0 ? ndSpec[1] : mainH);
+                        if (cfg.flexDisplay) {
+                            int[] c = constrainSize(rawW, rawH, effMaxSize, effAlign);
+                            dispW = c[0]; dispH = c[1];
+                        } else {
+                            dispW = alignDown(rawW, effAlign); dispH = alignDown(rawH, effAlign);
+                        }
+                        dispDpi = ndSpec[2] > 0 ? ndSpec[2]
+                                : (cfg.flexDisplay ? FLEX_DEFAULT_DPI : scaleDpi(mainW, mainH, mainDpi, dispW, dispH));
+                    }
+                    plan = buildNewDisplayPlan(cfg, dispW, dispH, dispDpi, dispRot, effMaxSize, effAlign);
+                } else {
+                    info = BinderShim.displayManager().getDisplayInfo(cfg.displayId);
+                    if (info == null) { throw new IOException("Display " + cfg.displayId + " not found"); }
+                    activeDisplayInfo = info;
+                    plan = buildDisplayPlan(cfg, info, effMaxSize, effAlign);
+                }
+
+                Object[] surfaceBox = new Object[1];
+                long venc = NativeBridge.nativeVencOpen(effCodec, plan.encW, plan.encH, effBitRate, cfg.maxFps,
+                        DEFAULT_IFRAME_INTERVAL_SEC, REPEAT_PREV_FRAME_US, cfg.encoderName, cfg.codecOptions, surfaceBox);
+                Surface encoderSurface = (venc != 0 && surfaceBox[0] instanceof Surface) ? (Surface) surfaceBox[0] : null;
+                if (venc != 0 && encoderSurface == null) { NativeBridge.nativeVencClose(venc); venc = 0; }
+                if (venc == 0) {
+                    if (!firstFrameSent && cfg.downsizeOnError) {
+                        int nextMax = chooseMaxSizeFallback(plan.encW, plan.encH);
+                        if (nextMax > 0) {
+                            Log.i("Retrying native encoder with -m" + nextMax + "...");
+                            effMaxSize = nextMax;
+                            retainedClientResized = isResized;
+                            retainedResizeW = rw;
+                            retainedResizeH = rh;
+                            continue;
+                        }
+                    } else if (firstFrameSent && consecutiveErrors < MAX_CONSECUTIVE_ERRORS) {
+                        consecutiveErrors++;
+                        retainedClientResized = isResized;
+                        retainedResizeW = rw;
+                        retainedResizeH = rh;
+                        SystemClock.sleep(50);
+                        Log.i("Retrying native encoder after transient open failure...");
+                        continue;
+                    }
+                }
+                int loopCodecId = sentCodecHeader ? 0 : effCodec;
+                if (venc != 0) {
+                    int rc = 0;
+                    GlSurfaceFilter glFilter = null;
+                    vencStatus[0] = 0;
+                    try {
+                        Surface captureSurface = encoderSurface;
+                        if (plan.needsGl) {
+                            glFilter = new GlSurfaceFilter(encoderSurface, plan.inputW, plan.inputH,
+                                    plan.encW, plan.encH, plan.userMat, null);
+                            captureSurface = glFilter.getInputSurface();
+                        }
+                        DisplayAtt att = attachSurface(displayName, plan.inputW, plan.inputH, plan.dpi,
+                                cfg.displayId, isNew, info, captureSurface, vd, sc, cfg);
+                        vd = att.vd;
+                        sc = att.sc;
+                        if (isNew && vd != null) {
+                            activeVdDisplayId = vd.getDisplay().getDisplayId();
+                            BinderShim.DisplayInfo vdInfo = BinderShim.displayManager().getDisplayInfo(activeVdDisplayId);
+                            if (vdInfo != null) { activeDisplayInfo = vdInfo; }
+                            if (mainLooper != null && listener == null) {
+                                listener = registerDisplayChangeListener(activeVdDisplayId, mainLooper);
+                            }
+                        }
+                        notifyTarget(callbacks, cfg.displayId, isNew, vd, info, plan);
                         boolean shouldRun;
                         synchronized (vencLock) {
                             shouldRun = !stopped.get() && !resetRequested.get();
                             if (shouldRun) { activeVenc = venc; }
                         }
                         if (shouldRun) {
-                            rc = NativeBridge.nativeVencRunLoop(venc, videoFd, loopCodecId, sendStreamMeta, sendFrameMeta, w, h, isResized);
-                            if (rc != -19) { sentCodecHeader = true; }
+                            rc = NativeBridge.nativeVencRunLoop(venc, videoFd, loopCodecId, cfg.sendStreamMeta, cfg.sendFrameMeta,
+                                    plan.encW, plan.encH, isResized, vencStatus);
                         }
                     } finally {
+                        if ((vencStatus[0] & NativeBridge.VENC_STATUS_HEADER_SENT) != 0) { sentCodecHeader = true; }
+                        if ((vencStatus[0] & NativeBridge.VENC_STATUS_FRAME_SENT) != 0) { firstFrameSent = true; consecutiveErrors = 0; }
+                        if (glFilter != null) {
+                            if (isNew) {
+                                if (vd != null) { vd.setSurface(null); }
+                            } else {
+                                if (vd != null) { vd.release(); vd = null; }
+                                if (sc != null) { BinderShim.SurfaceControl.destroyDisplay(sc); sc = null; }
+                            }
+                        }
                         synchronized (vencLock) {
                             if (activeVenc == venc) { activeVenc = 0; }
                             NativeBridge.nativeVencClose(venc);
                         }
-                        surface.release();
+                        if (glFilter != null) { glFilter.close(); }
+                        encoderSurface.release();
                     }
-                    if ((rc == -5 || rc == -19) && !resetRequested.get() && !stopped.get() && consecutiveErrors < 3) {
-                        // -EIO from AMediaCodec_start/dequeueOutputBuffer; downsize immediately
-                        // on first pre-frame failure to match SurfaceEncoder.prepareRetry().
-                        consecutiveErrors++;
-                        int nextMax = chooseMaxSizeFallback(w, h);
-                        if (nextMax > 0) {
-                            Log.i("Retrying with -m" + nextMax + "...");
-                            effMaxSize = nextMax;
-                        } else {
+                    if ((rc == -5 || rc == -19) && !resetRequested.get() && !stopped.get()) {
+                        int next = handleEncoderError(firstFrameSent, cfg.downsizeOnError, consecutiveErrors, plan.encW, plan.encH);
+                        if (next > 0) {
+                            Log.i("Retrying with -m" + next + "...");
+                            effMaxSize = next;
+                            retainedClientResized = isResized;
+                            retainedResizeW = rw;
+                            retainedResizeH = rh;
+                            continue;
+                        }
+                        if (next == 0) {
+                            consecutiveErrors++;
+                            retainedClientResized = isResized;
+                            retainedResizeW = rw;
+                            retainedResizeH = rh;
                             SystemClock.sleep(50);
                             Log.i("Retrying native encoder after transient codec error...");
+                            continue;
                         }
-                        continue;
                     }
                     if (rc != 0 && !resetRequested.get() && !stopped.get()) {
                         throw new IOException("nativeVencRunLoop failed: " + rc);
                     }
                 } else {
                     Log.w("nativeVencOpen returned 0; using Java MediaCodec + direct Blood writev fallback");
-                    DisplayAtt att = runFallbackVideo(videoFd, effCodec, !sentCodecHeader, displayName, w, h, dpi, displayId, isNew, info,
-                            effBitRate, maxFps, sendStreamMeta, sendFrameMeta, isResized, encoderName, codecOptions, vd, sc, callbacks);
-                    if (att.wroteHeader) { sentCodecHeader = true; }
-                    vd = att.vd; sc = att.sc;
+                    vencStatus[0] = 0;
+                    DisplayAtt att = null;
+                    try {
+                        att = runFallbackVideo(videoFd, effCodec, !sentCodecHeader, displayName, plan, cfg,
+                                info, isNew, effBitRate, isResized, vd, sc, callbacks, vencStatus);
+                    } finally {
+                        if ((vencStatus[0] & NativeBridge.VENC_STATUS_HEADER_SENT) != 0) { sentCodecHeader = true; }
+                        if ((vencStatus[0] & NativeBridge.VENC_STATUS_FRAME_SENT) != 0) { firstFrameSent = true; consecutiveErrors = 0; }
+                    }
+                    vd = att.vd;
+                    sc = att.sc;
+                    if (isNew && vd != null) {
+                        activeVdDisplayId = vd.getDisplay().getDisplayId();
+                        BinderShim.DisplayInfo vdInfo = BinderShim.displayManager().getDisplayInfo(activeVdDisplayId);
+                        if (vdInfo != null) { activeDisplayInfo = vdInfo; }
+                        if (mainLooper != null && listener == null) {
+                            listener = registerDisplayChangeListener(activeVdDisplayId, mainLooper);
+                        }
+                    }
                 }
                 if (!resetRequested.get()) { break; }
             }
@@ -186,6 +597,170 @@ final class VideoAudioBridge {
         }
     }
 
+    private Object registerDisplayChangeListener(int displayId, Looper looper) {
+        return BinderShim.displayManager().registerDisplayListener(displayId, () -> {
+            if (stopped.get()) { return; }
+            BinderShim.DisplayInfo cur = BinderShim.displayManager().getDisplayInfo(displayId);
+            BinderShim.DisplayInfo prev = activeDisplayInfo;
+            if (cur != null && prev != null && prev.width > 0 && prev.height > 0
+                    && (cur.width != prev.width || cur.height != prev.height || cur.rotation != prev.rotation)) {
+                requestReset();
+            }
+        }, new Handler(looper));
+    }
+
+    private static final class DisplayPlan {
+        final int inputW, inputH, targetW, targetH, encW, encH, dpi;
+        final boolean needsGl;
+        final float[] userMat;
+        final float[] touchMat;
+        DisplayPlan(int inputW, int inputH, int targetW, int targetH, int encW, int encH,
+                    int dpi, boolean needsGl, float[] userMat, float[] touchMat) {
+            this.inputW = inputW; this.inputH = inputH;
+            this.targetW = targetW; this.targetH = targetH;
+            this.encW = encW; this.encH = encH;
+            this.dpi = dpi; this.needsGl = needsGl;
+            this.userMat = userMat; this.touchMat = touchMat;
+        }
+    }
+
+    private static float[] orthoRotateMat4(int ccwTurns) {
+        switch (ccwTurns & 3) {
+            case 1: return new float[]{0f, 1f, 0f, 0f, -1f, 0f, 0f, 0f, 0f, 0f, 1f, 0f, 1f, 0f, 0f, 1f};
+            case 2: return new float[]{-1f, 0f, 0f, 0f, 0f, -1f, 0f, 0f, 0f, 0f, 1f, 0f, 1f, 1f, 0f, 1f};
+            case 3: return new float[]{0f, -1f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 1f, 0f, 1f};
+            default: return new float[]{1f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 1f};
+        }
+    }
+
+    private static float[] multiplyMat4(float[] a, float[] b) {
+        float[] out = new float[16];
+        for (int col = 0; col < 4; col++) {
+            int c4 = col * 4;
+            for (int row = 0; row < 4; row++) {
+                out[c4 + row] = a[row] * b[c4]
+                        + a[4 + row] * b[c4 + 1]
+                        + a[8 + row] * b[c4 + 2]
+                        + a[12 + row] * b[c4 + 3];
+            }
+        }
+        return out;
+    }
+
+    private DisplayPlan buildDisplayPlan(VideoConfig cfg, BinderShim.DisplayInfo info, int maxSize, int align) throws IOException {
+        int dispRot = info.rotation & 3;
+        boolean locked;
+        int orientOrd;
+        if (cfg.captureOrientInitial) {
+            if (!initialOrientCaptured) {
+                initialOrientOrd = (4 - dispRot) & 3;
+                initialOrientCaptured = true;
+            }
+            locked = true;
+            orientOrd = initialOrientOrd;
+        } else {
+            locked = cfg.captureOrientLocked;
+            orientOrd = (cfg.captureOrientOrd >= 0 && cfg.captureOrientOrd <= 7) ? cfg.captureOrientOrd : 0;
+        }
+        int cRot = orientOrd & 3;
+        boolean cFlip = (orientOrd & 4) != 0;
+        // VideoFilter applies reverse display rotation first, then hflip, then capture rotation.
+        // Because hflip * R_cw(d) = R_cw(-d) * hflip, fold display rotation into CW turns before nativeComputeAffineMatrix.
+        int effCw = locked ? (cFlip ? ((4 - dispRot + cRot) & 3) : ((dispRot + cRot) & 3)) : cRot;
+        int matOrientOrd = (cFlip ? 4 : 0) | effCw;
+
+        int inW = info.width, inH = info.height;
+        int cropX = 0, cropY = 0, cropW = 0, cropH = 0;
+        int curW = inW, curH = inH;
+        boolean hasCrop = cfg.cropSpec != null && !cfg.cropSpec.isEmpty();
+        if (hasCrop) {
+            Rect crop = parseAndValidateCrop(cfg.cropSpec, inW, inH, (dispRot & 1) != 0);
+            cropX = crop.left; cropY = crop.top; cropW = crop.width(); cropH = crop.height();
+            curW = cropW; curH = cropH;
+        }
+        if ((effCw & 1) != 0) {
+            int tmp = curW; curW = curH; curH = tmp;
+        }
+        int[] enc = constrainSize(curW, curH, maxSize, align);
+        int dpi = info.dpi > 1 ? info.dpi : 240;
+        boolean needsGl = hasCrop || cfg.angleDeg != 0f || matOrientOrd != 0;
+        if (!needsGl) {
+            return new DisplayPlan(enc[0], enc[1], enc[0], enc[1], enc[0], enc[1], dpi, false, null, null);
+        }
+        float[] mat = new float[16];
+        int rc = NativeBridge.nativeComputeAffineMatrix(inW, inH, matOrientOrd, false, cfg.angleDeg,
+                cropX, cropY, cropW, cropH, mat);
+        if (rc != 0) {
+            throw new IOException("nativeComputeAffineMatrix failed: " + rc);
+        }
+        return new DisplayPlan(inW, inH, inW, inH, enc[0], enc[1], dpi, true, mat, mat);
+    }
+
+    private DisplayPlan buildNewDisplayPlan(VideoConfig cfg, int logicalW, int logicalH, int dpi,
+                                            int dispRot, int maxSize, int align) throws IOException {
+        boolean locked = cfg.captureOrientLocked || cfg.captureOrientInitial;
+        int orientOrd = (cfg.captureOrientOrd >= 0 && cfg.captureOrientOrd <= 7) ? cfg.captureOrientOrd : 0;
+        int cRot = orientOrd & 3;
+        boolean cFlip = (orientOrd & 4) != 0;
+        // Match upstream NewDisplayCapture: filter/crop operate in logical display space; touch uses eventTransform.
+        int eventEffCw = locked ? (cFlip ? ((4 - dispRot + cRot) & 3) : ((dispRot + cRot) & 3)) : cRot;
+        int eventOrientOrd = (cFlip ? 4 : 0) | eventEffCw;
+
+        int cropX = 0, cropY = 0, cropW = 0, cropH = 0;
+        int curW = logicalW, curH = logicalH;
+        boolean hasCrop = cfg.cropSpec != null && !cfg.cropSpec.isEmpty();
+        if (hasCrop) {
+            Rect crop = parseAndValidateCrop(cfg.cropSpec, logicalW, logicalH, (dispRot & 1) != 0);
+            cropX = crop.left; cropY = crop.top; cropW = crop.width(); cropH = crop.height();
+            curW = cropW; curH = cropH;
+        }
+        if ((eventEffCw & 1) != 0) {
+            int tmp = curW; curW = curH; curH = tmp;
+        }
+        int[] enc = constrainSize(curW, curH, maxSize, align);
+
+        float[] eventMat = null;
+        if (hasCrop || cfg.angleDeg != 0f || eventOrientOrd != 0) {
+            eventMat = new float[16];
+            int rc = NativeBridge.nativeComputeAffineMatrix(logicalW, logicalH, eventOrientOrd, false, cfg.angleDeg,
+                    cropX, cropY, cropW, cropH, eventMat);
+            if (rc != 0) {
+                throw new IOException("nativeComputeAffineMatrix failed (new display): " + rc);
+            }
+        }
+
+        // VirtualDisplay buffers stay in physical orientation (rotation 0).
+        // Compose displayRotationMatrix on the left for GL sampling only, leaving eventMat in logical display coords.
+        int physW = (dispRot & 1) != 0 ? logicalH : logicalW;
+        int physH = (dispRot & 1) != 0 ? logicalW : logicalH;
+        float[] glMat;
+        if (dispRot != 0) {
+            float[] dispRotMat = orthoRotateMat4((4 - dispRot) & 3);
+            glMat = eventMat != null ? multiplyMat4(dispRotMat, eventMat) : dispRotMat;
+        } else {
+            glMat = eventMat;
+        }
+        boolean needsGl = glMat != null || enc[0] != physW || enc[1] != physH;
+        if (needsGl && glMat == null) {
+            glMat = orthoRotateMat4(0);
+        }
+        return new DisplayPlan(physW, physH, logicalW, logicalH, enc[0], enc[1], dpi, needsGl, glMat, eventMat);
+    }
+
+    /**
+     * Returns {@code > 0} for a downsized {@code maxSize} retry, {@code 0} for a same-size transient retry,
+     * or {@code -1} when the caller must fail immediately.
+     */
+    private static int handleEncoderError(boolean firstFrameSent, boolean downsizeOnError,
+                                          int consecutiveErrors, int w, int h) {
+        if (!firstFrameSent) {
+            if (!downsizeOnError) { return -1; }
+            int nextMax = chooseMaxSizeFallback(w, h);
+            return nextMax > 0 ? nextMax : -1;
+        }
+        return consecutiveErrors < MAX_CONSECUTIVE_ERRORS ? 0 : -1;
+    }
+
     private static int chooseMaxSizeFallback(int w, int h) {
         int cur = Math.max(w, h);
         for (int candidate : MAX_SIZE_FALLBACK) {
@@ -194,66 +769,102 @@ final class VideoAudioBridge {
         return 0;
     }
 
-    private DisplayAtt runFallbackVideo(int videoFd, int codecId, boolean writeCodecHdr, String displayName, int w, int h, int dpi,
-                                        int displayId, boolean isNew, BinderShim.DisplayInfo info,
-                                        int bitRate, float maxFps, boolean sendStreamMeta, boolean sendFrameMeta,
-                                        boolean isResized, String encoderName, String codecOptions,
-                                        VirtualDisplay prevVd, IBinder prevSc, BinderCallbacks callbacks) throws IOException {
+    private static MediaFormat createVideoFormat(String mime, int w, int h, int bitRate, float maxFps, String codecOptions) {
+        MediaFormat fmt = MediaFormat.createVideoFormat(mime, w, h);
+        fmt.setInteger(MediaFormat.KEY_BIT_RATE, bitRate);
+        fmt.setInteger(MediaFormat.KEY_FRAME_RATE, 60);
+        fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+        fmt.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED);
+        fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, DEFAULT_IFRAME_INTERVAL_SEC);
+        fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_PREV_FRAME_US);
+        fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
+        fmt.setInteger(MediaFormat.KEY_LATENCY, 1);
+        if (maxFps > 0f) { fmt.setFloat("max-fps-to-encoder", maxFps); }
+        applyCodecOptions(fmt, codecOptions);
+        return fmt;
+    }
+
+    private void drainFallbackEncoder(MediaCodec codec, int videoFd, boolean sendFrameMeta, ByteBuffer[] scratch,
+                                      int[] outStatus) throws IOException {
+        MediaCodec.BufferInfo bi = new MediaCodec.BufferInfo();
+        while (!stopped.get() && !resetRequested.get()) {
+            int idx = codec.dequeueOutputBuffer(bi, 10_000L);
+            if (idx < 0) { continue; }
+            try {
+                ByteBuffer buf = bi.size > 0 ? codec.getOutputBuffer(idx) : null;
+                if (buf != null) {
+                    boolean isCfg = (bi.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
+                    boolean isKey = (bi.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
+                    writeMediaBuffer(videoFd, buf, bi.offset, bi.size, bi.presentationTimeUs, isCfg, isKey, sendFrameMeta, scratch, 262144);
+                    if (!isCfg && outStatus != null) {
+                        outStatus[0] |= NativeBridge.VENC_STATUS_FRAME_SENT;
+                    }
+                }
+                if ((bi.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) { break; }
+            } finally { codec.releaseOutputBuffer(idx, false); }
+        }
+    }
+
+    private DisplayAtt runFallbackVideo(int videoFd, int codecId, boolean writeCodecHdr, String displayName,
+                                        DisplayPlan plan, VideoConfig cfg, BinderShim.DisplayInfo info,
+                                        boolean isNew, int bitRate, boolean isResized,
+                                        VirtualDisplay prevVd, IBinder prevSc, BinderCallbacks callbacks,
+                                        int[] outStatus) throws IOException {
         String mime = videoMime(codecId);
-        MediaCodec codec = (encoderName != null && !encoderName.isEmpty()) ? MediaCodec.createByCodecName(encoderName) : MediaCodec.createEncoderByType(mime);
-        Surface surface = null;
+        MediaCodec codec = (cfg.encoderName != null && !cfg.encoderName.isEmpty())
+                ? MediaCodec.createByCodecName(cfg.encoderName) : MediaCodec.createEncoderByType(mime);
+        Surface encoderSurface = null;
+        GlSurfaceFilter glFilter = null;
+        VirtualDisplay curVd = prevVd;
+        IBinder curSc = prevSc;
         boolean started = false;
         ByteBuffer[] scratch = new ByteBuffer[1];
         try {
-            MediaFormat fmt = MediaFormat.createVideoFormat(mime, w, h);
-            fmt.setInteger(MediaFormat.KEY_BIT_RATE, bitRate);
-            fmt.setInteger(MediaFormat.KEY_FRAME_RATE, 60);
-            fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-            fmt.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED);
-            fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, DEFAULT_IFRAME_INTERVAL_SEC);
-            fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_PREV_FRAME_US);
-            fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
-            fmt.setInteger(MediaFormat.KEY_LATENCY, 1);
-            if (maxFps > 0f) { fmt.setFloat("max-fps-to-encoder", maxFps); }
-            applyCodecOptions(fmt, codecOptions);
+            MediaFormat fmt = createVideoFormat(mime, plan.encW, plan.encH, bitRate, cfg.maxFps, cfg.codecOptions);
             codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-            surface = codec.createInputSurface();
-            DisplayAtt att = attachSurface(displayName, w, h, dpi, displayId, isNew, info, surface, prevVd, prevSc);
-            notifyTarget(callbacks, displayId, isNew, att.vd, info, w, h);
+            encoderSurface = codec.createInputSurface();
+            Surface captureSurface = encoderSurface;
+            if (plan.needsGl) {
+                glFilter = new GlSurfaceFilter(encoderSurface, plan.inputW, plan.inputH,
+                        plan.encW, plan.encH, plan.userMat, null);
+                captureSurface = glFilter.getInputSurface();
+            }
+            DisplayAtt att = attachSurface(displayName, plan.inputW, plan.inputH, plan.dpi,
+                    cfg.displayId, isNew, info, captureSurface, prevVd, prevSc, cfg);
+            curVd = att.vd;
+            curSc = att.sc;
+            notifyTarget(callbacks, cfg.displayId, isNew, curVd, info, plan);
             codec.start();
             started = true;
             synchronized (vencLock) {
-                if (stopped.get() || resetRequested.get()) { return new DisplayAtt(att.vd, att.sc, !writeCodecHdr); }
+                if (stopped.get() || resetRequested.get()) { return new DisplayAtt(curVd, curSc); }
                 activeFallbackVideoCodec = codec;
             }
-            if (sendStreamMeta) {
+            if (cfg.sendStreamMeta) {
                 if (writeCodecHdr) {
                     checkRc(NativeBridge.nativeWriteCodecHeader(videoFd, codecId), "nativeWriteCodecHeader(video)");
+                    outStatus[0] |= NativeBridge.VENC_STATUS_HEADER_SENT;
                 }
-                checkRc(NativeBridge.nativeWriteSessionHeader(videoFd, isResized, w, h), "nativeWriteSessionHeader");
+                checkRc(NativeBridge.nativeWriteSessionHeader(videoFd, isResized, plan.encW, plan.encH), "nativeWriteSessionHeader");
             }
-            MediaCodec.BufferInfo bi = new MediaCodec.BufferInfo();
-            while (!stopped.get() && !resetRequested.get()) {
-                int idx = codec.dequeueOutputBuffer(bi, 10_000L);
-                if (idx < 0) { continue; }
-                try {
-                    ByteBuffer buf = bi.size > 0 ? codec.getOutputBuffer(idx) : null;
-                    if (buf != null) {
-                        boolean isCfg = (bi.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
-                        boolean isKey = (bi.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
-                        writeMediaBuffer(videoFd, buf, bi.offset, bi.size, bi.presentationTimeUs, isCfg, isKey, sendFrameMeta, scratch, 262144);
-                    }
-                    if ((bi.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) { break; }
-                } finally { codec.releaseOutputBuffer(idx, false); }
-            }
-            return new DisplayAtt(att.vd, att.sc, true);
+            drainFallbackEncoder(codec, videoFd, cfg.sendFrameMeta, scratch, outStatus);
+            return new DisplayAtt(curVd, curSc);
         } finally {
+            if (glFilter != null) {
+                if (curVd != null && isNew) {
+                    curVd.setSurface(null);
+                } else {
+                    if (curVd != null) { curVd.release(); curVd = null; }
+                    if (curSc != null) { BinderShim.SurfaceControl.destroyDisplay(curSc); curSc = null; }
+                }
+            }
             synchronized (vencLock) {
                 if (activeFallbackVideoCodec == codec) { activeFallbackVideoCodec = null; }
                 if (started) { try { codec.stop(); } catch (IllegalStateException ignored) {} }
                 codec.release();
             }
-            if (surface != null) { surface.release(); }
+            if (glFilter != null) { glFilter.close(); }
+            if (encoderSurface != null) { encoderSurface.release(); }
         }
     }
 
@@ -275,24 +886,50 @@ final class VideoAudioBridge {
     }
 
     private static final class DisplayAtt {
-        final VirtualDisplay vd; final IBinder sc; final boolean wroteHeader;
-        DisplayAtt(VirtualDisplay vd, IBinder sc) { this(vd, sc, false); }
-        DisplayAtt(VirtualDisplay vd, IBinder sc, boolean wroteHeader) { this.vd = vd; this.sc = sc; this.wroteHeader = wroteHeader; }
+        final VirtualDisplay vd; final IBinder sc;
+        DisplayAtt(VirtualDisplay vd, IBinder sc) { this.vd = vd; this.sc = sc; }
     }
 
     private static DisplayAtt attachSurface(String name, int w, int h, int dpi, int displayId, boolean isNew,
-                                            BinderShim.DisplayInfo info, Surface surface, VirtualDisplay prevVd, IBinder prevSc) throws IOException {
+                                            BinderShim.DisplayInfo info, Surface surface, VirtualDisplay prevVd,
+                                            IBinder prevSc, VideoConfig cfg) throws IOException {
         if (prevVd != null && isNew) { prevVd.resize(w, h, dpi); prevVd.setSurface(surface); return new DisplayAtt(prevVd, null); }
         if (prevVd != null) { prevVd.release(); }
         if (prevSc != null) { BinderShim.SurfaceControl.destroyDisplay(prevSc); }
         if (isNew) {
-            int flags = VD_FLAGS_NEW_BASE;
-            if (Build.VERSION.SDK_INT >= 33) {
-                flags |= (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13);
-                if (Build.VERSION.SDK_INT >= 34) { flags |= (1 << 14) | (1 << 15); }
+            int flags = android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
+                    | android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION
+                    | VD_FLAG_SUPPORTS_TOUCH
+                    | VD_FLAG_ROTATES_WITH_CONTENT;
+            if (Build.VERSION.SDK_INT >= API_37_ANDROID_17 && cfg.vdDesktopMode) {
+                flags |= VD_FLAG_ALLOWS_CONTENT_MODE_SWITCH;
+            } else {
+                flags |= android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY;
+                if (cfg.vdSystemDecorations) {
+                    flags |= VD_FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS;
+                }
             }
-            try { return new DisplayAtt(BinderShim.displayManager().createNewVirtualDisplay(name, w, h, dpi, surface, flags), null); }
-            catch (Exception e) { throw new IOException("createNewVirtualDisplay failed", e); }
+            if (cfg.vdDestroyContent) {
+                flags |= VD_FLAG_DESTROY_CONTENT_ON_REMOVAL;
+            }
+            if (Build.VERSION.SDK_INT >= 33) {
+                flags |= VD_FLAG_TRUSTED | VD_FLAG_OWN_DISPLAY_GROUP
+                        | VD_FLAG_ALWAYS_UNLOCKED | VD_FLAG_TOUCH_FEEDBACK_DISABLED;
+                if (Build.VERSION.SDK_INT >= 34) {
+                    flags |= VD_FLAG_OWN_FOCUS | VD_FLAG_DEVICE_DISPLAY_GROUP;
+                }
+            }
+            try {
+                VirtualDisplay vd = BinderShim.displayManager().createNewVirtualDisplay(name, w, h, dpi, surface, flags);
+                int vdId = vd.getDisplay().getDisplayId();
+                Log.i("New display: " + w + "x" + h + "/" + dpi + " (id=" + vdId + ")");
+                if (cfg.displayImePolicy >= 0) {
+                    BinderShim.windowManager().setDisplayImePolicy(vdId, cfg.displayImePolicy);
+                }
+                return new DisplayAtt(vd, null);
+            } catch (Exception e) {
+                throw new IOException("createNewVirtualDisplay failed", e);
+            }
         }
         try {
             return new DisplayAtt(BinderShim.displayManager().createVirtualDisplay(name, w, h, displayId, surface), null);
@@ -312,23 +949,29 @@ final class VideoAudioBridge {
     }
 
     private static void notifyTarget(BinderCallbacks cb, int displayId, boolean isNew, VirtualDisplay vd,
-                                     BinderShim.DisplayInfo info, int videoW, int videoH) {
+                                     BinderShim.DisplayInfo info, DisplayPlan plan) {
         if (cb == null) { return; }
         int targetId = (vd != null && (isNew || displayId != 0)) ? vd.getDisplay().getDisplayId() : displayId;
-        boolean phys = (vd == null || (!isNew && displayId == 0)) && info != null && info.width > 0 && info.height > 0;
-        cb.setTargetDisplay(targetId, phys ? info.width : videoW, phys ? info.height : videoH, videoW, videoH);
+        boolean phys = !isNew && (vd == null || displayId == 0) && info != null && info.width > 0 && info.height > 0;
+        cb.setTargetDisplay(targetId, phys ? info.width : plan.targetW, phys ? info.height : plan.targetH,
+                plan.encW, plan.encH, plan.touchMat);
     }
 
     void runAudio(int audioFd, int codecId, int bitRate, boolean sendStreamMeta, boolean sendFrameMeta,
-                  String encoderName, String codecOptions, String audioSource) throws IOException {
+                  String encoderName, String codecOptions, String audioSource, boolean audioDup) throws IOException {
         if (Build.VERSION.SDK_INT < 30) {
             Log.w("Audio disabled: requires Android 11+");
             NativeBridge.nativeWriteCodecHeader(audioFd, NativeBridge.CODEC_ID_DISABLED);
             return;
         }
+        if (audioDup && Build.VERSION.SDK_INT < 33) {
+            Log.w("Audio disabled: audio duplication requires Android 13+");
+            NativeBridge.nativeWriteCodecHeader(audioFd, NativeBridge.CODEC_ID_DISABLED);
+            return;
+        }
         int effCodec = codecId == 0 ? NativeBridge.CODEC_ID_OPUS : codecId;
         String srcName = (audioSource == null || audioSource.isEmpty()) ? "output" : audioSource;
-        AudioSession session = openAudioRecorder(srcName);
+        AudioSession session = openAudioRecorder(srcName, audioDup);
         if (session == null) {
             Log.w("Audio disabled: capture unavailable for '" + srcName + "'");
             NativeBridge.nativeWriteCodecHeader(audioFd, NativeBridge.CODEC_ID_DISABLED);
@@ -449,8 +1092,10 @@ final class VideoAudioBridge {
         void unregisterPolicy() { unregisterAudioPolicy(policyClass, policy); }
     }
 
-    private static AudioSession openAudioRecorder(String sourceName) {
-        if ("playback".equals(sourceName)) { return Build.VERSION.SDK_INT >= 33 ? openPlaybackAudio() : null; }
+    private static AudioSession openAudioRecorder(String sourceName, boolean audioDup) {
+        if ("playback".equals(sourceName) || audioDup) {
+            return Build.VERSION.SDK_INT >= 33 ? openPlaybackAudio(audioDup) : null;
+        }
         int src = directAudioSource(sourceName);
         if (Build.VERSION.SDK_INT == 30) {
             BinderShim.activityManager().startActivity(new Intent(Intent.ACTION_MAIN).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -480,7 +1125,7 @@ final class VideoAudioBridge {
         }
     }
 
-    private static AudioSession openPlaybackAudio() {
+    private static AudioSession openPlaybackAudio(boolean keepPlayingOnDevice) {
         try {
             Class<?> ruleCls = Class.forName("android.media.audiopolicy.AudioMixingRule");
             Class<?> rbCls = Class.forName("android.media.audiopolicy.AudioMixingRule$Builder");
@@ -504,7 +1149,8 @@ final class VideoAudioBridge {
             Object mb = mbCls.getConstructor(ruleCls).newInstance(rule);
             mbCls.getMethod("setFormat", AudioFormat.class).invoke(mb, new AudioFormat.Builder()
                     .setEncoding(AUDIO_ENCODING).setSampleRate(SAMPLE_RATE).setChannelMask(CHANNEL_CONFIG).build());
-            mbCls.getMethod("setRouteFlags", int.class).invoke(mb, mixCls.getField("ROUTE_FLAG_LOOP_BACK").getInt(null));
+            String routeFlagName = keepPlayingOnDevice ? "ROUTE_FLAG_LOOP_BACK_RENDER" : "ROUTE_FLAG_LOOP_BACK";
+            mbCls.getMethod("setRouteFlags", int.class).invoke(mb, mixCls.getField(routeFlagName).getInt(null));
             Object mix = mbCls.getMethod("build").invoke(mb);
             Class<?> polCls = Class.forName("android.media.audiopolicy.AudioPolicy");
             Class<?> pbCls = Class.forName("android.media.audiopolicy.AudioPolicy$Builder");
@@ -553,13 +1199,68 @@ final class VideoAudioBridge {
         }
     }
 
-    private static int[] constrainSize(int w, int h, int maxSize) {
+    static int resolveVideoAlignment(VideoConfig cfg) {
+        int minAlign = Math.max(1, cfg.minSizeAlignment);
+        if (cfg.ignoreVideoEncoderConstraints) {
+            return minAlign;
+        }
+        int effCodec = cfg.codecId == 0 ? NativeBridge.CODEC_ID_H264 : cfg.codecId;
+        int codecAlign = queryCodecAlignment(videoMime(effCodec), cfg.encoderName);
+        int effAlign = Math.max(codecAlign, minAlign);
+        Log.d("Video codec size alignment: codec=" + codecAlign + "px, effective=" + effAlign + "px");
+        return effAlign;
+    }
+
+    private static int queryCodecAlignment(String mime, String encoderName) {
+        try {
+            boolean hasExplicit = encoderName != null && !encoderName.isEmpty();
+            MediaCodecInfo[] infos = new MediaCodecList(
+                    hasExplicit ? MediaCodecList.ALL_CODECS : MediaCodecList.REGULAR_CODECS).getCodecInfos();
+            for (MediaCodecInfo info : infos) {
+                if (!info.isEncoder()) { continue; }
+                if (hasExplicit) {
+                    if (!encoderName.equals(info.getName())) { continue; }
+                } else {
+                    boolean supportsMime = false;
+                    for (String type : info.getSupportedTypes()) {
+                        if (mime.equalsIgnoreCase(type)) { supportsMime = true; break; }
+                    }
+                    if (!supportsMime) { continue; }
+                }
+                MediaCodecInfo.CodecCapabilities cc = info.getCapabilitiesForType(mime);
+                MediaCodecInfo.VideoCapabilities vc = cc != null ? cc.getVideoCapabilities() : null;
+                if (vc != null) {
+                    int a = Math.max(vc.getWidthAlignment(), vc.getHeightAlignment());
+                    if (a > 0) { return a; }
+                }
+                break;
+            }
+        } catch (RuntimeException e) {
+            Log.d("Could not query video encoder alignment for " + mime + ": " + e.getMessage());
+        }
+        return DEFAULT_CODEC_ALIGNMENT_FALLBACK;
+    }
+
+    static int alignDown(int value, int alignment) {
+        int a = Math.max(1, alignment);
+        int floor = Math.max(2, a);
+        int aligned = (a & (a - 1)) == 0 ? (value & ~(a - 1)) : ((value / a) * a);
+        return Math.max(floor, aligned);
+    }
+
+    private static int[] constrainSize(int w, int h, int maxSize, int alignment) {
         int outW = w, outH = h;
         if (maxSize > 0 && Math.max(outW, outH) > maxSize) {
             if (outW >= outH) { outH = (int) ((long) outH * maxSize / outW); outW = maxSize; }
             else { outW = (int) ((long) outW * maxSize / outH); outH = maxSize; }
         }
-        return new int[]{Math.max(8, outW & ~7), Math.max(8, outH & ~7)};
+        return new int[]{alignDown(outW, alignment), alignDown(outH, alignment)};
+    }
+
+    private static int scaleDpi(int baseW, int baseH, int baseDpi, int w, int h) {
+        int den = Math.max(baseW, baseH);
+        int num = Math.max(w, h);
+        return den > 0 ? Math.max(1, baseDpi * num / den) : baseDpi;
     }
 
     private static Rect parseCrop(String crop) {
@@ -567,8 +1268,22 @@ final class VideoAudioBridge {
         if (p.length != 4) { return null; }
         try {
             int w = Integer.parseInt(p[0]), h = Integer.parseInt(p[1]), x = Integer.parseInt(p[2]), y = Integer.parseInt(p[3]);
-            return (w > 0 && h > 0 && x >= 0 && y >= 0) ? new Rect(x, y, x + w, y + h) : null;
+            if (w <= 0 || h <= 0 || x < 0 || y < 0) { return null; }
+            if ((long) x + w > Integer.MAX_VALUE || (long) y + h > Integer.MAX_VALUE) { return null; }
+            return new Rect(x, y, x + w, y + h);
         } catch (NumberFormatException e) { return null; }
+    }
+
+    static Rect parseAndValidateCrop(String cropSpec, int logicalW, int logicalH, boolean transposed) throws IOException {
+        Rect raw = parseCrop(cropSpec);
+        if (raw == null) { throw new IOException("Invalid crop specification: " + cropSpec); }
+        Rect r = transposed ? new Rect(raw.top, raw.left, raw.bottom, raw.right) : raw;
+        if (r.left < 0 || r.top < 0 || r.width() <= 0 || r.height() <= 0
+                || r.right > logicalW || r.bottom > logicalH) {
+            throw new IOException("Crop " + cropSpec + " (" + r.left + "," + r.top + "-" + r.right + "," + r.bottom
+                    + ") exceeds input area " + logicalW + "x" + logicalH);
+        }
+        return r;
     }
 
     private static int[] parseNewDisplay(String spec) {

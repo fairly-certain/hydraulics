@@ -47,40 +47,58 @@ priv fn probe_server_candidate(path: str) -> Result<bool, str> needs { std.sys.F
 }
 
 pub fn options_supported_by_native_server(options: hydraulics.core.Options) -> bool {
-    options.video_source is .Display
-        && !options.audio_dup
-        && options.min_size_alignment == 1
-        && options.crop is .None
-        && options.angle is .None
-        && options.capture_orientation.is_default()
-        && options.camera_id is .None
-        && options.camera_size is .None
-        && options.camera_facing is .Any
-        && options.camera_ar is .None
-        && options.camera_fps == 0
-        && !options.camera_high_speed
-        && !options.camera_torch
-        && options.camera_zoom is .None
-        && options.screen_off_timeout_ms == -1
-        && options.downsize_on_error
-        && !options.ignore_video_encoder_constraints
-        && options.display_ime_policy is .Undefined
-        && options.vd_destroy_content
-        && options.vd_system_decorations
-        && !options.vd_desktop_mode
-        && !options.keep_active
-        && !options.list_cameras
+    !options.list_cameras
         && !options.list_camera_sizes
         && !options.list_apps
         && !options.list_displays
         && !options.list_encoders
+        && options.display_ime_policy is .Undefined
 }
 
-priv fn resolve_native_server_path() -> Result<Option<str>, str> needs { std.sys.Env, std.sys.Fs } {
-    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
-        let user_cand = std.path.join(home, ".local/share/hydraulics/hydraulics-server.jar")
-        if probe_server_candidate(user_cand)? {
-            return .Ok(.Some(user_cand))
+/// Builds ordered asset lookup paths for `filename` under `$HYDRAULICS_SHARE_DIR`,
+/// executable-relative Homebrew/tarball directories, `$HOME/.local/share/hydraulics`,
+/// and system Homebrew/POSIX share directories.
+pub fn share_asset_candidates(
+    exe_dir: Option<str>,
+    share_dir_override: Option<str>,
+    home: Option<str>,
+    filename: str,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    if share_dir_override is .Some(dir) {
+        if !dir.is_empty() {
+            out.push(std.path.join(dir, filename))
+        }
+    }
+    if exe_dir is .Some(dir) {
+        if !dir.is_empty() {
+            if (try std.path.parent(dir)) is .Ok(prefix_dir) {
+                out.push(std.path.join(prefix_dir, "share/hydraulics/$filename"))
+            }
+            out.push(std.path.join(dir, "share/hydraulics/$filename"))
+        }
+    }
+    if home is .Some(h) {
+        if !h.is_empty() {
+            out.push(std.path.join(h, ".local/share/hydraulics/$filename"))
+        }
+    }
+    out.push("/opt/homebrew/share/hydraulics/$filename")
+    out.push("/home/linuxbrew/.linuxbrew/share/hydraulics/$filename")
+    out.push("/usr/local/share/hydraulics/$filename")
+    out.push("/usr/share/hydraulics/$filename")
+    out
+}
+
+pub fn resolve_native_server_path_with(
+    exe_dir: Option<str>,
+    share_dir_override: Option<str>,
+    home: Option<str>,
+) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let candidates = share_asset_candidates(exe_dir, share_dir_override, home, "hydraulics-server.jar")
+    for cand in candidates {
+        if probe_server_candidate(cand)? {
+            return .Ok(.Some(cand.clone()))
         }
     }
     let repo_cand = "build/android/hydraulics-server.jar"
@@ -88,6 +106,107 @@ priv fn resolve_native_server_path() -> Result<Option<str>, str> needs { std.sys
         return .Ok(.Some(repo_cand))
     }
     .Ok(.None)
+}
+
+priv fn resolve_native_server_path() -> Result<Option<str>, str> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    hydraulics.media.native.IoSinkSys,
+} {
+    resolve_native_server_path_with(
+        hydraulics.media.native.current_exe_dir(),
+        std.sys.Env.var_non_empty("HYDRAULICS_SHARE_DIR"),
+        std.sys.Env.var_non_empty("HOME"),
+    )
+}
+
+priv fn read_u16_le(bytes: [u8], off: u64) -> u16 {
+    bytes[off].to_u16() | (bytes[off + 1].to_u16() << 8)
+}
+
+priv fn read_u32_le(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1].to_u32() << 8)
+        | (bytes[off + 2].to_u32() << 16)
+        | (bytes[off + 3].to_u32() << 24)
+}
+
+/// Scans a ZIP/JAR Central Directory with strict bounds checks to verify whether
+/// the exact entry `lib/<abi>/libhydraulics_server.so` exists.
+pub fn jar_contains_abi(jar_bytes: [u8], abi: str) -> bool {
+    let len = jar_bytes.len()
+    if len < 22 || abi.is_empty() {
+        return false
+    }
+    let max_back: u64 = 65_535
+    let min_off: u64 = if len - 22 > max_back { len - 22 - max_back } else { 0 }
+    let eocd_opt: Option<u64> = loop (off: u64 = len - 22) {
+        if read_u32_le(jar_bytes, off) == 0x0605_4b50 {
+            let cmt_len = read_u16_le(jar_bytes, off + 20).to_u64()
+            if off + 22 + cmt_len == len {
+                break .Some(off)
+            }
+        }
+        if off == min_off {
+            break .None
+        }
+        continue(off - 1)
+    }
+    let .Some(eocd_off) = eocd_opt else {
+        return false
+    }
+    let total_entries = read_u16_le(jar_bytes, eocd_off + 10).to_u64()
+    let cd_size_u32 = read_u32_le(jar_bytes, eocd_off + 12)
+    let cd_offset_u32 = read_u32_le(jar_bytes, eocd_off + 16)
+    if cd_size_u32 == 0xffff_ffff || cd_offset_u32 == 0xffff_ffff {
+        return false
+    }
+    let cd_size = cd_size_u32.to_u64()
+    let cd_offset = cd_offset_u32.to_u64()
+    if cd_offset > eocd_off || cd_size > eocd_off - cd_offset {
+        return false
+    }
+    let cd_end = cd_offset + cd_size
+    let target = "lib/$abi/libhydraulics_server.so"
+    let pos = cd_offset
+    for _i in 0..total_entries {
+        if cd_end - pos < 46 {
+            return false
+        }
+        if read_u32_le(jar_bytes, pos) != 0x0201_4b50 {
+            return false
+        }
+        let name_len = read_u16_le(jar_bytes, pos + 28).to_u64()
+        let extra_len = read_u16_le(jar_bytes, pos + 30).to_u64()
+        let comment_len = read_u16_le(jar_bytes, pos + 32).to_u64()
+        let tail = name_len + extra_len + comment_len
+        if cd_end - pos - 46 < tail {
+            return false
+        }
+        if name_len == target.len() {
+            let name_start = pos + 46
+            let matched = for k in 0..name_len {
+                if jar_bytes[name_start + k] != target.byte(k) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if matched {
+                return true
+            }
+        }
+        pos += 46 + tail
+    }
+    false
+}
+
+/// Reads `path` and checks whether it is a valid ZIP/JAR containing `lib/<abi>/libhydraulics_server.so`.
+pub fn jar_file_contains_abi(path: str, abi: str) -> bool needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return false
+    }
+    jar_contains_abi(raw, abi)
 }
 
 priv const ABI_CACHE_MAX_BYTES: u64 = 65_536
@@ -135,7 +254,7 @@ pub fn parse_android_sdk(raw: str) -> Option<u32> {
 }
 
 pub fn native_server_abi_sdk_supported(abi: str, sdk: u32) -> bool {
-    abi == "arm64-v8a" && sdk >= MIN_NATIVE_SERVER_SDK
+    (abi == "arm64-v8a" || abi == "x86_64") && sdk >= MIN_NATIVE_SERVER_SDK
 }
 
 pub fn parse_abi_sdk_output(raw: str) -> Option<(str, u32)> {
@@ -309,13 +428,15 @@ pub fn check_native_server_candidate(
     serial: str,
     options: hydraulics.core.Options,
     explicit: Option<str>,
-) -> Result<NativeServerLookup, str> needs { std.sys.Env, std.sys.Fs } {
+) -> Result<NativeServerLookup, str> needs { std.sys.Env, std.sys.Fs, hydraulics.media.native.IoSinkSys } {
+    let _ = endpoint
     let has_explicit = explicit is .Some(_) || std.sys.Env.var_non_empty("SCRCPY_SERVER_PATH") is .Some(_)
-    let is_local_emulator = endpoint.port == hydraulics.adb.DEFAULT_ADB_PORT && serial.starts_with("emulator-")
-    if !has_explicit && !is_local_emulator && options_supported_by_native_server(options) {
+    if !has_explicit && options_supported_by_native_server(options) {
         if resolve_native_server_path()? is .Some(native_path) {
             if lookup_cached_abi_sdk(serial) is .Some((cached_abi, cached_sdk)) {
-                if native_server_abi_sdk_supported(cached_abi, cached_sdk) {
+                if native_server_abi_sdk_supported(cached_abi, cached_sdk)
+                    && jar_file_contains_abi(native_path, cached_abi)
+                {
                     return .Ok(.Use(native_path))
                 }
                 return .Ok(.Fallback)
@@ -335,7 +456,9 @@ pub fn finish_native_server_probe(
     if raw_info_opt is .Some(raw_info) {
         if parse_abi_sdk_output(raw_info) is .Some((abi, sdk)) {
             store_cached_abi_sdk(serial, abi, sdk)
-            if native_server_abi_sdk_supported(abi, sdk) {
+            if native_server_abi_sdk_supported(abi, sdk)
+                && jar_file_contains_abi(native_path, abi)
+            {
                 return .Ok(native_path.clone())
             }
         }
@@ -376,7 +499,11 @@ pub fn select_server_jar_path(
     }
 }
 
-pub fn resolve_server_path(explicit: Option<str>) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+pub fn resolve_server_path(explicit: Option<str>) -> Result<str, str> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    hydraulics.media.native.IoSinkSys,
+} {
     if explicit is .Some(path) {
         if path.is_empty() {
             return .Err("empty --server-path")
@@ -386,19 +513,28 @@ pub fn resolve_server_path(explicit: Option<str>) -> Result<str, str> needs { st
     if std.sys.Env.var_non_empty("SCRCPY_SERVER_PATH") is .Some(path) {
         return .Ok(path)
     }
-    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
-        let user_candidates: [str; 2] = [
-            std.path.join(home, ".local/share/hydraulics/scrcpy-server"),
-            std.path.join(home, ".local/share/scrcpy/scrcpy-server"),
-        ]
-        for cand in user_candidates {
-            if probe_server_candidate(cand)? {
-                return .Ok(cand.clone())
-            }
+    let home = std.sys.Env.var_non_empty("HOME")
+    let share_cands = share_asset_candidates(
+        hydraulics.media.native.current_exe_dir(),
+        std.sys.Env.var_non_empty("HYDRAULICS_SHARE_DIR"),
+        home,
+        "scrcpy-server",
+    )
+    for cand in share_cands {
+        if probe_server_candidate(cand)? {
+            return .Ok(cand.clone())
         }
     }
-    let candidates: [str; 3] = [
+    if home is .Some(h) {
+        let user_scrcpy = std.path.join(h, ".local/share/scrcpy/scrcpy-server")
+        if probe_server_candidate(user_scrcpy)? {
+            return .Ok(user_scrcpy)
+        }
+    }
+    let candidates: [str; 5] = [
         "upstream/prebuilt/scrcpy-server-v5.2",
+        "/opt/homebrew/share/scrcpy/scrcpy-server",
+        "/home/linuxbrew/.linuxbrew/share/scrcpy/scrcpy-server",
         "/usr/local/share/scrcpy/scrcpy-server",
         "/usr/share/scrcpy/scrcpy-server",
     ]
@@ -407,7 +543,7 @@ pub fn resolve_server_path(explicit: Option<str>) -> Result<str, str> needs { st
             return .Ok(cand.clone())
         }
     }
-    .Err("scrcpy-server not found (checked $$SCRCPY_SERVER_PATH, ~/.local/share/hydraulics/scrcpy-server, upstream/prebuilt/scrcpy-server-v5.2, /usr/local/share/scrcpy/scrcpy-server, /usr/share/scrcpy/scrcpy-server); pass --server-path=<path>")
+    .Err("scrcpy-server not found (checked $$SCRCPY_SERVER_PATH, $$HYDRAULICS_SHARE_DIR, executable-relative share/hydraulics/scrcpy-server, ~/.local/share/hydraulics/scrcpy-server, ~/.local/share/scrcpy/scrcpy-server, upstream/prebuilt/scrcpy-server-v5.2, /opt/homebrew/share/{hydraulics,scrcpy}/scrcpy-server, /home/linuxbrew/.linuxbrew/share/{hydraulics,scrcpy}/scrcpy-server, /usr/local/share/{hydraulics,scrcpy}/scrcpy-server, /usr/share/{hydraulics,scrcpy}/scrcpy-server); pass --server-path=<path>")
 }
 
 priv fn matches_device_selector(dev_type: hydraulics.adb.DeviceType, options: hydraulics.core.Options) -> bool {
@@ -1301,7 +1437,14 @@ pub fn drain_control_messages(
 pub fn run_device_query(
     options: hydraulics.core.Options,
     server_path_arg: Option<str>,
-) -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+) -> u8 needs {
+    std.sys.Net,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+} {
     let endpoint = resolve_adb_endpoint()
     let serial = match select_device_serial(endpoint, options) {
         .Ok(s) => s
