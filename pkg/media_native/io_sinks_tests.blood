@@ -494,3 +494,35 @@ test "ipc_verify_private_socket_0600 and ipc_verify_peer_euid validate errors an
         }
     }
 }
+
+test "som_draw_rgba and rgba_visual_diff draw overlays and measure tight bounding boxes" {
+    provide { IoSinkSys } {
+        let w: u32 = 48
+        let h: u32 = 32
+        let prev: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4, 0)
+        let curr: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4, 0)
+
+        let d0 = rgba_visual_diff(prev.view_of(), curr.view_of(), w, h, 0)?
+        assert d0.changed_pixels == 0 && d0.bbox_w == 0 && d0.bbox_h == 0
+
+        let rects: Vec<i32> = [8, 12, 20, 14, 8, 1, 24, 11]
+        let colors: Vec<u32> = [0xE69F_00FFu32]
+        let labels = b"@e1"
+        let offsets: Vec<u32> = [0]
+        let lens: Vec<u32> = [3]
+        som_draw_rgba(mut curr, w, h, rects.view_of(), colors.view_of(), labels, offsets.view_of(), lens.view_of())?
+
+        let top_off = (12 * w.to_u64() + 8) * 4
+        assert curr[top_off] == 0xE6 && curr[top_off + 1] == 0x9F && curr[top_off + 2] == 0x00 && curr[top_off + 3] == 255
+
+        let d1 = rgba_visual_diff(prev.view_of(), curr.view_of(), w, h, 0)?
+        assert d1.changed_pixels > 0
+        assert d1.bbox_x == 8 && d1.bbox_y == 1 && d1.bbox_w == 24 && d1.bbox_h == 25
+
+        // Invalid label slice rejected cleanly
+        let bad_lens: Vec<u32> = [10]
+        assert (try som_draw_rgba(mut curr, w, h, rects.view_of(), colors.view_of(), labels, offsets.view_of(), bad_lens.view_of())) is .Err(.InvalidArg)
+        // Undersized diff buffer rejected cleanly
+        assert (try rgba_visual_diff([0, 0, 0], curr.view_of(), w, h, 0)) is .Err(.InvalidArg)
+    }
+}

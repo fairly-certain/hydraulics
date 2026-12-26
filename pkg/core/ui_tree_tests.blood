@@ -1,0 +1,195 @@
+namespace hydraulics.core
+
+priv fn full_hierarchy_fixture() -> str fails { std.json.Bad } {
+    let w = std.json.Writer.with_capacity(8_192)
+    w.begin_object()
+    w.field_u64("display_id", 0)
+    w.field_u64("width", 1080)
+    w.field_u64("height", 2400)
+    w.field_str("snapshot_id", "snap-42")
+    w.field_u64("node_count", 28)
+    w.field_bool("truncated", false)
+    w.key("roots")
+    w.begin_array()
+    // Outer empty FrameLayout wrapper nesting empty LinearLayouts around real widgets
+    w.raw("{\"class\":\"android.widget.FrameLayout\",\"package\":\"com.example.shop\",\"text\":\"\",\"content_desc\":\"\",\"resource_id\":\"\",\"bounds\":[0,0,1080,2400],\"clickable\":false,\"scrollable\":false,\"enabled\":true,\"focused\":false,\"selected\":false,\"checked\":false,\"editable\":false,\"children\":[{\"class\":\"android.widget.LinearLayout\",\"package\":\"com.example.shop\",\"text\":\"\",\"content_desc\":\"\",\"resource_id\":\"\",\"bounds\":[0,0,1080,2400],\"clickable\":false,\"scrollable\":false,\"enabled\":true,\"focused\":false,\"selected\":false,\"checked\":false,\"editable\":false,\"children\":[{\"class\":\"android.widget.LinearLayout\",\"package\":\"com.example.shop\",\"text\":\"\",\"content_desc\":\"\",\"resource_id\":\"\",\"bounds\":[0,0,1080,240],\"clickable\":false,\"scrollable\":false,\"enabled\":true,\"focused\":false,\"selected\":false,\"checked\":false,\"editable\":false,\"children\":[{\"class\":\"android.widget.FrameLayout\",\"package\":\"com.example.shop\",\"text\":\"\",\"content_desc\":\"\",\"resource_id\":\"\",\"bounds\":[0,0,1080,240],\"clickable\":false,\"scrollable\":false,\"enabled\":true,\"focused\":false,\"selected\":false,\"checked\":false,\"editable\":false,\"children\":[{\"class\":\"android.widget.TextView\",\"package\":\"com.example.shop\",\"text\":\"Checkout\",\"content_desc\":\"\",\"resource_id\":\"com.example.shop:id/title\",\"bounds\":[48,96,420,168],\"clickable\":false,\"scrollable\":false,\"enabled\":true,\"focused\":false,\"selected\":false,\"checked\":false,\"editable\":false,\"children\":[]},{\"class\":\"android.widget.ImageButton\",\"package\":\"com.example.shop\",\"text\":\"\",\"content_desc\":\"Back\",\"resource_id\":\"\",\"bounds\":[16,80,112,176],\"clickable\":true,\"scrollable\":false,\"enabled\":true,\"focused\":false,\"selected\":false,\"checked\":false,\"editable\":false,\"children\":[]}]}]},{\"class\":\"android.view.ViewGroup\",\"package\":\"com.example.shop\",\"text\":\"\",\"content_desc\":\"\",\"resource_id\":\"\",\"bounds\":[0,240,1080,2160],\"clickable\":false,\"scrollable\":false,\"enabled\":true,\"focused\":false,\"selected\":false,\"checked\":false,\"editable\":false,\"children\":[{\"class\":\"android.widget.ScrollView\",\"package\":\"com.example.shop\",\"text\":\"\",\"content_desc\":\"\",\"resource_id\":\"com.example.shop:id/scroll\",\"bounds\":[0,240,1080,2160],\"clickable\":false,\"scrollable\":true,\"enabled\":true,\"focused\":false,\"selected\":false,\"checked\":false,\"editable\":false,\"children\":[{\"class\":\"android.widget.LinearLayout\",\"package\":\"com.example.shop\",\"text\":\"\",\"content_desc\":\"\",\"resource_id\":\"\",\"bounds\":[0,240,1080,1800],\"clickable\":false,\"scrollable\":false,\"enabled\":true,\"focused\":false,\"selected\":false,\"checked\":false,\"editable\":false,\"children\":[{\"class\":\"android.view.ViewGroup\",\"package\":\"com.example.shop\",\"text\":\"\",\"content_desc\":\"\",\"resource_id\":\"\",\"bounds\":[0,240,1080,600],\"clickable\":false,\"scrollable\":false,\"enabled\":true,\"focused\":false,\"selected\":false,\"checked\":false,\"editable\":false,\"children\":[{\"class\":\"android.widget.FrameLayout\",\"package\":\"com.example.shop\",\"text\":\"\",\"content_desc\":\"\",\"resource_id\":\"\",\"bounds\":[0,240,1080,600],\"clickable\":false,\"scrollable\":false,\"enabled\":true,\"focused\":false,\"selected\":false,\"checked\":false,\"editable\":false,\"children\":[{\"class\":\"android.widget.EditText\",\"package\":\"com.example.shop\",\"text\":\"\",\"content_desc\":\"Email address\",\"resource_id\":\"com.example.shop:id/email\",\"bounds\":[48,300,1032,420],\"clickable\":true,\"scrollable\":false,\"enabled\":true,\"focused\":true,\"selected\":false,\"checked\":false,\"editable\":true,\"children\":[]}]}]},{\"class\":\"android.view.ViewGroup\",\"package\":\"com.example.shop\",\"text\":\"\",\"content_desc\":\"\",\"resource_id\":\"\",\"bounds\":[0,600,1080,960],\"clickable\":false,\"scrollable\":false,\"enabled\":true,\"focused\":false,\"selected\":false,\"checked\":false,\"editable\":false,\"children\":[{\"class\":\"android.widget.FrameLayout\",\"package\":\"com.example.shop\",\"text\":\"\",\"content_desc\":\"\",\"resource_id\":\"\",\"bounds\":[0,600,1080,960],\"clickable\":false,\"scrollable\":false,\"enabled\":true,\"focused\":false,\"selected\":false,\"checked\":false,\"editable\":false,\"children\":[{\"class\":\"android.widget.CheckBox\",\"package\":\"com.example.shop\",\"text\":\"Save card\",\"content_desc\":\"\",\"resource_id\":\"\",\"bounds\":[48,660,520,760],\"clickable\":true,\"scrollable\":false,\"enabled\":true,\"focused\":false,\"selected\":false,\"checked\":true,\"editable\":false,\"children\":[]}]}]},{\"class\":\"android.view.ViewGroup\",\"package\":\"com.example.shop\",\"text\":\"\",\"content_desc\":\"\",\"resource_id\":\"\",\"bounds\":[0,960,1080,1200],\"clickable\":false,\"scrollable\":false,\"enabled\":true,\"focused\":false,\"selected\":false,\"checked\":false,\"editable\":false,\"children\":[{\"class\":\"android.view.View\",\"package\":\"com.example.shop\",\"text\":\"\",\"content_desc\":\"\",\"resource_id\":\"\",\"bounds\":[0,0,0,0],\"clickable\":true,\"scrollable\":false,\"enabled\":true,\"focused\":false,\"selected\":false,\"checked\":false,\"editable\":false,\"children\":[]},{\"class\":\"android.widget.Button\",\"package\":\"com.example.shop\",\"text\":\"Pay now\",\"content_desc\":\"\",\"resource_id\":\"com.example.shop:id/pay\",\"bounds\":[48,1000,1032,1140],\"clickable\":true,\"scrollable\":false,\"enabled\":false,\"focused\":false,\"selected\":false,\"checked\":false,\"editable\":false,\"children\":[]}]},{\"class\":\"android.widget.LinearLayout\",\"package\":\"com.example.shop\",\"text\":\"\",\"content_desc\":\"\",\"resource_id\":\"\",\"bounds\":[0,1200,1080,1600],\"clickable\":false,\"scrollable\":false,\"enabled\":true,\"focused\":false,\"selected\":false,\"checked\":false,\"editable\":false,\"children\":[{\"class\":\"android.widget.FrameLayout\",\"package\":\"com.example.shop\",\"text\":\"\",\"content_desc\":\"\",\"resource_id\":\"\",\"bounds\":[0,1200,1080,1400],\"clickable\":false,\"scrollable\":false,\"enabled\":true,\"focused\":false,\"selected\":false,\"checked\":false,\"editable\":false,\"children\":[{\"class\":\"android.widget.LinearLayout\",\"package\":\"com.example.shop\",\"text\":\"\",\"content_desc\":\"\",\"resource_id\":\"\",\"bounds\":[0,1200,1080,1400],\"clickable\":false,\"scrollable\":false,\"enabled\":true,\"focused\":false,\"selected\":false,\"checked\":false,\"editable\":false,\"children\":[]}]},{\"class\":\"android.widget.FrameLayout\",\"package\":\"com.example.shop\",\"text\":\"\",\"content_desc\":\"\",\"resource_id\":\"\",\"bounds\":[0,1400,1080,1600],\"clickable\":false,\"scrollable\":false,\"enabled\":true,\"focused\":false,\"selected\":false,\"checked\":false,\"editable\":false,\"children\":[{\"class\":\"android.widget.TextView\",\"package\":\"com.example.shop\",\"text\":\"   \",\"content_desc\":\"\",\"resource_id\":\"\",\"bounds\":[0,1400,200,1450],\"clickable\":false,\"scrollable\":false,\"enabled\":true,\"focused\":false,\"selected\":false,\"checked\":false,\"editable\":false,\"children\":[]}]}]}]}]}]}]}]}")?
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+test "compact_ui_tree_json shrinks realistic hierarchy by >= 65% and preserves all interactive targets" {
+    let full = full_hierarchy_fixture()?
+    let compact = match compact_ui_tree_json(full) {
+        .Ok(s) => s
+        .Err(msg) => {
+            dbg(msg)
+            assert false
+            return
+        }
+    }
+    assert compact.len() * 100 <= full.len() * 35
+    assert compact.contains("\"compact\":true")
+    assert compact.contains("\"snapshot_id\":\"snap-42\"")
+    assert compact.contains("\"node_count\":6")
+    // Verify enabled:false emitted only on disabled Pay button and enabled:true omitted
+    assert compact.contains("\"enabled\":false")
+    assert !compact.contains("\"enabled\":true")
+    assert !compact.contains("\"clickable\":false")
+    assert !compact.contains("\"text\":\"\"")
+
+    let tree = match parse_ui_tree_elements(compact) {
+        .Ok(t) => t
+        .Err(msg) => {
+            dbg(msg)
+            assert false
+            return
+        }
+    }
+    assert tree.display_id == 0
+    assert tree.width == 1080
+    assert tree.height == 2400
+    assert tree.snapshot_id == "snap-42"
+    assert tree.elements.len() == 6
+
+    let .Some(title) = find_ui_element_by_ref(tree, "@e1") else {
+        assert false
+        return
+    }
+    assert title.text == "Checkout"
+    assert title.resource_id == "com.example.shop:id/title"
+    assert title.enabled
+
+    let .Some(back) = find_ui_element_by_ref(tree, "@e2") else {
+        assert false
+        return
+    }
+    assert back.content_desc == "Back"
+    assert back.clickable
+
+    let .Some(email) = find_ui_element_by_ref(tree, "@e4") else {
+        assert false
+        return
+    }
+    assert email.editable && email.focused && email.clickable
+
+    let .Some(chk) = find_ui_element_by_ref(tree, "@e5") else {
+        assert false
+        return
+    }
+    assert chk.checked && chk.text == "Save card"
+
+    let .Some(pay) = find_ui_element_by_ref(tree, "@e6") else {
+        assert false
+        return
+    }
+    assert pay.text == "Pay now" && pay.clickable && !pay.enabled
+    assert find_ui_element_by_ref(tree, "@e99") is .None
+}
+
+test "parse_ui_tree_elements preserves server-assigned refs without colliding synthesized refs" {
+    let raw = "{\"display_id\":0,\"width\":100,\"height\":200,\"snapshot_id\":\"s1\",\"compact\":true,\"elements\":[{\"ref\":\"@e1\",\"text\":\"First\",\"bounds\":[0,0,50,20]},{\"text\":\"Second\",\"bounds\":[0,30,50,50]},{\"ref\":\"@e2\",\"text\":\"Third\",\"bounds\":[0,60,50,80]}]}"
+    let tree = match parse_ui_tree_elements(raw) {
+        .Ok(t) => t
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert tree.elements.len() == 3
+    assert tree.elements[0].ref_id == "@e1"
+    assert tree.elements[1].ref_id == "@e3"
+    assert tree.elements[2].ref_id == "@e2"
+}
+
+test "diff_ui_trees_json detects identical, added, removed, and modified elements" {
+    let prev = "{\"display_id\":0,\"width\":1080,\"height\":2400,\"snapshot_id\":\"s1\",\"compact\":true,\"elements\":[{\"ref\":\"@e1\",\"class\":\"Button\",\"text\":\"Pay\",\"resource_id\":\"id/pay\",\"bounds\":[10,20,100,60],\"clickable\":true,\"enabled\":false},{\"ref\":\"@e2\",\"class\":\"TextView\",\"text\":\"Old\",\"bounds\":[10,80,100,120]}]}"
+    assert diff_ui_trees_json(prev, prev) == .Ok("{\"changed\":false}")
+
+    // Ref renumbering alone does not report a change
+    let renum = "{\"display_id\":0,\"width\":1080,\"height\":2400,\"snapshot_id\":\"s2\",\"compact\":true,\"elements\":[{\"ref\":\"@e5\",\"class\":\"Button\",\"text\":\"Pay\",\"resource_id\":\"id/pay\",\"bounds\":[10,20,100,60],\"clickable\":true,\"enabled\":false},{\"ref\":\"@e9\",\"class\":\"TextView\",\"text\":\"Old\",\"bounds\":[10,80,100,120]}]}"
+    assert diff_ui_trees_json(prev, renum) == .Ok("{\"changed\":false}")
+
+    let curr = "{\"display_id\":0,\"width\":1080,\"height\":2400,\"snapshot_id\":\"s3\",\"compact\":true,\"elements\":[{\"ref\":\"@e1\",\"class\":\"TextView\",\"text\":\"Banner\",\"bounds\":[0,0,1080,60]},{\"ref\":\"@e2\",\"class\":\"Button\",\"text\":\"Pay\",\"resource_id\":\"id/pay\",\"bounds\":[10,20,100,60],\"clickable\":true,\"enabled\":true}]}"
+    let diff = match diff_ui_trees_json(prev, curr) {
+        .Ok(s) => s
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert diff.contains("\"changed\":true")
+    assert diff.contains("\"snapshot_id\":\"s3\"")
+    assert diff.contains("\"prev_snapshot_id\":\"s1\"")
+    assert diff.contains("\"Banner\"")
+    assert diff.contains("\"Old\"")
+    assert diff.contains("\"prev_ref\":\"@e1\"")
+    assert diff.contains("\"changes\":{\"enabled\":true}")
+}
+
+test "is_valid_ui_ref and validate_batch_steps_json enforce strict contracts" {
+    assert is_valid_ui_ref("@e1")
+    assert is_valid_ui_ref("@e42")
+    assert !is_valid_ui_ref("")
+    assert !is_valid_ui_ref("e1")
+    assert !is_valid_ui_ref("@e0")
+    assert !is_valid_ui_ref("@e01")
+    assert !is_valid_ui_ref("@e-1")
+    assert !is_valid_ui_ref("@e9999999999")
+
+    let arr_ok = "[{\"op\":\"wait\",\"mode\":\"idle\",\"quiet_ms\":150},{\"op\":\"ui\"}]"
+    let ro = match validate_batch_steps_json(arr_ok) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert ro.step_count == 2
+    assert !ro.has_mutating
+
+    let wrap_ok = "{\"steps\":[{\"op\":\"tap\",\"x\":10,\"y\":20},{\"op\":\"key\",\"key\":\"back\"},{\"op\":\"semantic\",\"action\":\"fill\",\"selector\":{\"ref\":\"@e3\"},\"value\":\"hi\"},{\"op\":\"wait\",\"mode\":\"for\",\"selector\":{\"text\":\"Done\"}},{\"op\":\"shot\",\"format\":\"webp\",\"quality\":80}]}"
+    let rw = match validate_batch_steps_json(wrap_ok) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert rw.step_count == 5
+    assert rw.has_mutating
+    assert rw.normalized_steps_json.starts_with("[")
+
+    assert validate_batch_steps_json("[]") is .Err(_)
+    assert validate_batch_steps_json("{\"steps\":[]}") is .Err(_)
+    assert validate_batch_steps_json("[{\"op\":\"bogus\"}]") is .Err(_)
+    assert validate_batch_steps_json("[{\"op\":\"tap\",\"x\":10}]") is .Err(_)
+    assert validate_batch_steps_json("[{\"op\":\"tap\",\"x\":-1,\"y\":2}]") is .Err(_)
+    assert validate_batch_steps_json("[{\"op\":\"tap\",\"x\":1,\"x\":2,\"y\":3}]") is .Err(_)
+    assert validate_batch_steps_json("[{\"op\":\"key\",\"keycode\":4,\"key\":\"back\"}]") is .Err(_)
+    assert validate_batch_steps_json("[{\"op\":\"semantic\",\"action\":\"fill\",\"selector\":{\"ref\":\"@e1\"}}]") is .Err(_)
+    assert validate_batch_steps_json("[{\"op\":\"semantic\",\"action\":\"tap\",\"selector\":{}}]") is .Err(_)
+    assert validate_batch_steps_json("[{\"op\":\"semantic\",\"action\":\"tap\",\"selector\":{\"ref\":\"bad\"}}]") is .Err(_)
+    assert validate_batch_steps_json("[{\"op\":\"semantic\",\"action\":\"tap\"}]") is .Err(_)
+    assert validate_batch_steps_json("[{\"op\":\"semantic\",\"action\":\"tap\",\"ref\":\"bad\"}]") is .Err(_)
+    assert validate_batch_steps_json("[{\"op\":\"semantic\",\"action\":\"tap\",\"ref\":\"@e1\"}]") is .Err(_)
+    assert validate_batch_steps_json("[{\"op\":\"semantic\",\"action\":\"tap\",\"selector\":{\"index\":0}}]") is .Err(_)
+    assert validate_batch_steps_json("[{\"op\":\"semantic\",\"action\":\"tap\",\"selector\":{\"snapshot_id\":\"s1\",\"text\":\"OK\"}}]") is .Err(_)
+    assert validate_batch_steps_json("[{\"op\":\"semantic\",\"action\":\"tap\",\"selector\":{\"ref\":\"@e1\",\"index\":1}}]") is .Err(_)
+    assert validate_batch_steps_json("[{\"op\":\"wait\",\"mode\":\"for\",\"text\":\"Done\"}]") is .Err(_)
+    assert validate_batch_steps_json("[{\"op\":\"wait\",\"mode\":\"for\"}]") is .Err(_)
+    assert validate_batch_steps_json("[{\"op\":\"wait\",\"mode\":\"idle\",\"quiet_ms\":5}]") is .Err(_)
+    assert validate_batch_steps_json("[{\"op\":\"launch\",\"package\":\"bad/pkg\"}]") is .Err(_)
+    assert validate_batch_steps_json("{\"steps\":[{\"op\":\"ui\"}],\"steps\":[{\"op\":\"ui\"}]}") is .Err(_)
+    assert validate_batch_steps_json("[{\"op\":\"ui\"}] trailing") is .Err(_)
+
+    // Reject > 32 steps
+    let too_many = std.bytes.Bytes.with_capacity(1024)
+    too_many.push_byte('[')
+    for i in 0..33 {
+        if i > 0 { too_many.push_byte(',') }
+        too_many.push_str("{\"op\":\"ui\"}")
+    }
+    too_many.push_byte(']')
+    assert validate_batch_steps_json(too_many.into_str_lossy()) is .Err(_)
+}

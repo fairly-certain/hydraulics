@@ -2628,3 +2628,132 @@ test "parse_snapshot_response validates WebP RIFF magic and build_rpc_snapshot_j
     assert crop.u64_or("w", 0)? == 300
     assert crop.u64_or("h", 0)? == 400
 }
+
+test "wave 2 RPC JSON builders and strict response validation enforce contracts" {
+    let ui_req = build_rpc_ui_tree_json_ex(UiTreeRpcArgs {
+        display_id: 1
+        max_depth: 32
+        max_nodes: 500
+        include_invisible: false
+        compact: true
+    })
+    let cu = std.json.Cursor.new(std.bytes.of_str(ui_req).view_of())
+    assert cu.bool_or("compact", false)?
+    assert cu.u64_or("display_id", 99)? == 1
+
+    let act_opts = hydraulics.core.Options.default()
+    act_opts.rpc_act_kind = "fill"
+    act_opts.rpc_sel_ref = "@e4"
+    act_opts.rpc_sel_snapshot_id = "s9"
+    act_opts.rpc_act_value_set = true
+    act_opts.rpc_act_value = "alice@example.com"
+    act_opts.rpc_act_clear = false
+    let act_json = match build_rpc_semantic_action_json(act_opts) {
+        .Ok(s) => s
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let ca = std.json.Cursor.new(std.bytes.of_str(act_json).view_of())
+    assert ca.str_or("action", "")? == "fill"
+    let ca_sel = ca.field("selector")?
+    assert ca_sel.str_or("ref", "")? == "@e4"
+    assert ca_sel.str_or("snapshot_id", "")? == "s9"
+    assert ca.str_or("value", "")? == "alice@example.com"
+    assert !ca.bool_or("clear", true)?
+
+    let wait_opts = hydraulics.core.Options.default()
+    wait_opts.rpc_wait_mode = "for"
+    wait_opts.rpc_wait_condition = "enabled"
+    wait_opts.rpc_wait_timeout_ms = 8_000
+    wait_opts.rpc_sel_text_set = true
+    wait_opts.rpc_sel_text = "Continue"
+    let wait_json = match build_rpc_wait_json(wait_opts) {
+        .Ok(s) => s
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let cw = std.json.Cursor.new(std.bytes.of_str(wait_json).view_of())
+    assert cw.str_or("mode", "")? == "for"
+    assert cw.str_or("condition", "")? == "enabled"
+    assert cw.u64_or("timeout_ms", 0)? == 8_000
+    let cw_sel = cw.field("selector")?
+    assert cw_sel.str_or("text", "")? == "Continue"
+
+    assert compute_act_timeout_ns("tap", 5, false) == 10_000_000_000
+    assert compute_act_timeout_ns("tap", 5, true) == 15_000_000_000
+    assert compute_act_timeout_ns("scroll-to", 10, false) == 18_000_000_000
+    assert compute_act_timeout_ns("scroll-to", 10, true) == 23_000_000_000
+    assert compute_bounded_rpc_timeout_ns(8_000, false) == 13_000_000_000
+    assert compute_bounded_rpc_timeout_ns(8_000, true) == 18_000_000_000
+    assert compute_bounded_rpc_timeout_ns(30_000, true) == 40_000_000_000
+    assert compute_bounded_rpc_timeout_ns(60_000, true) == 70_000_000_000
+
+    let batch_json = match build_rpc_batch_json(0, 30_000, true, "[{\"op\":\"ui\"}]") {
+        .Ok(s) => s
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert batch_json.contains("\"capture_on_error\":true")
+    assert batch_json.contains("\"steps\":[{\"op\":\"ui\"}]")
+
+    assert validate_strict_rpc_result_json(b"{\"ok\":true,\"elapsed_ms\":4}") is .Ok((true, _, _))
+    assert validate_strict_rpc_result_json(b"{\"ok\":false,\"code\":\"invalid_config\",\"dispatched\":false,\"error\":\"bad\"}") is .Ok((false, "invalid_config", _))
+    // Missing ok, missing dispatched on failure, and duplicate keys all fail closed.
+    assert validate_strict_rpc_result_json(b"{\"status\":\"ok\"}") is .Err(_)
+    assert validate_strict_rpc_result_json(b"{\"ok\":false,\"code\":\"rpc_failed\",\"error\":\"missing dispatched\"}") is .Err(_)
+    assert validate_strict_rpc_result_json(b"{\"ok\":true,\"ok\":false}") is .Err(_)
+}
+
+test "M4 verify_mirror_snapshot_reply rejects unacknowledged crop or annotation and dimension mismatch" {
+    let want_both = MirrorSnapshotExpect { require_crop: true, require_annotated: true, expected_w: 300, expected_h: 400 }
+    let want_ann = MirrorSnapshotExpect { require_crop: false, require_annotated: true, expected_w: 1080, expected_h: 2400 }
+    let want_crop = MirrorSnapshotExpect { require_crop: true, require_annotated: false, expected_w: 300, expected_h: 400 }
+    let want_plain = MirrorSnapshotExpect { require_crop: false, require_annotated: false, expected_w: 1080, expected_h: 2400 }
+    let want_zero_w = MirrorSnapshotExpect { require_crop: true, require_annotated: true, expected_w: 0, expected_h: 400 }
+    let want_dim = MirrorSnapshotExpect { require_crop: false, require_annotated: false, expected_w: 300, expected_h: 400 }
+
+    let full_ack = "{\"ok\":true,\"path\":\"/tmp/a.png\",\"width\":300,\"height\":400,\"bytes\":1234,\"elapsed_ms\":4,\"cropped\":true,\"annotated\":true}\n"
+    assert verify_mirror_snapshot_reply(full_ack, want_both) == .Accepted { width: 300, height: 400, bytes: 1234 }
+
+    // Older mirror omits cropped and annotated fields; must reject with mirror_wrote_file: true.
+    let legacy_reply = "{\"ok\":true,\"path\":\"/tmp/a.png\",\"width\":1080,\"height\":2400,\"bytes\":9999,\"elapsed_ms\":4}\n"
+    assert verify_mirror_snapshot_reply(legacy_reply, want_ann) == .Rejected { mirror_wrote_file: true }
+    assert verify_mirror_snapshot_reply(legacy_reply, want_crop) == .Rejected { mirror_wrote_file: true }
+    assert verify_mirror_snapshot_reply(legacy_reply, want_both) == .Rejected { mirror_wrote_file: true }
+
+    // Explicit false acknowledgements must also reject when requested.
+    let unann = "{\"ok\":true,\"path\":\"/tmp/a.png\",\"width\":300,\"height\":400,\"bytes\":1234,\"cropped\":true,\"annotated\":false}"
+    assert verify_mirror_snapshot_reply(unann, want_both) == .Rejected { mirror_wrote_file: true }
+    let uncrop = "{\"ok\":true,\"path\":\"/tmp/a.png\",\"width\":300,\"height\":400,\"bytes\":1234,\"cropped\":false,\"annotated\":true}"
+    assert verify_mirror_snapshot_reply(uncrop, want_both) == .Rejected { mirror_wrote_file: true }
+
+    // Dimension mismatch or zero dimensions reject even when booleans are true.
+    let wrong_dim = "{\"ok\":true,\"path\":\"/tmp/a.png\",\"width\":1080,\"height\":2400,\"bytes\":9999,\"cropped\":true,\"annotated\":true}"
+    assert verify_mirror_snapshot_reply(wrong_dim, want_both) == .Rejected { mirror_wrote_file: true }
+    let zero_dim = "{\"ok\":true,\"path\":\"/tmp/a.png\",\"width\":0,\"height\":400,\"bytes\":0,\"cropped\":true,\"annotated\":true}"
+    assert verify_mirror_snapshot_reply(zero_dim, want_zero_w) == .Rejected { mirror_wrote_file: true }
+
+    // When neither crop nor annotation was required (e.g. empty UI tree), false flags are accepted if dims match.
+    let plain_ack = "{\"ok\":true,\"path\":\"/tmp/a.png\",\"width\":1080,\"height\":2400,\"bytes\":9999,\"cropped\":false,\"annotated\":false}"
+    assert verify_mirror_snapshot_reply(plain_ack, want_plain) == .Accepted { width: 1080, height: 2400, bytes: 9999 }
+
+    // Error replies and malformed JSON do not claim mirror_wrote_file.
+    assert verify_mirror_snapshot_reply("{\"ok\":false,\"error\":\"no frame\"}", want_both) == .Rejected { mirror_wrote_file: false }
+    assert verify_mirror_snapshot_reply("{bad", want_both) == .Rejected { mirror_wrote_file: false }
+    assert verify_mirror_snapshot_reply("{\"ok\":true,\"width\":300,\"height\":400} trailing", want_dim) == .Rejected { mirror_wrote_file: false }
+}
+
+test "M5 validate_shot_output_format rejects webp with annotate or diff-against" {
+    assert validate_shot_output_format("webp", true, "") is .Err(_)
+    assert validate_shot_output_format("webp", false, "/tmp/prev.png") is .Err(_)
+    assert validate_shot_output_format("webp", true, "/tmp/prev.png") is .Err(_)
+    assert validate_shot_output_format("webp", false, "") is .Ok(())
+    assert validate_shot_output_format("png", true, "/tmp/prev.png") is .Ok(())
+    assert validate_shot_output_format("jpeg", true, "/tmp/prev.png") is .Ok(())
+}

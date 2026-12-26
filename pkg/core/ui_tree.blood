@@ -1,0 +1,1430 @@
+namespace hydraulics.core
+
+const MAX_UI_PARSE_DEPTH: u64 = 64
+const MAX_UI_PARSE_NODES: u64 = 20_000
+const MAX_UI_KEYS_PER_OBJ: u64 = 64
+const MAX_BATCH_STEPS: u64 = 32
+const MAX_BATCH_JSON_BYTES: u64 = 65_536
+const MAX_BATCH_JSON_DEPTH: u64 = 16
+const MAX_BATCH_URL_BYTES: u64 = 4_096
+const MAX_BATCH_TEXT_BYTES: u64 = 4_096
+const MAX_BATCH_PKG_BYTES: u64 = 255
+
+/// Compacted representation of one meaningful Android accessibility UI element.
+@derive(Eq, Show)
+pub struct UiElement {
+    pub ref_id: str = ""
+    pub class_name: str = ""
+    pub package_name: str = ""
+    pub text: str = ""
+    pub content_desc: str = ""
+    pub resource_id: str = ""
+    pub left: i32 = 0
+    pub top: i32 = 0
+    pub right: i32 = 0
+    pub bottom: i32 = 0
+    pub clickable: bool = false
+    pub scrollable: bool = false
+    pub enabled: bool = true
+    pub focused: bool = false
+    pub selected: bool = false
+    pub checked: bool = false
+    pub editable: bool = false
+}
+
+/// Flattened, deterministically ref-indexed UI tree produced from full or compact JSON.
+@derive(Eq, Show)
+pub struct CompactUiTree {
+    pub display_id: u32 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub snapshot_id: str = ""
+    pub truncated: bool = false
+    pub elements: Vec<UiElement> = []
+}
+
+/// Result of strictly validating a `HYD1_RPC_BATCH` steps payload before dispatch.
+@derive(Eq, Show)
+pub struct BatchValidationResult {
+    pub step_count: u64 = 0
+    pub has_mutating: bool = false
+    pub normalized_steps_json: str = "[]"
+}
+
+/// Validates canonical `@eN` element ref syntax (`@e1`, `@e2`, ...; positive decimal `u32`).
+pub fn is_valid_ui_ref(s: str) -> bool {
+    let n = s.len()
+    if n < 3 || n > 12 {
+        return false
+    }
+    if s.byte(0) != '@' || s.byte(1) != 'e' {
+        return false
+    }
+    let first = s.byte(2)
+    if first < '1' || first > '9' {
+        return false
+    }
+    let acc: u64 = 0
+    for i in 2..n {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+        acc = acc * 10 + (b - '0').to_u64()
+        if acc > 0x7FFF_FFFFu64 {
+            return false
+        }
+    }
+    true
+}
+
+/// Deterministic meaningful-node filter matching Android `ShimLogic.isMeaningfulUiNode`.
+pub fn is_meaningful_ui_node(el: UiElement) -> bool {
+    if el.right <= el.left || el.bottom <= el.top {
+        return false
+    }
+    el.clickable
+        || el.scrollable
+        || el.editable
+        || el.focused
+        || el.selected
+        || el.checked
+        || !el.text.trim().is_empty()
+        || !el.content_desc.trim().is_empty()
+        || !el.resource_id.trim().is_empty()
+}
+
+priv fn push_unique_json_key(mut seen: Vec<str>, move key: str, ctx: str) -> Result<(), str> {
+    for existing in seen {
+        if existing == key {
+            return .Err("duplicate JSON key '$key' in $ctx")
+        }
+    }
+    if seen.len() >= MAX_UI_KEYS_PER_OBJ {
+        return .Err("too many JSON keys in $ctx")
+    }
+    seen.push(key)
+    .Ok(())
+}
+
+priv fn i64_to_i32_checked(v: i64, label: str) -> Result<i32, str> {
+    if v < -2_147_483_648 || v > 2_147_483_647 {
+        return .Err("field $label out of 32-bit signed integer range")
+    }
+    .Ok(v.to_i32())
+}
+
+priv fn u64_to_u32_checked(v: u64, label: str) -> Result<u32, str> {
+    if v > 0xFFFF_FFFFu64 {
+        return .Err("field $label out of 32-bit unsigned integer range")
+    }
+    .Ok(v.to_u32())
+}
+
+priv fn parse_bounds_array(mut c: std.json.Cursor) -> Result<(i32, i32, i32, i32), str> {
+    let k = c.kind() catch {
+        std.json.Bad { .. } => return .Err("malformed bounds array"),
+    }
+    if !(k is .Array) {
+        return .Err("bounds must be a JSON array")
+    }
+    let vals: Vec<i32> = []
+    loop {
+        let elem_opt = c.next_elem() catch {
+            std.json.Bad { .. } => return .Err("malformed bounds array"),
+        }
+        let .Some(ec) = elem_opt else { break }
+        if vals.len() >= 4 {
+            return .Err("bounds array must have exactly 4 integers")
+        }
+        let v = ec.as_i64() catch {
+            std.json.Bad { .. } => return .Err("bounds elements must be integers"),
+        }
+        vals.push(i64_to_i32_checked(v, "bounds")?)
+    }
+    if vals.len() != 4 {
+        return .Err("bounds array must have exactly 4 integers")
+    }
+    .Ok((vals[0], vals[1], vals[2], vals[3]))
+}
+
+priv fn allocate_next_ref(mut next_ref: u64, mut used_refs: Set<str>) -> str {
+    loop {
+        let candidate = "@e$next_ref"
+        next_ref += 1
+        if !used_refs.contains(candidate) {
+            let _ = used_refs.insert(candidate.clone())
+            return candidate
+        }
+    }
+}
+
+priv fn parse_ui_node_dfs(
+    mut c: std.json.Cursor,
+    depth: u64,
+    mut visited: u64,
+    mut next_ref: u64,
+    mut used_refs: Set<str>,
+    mut out: Vec<UiElement>,
+    allow_children: bool,
+) -> Result<(), str> {
+    if depth > MAX_UI_PARSE_DEPTH {
+        return .Err("UI tree nesting exceeds $MAX_UI_PARSE_DEPTH")
+    }
+    if visited >= MAX_UI_PARSE_NODES {
+        return .Err("UI tree exceeds $MAX_UI_PARSE_NODES nodes")
+    }
+    visited += 1
+    let kind = c.kind() catch {
+        std.json.Bad { .. } => return .Err("malformed UI node"),
+    }
+    if !(kind is .Object) {
+        return .Err("UI node must be a JSON object")
+    }
+    let seen: Vec<str> = []
+    let el = UiElement {}
+    let has_bounds = false
+    let children_raw_opt: Option<Vec<u8>> = .None
+
+    loop {
+        let field_opt = c.next_field() catch {
+            std.json.Bad { .. } => return .Err("malformed UI node field"),
+        }
+        let .Some(f) = field_opt else { break }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .Err("malformed UI node key"),
+        }
+        push_unique_json_key(mut seen, key.clone(), "UI node")?
+        match key {
+            "ref" => {
+                el.ref_id = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("UI node ref must be a string"),
+                }
+            }
+            "class" => {
+                el.class_name = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("UI node class must be a string"),
+                }
+            }
+            "package" => {
+                el.package_name = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("UI node package must be a string"),
+                }
+            }
+            "text" => {
+                el.text = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("UI node text must be a string"),
+                }
+            }
+            "content_desc" => {
+                el.content_desc = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("UI node content_desc must be a string"),
+                }
+            }
+            "resource_id" => {
+                el.resource_id = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("UI node resource_id must be a string"),
+                }
+            }
+            "bounds" => {
+                let (l, t, r, b) = parse_bounds_array(mut f.value)?
+                el.left = l
+                el.top = t
+                el.right = r
+                el.bottom = b
+                has_bounds = true
+            }
+            "clickable" => {
+                el.clickable = f.value.as_bool() catch {
+                    std.json.Bad { .. } => return .Err("UI node clickable must be a boolean"),
+                }
+            }
+            "scrollable" => {
+                el.scrollable = f.value.as_bool() catch {
+                    std.json.Bad { .. } => return .Err("UI node scrollable must be a boolean"),
+                }
+            }
+            "enabled" => {
+                el.enabled = f.value.as_bool() catch {
+                    std.json.Bad { .. } => return .Err("UI node enabled must be a boolean"),
+                }
+            }
+            "focused" => {
+                el.focused = f.value.as_bool() catch {
+                    std.json.Bad { .. } => return .Err("UI node focused must be a boolean"),
+                }
+            }
+            "selected" => {
+                el.selected = f.value.as_bool() catch {
+                    std.json.Bad { .. } => return .Err("UI node selected must be a boolean"),
+                }
+            }
+            "checked" => {
+                el.checked = f.value.as_bool() catch {
+                    std.json.Bad { .. } => return .Err("UI node checked must be a boolean"),
+                }
+            }
+            "editable" => {
+                el.editable = f.value.as_bool() catch {
+                    std.json.Bad { .. } => return .Err("UI node editable must be a boolean"),
+                }
+            }
+            "children" => {
+                if allow_children {
+                    let raw_ch = f.value.raw() catch {
+                        std.json.Bad { .. } => return .Err("malformed UI node children"),
+                    }
+                    let copy_buf = std.bytes.Bytes.with_capacity(raw_ch.len())
+                    copy_buf.push_bytes(raw_ch)
+                    children_raw_opt = .Some(std.bytes.Bytes.into_vec(move copy_buf))
+                    f.value.skip_value() catch {
+                        std.json.Bad { .. } => return .Err("malformed UI node children"),
+                    }
+                } else {
+                    f.value.skip_value() catch {
+                        std.json.Bad { .. } => return .Err("malformed UI node children"),
+                    }
+                }
+            }
+            _ => {
+                f.value.skip_value() catch {
+                    std.json.Bad { .. } => return .Err("malformed UI node field value"),
+                }
+            }
+        }
+    }
+
+    if has_bounds && is_meaningful_ui_node(el) {
+        if el.ref_id.is_empty() {
+            el.ref_id = allocate_next_ref(mut next_ref, mut used_refs)
+        } else {
+            let _ = used_refs.insert(el.ref_id.clone())
+        }
+        out.push(move el)
+    }
+
+    if move children_raw_opt is .Some(ch_bytes) {
+        let cc = std.json.Cursor.new(ch_bytes.view_of())
+        let ck = cc.kind() catch {
+            std.json.Bad { .. } => return .Err("UI node children must be an array"),
+        }
+        if !(ck is .Array) {
+            return .Err("UI node children must be a JSON array")
+        }
+        loop {
+            let child_opt = cc.next_elem() catch {
+                std.json.Bad { .. } => return .Err("malformed UI node children array"),
+            }
+            let .Some(child_c) = child_opt else { break }
+            parse_ui_node_dfs(
+                mut child_c,
+                depth + 1,
+                mut visited,
+                mut next_ref,
+                mut used_refs,
+                mut out,
+                true,
+            )?
+        }
+    }
+    .Ok(())
+}
+
+priv fn collect_existing_refs(mut c: std.json.Cursor, depth: u64, mut used: Set<str>) -> Result<(), str> {
+    if depth > MAX_UI_PARSE_DEPTH {
+        return .Err("UI tree nesting exceeds $MAX_UI_PARSE_DEPTH")
+    }
+    let kind = c.kind() catch {
+        std.json.Bad { .. } => return .Err("malformed UI node"),
+    }
+    if !(kind is .Object) {
+        return .Ok(())
+    }
+    loop {
+        let field_opt = c.next_field() catch {
+            std.json.Bad { .. } => return .Err("malformed UI node field"),
+        }
+        let .Some(f) = field_opt else { break }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .Err("malformed UI node key"),
+        }
+        if key == "ref" {
+            let r = f.value.as_str() catch {
+                std.json.Bad { .. } => return .Err("UI node ref must be a string"),
+            }
+            if !r.is_empty() {
+                let _ = used.insert(r)
+            }
+        } else if key == "children" {
+            let ck = f.value.kind() catch {
+                std.json.Bad { .. } => return .Err("malformed UI node children"),
+            }
+            if ck is .Array {
+                loop {
+                    let elem_opt = f.value.next_elem() catch {
+                        std.json.Bad { .. } => return .Err("malformed UI node children array"),
+                    }
+                    let .Some(ec) = elem_opt else { break }
+                    collect_existing_refs(mut ec, depth + 1, mut used)?
+                }
+            }
+        } else {
+            f.value.skip_value() catch {
+                std.json.Bad { .. } => return .Err("malformed UI node value"),
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Parses either a full UI tree (`"roots": [...]`) or a compact UI tree (`"elements": [...]`)
+/// into a flattened `CompactUiTree` with deterministic `@eN` refs for meaningful nodes.
+pub fn parse_ui_tree_elements(raw_json: str) -> Result<CompactUiTree, str> {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() {
+        return .Err("UI tree JSON is empty")
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let root_kind = c.kind() catch {
+        std.json.Bad { .. } => return .Err("malformed UI tree JSON"),
+    }
+    if !(root_kind is .Object) {
+        return .Err("UI tree JSON must be an object")
+    }
+
+    let seen: Vec<str> = []
+    let tree = CompactUiTree {}
+    let roots_raw_opt: Option<Vec<u8>> = .None
+    let elems_raw_opt: Option<Vec<u8>> = .None
+    let has_roots = false
+    let has_elements = false
+
+    loop {
+        let field_opt = c.next_field() catch {
+            std.json.Bad { .. } => return .Err("malformed UI tree JSON field"),
+        }
+        let .Some(f) = field_opt else { break }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .Err("malformed UI tree JSON key"),
+        }
+        push_unique_json_key(mut seen, key.clone(), "UI tree root")?
+        match key {
+            "display_id" => {
+                let v = f.value.as_u64() catch {
+                    std.json.Bad { .. } => return .Err("display_id must be a non-negative integer"),
+                }
+                tree.display_id = u64_to_u32_checked(v, "display_id")?
+            }
+            "width" => {
+                let v = f.value.as_u64() catch {
+                    std.json.Bad { .. } => return .Err("width must be a non-negative integer"),
+                }
+                tree.width = u64_to_u32_checked(v, "width")?
+            }
+            "height" => {
+                let v = f.value.as_u64() catch {
+                    std.json.Bad { .. } => return .Err("height must be a non-negative integer"),
+                }
+                tree.height = u64_to_u32_checked(v, "height")?
+            }
+            "snapshot_id" => {
+                tree.snapshot_id = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("snapshot_id must be a string"),
+                }
+            }
+            "truncated" => {
+                tree.truncated = f.value.as_bool() catch {
+                    std.json.Bad { .. } => return .Err("truncated must be a boolean"),
+                }
+            }
+            "roots" => {
+                has_roots = true
+                let raw_r = f.value.raw() catch {
+                    std.json.Bad { .. } => return .Err("malformed roots array"),
+                }
+                let copy_buf = std.bytes.Bytes.with_capacity(raw_r.len())
+                copy_buf.push_bytes(raw_r)
+                roots_raw_opt = .Some(std.bytes.Bytes.into_vec(move copy_buf))
+                f.value.skip_value() catch {
+                    std.json.Bad { .. } => return .Err("malformed roots array"),
+                }
+            }
+            "elements" => {
+                has_elements = true
+                let raw_e = f.value.raw() catch {
+                    std.json.Bad { .. } => return .Err("malformed elements array"),
+                }
+                let copy_buf = std.bytes.Bytes.with_capacity(raw_e.len())
+                copy_buf.push_bytes(raw_e)
+                elems_raw_opt = .Some(std.bytes.Bytes.into_vec(move copy_buf))
+                f.value.skip_value() catch {
+                    std.json.Bad { .. } => return .Err("malformed elements array"),
+                }
+            }
+            _ => {
+                f.value.skip_value() catch {
+                    std.json.Bad { .. } => return .Err("malformed UI tree field value"),
+                }
+            }
+        }
+    }
+    if !c.at_end() {
+        return .Err("trailing data after UI tree JSON object")
+    }
+    if !has_roots && !has_elements {
+        return .Err("UI tree JSON must contain 'roots' or 'elements'")
+    }
+
+    let used_refs: Set<str> = Set.new()
+    let visited: u64 = 0
+    let next_ref: u64 = 1
+    let elements: Vec<UiElement> = []
+
+    if has_elements {
+        let .Some(elems_bytes) = move elems_raw_opt else {
+            return .Err("missing elements array")
+        }
+        let ec_arr = std.json.Cursor.new(elems_bytes.view_of())
+        let ek = ec_arr.kind() catch {
+            std.json.Bad { .. } => return .Err("elements must be a JSON array"),
+        }
+        if !(ek is .Array) {
+            return .Err("elements must be a JSON array")
+        }
+        // Pre-pass reserves any server-assigned refs so synthesized refs never collide.
+        let scan_arr = std.json.Cursor.new(elems_bytes.view_of())
+        loop {
+            let elem_opt = scan_arr.next_elem() catch {
+                std.json.Bad { .. } => return .Err("malformed elements array"),
+            }
+            let .Some(sc) = elem_opt else { break }
+            collect_existing_refs(mut sc, 0, mut used_refs)?
+        }
+        loop {
+            let elem_opt = ec_arr.next_elem() catch {
+                std.json.Bad { .. } => return .Err("malformed elements array"),
+            }
+            let .Some(ec) = elem_opt else { break }
+            parse_ui_node_dfs(mut ec, 0, mut visited, mut next_ref, mut used_refs, mut elements, false)?
+        }
+    } else {
+        let .Some(roots_bytes) = move roots_raw_opt else {
+            return .Err("missing roots array")
+        }
+        let rc_arr = std.json.Cursor.new(roots_bytes.view_of())
+        let rk = rc_arr.kind() catch {
+            std.json.Bad { .. } => return .Err("roots must be a JSON array"),
+        }
+        if !(rk is .Array) {
+            return .Err("roots must be a JSON array")
+        }
+        let scan_arr = std.json.Cursor.new(roots_bytes.view_of())
+        loop {
+            let elem_opt = scan_arr.next_elem() catch {
+                std.json.Bad { .. } => return .Err("malformed roots array"),
+            }
+            let .Some(sc) = elem_opt else { break }
+            collect_existing_refs(mut sc, 0, mut used_refs)?
+        }
+        loop {
+            let elem_opt = rc_arr.next_elem() catch {
+                std.json.Bad { .. } => return .Err("malformed roots array"),
+            }
+            let .Some(rc) = elem_opt else { break }
+            parse_ui_node_dfs(mut rc, 0, mut visited, mut next_ref, mut used_refs, mut elements, true)?
+        }
+    }
+    tree.elements = move elements
+    .Ok(move tree)
+}
+
+priv fn write_compact_element(mut w: std.json.Writer, el: UiElement) {
+    w.begin_object()
+    w.field_str("ref", el.ref_id)
+    if !el.class_name.is_empty() {
+        w.field_str("class", el.class_name)
+    }
+    if !el.package_name.is_empty() {
+        w.field_str("package", el.package_name)
+    }
+    if !el.text.is_empty() {
+        w.field_str("text", el.text)
+    }
+    if !el.content_desc.is_empty() {
+        w.field_str("content_desc", el.content_desc)
+    }
+    if !el.resource_id.is_empty() {
+        w.field_str("resource_id", el.resource_id)
+    }
+    w.key("bounds")
+    w.begin_array()
+    w.i64(el.left.to_i64())
+    w.i64(el.top.to_i64())
+    w.i64(el.right.to_i64())
+    w.i64(el.bottom.to_i64())
+    w.end_array()
+    if el.clickable { w.field_bool("clickable", true) }
+    if el.scrollable { w.field_bool("scrollable", true) }
+    if !el.enabled { w.field_bool("enabled", false) }
+    if el.focused { w.field_bool("focused", true) }
+    if el.selected { w.field_bool("selected", true) }
+    if el.checked { w.field_bool("checked", true) }
+    if el.editable { w.field_bool("editable", true) }
+    w.end_object()
+}
+
+/// Converts a full or compact UI tree JSON document into canonical compact JSON,
+/// pruning empty wrapper nodes and omitting default fields (`""`, `false`, `"enabled":true`).
+pub fn compact_ui_tree_json(raw_json: str) -> Result<str, str> {
+    let tree = parse_ui_tree_elements(raw_json)?
+    let w = std.json.Writer.with_capacity(256 + tree.elements.len() * 96)
+    w.begin_object()
+    w.field_u64("display_id", tree.display_id.to_u64())
+    w.field_u64("width", tree.width.to_u64())
+    w.field_u64("height", tree.height.to_u64())
+    w.field_str("snapshot_id", tree.snapshot_id)
+    w.field_bool("compact", true)
+    w.field_u64("node_count", tree.elements.len())
+    w.field_bool("truncated", tree.truncated)
+    w.key("elements")
+    w.begin_array()
+    for el in tree.elements {
+        write_compact_element(mut w, el)
+    }
+    w.end_array()
+    w.end_object()
+    .Ok(w.finish())
+}
+
+priv fn stable_node_key(el: UiElement, mut seen: Map<str, u64>) -> str {
+    let base = if !el.resource_id.is_empty() || !el.text.is_empty() || !el.content_desc.is_empty() {
+        "${el.resource_id}|${el.class_name}|${el.text}|${el.content_desc}"
+    } else {
+        "pos:${el.class_name}|${el.left},${el.top},${el.right},${el.bottom}"
+    }
+    let occ = seen.lookup(base).unwrap_or(0)
+    let _ = seen.insert(base.clone(), occ + 1)
+    "$base#$occ"
+}
+
+priv fn element_has_changes(prev: UiElement, curr: UiElement) -> bool {
+    prev.left != curr.left
+        || prev.top != curr.top
+        || prev.right != curr.right
+        || prev.bottom != curr.bottom
+        || prev.package_name != curr.package_name
+        || prev.clickable != curr.clickable
+        || prev.scrollable != curr.scrollable
+        || prev.enabled != curr.enabled
+        || prev.focused != curr.focused
+        || prev.selected != curr.selected
+        || prev.checked != curr.checked
+        || prev.editable != curr.editable
+}
+
+priv fn write_element_changes(mut w: std.json.Writer, prev: UiElement, curr: UiElement) {
+    w.begin_object()
+    if prev.left != curr.left
+        || prev.top != curr.top
+        || prev.right != curr.right
+        || prev.bottom != curr.bottom
+    {
+        w.key("bounds")
+        w.begin_array()
+        w.i64(curr.left.to_i64())
+        w.i64(curr.top.to_i64())
+        w.i64(curr.right.to_i64())
+        w.i64(curr.bottom.to_i64())
+        w.end_array()
+    }
+    if prev.package_name != curr.package_name { w.field_str("package", curr.package_name) }
+    if prev.clickable != curr.clickable { w.field_bool("clickable", curr.clickable) }
+    if prev.scrollable != curr.scrollable { w.field_bool("scrollable", curr.scrollable) }
+    if prev.enabled != curr.enabled { w.field_bool("enabled", curr.enabled) }
+    if prev.focused != curr.focused { w.field_bool("focused", curr.focused) }
+    if prev.selected != curr.selected { w.field_bool("selected", curr.selected) }
+    if prev.checked != curr.checked { w.field_bool("checked", curr.checked) }
+    if prev.editable != curr.editable { w.field_bool("editable", curr.editable) }
+    w.end_object()
+}
+
+/// Computes a structural delta between `prev_json` and `curr_json` using compacted elements
+/// keyed by stable identity (`resource_id`, `class`, `text`, `content_desc`, occurrence) with
+/// position fallback. Returns `{"changed":false}` when identical.
+pub fn diff_ui_trees_json(prev_json: str, curr_json: str) -> Result<str, str> {
+    let prev = parse_ui_tree_elements(prev_json)?
+    let curr = parse_ui_tree_elements(curr_json)?
+
+    let prev_seen: Map<str, u64> = Map.new()
+    let prev_map: Map<str, UiElement> = Map.new()
+    let prev_keys: Vec<str> = []
+    for el in prev.elements {
+        let key = stable_node_key(el, mut prev_seen)
+        prev_keys.push(key.clone())
+        let _ = prev_map.insert(key, el.clone())
+    }
+
+    let curr_seen: Map<str, u64> = Map.new()
+    let curr_keys_set: Set<str> = Set.new()
+    let added: Vec<UiElement> = []
+    let mod_prev: Vec<UiElement> = []
+    let mod_curr: Vec<UiElement> = []
+
+    for el in curr.elements {
+        let key = stable_node_key(el, mut curr_seen)
+        let _ = curr_keys_set.insert(key.clone())
+        match prev_map.lookup(key) {
+            .None => added.push(el.clone())
+            .Some(old_el) => {
+                if element_has_changes(old_el, el) {
+                    mod_prev.push(old_el.clone())
+                    mod_curr.push(el.clone())
+                }
+            }
+        }
+    }
+
+    let removed: Vec<UiElement> = []
+    for key in prev_keys {
+        if !curr_keys_set.contains(key) {
+            if prev_map.lookup(key) is .Some(old_el) {
+                removed.push(old_el.clone())
+            }
+        }
+    }
+
+    if added.is_empty() && removed.is_empty() && mod_curr.is_empty() {
+        return .Ok("{\"changed\":false}")
+    }
+
+    let w = std.json.Writer.with_capacity(256 + (added.len() + removed.len() + mod_curr.len()) * 112)
+    w.begin_object()
+    w.field_bool("changed", true)
+    w.field_str("snapshot_id", curr.snapshot_id)
+    w.field_str("prev_snapshot_id", prev.snapshot_id)
+    w.key("added")
+    w.begin_array()
+    for el in added {
+        write_compact_element(mut w, el)
+    }
+    w.end_array()
+    w.key("removed")
+    w.begin_array()
+    for el in removed {
+        write_compact_element(mut w, el)
+    }
+    w.end_array()
+    w.key("modified")
+    w.begin_array()
+    for i in 0..mod_curr.len() {
+        let old_el = mod_prev[i]
+        let new_el = mod_curr[i]
+        w.begin_object()
+        w.field_str("ref", new_el.ref_id)
+        w.field_str("prev_ref", old_el.ref_id)
+        w.key("changes")
+        write_element_changes(mut w, old_el, new_el)
+        w.key("element")
+        write_compact_element(mut w, new_el)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    .Ok(w.finish())
+}
+
+/// Resolves an element ref (`"@eN"`) inside a `CompactUiTree`.
+pub fn find_ui_element_by_ref(tree: CompactUiTree, ref_id: str) -> Option<UiElement> {
+    for el in tree.elements {
+        if el.ref_id == ref_id {
+            return .Some(el.clone())
+        }
+    }
+    .None
+}
+
+priv fn batch_has_no_ascii_ctrl(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7f {
+            return false
+        }
+    }
+    true
+}
+
+priv fn batch_has_no_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn batch_is_valid_package(s: str) -> bool {
+    let n = s.len()
+    if n == 0 || n > MAX_BATCH_PKG_BYTES {
+        return false
+    }
+    if s.byte(0) == '.' || s.byte(n - 1) == '.' {
+        return false
+    }
+    let prev_dot = false
+    for i in 0..n {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '.'
+        if !ok {
+            return false
+        }
+        if b == '.' {
+            if prev_dot { return false }
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+    }
+    true
+}
+
+priv fn check_nested_no_dup_keys(mut c: std.json.Cursor, depth: u64) -> Result<(), str> {
+    if depth > MAX_BATCH_JSON_DEPTH {
+        return .Err("batch JSON nesting exceeds $MAX_BATCH_JSON_DEPTH")
+    }
+    let k = c.kind() catch {
+        std.json.Bad { .. } => return .Err("malformed batch JSON value"),
+    }
+    match k {
+        .Object => {
+            let seen: Vec<str> = []
+            loop {
+                let fo = c.next_field() catch {
+                    std.json.Bad { .. } => return .Err("malformed batch JSON object"),
+                }
+                let .Some(f) = fo else { break }
+                let key = f.key_str() catch {
+                    std.json.Bad { .. } => return .Err("malformed batch JSON key"),
+                }
+                push_unique_json_key(mut seen, key, "batch object")?
+                check_nested_no_dup_keys(mut f.value, depth + 1)?
+            }
+        }
+        .Array => {
+            loop {
+                let eo = c.next_elem() catch {
+                    std.json.Bad { .. } => return .Err("malformed batch JSON array"),
+                }
+                let .Some(ec) = eo else { break }
+                check_nested_no_dup_keys(mut ec, depth + 1)?
+            }
+        }
+        _ => {
+            c.skip_value() catch {
+                std.json.Bad { .. } => return .Err("malformed batch JSON scalar"),
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn validate_selector_object(mut c: std.json.Cursor, step_idx: u64) -> Result<(), str> {
+    let k = c.kind() catch {
+        std.json.Bad { .. } => return .Err("batch step $step_idx field selector must be a JSON object"),
+    }
+    if !(k is .Object) {
+        return .Err("batch step $step_idx field selector must be a JSON object")
+    }
+    let seen: Vec<str> = []
+    let count: u32 = 0
+    let has_ref = false
+    let has_snapshot_id = false
+    let index_val: i64 = 0
+    loop {
+        let fo = c.next_field() catch {
+            std.json.Bad { .. } => return .Err("batch step $step_idx malformed selector object"),
+        }
+        let .Some(f) = fo else { break }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .Err("batch step $step_idx malformed selector key"),
+        }
+        push_unique_json_key(mut seen, key.clone(), "batch step $step_idx selector")?
+        match key {
+            "ref" => {
+                let rv = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx selector.ref must be a string"),
+                }
+                if !is_valid_ui_ref(rv) {
+                    return .Err("batch step $step_idx has invalid selector.ref '$rv' (expected @eN)")
+                }
+                has_ref = true
+                count += 1
+            }
+            "snapshot_id" => {
+                let sid = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx selector.snapshot_id must be a string"),
+                }
+                if sid.is_empty() || sid.len() > 64 || !batch_has_no_ascii_ctrl(sid) {
+                    return .Err("batch step $step_idx has invalid selector.snapshot_id")
+                }
+                has_snapshot_id = true
+            }
+            "text" | "text_contains" | "resource_id" | "content_desc" | "class_name" => {
+                let _ = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx selector.$key must be a string"),
+                }
+                count += 1
+            }
+            "index" => {
+                let iv = f.value.as_i64() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx selector.index must be an integer"),
+                }
+                if iv < 0 || iv > 10_000 {
+                    return .Err("batch step $step_idx has invalid selector.index $iv")
+                }
+                index_val = iv
+            }
+            "clickable" | "enabled" => {
+                let _ = f.value.as_bool() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx selector.$key must be a boolean"),
+                }
+                count += 1
+            }
+            _ => return .Err("batch step $step_idx unknown selector field '$key'"),
+        }
+    }
+    if has_snapshot_id && !has_ref {
+        return .Err("batch step $step_idx selector.snapshot_id requires selector.ref")
+    }
+    if has_ref && index_val > 0 {
+        return .Err("batch step $step_idx selector.ref cannot be combined with index > 0")
+    }
+    if count == 0 {
+        return .Err("batch step $step_idx selector requires at least one predicate")
+    }
+    .Ok(())
+}
+
+priv fn validate_batch_step(mut c: std.json.Cursor, step_idx: u64) -> Result<(bool, str), str> {
+    let kind = c.kind() catch {
+        std.json.Bad { .. } => return .Err("batch step $step_idx must be a JSON object"),
+    }
+    if !(kind is .Object) {
+        return .Err("batch step $step_idx must be a JSON object")
+    }
+    let raw_bytes = c.raw() catch {
+        std.json.Bad { .. } => return .Err("malformed batch step $step_idx"),
+    }
+    let raw_str = std.text.from_utf8_slice(raw_bytes) catch {
+        std.Malformed { .. } => return .Err("batch step $step_idx is not valid UTF-8"),
+    }
+
+    let seen: Vec<str> = []
+    let op = ""
+    let has_op = false
+    let action = ""
+    let has_action = false
+    let mode = ""
+    let has_mode = false
+    let has_x = false
+    let x_val: i64 = 0
+    let has_y = false
+    let y_val: i64 = 0
+    let has_x1 = false
+    let x1_val: i64 = 0
+    let has_y1 = false
+    let y1_val: i64 = 0
+    let has_x2 = false
+    let x2_val: i64 = 0
+    let has_y2 = false
+    let y2_val: i64 = 0
+    let has_dur = false
+    let dur_val: i64 = 0
+    let has_keycode = false
+    let keycode_val: i64 = 0
+    let has_key_name = false
+    let key_name_val = ""
+    let has_selector_obj = false
+    let has_text = false
+    let text_val = ""
+    let has_url = false
+    let url_val = ""
+    let has_pkg = false
+    let pkg_val = ""
+    let has_flat_selector = false
+    let has_value = false
+    let has_activity = false
+    let has_timeout_ms = false
+    let timeout_ms_val: i64 = 0
+    let has_quiet_ms = false
+    let quiet_ms_val: i64 = 0
+    let has_max_scrolls = false
+    let max_scrolls_val: i64 = 0
+    let has_direction = false
+    let direction_val = ""
+    let has_format = false
+    let format_val = ""
+    let has_quality = false
+    let quality_val: i64 = 0
+    let has_max_size = false
+    let max_size_val: i64 = 0
+    let has_max_depth = false
+    let max_depth_val: i64 = 0
+    let has_max_nodes = false
+    let max_nodes_val: i64 = 0
+    let has_condition = false
+    let condition_val = ""
+
+    loop {
+        let fo = c.next_field() catch {
+            std.json.Bad { .. } => return .Err("malformed batch step $step_idx"),
+        }
+        let .Some(f) = fo else { break }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .Err("malformed batch step $step_idx key"),
+        }
+        push_unique_json_key(mut seen, key.clone(), "batch step $step_idx")?
+        match key {
+            "op" => {
+                op = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx field op must be a string"),
+                }
+                has_op = true
+            }
+            "action" => {
+                action = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx field action must be a string"),
+                }
+                has_action = true
+            }
+            "mode" => {
+                mode = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx field mode must be a string"),
+                }
+                has_mode = true
+            }
+            "condition" => {
+                condition_val = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx field condition must be a string"),
+                }
+                has_condition = true
+            }
+            "x" => {
+                x_val = f.value.as_i64() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx field x must be an integer"),
+                }
+                has_x = true
+            }
+            "y" => {
+                y_val = f.value.as_i64() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx field y must be an integer"),
+                }
+                has_y = true
+            }
+            "x1" => {
+                x1_val = f.value.as_i64() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx field x1 must be an integer"),
+                }
+                has_x1 = true
+            }
+            "y1" => {
+                y1_val = f.value.as_i64() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx field y1 must be an integer"),
+                }
+                has_y1 = true
+            }
+            "x2" => {
+                x2_val = f.value.as_i64() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx field x2 must be an integer"),
+                }
+                has_x2 = true
+            }
+            "y2" => {
+                y2_val = f.value.as_i64() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx field y2 must be an integer"),
+                }
+                has_y2 = true
+            }
+            "duration_ms" => {
+                dur_val = f.value.as_i64() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx field duration_ms must be an integer"),
+                }
+                has_dur = true
+            }
+            "keycode" => {
+                keycode_val = f.value.as_i64() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx field keycode must be an integer"),
+                }
+                has_keycode = true
+            }
+            "key" => {
+                key_name_val = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx field key must be a string"),
+                }
+                has_key_name = true
+            }
+            "selector" => {
+                validate_selector_object(mut f.value, step_idx)?
+                has_selector_obj = true
+            }
+            "text" => {
+                text_val = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx field text must be a string"),
+                }
+                has_text = true
+            }
+            "text_contains" => {
+                let _ = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx field text_contains must be a string"),
+                }
+                has_flat_selector = true
+            }
+            "url" => {
+                url_val = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx field url must be a string"),
+                }
+                has_url = true
+            }
+            "package" => {
+                pkg_val = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx field package must be a string"),
+                }
+                has_pkg = true
+            }
+            "ref" | "snapshot_id" | "resource_id" | "content_desc" | "class_name" => {
+                let _ = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx field $key must be a string"),
+                }
+                has_flat_selector = true
+            }
+            "index" => {
+                let _ = f.value.as_i64() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx field index must be an integer"),
+                }
+                has_flat_selector = true
+            }
+            "clickable" | "enabled" => {
+                let _ = f.value.as_bool() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx field $key must be a boolean"),
+                }
+                has_flat_selector = true
+            }
+            "value" => {
+                let _ = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx field value must be a string"),
+                }
+                has_value = true
+            }
+            "activity" => {
+                let s = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx field activity must be a string"),
+                }
+                if s.is_empty() || !batch_has_no_ascii_ctrl(s) {
+                    return .Err("batch step $step_idx has invalid activity")
+                }
+                has_activity = true
+            }
+            "timeout_ms" => {
+                timeout_ms_val = f.value.as_i64() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx field timeout_ms must be an integer"),
+                }
+                has_timeout_ms = true
+            }
+            "quiet_ms" => {
+                quiet_ms_val = f.value.as_i64() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx field quiet_ms must be an integer"),
+                }
+                has_quiet_ms = true
+            }
+            "max_scrolls" => {
+                max_scrolls_val = f.value.as_i64() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx field max_scrolls must be an integer"),
+                }
+                has_max_scrolls = true
+            }
+            "direction" => {
+                direction_val = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx field direction must be a string"),
+                }
+                has_direction = true
+            }
+            "format" => {
+                format_val = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx field format must be a string"),
+                }
+                has_format = true
+            }
+            "quality" => {
+                quality_val = f.value.as_i64() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx field quality must be an integer"),
+                }
+                has_quality = true
+            }
+            "max_size" => {
+                max_size_val = f.value.as_i64() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx field max_size must be an integer"),
+                }
+                has_max_size = true
+            }
+            "max_depth" => {
+                max_depth_val = f.value.as_i64() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx field max_depth must be an integer"),
+                }
+                has_max_depth = true
+            }
+            "max_nodes" => {
+                max_nodes_val = f.value.as_i64() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx field max_nodes must be an integer"),
+                }
+                has_max_nodes = true
+            }
+            _ => {
+                check_nested_no_dup_keys(mut f.value, 2)?
+            }
+        }
+    }
+
+    if !has_op || op.is_empty() {
+        return .Err("batch step $step_idx missing required string field 'op'")
+    }
+
+    let mutating = match op {
+        "tap" => {
+            if !has_x || !has_y || x_val < 0 || y_val < 0 || x_val > 0x7FFF_FFFF || y_val > 0x7FFF_FFFF {
+                return .Err("batch step $step_idx (tap) requires non-negative integers x and y")
+            }
+            true
+        }
+        "swipe" => {
+            if !has_x1 || !has_y1 || !has_x2 || !has_y2
+                || x1_val < 0 || y1_val < 0 || x2_val < 0 || y2_val < 0
+                || x1_val > 0x7FFF_FFFF || y1_val > 0x7FFF_FFFF
+                || x2_val > 0x7FFF_FFFF || y2_val > 0x7FFF_FFFF
+            {
+                return .Err("batch step $step_idx (swipe) requires non-negative integers x1, y1, x2, y2")
+            }
+            if has_dur && (dur_val < 1 || dur_val > 5_000) {
+                return .Err("batch step $step_idx (swipe) duration_ms must be in 1..=5000")
+            }
+            true
+        }
+        "key" => {
+            if has_keycode == has_key_name {
+                return .Err("batch step $step_idx (key) requires exactly one of 'keycode' or 'key'")
+            }
+            if has_keycode && (keycode_val < 0 || keycode_val > 0x7FFF_FFFF) {
+                return .Err("batch step $step_idx (key) requires non-negative integer keycode")
+            }
+            if has_key_name && (key_name_val.is_empty() || !batch_has_no_ascii_ctrl(key_name_val)) {
+                return .Err("batch step $step_idx (key) requires non-empty key name")
+            }
+            true
+        }
+        "text" => {
+            if !has_text || text_val.is_empty() || text_val.len() > MAX_BATCH_TEXT_BYTES || !batch_has_no_nul(text_val) {
+                return .Err("batch step $step_idx (text) requires non-empty text (<= 4096 bytes, no NUL)")
+            }
+            true
+        }
+        "semantic" => {
+            if !has_action {
+                return .Err("batch step $step_idx (semantic) requires 'action'")
+            }
+            if action != "tap" && action != "long_press" && action != "fill" && action != "scroll_to" {
+                return .Err("batch step $step_idx (semantic) has invalid action '$action'")
+            }
+            if action == "fill" && !has_value {
+                return .Err("batch step $step_idx (semantic fill) requires string field 'value'")
+            }
+            if has_dur && (dur_val < 100 || dur_val > 5_000) {
+                return .Err("batch step $step_idx (semantic) duration_ms must be in 100..=5000")
+            }
+            if has_max_scrolls && (max_scrolls_val < 1 || max_scrolls_val > 20) {
+                return .Err("batch step $step_idx (semantic) max_scrolls must be in 1..=20")
+            }
+            if has_direction
+                && direction_val != "down"
+                && direction_val != "up"
+                && direction_val != "left"
+                && direction_val != "right"
+            {
+                return .Err("batch step $step_idx (semantic) invalid direction '$direction_val'")
+            }
+            if has_flat_selector || has_text {
+                return .Err("batch step $step_idx (semantic) selector fields must be nested under 'selector'")
+            }
+            if !has_selector_obj {
+                return .Err("batch step $step_idx (semantic) requires 'selector' object")
+            }
+            true
+        }
+        "open" => {
+            if !has_url || url_val.is_empty() || url_val.len() > MAX_BATCH_URL_BYTES || !batch_has_no_ascii_ctrl(url_val) {
+                return .Err("batch step $step_idx (open) requires valid non-empty url (<= 4096 bytes)")
+            }
+            true
+        }
+        "launch" => {
+            if !has_pkg || !batch_is_valid_package(pkg_val) {
+                return .Err("batch step $step_idx (launch) requires valid Android package name")
+            }
+            true
+        }
+        "wait" => {
+            if !has_mode || (mode != "for" && mode != "idle" && mode != "change") {
+                return .Err("batch step $step_idx (wait) requires mode in 'for', 'idle', or 'change'")
+            }
+            if has_timeout_ms && (timeout_ms_val < 1 || timeout_ms_val > 30_000) {
+                return .Err("batch step $step_idx (wait) timeout_ms must be in 1..=30000")
+            }
+            if has_quiet_ms && (quiet_ms_val < 10 || quiet_ms_val > 10_000) {
+                return .Err("batch step $step_idx (wait) quiet_ms must be in 10..=10000")
+            }
+            if has_condition
+                && condition_val != "present"
+                && condition_val != "gone"
+                && condition_val != "enabled"
+                && condition_val != "focused"
+            {
+                return .Err("batch step $step_idx (wait) invalid condition '$condition_val'")
+            }
+            if has_flat_selector || has_text {
+                return .Err("batch step $step_idx (wait) selector fields must be nested under 'selector'")
+            }
+            if mode == "for" && !has_selector_obj && !has_activity {
+                return .Err("batch step $step_idx (wait for) requires 'selector' or 'activity'")
+            }
+            false
+        }
+        "ui" => {
+            if has_max_depth && (max_depth_val < 1 || max_depth_val > 60) {
+                return .Err("batch step $step_idx (ui) max_depth must be in 1..=60")
+            }
+            if has_max_nodes && (max_nodes_val < 1 || max_nodes_val > 10_000) {
+                return .Err("batch step $step_idx (ui) max_nodes must be in 1..=10000")
+            }
+            false
+        }
+        "shot" => {
+            if has_format && format_val != "png" && format_val != "jpeg" && format_val != "webp" {
+                return .Err("batch step $step_idx (shot) format must be png, jpeg, or webp")
+            }
+            if has_quality && (quality_val < 1 || quality_val > 100) {
+                return .Err("batch step $step_idx (shot) quality must be in 1..=100")
+            }
+            if has_max_size && (max_size_val < 0 || max_size_val > 65_535) {
+                return .Err("batch step $step_idx (shot) max_size must be in 0..=65535")
+            }
+            false
+        }
+        _ => return .Err("batch step $step_idx has unsupported op '$op'"),
+    }
+    .Ok((mutating, raw_str))
+}
+
+/// Strictly validates a `HYD1_RPC_BATCH` steps document accepting either `[...]` or `{"steps":[...]}`.
+/// Rejects duplicate keys, empty arrays, `> 32` steps, unsupported ops, and missing required fields.
+pub fn validate_batch_steps_json(raw_json: str) -> Result<BatchValidationResult, str> {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() {
+        return .Err("batch steps JSON is empty")
+    }
+    if trimmed.len() > MAX_BATCH_JSON_BYTES {
+        return .Err("batch steps JSON exceeds $MAX_BATCH_JSON_BYTES bytes")
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let root_kind = c.kind() catch {
+        std.json.Bad { .. } => return .Err("malformed batch steps JSON"),
+    }
+    let steps_raw_opt: Option<Vec<u8>> = .None
+    let is_array_root = root_kind is .Array
+    if !is_array_root {
+        match root_kind {
+            .Object => {
+                let seen: Vec<str> = []
+                loop {
+                    let fo = c.next_field() catch {
+                        std.json.Bad { .. } => return .Err("malformed batch wrapper JSON"),
+                    }
+                    let .Some(f) = fo else { break }
+                    let key = f.key_str() catch {
+                        std.json.Bad { .. } => return .Err("malformed batch wrapper key"),
+                    }
+                    push_unique_json_key(mut seen, key.clone(), "batch wrapper")?
+                    if key == "steps" {
+                        let sk = f.value.kind() catch {
+                            std.json.Bad { .. } => return .Err("batch field 'steps' must be an array"),
+                        }
+                        if !(sk is .Array) {
+                            return .Err("batch field 'steps' must be a JSON array")
+                        }
+                        let raw_arr = f.value.raw() catch {
+                            std.json.Bad { .. } => return .Err("malformed batch steps array"),
+                        }
+                        let copy_buf = std.bytes.Bytes.with_capacity(raw_arr.len())
+                        copy_buf.push_bytes(raw_arr)
+                        steps_raw_opt = .Some(std.bytes.Bytes.into_vec(move copy_buf))
+                        f.value.skip_value() catch {
+                            std.json.Bad { .. } => return .Err("malformed batch steps array"),
+                        }
+                    } else {
+                        check_nested_no_dup_keys(mut f.value, 1)?
+                    }
+                }
+                if !c.at_end() {
+                    return .Err("trailing data after batch JSON object")
+                }
+                if steps_raw_opt is .None {
+                    return .Err("batch JSON object missing required 'steps' array")
+                }
+            }
+            _ => return .Err("batch steps JSON must be an array or an object containing 'steps'"),
+        }
+    }
+
+    let steps_owned: Vec<u8> = match move steps_raw_opt {
+        .Some(v) => move v
+        .None => std.bytes.of_str(trimmed)
+    }
+    let steps_arr = std.json.Cursor.new(steps_owned.view_of())
+
+    let step_count: u64 = 0
+    let has_mutating = false
+    let w = std.json.Writer.with_capacity(trimmed.len() + 8)
+    w.begin_array()
+    loop {
+        let eo = steps_arr.next_elem() catch {
+            std.json.Bad { .. } => return .Err("malformed batch steps array"),
+        }
+        let .Some(step_c) = eo else { break }
+        if step_count >= MAX_BATCH_STEPS {
+            return .Err("batch exceeds maximum of $MAX_BATCH_STEPS steps")
+        }
+        let (is_mut, raw_step) = validate_batch_step(mut step_c, step_count)?
+        if is_mut {
+            has_mutating = true
+        }
+        w.raw(raw_step) catch {
+            std.json.Bad { .. } => return .Err("failed serializing batch step $step_count"),
+        }
+        step_count += 1
+    }
+    w.end_array()
+
+    if is_array_root && !steps_arr.at_end() {
+        return .Err("trailing data after batch steps array")
+    }
+    if step_count == 0 {
+        return .Err("batch must contain at least 1 step")
+    }
+    .Ok(BatchValidationResult {
+        step_count
+        has_mutating
+        normalized_steps_json: w.finish()
+    })
+}

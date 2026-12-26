@@ -189,6 +189,30 @@ pub extern service IoSinkSys {
         @ptr mut out_buf: [u8],
         out_cap: u32
     ) -> i32 = "hyd_png_encode_rgba"
+    fn som_draw_rgba(
+        @ptr mut rgba: [u8],
+        rgba_len: u64,
+        width: u32,
+        height: u32,
+        count: u32,
+        @ptr rects8: [i32],
+        @ptr colors: [u32],
+        @ptr labels_buf: [u8],
+        labels_buf_len: u64,
+        @ptr label_offsets: [u32],
+        @ptr label_lens: [u32]
+    ) -> i32 = "hyd_som_draw_rgba"
+    fn rgba_visual_diff(
+        @ptr prev_rgba: [u8],
+        prev_len: u64,
+        @ptr curr_rgba: [u8],
+        curr_len: u64,
+        width: u32,
+        height: u32,
+        channel_tolerance: u8,
+        @ptr mut out_changed_pixels: [u64],
+        @ptr mut out_bbox4: [u32]
+    ) -> i32 = "hyd_rgba_visual_diff"
 }
 
 /// Shareable foreign C shim for mutex-safe libusb ADB/AOA2 HID operations.
@@ -949,4 +973,96 @@ pub fn png_encode_rgba_zlib(rgba: [u8], width: u32, height: u32) -> Option<Vec<u
     }
     out.truncate(written.to_u64())
     .Some(move out)
+}
+
+/// Raw bounding box output from `rgba_visual_diff`.
+@derive(Copy, Eq, Show)
+pub struct RawVisualDiff {
+    pub changed_pixels: u64
+    pub bbox_x: u32
+    pub bbox_y: u32
+    pub bbox_w: u32
+    pub bbox_h: u32
+}
+
+/// Draws Set-of-Mark bounding boxes and label pills directly onto tightly packed RGBA8 pixels.
+pub fn som_draw_rgba(
+    mut rgba: [u8],
+    width: u32,
+    height: u32,
+    rects8: [i32],
+    colors: [u32],
+    labels_buf: [u8],
+    label_offsets: [u32],
+    label_lens: [u32],
+) needs { IoSinkSys } fails { IoSinkError } {
+    if !valid_io_dim(width, height) {
+        fail .InvalidArg
+    }
+    let count = colors.len()
+    if count > 1024 {
+        fail .InvalidArg
+    }
+    let expected = width.to_u64() * height.to_u64() * 4
+    if rgba.len() < expected {
+        fail .InvalidArg
+    }
+    if rects8.len() != count * 8 || label_offsets.len() != count || label_lens.len() != count {
+        fail .InvalidArg
+    }
+    if count == 0 {
+        return
+    }
+    let rc = IoSinkSys.som_draw_rgba(
+        mut rgba,
+        rgba.len(),
+        width,
+        height,
+        count.to_u32(),
+        rects8,
+        colors,
+        labels_buf,
+        labels_buf.len(),
+        label_offsets,
+        label_lens,
+    )
+    check_io_status(rc)?
+}
+
+/// Computes changed pixel count and tight `[x, y, w, h]` bounding box between two RGBA8 frames.
+pub fn rgba_visual_diff(
+    prev_rgba: [u8],
+    curr_rgba: [u8],
+    width: u32,
+    height: u32,
+    channel_tolerance: u8,
+) -> RawVisualDiff needs { IoSinkSys } fails { IoSinkError } {
+    if !valid_io_dim(width, height) {
+        fail .InvalidArg
+    }
+    let expected = width.to_u64() * height.to_u64() * 4
+    if prev_rgba.len() < expected || curr_rgba.len() < expected {
+        fail .InvalidArg
+    }
+    let changed: Vec<u64> = [0]
+    let bbox: Vec<u32> = [0, 0, 0, 0]
+    let rc = IoSinkSys.rgba_visual_diff(
+        prev_rgba,
+        prev_rgba.len(),
+        curr_rgba,
+        curr_rgba.len(),
+        width,
+        height,
+        channel_tolerance,
+        mut changed,
+        mut bbox,
+    )
+    check_io_status(rc)?
+    RawVisualDiff {
+        changed_pixels: changed[0]
+        bbox_x: bbox[0]
+        bbox_y: bbox[1]
+        bbox_w: bbox[2]
+        bbox_h: bbox[3]
+    }
 }

@@ -166,6 +166,9 @@ test "hyd1 locked constants and TLV tag numbering match spec" {
     assert HYD1_RPC_OPEN_URL == 13
     assert HYD1_RPC_LAUNCH_APP == 14
     assert HYD1_RPC_DEVICE_INFO == 15
+    assert HYD1_RPC_WAIT == 16
+    assert HYD1_RPC_SEMANTIC_ACTION == 17
+    assert HYD1_RPC_BATCH == 18
 
     assert HYD1_SNAP_HEADER_LEN == 12
     assert HYD1_SNAP_FMT_PNG == 1

@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 
 /**
  * Authenticated resident {@code app_process} daemon speaking the multiplexed {@code HYD1}
@@ -119,6 +120,9 @@ public final class DaemonMain {
                     NativeBridge.nativeHyd1ConnShutdown(c);
                 }
                 clientsSnapshot = new ArrayList<>(daemon.clientThreads);
+            }
+            for (Thread ct : clientsSnapshot) {
+                ct.interrupt();
             }
             long joinDeadline = SystemClock.elapsedRealtime() + SHUTDOWN_JOIN_TIMEOUT_MS;
             boolean allClientsExited = true;
@@ -248,6 +252,7 @@ public final class DaemonMain {
             return;
         }
         boolean safeToCloseConn = true;
+        AtomicBoolean connCancelled = new AtomicBoolean();
         try {
             boolean alreadyShuttingDown;
             synchronized (stateLock) {
@@ -291,14 +296,15 @@ public final class DaemonMain {
             }
 
             if ((hello.clientCaps & ShimLogic.HYD1_CAP_RPC_ONLY) != 0) {
-                handleRpcClient(conn, meta, buf);
+                handleRpcClient(conn, connCancelled, meta, buf);
             } else {
                 safeToCloseConn = false;
-                safeToCloseConn = handleMirrorClient(conn, clientId, hello, meta, buf);
+                safeToCloseConn = handleMirrorClient(conn, connCancelled, clientId, hello, meta, buf);
             }
         } catch (Throwable t) {
             Log.e("hyd-client-" + clientId + " error", t);
         } finally {
+            connCancelled.set(true);
             synchronized (stateLock) {
                 activeConns.remove(Long.valueOf(conn));
             }
@@ -312,7 +318,7 @@ public final class DaemonMain {
         }
     }
 
-    private void handleRpcClient(long conn, int[] meta, byte[] buf) {
+    private void handleRpcClient(long conn, AtomicBoolean connCancelled, int[] meta, byte[] buf) {
         byte[] helloResp = ShimLogic.encodeServerHello(
                 0,
                 ShimLogic.HYD1_CAP_RPC_ONLY,
@@ -330,19 +336,26 @@ public final class DaemonMain {
         }
         while (!shutdownRequested.get()) {
             int rc = NativeBridge.nativeHyd1ReadFrame(conn, meta, buf, -1);
-            if (rc != 0) { break; }
+            if (rc != 0) {
+                connCancelled.set(true);
+                break;
+            }
             int type = meta[0];
             int streamId = meta[2];
             int len = meta[3];
             if (type == ShimLogic.HYD1_FRAME_PING) {
                 sendPong(conn, buf, len);
             } else if (type == ShimLogic.HYD1_FRAME_RPC_REQ) {
-                if (!handleRpcRequest(conn, streamId, buf, len)) { break; }
+                if (!handleRpcRequest(conn, connCancelled, streamId, buf, len)) {
+                    connCancelled.set(true);
+                    break;
+                }
             }
         }
     }
 
-    private boolean handleMirrorClient(long conn, int clientId, ShimLogic.ClientHello hello, int[] meta, byte[] buf) {
+    private boolean handleMirrorClient(long conn, AtomicBoolean connCancelled, int clientId,
+                                       ShimLogic.ClientHello hello, int[] meta, byte[] buf) {
         ShimLogic.TlvConfig tlv;
         try {
             tlv = ShimLogic.parseTlvConfig(buf, hello.tlvOffset, hello.tlvLen, hello.tlvCount);
@@ -457,7 +470,10 @@ public final class DaemonMain {
                 } else if (type == ShimLogic.HYD1_FRAME_PING) {
                     sendPong(conn, buf, len);
                 } else if (type == ShimLogic.HYD1_FRAME_RPC_REQ) {
-                    if (!handleRpcRequest(conn, streamId, buf, len)) { break; }
+                    if (!handleRpcRequest(conn, connCancelled, streamId, buf, len)) {
+                        connCancelled.set(true);
+                        break;
+                    }
                 }
             }
         } finally {
@@ -531,7 +547,7 @@ public final class DaemonMain {
                 ShimLogic.HYD1_STREAM_CTRL, pong, 0, pong.length);
     }
 
-    private boolean handleRpcRequest(long conn, int streamId, byte[] buf, int len) {
+    private boolean handleRpcRequest(long conn, AtomicBoolean connCancelled, int streamId, byte[] buf, int len) {
         ShimLogic.RpcReq req;
         try {
             req = ShimLogic.parseRpcReq(buf, 0, len);
@@ -562,6 +578,7 @@ public final class DaemonMain {
             }
             case ShimLogic.HYD1_RPC_SHUTDOWN: {
                 shutdownRequested.set(true);
+                agentRpc.signalShutdown();
                 byte[] ok = ShimLogic.encodeRpcResp(req.opcode, 0, "ok".getBytes(StandardCharsets.UTF_8));
                 NativeBridge.nativeHyd1WriteFrame(conn, ShimLogic.HYD1_FRAME_RPC_RESP, 0,
                         streamId, ok, 0, ok.length);
@@ -573,8 +590,14 @@ public final class DaemonMain {
             case ShimLogic.HYD1_RPC_INPUT:
             case ShimLogic.HYD1_RPC_OPEN_URL:
             case ShimLogic.HYD1_RPC_LAUNCH_APP:
-            case ShimLogic.HYD1_RPC_DEVICE_INFO: {
-                AgentRpcBridge.RpcOutcome outcome = agentRpc.dispatch(req.opcode, req.body);
+            case ShimLogic.HYD1_RPC_DEVICE_INFO:
+            case ShimLogic.HYD1_RPC_WAIT:
+            case ShimLogic.HYD1_RPC_SEMANTIC_ACTION:
+            case ShimLogic.HYD1_RPC_BATCH: {
+                BooleanSupplier cancelled = () -> shutdownRequested.get()
+                        || connCancelled.get()
+                        || NativeBridge.isHyd1PeerDisconnected(conn);
+                AgentRpcBridge.RpcOutcome outcome = agentRpc.dispatch(req.opcode, req.body, cancelled);
                 byte[] resp;
                 if (4L + outcome.payload.length > ShimLogic.HYD1_MAX_PAYLOAD_LEN) {
                     resp = ShimLogic.encodeRpcResp(req.opcode, ShimLogic.HYD1_ERR_RPC_FAILED,

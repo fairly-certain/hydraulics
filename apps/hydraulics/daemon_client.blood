@@ -4,6 +4,15 @@ pub const DAEMON_SOCKET_NAME: str = "hydraulicsd"
 pub const DAEMON_STATE_PATH: str = "/data/local/tmp/hydraulicsd.state"
 pub const DAEMON_START_TIMEOUT_NS: u64 = 8_000_000_000
 pub const DAEMON_RPC_TIMEOUT_NS: u64 = 3_000_000_000
+/// Default warm/cold agent RPC timeout budgets (ns).
+///
+/// Outer callers (such as Cradle) should size process deadlines strictly above
+/// `cold_ms + MUX_CONNECT_SLACK_MS` (`3_000 ms`):
+/// - `device-info`, `ui`, `shot`, `open`, `launch`: warm `5_000 ms`, cold `10_000 ms` (mux max `13_000 ms`; note `shot --annotate`/`--node` may run a `ui` fetch before `shot`, plus up to `1_500 ms` mirror IPC).
+/// - `input`: warm `5_000 ms` (+ `duration_ms` for `swipe`, max `10_000 ms`), cold `10_000 ms` (+ `duration_ms`, max `15_000 ms`).
+/// - `act`: warm `10_000 ms` (`scroll-to`: `max_scrolls * 1_000 + 8_000 ms`), cold `15_000 ms` (`scroll-to`: `max_scrolls * 1_000 + 13_000 ms`, max `33_000 ms`).
+/// - `wait`: warm `timeout_ms + 5_000 ms`, cold `timeout_ms + 10_000 ms` (max `40_000 ms`).
+/// - `batch`: warm `timeout_ms + 5_000 ms`, cold `timeout_ms + 10_000 ms` (max `70_000 ms`, mux cap `75_000 + 3_000 = 78_000 ms`).
 pub const DAEMON_AGENT_RPC_TIMEOUT_NS: u64 = 5_000_000_000
 pub const DAEMON_AGENT_COLD_RPC_TIMEOUT_NS: u64 = 10_000_000_000
 pub const DAEMON_SHUTDOWN_TIMEOUT_NS: u64 = 500_000_000
@@ -15,6 +24,7 @@ const DAEMON_START_MAX_BYTES: u64 = 4_096
 const DAEMON_CACHE_MAX_BYTES: u64 = 4_096
 const DAEMON_SOCK_MAX_LEN: u64 = 107
 const TOK_HYD1_WAIT: u64 = 1
+const TOK_HYD1_CANCEL: u64 = 2
 const HYD1_RX_CHUNK: u64 = 65_536
 const HYD1_DEFAULT_BITRATE_BPS: u32 = 8_000_000
 const HYD1_DEFAULT_FPS: u32 = 60
@@ -895,14 +905,64 @@ priv fn is_hyd1_retryable_io(err: std.sys.IoError) -> bool {
     }
 }
 
-priv fn wait_hyd1_fd(
+/// Error returned by cancellable HYD1 frame send/receive operations.
+@derive(Eq, Show)
+pub enum Hyd1IoError {
+    ClientDisconnected
+    Failed(str)
+}
+
+/// Non-blockingly inspects a readable `cancel_fd` and reports `true` on EOF or non-retryable error.
+/// Drains up to 64 unexpected trailing bytes so level-triggered pollers never busy-spin on live clients.
+pub fn is_hyd1_cancel_fd_eof(cancel_fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    let probe = std.bytes.Bytes.with_capacity(64)
+    let step: Result<u64, std.sys.IoError> = try {
+        .Ok(std.sys.Net.recv_upto(cancel_fd, mut probe, 64)?)
+    } catch {
+        e => .Err(e),
+    }
+    match step {
+        .Ok(0) => true
+        .Ok(_) => false
+        .Err(err) => !is_hyd1_retryable_io(err)
+    }
+}
+
+priv fn register_cancel_fd(
+    fd: std.os.Fd,
+    cancel_fd: Option<std.os.Fd>,
+    mut poller: std.sys.Poller,
+) -> Result<bool, Hyd1IoError> needs { std.sys.Poll } {
+    if cancel_fd is .Some(cfd) {
+        if cfd.borrow().raw_fd() == fd.borrow().raw_fd() {
+            return .Ok(false)
+        }
+        if (try std.sys.Poll.register_fd(
+            mut poller,
+            cfd.borrow(),
+            std.sys.Token { raw: TOK_HYD1_CANCEL },
+            std.sys.Interest.of(.Readable),
+        )) is .Err(e) {
+            if e.kind is .Other { code } && code == std.os.EBADF {
+                return .Err(.ClientDisconnected)
+            }
+            return .Err(.Failed("hyd1 cancel poll register failed: ${e}"))
+        }
+        .Ok(true)
+    } else {
+        .Ok(false)
+    }
+}
+
+priv fn wait_hyd1_fd_cancellable(
     fd: std.os.Fd,
     mut poller: std.sys.Poller,
     mut events: Vec<std.sys.PollEvent>,
     mut interest_write: bool,
     want_write: bool,
     deadline_ns: u64,
-) -> Result<(), str> needs { std.sys.Poll, std.sys.Clock } {
+    cancel_fd: Option<std.os.Fd>,
+) -> Result<(), Hyd1IoError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if interest_write != want_write {
         let interest = if want_write {
             std.sys.Interest.of(.Writable)
@@ -910,14 +970,14 @@ priv fn wait_hyd1_fd(
             std.sys.Interest.of(.Readable)
         }
         if (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: TOK_HYD1_WAIT }, interest)) is .Err(e) {
-            return .Err("hyd1 poll modify failed: ${e}")
+            return .Err(.Failed("hyd1 poll modify failed: ${e}"))
         }
         interest_write = want_write
     }
     loop {
         let now_ns = std.sys.Clock.now()
         if now_ns >= deadline_ns {
-            return .Err("hyd1 timed out waiting for socket")
+            return .Err(.Failed("hyd1 timed out waiting for socket"))
         }
         events.clear()
         let step: Result<u64, std.sys.IoError> = try {
@@ -928,21 +988,46 @@ priv fn wait_hyd1_fd(
         match step {
             .Ok(0) => {
                 if std.sys.Clock.now() >= deadline_ns {
-                    return .Err("hyd1 timed out waiting for socket")
+                    return .Err(.Failed("hyd1 timed out waiting for socket"))
                 }
             }
-            .Ok(_) => return .Ok(()),
+            .Ok(_) => {
+                let target_ready = false
+                for ev in events {
+                    if ev.token.raw == TOK_HYD1_CANCEL && (ev.readable || ev.hangup || ev.error) {
+                        if ev.hangup || ev.error {
+                            return .Err(.ClientDisconnected)
+                        }
+                        if cancel_fd is .Some(cfd) {
+                            if (try std.sys.Net.set_nonblocking(cfd, true)) is .Err(e) {
+                                if e.kind is .Other { code } && (code == std.os.EBADF || code == std.os.ENOTCONN) {
+                                    return .Err(.ClientDisconnected)
+                                }
+                                return .Err(.Failed("hyd1 cancel set_nonblocking failed: ${e}"))
+                            }
+                            if is_hyd1_cancel_fd_eof(cfd) {
+                                return .Err(.ClientDisconnected)
+                            }
+                        }
+                    } else if ev.token.raw == TOK_HYD1_WAIT {
+                        target_ready = true
+                    }
+                }
+                if target_ready {
+                    return .Ok(())
+                }
+            }
             .Err(err) => {
                 if err.kind is .Other { code } && code == std.os.EINTR {
                     continue
                 }
-                return .Err("hyd1 poll wait failed: ${err}")
+                return .Err(.Failed("hyd1 poll wait failed: ${err}"))
             }
         }
     }
 }
 
-priv fn hyd1_send_bytes_deadline(
+priv fn hyd1_send_bytes_deadline_cancellable(
     fd: std.os.Fd,
     tx: std.bytes.Bytes,
     start_off: u64,
@@ -950,14 +1035,15 @@ priv fn hyd1_send_bytes_deadline(
     mut events: Vec<std.sys.PollEvent>,
     mut interest_write: bool,
     deadline_ns: u64,
-) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    cancel_fd: Option<std.os.Fd>,
+) -> Result<(), Hyd1IoError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let total = tx.len()
     loop (off: u64 = start_off) {
         if off >= total {
             return .Ok(())
         }
         if std.sys.Clock.now() >= deadline_ns {
-            return .Err("hyd1 send timed out")
+            return .Err(.Failed("hyd1 send timed out"))
         }
         let step: Result<u64, std.sys.IoError> = try {
             .Ok(std.sys.Net.send_from(fd, tx, off)?)
@@ -965,32 +1051,39 @@ priv fn hyd1_send_bytes_deadline(
             e => .Err(e),
         }
         match step {
-            .Ok(0) => return .Err("hyd1 socket closed during send"),
+            .Ok(0) => return .Err(.Failed("hyd1 socket closed during send")),
             .Ok(n) => continue(off + n),
             .Err(err) => {
                 if is_hyd1_retryable_io(err) {
-                    wait_hyd1_fd(fd, mut poller, mut events, mut interest_write, true, deadline_ns)?
+                    wait_hyd1_fd_cancellable(fd, mut poller, mut events, mut interest_write, true, deadline_ns, cancel_fd)?
                     continue(off)
                 }
-                return .Err("hyd1 send failed: ${err}")
+                return .Err(.Failed("hyd1 send failed: ${err}"))
             }
         }
     }
 }
 
-priv fn hyd1_send_bytes_slow_poll(
+priv fn hyd1_send_bytes_slow_poll_cancellable(
     fd: std.os.Fd,
     tx: std.bytes.Bytes,
     start_off: u64,
     deadline_ns: u64,
-) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    cancel_fd: Option<std.os.Fd>,
+) -> Result<(), Hyd1IoError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
-        return .Err("hyd1 set_nonblocking failed: ${e}")
+        return .Err(.Failed("hyd1 set_nonblocking failed: ${e}"))
     }
     let poller = std.sys.Poll.open() catch {
-        e => return .Err("hyd1 poll open failed: ${e}"),
+        e => return .Err(.Failed("hyd1 poll open failed: ${e}")),
     }
+    let cancel_registered = false
     defer {
+        if cancel_registered {
+            if cancel_fd is .Some(cfd) {
+                let _ = try std.sys.Poll.deregister_fd(mut poller, cfd.borrow())
+            }
+        }
         let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
         let _ = try std.sys.Poll.close(mut poller)
     }
@@ -1000,26 +1093,28 @@ priv fn hyd1_send_bytes_slow_poll(
         std.sys.Token { raw: TOK_HYD1_WAIT },
         std.sys.Interest.of(.Writable),
     )) is .Err(e) {
-        return .Err("hyd1 poll register failed: ${e}")
+        return .Err(.Failed("hyd1 poll register failed: ${e}"))
     }
+    cancel_registered = register_cancel_fd(fd, cancel_fd, mut poller)?
     let interest_write = true
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
-    wait_hyd1_fd(fd, mut poller, mut events, mut interest_write, true, deadline_ns)?
-    hyd1_send_bytes_deadline(fd, tx, start_off, mut poller, mut events, mut interest_write, deadline_ns)
+    wait_hyd1_fd_cancellable(fd, mut poller, mut events, mut interest_write, true, deadline_ns, cancel_fd)?
+    hyd1_send_bytes_deadline_cancellable(fd, tx, start_off, mut poller, mut events, mut interest_write, deadline_ns, cancel_fd)
 }
 
-priv fn hyd1_send_bytes_fast(
+priv fn hyd1_send_bytes_fast_cancellable(
     fd: std.os.Fd,
     tx: std.bytes.Bytes,
     deadline_ns: u64,
-) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    cancel_fd: Option<std.os.Fd>,
+) -> Result<(), Hyd1IoError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let total = tx.len()
     loop (off: u64 = 0) {
         if off >= total {
             return .Ok(())
         }
         if std.sys.Clock.now() >= deadline_ns {
-            return .Err("hyd1 send timed out")
+            return .Err(.Failed("hyd1 send timed out"))
         }
         let step: Result<u64, std.sys.IoError> = try {
             .Ok(std.sys.Net.send_from(fd, tx, off)?)
@@ -1027,15 +1122,74 @@ priv fn hyd1_send_bytes_fast(
             e => .Err(e),
         }
         match step {
-            .Ok(0) => return .Err("hyd1 socket closed during send"),
+            .Ok(0) => return .Err(.Failed("hyd1 socket closed during send")),
             .Ok(n) => continue(off + n),
             .Err(err) => {
                 if is_hyd1_retryable_io(err) {
-                    return hyd1_send_bytes_slow_poll(fd, tx, off, deadline_ns)
+                    return hyd1_send_bytes_slow_poll_cancellable(fd, tx, off, deadline_ns, cancel_fd)
                 }
-                return .Err("hyd1 send failed: ${err}")
+                return .Err(.Failed("hyd1 send failed: ${err}"))
             }
         }
+    }
+}
+
+priv fn hyd1_send_bytes_fast(
+    fd: std.os.Fd,
+    tx: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let no_cancel: Option<std.os.Fd> = .None
+    defer if move no_cancel is .Some(cf) {
+        std.sys.Net.close_quiet(move cf)
+    }
+    match hyd1_send_bytes_fast_cancellable(fd, tx, deadline_ns, no_cancel) {
+        .Ok(()) => .Ok(())
+        .Err(.ClientDisconnected) => .Err("hyd1 client disconnected")
+        .Err(.Failed(msg)) => .Err(msg)
+    }
+}
+
+priv fn hyd1_send_frame_cancellable(
+    fd: std.os.Fd,
+    frame_type: u8,
+    flags: u8,
+    stream_id: u16,
+    payload: [u8],
+    deadline_ns: u64,
+    cancel_fd: Option<std.os.Fd>,
+) -> Result<(), Hyd1IoError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if payload.len() > hydraulics.proto.HYD1_MAX_PAYLOAD_LEN.to_u64() {
+        return .Err(.Failed("hyd1 frame payload exceeds maximum length"))
+    }
+    if std.sys.Clock.now() >= deadline_ns {
+        return .Err(.Failed("hyd1 send timed out"))
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        return .Err(.Failed("hyd1 set_nonblocking failed: ${e}"))
+    }
+    let hdr = hydraulics.proto.Hyd1FrameHeader {
+        frame_type
+        flags
+        stream_id
+        payload_len: payload.len().to_u32()
+    }
+    if payload.len() <= 65_536 {
+        let frame_buf = std.bytes.Bytes.with_capacity(
+            hydraulics.proto.HYD1_FRAME_HEADER_LEN + payload.len(),
+        )
+        hydraulics.proto.encode_hyd1_frame_header(hdr, mut frame_buf)
+        if !payload.is_empty() {
+            frame_buf.push_bytes(payload)
+        }
+        hyd1_send_bytes_fast_cancellable(fd, frame_buf, deadline_ns, cancel_fd)
+    } else {
+        let frame_buf = std.bytes.Bytes.with_capacity(hydraulics.proto.HYD1_FRAME_HEADER_LEN)
+        hydraulics.proto.encode_hyd1_frame_header(hdr, mut frame_buf)
+        hyd1_send_bytes_fast_cancellable(fd, frame_buf, deadline_ns, cancel_fd)?
+        let body_buf = std.bytes.Bytes.with_capacity(payload.len())
+        body_buf.push_bytes(payload)
+        hyd1_send_bytes_fast_cancellable(fd, body_buf, deadline_ns, cancel_fd)
     }
 }
 
@@ -1137,28 +1291,38 @@ pub fn hyd1_try_pop_frame(
     .Ok(true)
 }
 
-/// Reads exactly one HYD1 frame from `fd` into `out_header`/`out_payload` within `deadline_ns`.
+/// Reads exactly one HYD1 frame from `fd` into `out_header`/`out_payload` within `deadline_ns`,
+/// aborting immediately with `.ClientDisconnected` if `cancel_fd` closes or errors.
 /// Reads at most the remaining header or payload bytes so trailing frames are never over-consumed.
-pub fn hyd1_recv_frame(
+pub fn hyd1_recv_frame_cancellable(
     fd: std.os.Fd,
     mut rx_buf: std.bytes.Bytes,
     mut out_header: hydraulics.proto.Hyd1FrameHeader,
     mut out_payload: std.bytes.Bytes,
     deadline_ns: u64,
-) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    if hyd1_try_pop_frame(mut rx_buf, mut out_header, mut out_payload)? {
-        return .Ok(())
+    cancel_fd: Option<std.os.Fd>,
+) -> Result<(), Hyd1IoError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match hyd1_try_pop_frame(mut rx_buf, mut out_header, mut out_payload) {
+        .Ok(true) => return .Ok(()),
+        .Ok(false) => (),
+        .Err(msg) => return .Err(.Failed(msg.clone())),
     }
     if std.sys.Clock.now() >= deadline_ns {
-        return .Err("hyd1 recv timed out")
+        return .Err(.Failed("hyd1 recv timed out"))
     }
     if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
-        return .Err("hyd1 set_nonblocking failed: ${e}")
+        return .Err(.Failed("hyd1 set_nonblocking failed: ${e}"))
     }
     let poller = std.sys.Poll.open() catch {
-        e => return .Err("hyd1 poll open failed: ${e}"),
+        e => return .Err(.Failed("hyd1 poll open failed: ${e}")),
     }
+    let cancel_registered = false
     defer {
+        if cancel_registered {
+            if cancel_fd is .Some(cfd) {
+                let _ = try std.sys.Poll.deregister_fd(mut poller, cfd.borrow())
+            }
+        }
         let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
         let _ = try std.sys.Poll.close(mut poller)
     }
@@ -1168,13 +1332,16 @@ pub fn hyd1_recv_frame(
         std.sys.Token { raw: TOK_HYD1_WAIT },
         std.sys.Interest.of(.Readable),
     )) is .Err(e) {
-        return .Err("hyd1 poll register failed: ${e}")
+        return .Err(.Failed("hyd1 poll register failed: ${e}"))
     }
+    cancel_registered = register_cancel_fd(fd, cancel_fd, mut poller)?
     let interest_write = false
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
     loop {
-        if hyd1_try_pop_frame(mut rx_buf, mut out_header, mut out_payload)? {
-            return .Ok(())
+        match hyd1_try_pop_frame(mut rx_buf, mut out_header, mut out_payload) {
+            .Ok(true) => return .Ok(()),
+            .Ok(false) => (),
+            .Err(msg) => return .Err(.Failed(msg.clone())),
         }
         let want: u64 = if rx_buf.len() < hydraulics.proto.HYD1_FRAME_HEADER_LEN {
             hydraulics.proto.HYD1_FRAME_HEADER_LEN - rx_buf.len()
@@ -1182,7 +1349,7 @@ pub fn hyd1_recv_frame(
             let hdr = hydraulics.proto.decode_hyd1_frame_header(
                 rx_buf.view_range(0, hydraulics.proto.HYD1_FRAME_HEADER_LEN),
             ) catch {
-                e => return .Err("invalid HYD1 frame header: ${e}"),
+                e => return .Err(.Failed("invalid HYD1 frame header: ${e}")),
             }
             let total = hydraulics.proto.HYD1_FRAME_HEADER_LEN + hdr.payload_len.to_u64()
             if rx_buf.len() < total {
@@ -1192,7 +1359,7 @@ pub fn hyd1_recv_frame(
             }
         }
         if std.sys.Clock.now() >= deadline_ns {
-            return .Err("hyd1 recv timed out")
+            return .Err(.Failed("hyd1 recv timed out"))
         }
         let step: Result<u64, std.sys.IoError> = try {
             .Ok(std.sys.Net.recv_upto(fd, mut rx_buf, want)?)
@@ -1200,16 +1367,36 @@ pub fn hyd1_recv_frame(
             e => .Err(e),
         }
         match step {
-            .Ok(0) => return .Err("hyd1 unexpected EOF"),
+            .Ok(0) => return .Err(.Failed("hyd1 unexpected EOF")),
             .Ok(_) => continue,
             .Err(err) => {
                 if is_hyd1_retryable_io(err) {
-                    wait_hyd1_fd(fd, mut poller, mut events, mut interest_write, false, deadline_ns)?
+                    wait_hyd1_fd_cancellable(fd, mut poller, mut events, mut interest_write, false, deadline_ns, cancel_fd)?
                     continue
                 }
-                return .Err("hyd1 recv failed: ${err}")
+                return .Err(.Failed("hyd1 recv failed: ${err}"))
             }
         }
+    }
+}
+
+/// Reads exactly one HYD1 frame from `fd` into `out_header`/`out_payload` within `deadline_ns`.
+/// Reads at most the remaining header or payload bytes so trailing frames are never over-consumed.
+pub fn hyd1_recv_frame(
+    fd: std.os.Fd,
+    mut rx_buf: std.bytes.Bytes,
+    mut out_header: hydraulics.proto.Hyd1FrameHeader,
+    mut out_payload: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let no_cancel: Option<std.os.Fd> = .None
+    defer if move no_cancel is .Some(cf) {
+        std.sys.Net.close_quiet(move cf)
+    }
+    match hyd1_recv_frame_cancellable(fd, mut rx_buf, mut out_header, mut out_payload, deadline_ns, no_cancel) {
+        .Ok(()) => .Ok(())
+        .Err(.ClientDisconnected) => .Err("hyd1 client disconnected")
+        .Err(.Failed(msg)) => .Err(msg)
     }
 }
 
@@ -1502,6 +1689,7 @@ pub enum Hyd1RpcCallOutcome {
     Ok { status: u16, body: Vec<u8> }
     PreDispatchErr { code: str, message: str }
     PostDispatchErr { code: str, message: str }
+    ClientDisconnected
 }
 
 /// High-level outcome of `ensure_and_run_hyd1_rpc` distinguishing pre-dispatch and post-dispatch failures.
@@ -1599,13 +1787,15 @@ pub fn compute_input_rpc_timeout_ns(kind: str, duration_ms: u32, cold: bool) -> 
     base.saturating_add(extra)
 }
 
-/// Sends one `HYD1_FRAME_RPC_REQ` and returns a pre-/post-dispatch classified outcome.
-/// Never claims `.PreDispatchErr` once `hyd1_send_frame` has been entered for the request.
-pub fn hyd1_rpc_call_bytes_outcome(
+/// Sends one `HYD1_FRAME_RPC_REQ` and returns a pre-/post-dispatch classified outcome,
+/// aborting immediately with `.ClientDisconnected` if `cancel_fd` disconnects mid-send or mid-recv.
+/// Never claims `.PreDispatchErr` once `hyd1_send_frame_cancellable` has been entered for the request.
+pub fn hyd1_rpc_call_bytes_outcome_cancellable(
     fd: std.os.Fd,
     opcode: u16,
     body: [u8],
     deadline_ns: u64,
+    cancel_fd: Option<std.os.Fd>,
 ) -> Hyd1RpcCallOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let req_len = hydraulics.proto.HYD1_RPC_HEADER_LEN.saturating_add(body.len())
     if req_len > hydraulics.proto.HYD1_MAX_PAYLOAD_LEN.to_u64() {
@@ -1634,26 +1824,35 @@ pub fn hyd1_rpc_call_bytes_outcome(
     if !body.is_empty() {
         req.push_bytes(body)
     }
-    if hyd1_send_frame(
+    match hyd1_send_frame_cancellable(
         fd,
         hydraulics.proto.HYD1_FRAME_RPC_REQ,
         0,
         hydraulics.proto.HYD1_STREAM_RPC_MIN_ID,
         req.view_of(),
         deadline_ns,
-    ) is .Err(msg) {
-        return .PostDispatchErr {
-            code: classify_post_dispatch_err_code(msg)
-            message: msg
+        cancel_fd,
+    ) {
+        .Ok(()) => ()
+        .Err(.ClientDisconnected) => return .ClientDisconnected,
+        .Err(.Failed(msg)) => {
+            return .PostDispatchErr {
+                code: classify_post_dispatch_err_code(msg)
+                message: msg
+            }
         }
     }
     let rx_buf = std.bytes.Bytes.with_capacity(4_096)
     let hdr = hydraulics.proto.Hyd1FrameHeader { frame_type: 0, flags: 0, stream_id: 0, payload_len: 0 }
     let payload = std.bytes.Bytes.with_capacity(4_096)
-    if hyd1_recv_frame(fd, mut rx_buf, mut hdr, mut payload, deadline_ns) is .Err(msg) {
-        return .PostDispatchErr {
-            code: classify_post_dispatch_err_code(msg)
-            message: msg
+    match hyd1_recv_frame_cancellable(fd, mut rx_buf, mut hdr, mut payload, deadline_ns, cancel_fd) {
+        .Ok(()) => ()
+        .Err(.ClientDisconnected) => return .ClientDisconnected,
+        .Err(.Failed(msg)) => {
+            return .PostDispatchErr {
+                code: classify_post_dispatch_err_code(msg)
+                message: msg
+            }
         }
     }
     if hdr.frame_type == hydraulics.proto.HYD1_FRAME_ERROR {
@@ -1698,6 +1897,21 @@ pub fn hyd1_rpc_call_bytes_outcome(
     .Ok { status: resp_hdr.status, body: std.bytes.Bytes.into_vec(move out) }
 }
 
+/// Sends one `HYD1_FRAME_RPC_REQ` and returns a pre-/post-dispatch classified outcome.
+/// Never claims `.PreDispatchErr` once `hyd1_send_frame` has been entered for the request.
+pub fn hyd1_rpc_call_bytes_outcome(
+    fd: std.os.Fd,
+    opcode: u16,
+    body: [u8],
+    deadline_ns: u64,
+) -> Hyd1RpcCallOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let no_cancel: Option<std.os.Fd> = .None
+    defer if move no_cancel is .Some(cf) {
+        std.sys.Net.close_quiet(move cf)
+    }
+    hyd1_rpc_call_bytes_outcome_cancellable(fd, opcode, body, deadline_ns, no_cancel)
+}
+
 /// Sends one `HYD1_FRAME_RPC_REQ` and awaits its binary-safe `HYD1_FRAME_RPC_RESP`.
 /// Supports large payloads up to `HYD1_MAX_PAYLOAD_LEN` (64 MiB) for snapshot frames,
 /// verifies `resp_hdr.opcode == opcode`, and returns clean errors on `HYD1_FRAME_ERROR`.
@@ -1710,6 +1924,7 @@ pub fn hyd1_rpc_call_bytes(
     match hyd1_rpc_call_bytes_outcome(fd, opcode, body, deadline_ns) {
         .Ok { status, body: resp_body } => .Ok((status, resp_body))
         .PreDispatchErr { message, .. } | .PostDispatchErr { message, .. } => .Err(message)
+        .ClientDisconnected => .Err("hyd1 client disconnected")
     }
 }
 
@@ -2920,6 +3135,31 @@ pub fn build_rpc_snapshot_json(display_id: u32, format: str, quality: u32, max_s
     build_rpc_snapshot_json_with_crop(display_id, format, quality, max_size, false, 0, 0, 0, 0)
 }
 
+/// Parameters for constructing a `HYD1_RPC_UI_TREE` JSON request.
+@derive(Copy, Eq, Show)
+pub struct UiTreeRpcArgs {
+    pub display_id: u32
+    pub max_depth: u32
+    pub max_nodes: u32
+    pub include_invisible: bool
+    pub compact: bool
+}
+
+/// Builds the `HYD1_RPC_UI_TREE` JSON request body with optional `compact` mode.
+pub fn build_rpc_ui_tree_json_ex(args: UiTreeRpcArgs) -> str {
+    let w = std.json.Writer.with_capacity(144)
+    w.begin_object()
+    w.field_u64("display_id", args.display_id.to_u64())
+    w.field_u64("max_depth", args.max_depth.to_u64())
+    w.field_u64("max_nodes", args.max_nodes.to_u64())
+    w.field_bool("include_invisible", args.include_invisible)
+    if args.compact {
+        w.field_bool("compact", true)
+    }
+    w.end_object()
+    w.finish()
+}
+
 /// Builds the `HYD1_RPC_UI_TREE` JSON request body.
 pub fn build_rpc_ui_tree_json(
     display_id: u32,
@@ -2927,14 +3167,219 @@ pub fn build_rpc_ui_tree_json(
     max_nodes: u32,
     include_invisible: bool,
 ) -> str {
-    let w = std.json.Writer.with_capacity(128)
+    build_rpc_ui_tree_json_ex(UiTreeRpcArgs {
+        display_id
+        max_depth
+        max_nodes
+        include_invisible
+        compact: false
+    })
+}
+
+priv fn write_selector_object(mut w: std.json.Writer, options: hydraulics.core.Options) {
+    w.begin_object()
+    if !options.rpc_sel_ref.is_empty() { w.field_str("ref", options.rpc_sel_ref) }
+    if !options.rpc_sel_snapshot_id.is_empty() { w.field_str("snapshot_id", options.rpc_sel_snapshot_id) }
+    if options.rpc_sel_text_set { w.field_str("text", options.rpc_sel_text) }
+    if options.rpc_sel_text_contains_set { w.field_str("text_contains", options.rpc_sel_text_contains) }
+    if !options.rpc_sel_id.is_empty() { w.field_str("resource_id", options.rpc_sel_id) }
+    if !options.rpc_sel_desc.is_empty() { w.field_str("content_desc", options.rpc_sel_desc) }
+    if !options.rpc_sel_class.is_empty() { w.field_str("class_name", options.rpc_sel_class) }
+    if options.rpc_sel_index_set { w.field_i64("index", options.rpc_sel_index.to_i64()) }
+    if options.rpc_sel_clickable_set { w.field_bool("clickable", options.rpc_sel_clickable) }
+    if options.rpc_sel_enabled_set { w.field_bool("enabled", options.rpc_sel_enabled) }
+    w.end_object()
+}
+
+priv fn has_any_selector_option(options: hydraulics.core.Options) -> bool {
+    !options.rpc_sel_ref.is_empty()
+        || !options.rpc_sel_snapshot_id.is_empty()
+        || options.rpc_sel_text_set
+        || options.rpc_sel_text_contains_set
+        || !options.rpc_sel_id.is_empty()
+        || !options.rpc_sel_desc.is_empty()
+        || !options.rpc_sel_class.is_empty()
+        || options.rpc_sel_index_set
+        || options.rpc_sel_clickable_set
+        || options.rpc_sel_enabled_set
+}
+
+priv fn map_act_wire_name(kind: str) -> Result<str, str> {
+    match kind {
+        "tap" => .Ok("tap")
+        "long-press" | "long_press" => .Ok("long_press")
+        "fill" => .Ok("fill")
+        "scroll-to" | "scroll_to" => .Ok("scroll_to")
+        _ => .Err("unsupported semantic action '$kind'"),
+    }
+}
+
+/// Builds the `HYD1_RPC_SEMANTIC_ACTION` (17) JSON request body matching `ShimLogic.parseSemanticActionReq`.
+pub fn build_rpc_semantic_action_json(options: hydraulics.core.Options) -> Result<str, str> {
+    let action = map_act_wire_name(options.rpc_act_kind)?
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_u64("display_id", options.display_id.to_u64())
+    w.field_str("action", action)
+    w.key("selector")
+    write_selector_object(mut w, options)
+    if action == "fill" {
+        w.field_str("value", options.rpc_act_value)
+        w.field_bool("clear", options.rpc_act_clear)
+    } else if action == "scroll_to" {
+        w.field_u64("max_scrolls", options.rpc_act_max_scrolls.to_u64())
+        w.field_str("direction", options.rpc_act_direction)
+    } else if action == "long_press" {
+        w.field_u64("duration_ms", options.rpc_act_duration_ms.to_u64())
+    }
+    w.end_object()
+    .Ok(w.finish())
+}
+
+/// Builds the `HYD1_RPC_WAIT` (16) JSON request body matching `ShimLogic.parseWaitReq`.
+pub fn build_rpc_wait_json(options: hydraulics.core.Options) -> Result<str, str> {
+    let mode = options.rpc_wait_mode
+    if mode != "for" && mode != "idle" && mode != "change" {
+        return .Err("unsupported wait mode '$mode'")
+    }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_u64("display_id", options.display_id.to_u64())
+    w.field_str("mode", mode)
+    w.field_u64("timeout_ms", options.rpc_wait_timeout_ms.to_u64())
+    if mode == "idle" {
+        w.field_u64("quiet_ms", options.rpc_wait_quiet_ms.to_u64())
+    } else if mode == "for" {
+        let cond = if options.rpc_wait_condition.is_empty() { "present" } else { options.rpc_wait_condition }
+        w.field_str("condition", cond)
+        if !options.rpc_wait_activity.is_empty() {
+            w.field_str("activity", options.rpc_wait_activity)
+        }
+        if has_any_selector_option(options) {
+            w.key("selector")
+            write_selector_object(mut w, options)
+        }
+    }
+    w.end_object()
+    .Ok(w.finish())
+}
+
+/// Builds the `HYD1_RPC_BATCH` (18) JSON request body using pre-validated normalized steps JSON.
+pub fn build_rpc_batch_json(
+    display_id: u32,
+    timeout_ms: u32,
+    capture_on_error: bool,
+    normalized_steps_json: str,
+) -> Result<str, str> {
+    let w = std.json.Writer.with_capacity(128 + normalized_steps_json.len())
     w.begin_object()
     w.field_u64("display_id", display_id.to_u64())
-    w.field_u64("max_depth", max_depth.to_u64())
-    w.field_u64("max_nodes", max_nodes.to_u64())
-    w.field_bool("include_invisible", include_invisible)
+    w.field_u64("timeout_ms", timeout_ms.to_u64())
+    w.field_bool("capture_on_error", capture_on_error)
+    w.field_raw("steps", normalized_steps_json) catch {
+        std.json.Bad { .. } => return .Err("malformed normalized batch steps JSON"),
+    }
     w.end_object()
-    w.finish()
+    .Ok(w.finish())
+}
+
+/// Computes the warm or cold RPC timeout budget (ns) for `act`.
+/// Standard actions use `10_000 ms` warm / `15_000 ms` cold; `scroll-to` adds `max_scrolls * 1_000 ms`
+/// on top of `8_000 ms` warm / `13_000 ms` cold.
+pub fn compute_act_timeout_ns(action: str, max_scrolls: u32, cold: bool) -> u64 {
+    let base_ms: u64 = if action == "scroll-to" || action == "scroll_to" {
+        max_scrolls.to_u64().saturating_mul(1_000).saturating_add(8_000)
+    } else {
+        10_000
+    }
+    let eff_ms = if cold { base_ms.saturating_add(5_000) } else { base_ms }
+    eff_ms.saturating_mul(1_000_000)
+}
+
+/// Computes the warm or cold RPC timeout budget (ns) for bounded-duration RPCs (`wait`, `batch`):
+/// `timeout_ms + 5_000 ms` warm and `timeout_ms + 10_000 ms` cold, aligned with `DAEMON_AGENT_*`.
+pub fn compute_bounded_rpc_timeout_ns(timeout_ms: u32, cold: bool) -> u64 {
+    let base = if cold {
+        DAEMON_AGENT_COLD_RPC_TIMEOUT_NS
+    } else {
+        DAEMON_AGENT_RPC_TIMEOUT_NS
+    }
+    base.saturating_add(timeout_ms.to_u64().saturating_mul(1_000_000))
+}
+
+/// Validates that host-processed `shot` options (`--annotate` or `--diff-against`) are not
+/// combined with `--format webp`, since the host encoder emits PNG or JPEG only.
+pub fn validate_shot_output_format(
+    rpc_format: str,
+    annotate: bool,
+    diff_path: str,
+) -> Result<(), str> {
+    if rpc_format == "webp" && (annotate || !diff_path.is_empty()) {
+        return .Err("host-processed --annotate and --diff-against shots support --format png or --format jpeg (not webp)")
+    }
+    .Ok(())
+}
+
+/// Strictly validates an agent RPC JSON response envelope (`ok: bool`, unique top-level keys,
+/// trailing-free, and required `dispatched: bool` whenever `ok == false`).
+pub fn validate_strict_rpc_result_json(raw: [u8]) -> Result<(bool, str, str), str> {
+    let json = validate_rpc_json_payload(raw)?
+    let bytes = std.bytes.of_str(json)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let seen: Vec<str> = []
+    let has_ok = false
+    let ok_val = false
+    let has_dispatched = false
+    let code_val = "rpc_failed"
+    loop {
+        let fo = c.next_field() catch {
+            std.json.Bad { .. } => return .Err("daemon RPC returned malformed JSON response"),
+        }
+        let .Some(f) = fo else { break }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .Err("daemon RPC returned malformed JSON key"),
+        }
+        for existing in seen {
+            if existing == key {
+                return .Err("daemon RPC response contains duplicate top-level key '$key'")
+            }
+        }
+        if seen.len() >= 64 {
+            return .Err("daemon RPC response contains too many top-level keys")
+        }
+        seen.push(key.clone())
+        match key {
+            "ok" => {
+                ok_val = f.value.as_bool() catch {
+                    std.json.Bad { .. } => return .Err("daemon RPC field 'ok' must be a boolean"),
+                }
+                has_ok = true
+            }
+            "dispatched" => {
+                let _ = f.value.as_bool() catch {
+                    std.json.Bad { .. } => return .Err("daemon RPC field 'dispatched' must be a boolean"),
+                }
+                has_dispatched = true
+            }
+            "code" => {
+                code_val = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("daemon RPC field 'code' must be a string"),
+                }
+            }
+            _ => {
+                f.value.skip_value() catch {
+                    std.json.Bad { .. } => return .Err("daemon RPC response has malformed field value"),
+                }
+            }
+        }
+    }
+    if !has_ok {
+        return .Err("daemon RPC response missing required boolean field 'ok'")
+    }
+    if !ok_val && !has_dispatched {
+        return .Err("daemon RPC failure response missing required boolean field 'dispatched'")
+    }
+    .Ok((ok_val, code_val, json))
 }
 
 /// Builds the `HYD1_RPC_INPUT` JSON request body for `tap`, `swipe`, `text`, or `key`.
@@ -3125,6 +3570,7 @@ priv fn finalize_rpc_call_outcome(
         }
         .PreDispatchErr { code, message } => .PreDispatchErr { code, message }
         .PostDispatchErr { code, message } => .PostDispatchErr { code, message }
+        .ClientDisconnected => .PostDispatchErr { code: "io_error", message: "client disconnected" }
     }
 }
 
@@ -3442,7 +3888,471 @@ pub fn run_rpc_with_mux_or_direct(
     ensure_and_run_hyd1_rpc(direct_opts, opcode, req_json, warm_timeout_ns, cold_timeout_ns)
 }
 
-/// Implements `hydraulics shot`.
+priv fn fetch_compact_ui_tree_for_shot(
+    options: hydraulics.core.Options,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
+) -> Result<hydraulics.core.CompactUiTree, (str, RpcDispatch, str)> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+} {
+    let req = build_rpc_ui_tree_json_ex(UiTreeRpcArgs {
+        display_id: options.display_id
+        max_depth: 48
+        max_nodes: 2000
+        include_invisible: false
+        compact: true
+    })
+    let resp_bytes = match run_rpc_with_mux_or_direct(
+        options,
+        hydraulics.proto.HYD1_RPC_UI_TREE,
+        req,
+        DAEMON_AGENT_RPC_TIMEOUT_NS,
+        DAEMON_AGENT_COLD_RPC_TIMEOUT_NS,
+        sig_watcher_opt,
+    ) {
+        .Ok { payload, .. } => move payload
+        .PreDispatchErr { code, message } => return .Err((code, .PreDispatch, message))
+        .PostDispatchErr { code, message } => return .Err((code, .PostDispatch, message))
+    }
+    let raw_json = match validate_rpc_json_payload(resp_bytes.view_of()) {
+        .Ok(s) => s
+        .Err(msg) => return .Err(("io_error", .PostDispatch, msg)),
+    }
+    match hydraulics.core.parse_ui_tree_elements(raw_json) {
+        .Ok(tree) => .Ok(move tree)
+        .Err(msg) => .Err(("io_error", .PostDispatch, msg)),
+    }
+}
+
+priv fn translate_elements_for_crop(
+    elements: [hydraulics.core.UiElement],
+    crop_x: i32,
+    crop_y: i32,
+    crop_w: i32,
+    crop_h: i32,
+) -> Vec<hydraulics.core.UiElement> {
+    let out: Vec<hydraulics.core.UiElement> = []
+    let cx2 = crop_x.to_i64() + crop_w.to_i64()
+    let cy2 = crop_y.to_i64() + crop_h.to_i64()
+    for el in elements {
+        if el.right.to_i64() <= crop_x.to_i64()
+            || el.left.to_i64() >= cx2
+            || el.bottom.to_i64() <= crop_y.to_i64()
+            || el.top.to_i64() >= cy2
+        {
+            continue
+        }
+        let cloned = el.clone()
+        cloned.left = (el.left.to_i64() - crop_x.to_i64()).to_i32()
+        cloned.top = (el.top.to_i64() - crop_y.to_i64()).to_i32()
+        cloned.right = (el.right.to_i64() - crop_x.to_i64()).to_i32()
+        cloned.bottom = (el.bottom.to_i64() - crop_y.to_i64()).to_i32()
+        out.push(move cloned)
+    }
+    out
+}
+
+priv struct MirrorShotTarget {
+    serial: str
+    peer: str
+    out_path: str
+    format: str
+    display_w: u32
+    display_h: u32
+    crop_set: bool
+    crop_x: u32
+    crop_y: u32
+    crop_w: u32
+    crop_h: u32
+}
+
+/// Expected acknowledgements and output dimensions for a mirror IPC `snapshot` reply.
+@derive(Copy, Eq, Show)
+pub struct MirrorSnapshotExpect {
+    pub require_crop: bool
+    pub require_annotated: bool
+    pub expected_w: u32
+    pub expected_h: u32
+}
+
+/// Result of validating a mirror IPC `snapshot` reply against requested crop/annotation/dimensions.
+@derive(Copy, Eq, Show)
+pub enum MirrorSnapshotVerify {
+    Accepted { width: u32, height: u32, bytes: u64 }
+    Rejected { mirror_wrote_file: bool }
+}
+
+/// Validates a mirror IPC `snapshot` JSON reply against requested crop, annotation, and expected
+/// output pixel dimensions. Older mirrors that ignore `crop`/`boxes` omit `"cropped": true` /
+/// `"annotated": true` or report uncropped dimensions and are rejected so the caller can clean up
+/// the unapplied file and fall back to the headless daemon RPC path.
+pub fn verify_mirror_snapshot_reply(
+    resp_raw: str,
+    expect: MirrorSnapshotExpect,
+) -> MirrorSnapshotVerify {
+    let trimmed = resp_raw.trim()
+    if trimmed.is_empty() {
+        return .Rejected { mirror_wrote_file: false }
+    }
+    let r_bytes = std.bytes.of_str(trimmed)
+    let rc = std.json.Cursor.new(r_bytes.view_of())
+    let has_ok = false
+    let ok = false
+    let has_w = false
+    let rw_u64: u64 = 0
+    let has_h = false
+    let rh_u64: u64 = 0
+    let bytes: u64 = 0
+    let cropped = false
+    let annotated = false
+    loop {
+        let fo = rc.next_field() catch {
+            std.json.Bad { .. } => return .Rejected { mirror_wrote_file: false },
+        }
+        let .Some(f) = fo else { break }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .Rejected { mirror_wrote_file: false },
+        }
+        match key {
+            "ok" => {
+                ok = f.value.as_bool() catch {
+                    std.json.Bad { .. } => return .Rejected { mirror_wrote_file: false },
+                }
+                has_ok = true
+            }
+            "width" => {
+                rw_u64 = f.value.as_u64() catch {
+                    std.json.Bad { .. } => return .Rejected { mirror_wrote_file: ok },
+                }
+                has_w = true
+            }
+            "height" => {
+                rh_u64 = f.value.as_u64() catch {
+                    std.json.Bad { .. } => return .Rejected { mirror_wrote_file: ok },
+                }
+                has_h = true
+            }
+            "bytes" => {
+                bytes = f.value.as_u64() catch {
+                    std.json.Bad { .. } => return .Rejected { mirror_wrote_file: ok },
+                }
+            }
+            "cropped" => {
+                cropped = f.value.as_bool() catch {
+                    std.json.Bad { .. } => return .Rejected { mirror_wrote_file: ok },
+                }
+            }
+            "annotated" => {
+                annotated = f.value.as_bool() catch {
+                    std.json.Bad { .. } => return .Rejected { mirror_wrote_file: ok },
+                }
+            }
+            _ => {
+                f.value.skip_value() catch {
+                    std.json.Bad { .. } => return .Rejected { mirror_wrote_file: ok },
+                }
+            }
+        }
+    }
+    if !rc.at_end() || !has_ok || !ok {
+        return .Rejected { mirror_wrote_file: false }
+    }
+    if !has_w || !has_h || rw_u64 == 0 || rh_u64 == 0 || rw_u64 > std.u32.MAX.to_u64() || rh_u64 > std.u32.MAX.to_u64() {
+        return .Rejected { mirror_wrote_file: true }
+    }
+    let rw = rw_u64.to_u32()
+    let rh = rh_u64.to_u32()
+    if expect.require_crop && !cropped {
+        return .Rejected { mirror_wrote_file: true }
+    }
+    if expect.require_annotated && !annotated {
+        return .Rejected { mirror_wrote_file: true }
+    }
+    if expect.expected_w > 0 && rw != expect.expected_w {
+        return .Rejected { mirror_wrote_file: true }
+    }
+    if expect.expected_h > 0 && rh != expect.expected_h {
+        return .Rejected { mirror_wrote_file: true }
+    }
+    .Accepted { width: rw, height: rh, bytes }
+}
+
+priv fn try_mirror_shot_ipc(
+    target: MirrorShotTarget,
+    elements: [hydraulics.core.UiElement],
+    src_w: u32,
+    src_h: u32,
+) -> Option<(u32, u32, u64, u64)> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+} {
+    let sessions_dir = resolve_sessions_dir()
+    let live = hydraulics.client.list_live_sessions(sessions_dir, { pid => is_pid_alive(pid) }) catch {
+        hydraulics.client.SessionIpcError.Io { .. }
+        | hydraulics.client.SessionIpcError.BadJson(_)
+        | hydraulics.client.SessionIpcError.InvalidSerial(_) => return .None
+    }
+    let .Some(rec) = pick_live_session_for_focus(move live, target.serial, target.peer) else {
+        return .None
+    }
+    let sock_path = hydraulics.client.session_socket_path(sessions_dir, rec.serial, rec.pid) catch {
+        hydraulics.client.SessionIpcError.Io { .. }
+        | hydraulics.client.SessionIpcError.BadJson(_)
+        | hydraulics.client.SessionIpcError.InvalidSerial(_) => return .None
+    }
+
+    // Query live frame dimensions first so SoM box layout uses exact mirror resolution.
+    let st_raw = match mirror_ipc_roundtrip(sock_path, "{\"op\":\"stats\"}\n") {
+        .Some(s) => s
+        .None => return .None
+    }
+    let st_bytes = std.bytes.of_str(st_raw.trim())
+    let sc = std.json.Cursor.new(st_bytes.view_of())
+    let st_ok = sc.bool_or("ok", false) catch { std.json.Bad { .. } => return .None }
+    if !st_ok {
+        return .None
+    }
+    let frame_w = (sc.u64_or("width", 0) catch { std.json.Bad { .. } => return .None }).to_u32()
+    let frame_h = (sc.u64_or("height", 0) catch { std.json.Bad { .. } => return .None }).to_u32()
+    if frame_w == 0 || frame_h == 0 {
+        return .None
+    }
+    let (img_w, img_h, eff_sw, eff_sh) = if target.crop_set {
+        if target.display_w > 0 && target.display_h > 0
+            && (frame_w != target.display_w || frame_h != target.display_h)
+        {
+            // Never apply native display-space crop coordinates to a downscaled mirror framebuffer.
+            return .None
+        }
+        if target.crop_x.to_u64() + target.crop_w.to_u64() > frame_w.to_u64()
+            || target.crop_y.to_u64() + target.crop_h.to_u64() > frame_h.to_u64()
+        {
+            return .None
+        }
+        (target.crop_w, target.crop_h, target.crop_w, target.crop_h)
+    } else {
+        let sw = if src_w > 0 { src_w } else { frame_w }
+        let sh = if src_h > 0 { src_h } else { frame_h }
+        (frame_w, frame_h, sw, sh)
+    }
+    let anns = hydraulics.core.plan_som_layout(elements, eff_sw, eff_sh, img_w, img_h)
+
+    let w = std.json.Writer.with_capacity(256 + anns.len() * 88)
+    w.begin_object()
+    w.field_str("op", "snapshot")
+    w.field_str("path", target.out_path)
+    w.field_str("format", target.format)
+    if target.crop_set {
+        w.key("crop")
+        w.begin_array()
+        w.u64(target.crop_x.to_u64())
+        w.u64(target.crop_y.to_u64())
+        w.u64(target.crop_w.to_u64())
+        w.u64(target.crop_h.to_u64())
+        w.end_array()
+    }
+    if !anns.is_empty() {
+        w.key("boxes")
+        w.begin_array()
+        for a in anns {
+            w.begin_object()
+            w.field_i64("x", a.box_x.to_i64())
+            w.field_i64("y", a.box_y.to_i64())
+            w.field_i64("w", a.box_w.to_i64())
+            w.field_i64("h", a.box_h.to_i64())
+            w.field_i64("lx", a.label_x.to_i64())
+            w.field_i64("ly", a.label_y.to_i64())
+            w.field_i64("lw", a.label_w.to_i64())
+            w.field_i64("lh", a.label_h.to_i64())
+            w.field_u64("color", a.color_rgba.to_u64())
+            w.field_str("label", a.label)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
+    w.newline()
+    let resp_raw = match mirror_ipc_roundtrip(sock_path, w.finish()) {
+        .Some(s) => s
+        .None => return .None
+    }
+    let expect = MirrorSnapshotExpect {
+        require_crop: target.crop_set
+        require_annotated: !anns.is_empty()
+        expected_w: img_w
+        expected_h: img_h
+    }
+    match verify_mirror_snapshot_reply(resp_raw, expect) {
+        .Accepted { width: rw, height: rh, bytes } => .Some((rw, rh, bytes, anns.len()))
+        .Rejected { mirror_wrote_file } => {
+            if mirror_wrote_file {
+                if (try std.sys.Fs.remove(target.out_path)) is .Err(std.sys.IoError { kind, path: ep }) {
+                    if !(kind is .NotFound) {
+                        std.sys.Stdio.eprintln("[hydraulics] warn: failed removing rejected mirror snapshot '$ep': ${kind.message()}")
+                    }
+                }
+            }
+            .None
+        }
+    }
+}
+
+priv fn mirror_ipc_roundtrip(
+    sock_path: str,
+    req_line: str,
+) -> Option<str> needs { std.sys.Clock, hydraulics.media.native.IoSinkSys } {
+    if (try hydraulics.media.native.ipc_verify_private_socket_0600(sock_path, false)) is .Err(_) {
+        return .None
+    }
+    let conn = hydraulics.media.native.PrivateUnixConn.connect(sock_path, 1_500) catch {
+        hydraulics.media.native.IpcConnectError.NotFound
+        | hydraulics.media.native.IpcConnectError.Refused
+        | hydraulics.media.native.IpcConnectError.TimedOut
+        | hydraulics.media.native.IpcConnectError.BadPeer
+        | hydraulics.media.native.IpcConnectError.InvalidArg
+        | hydraulics.media.native.IpcConnectError.InteriorNul
+        | hydraulics.media.native.IpcConnectError.Failed { .. } => return .None
+    }
+    defer conn.close()
+    let dl = std.sys.Clock.now().saturating_add(1_500_000_000)
+    if conn.send_all(std.bytes.of_str(req_line).view_of(), 1_500) is .Err(_) {
+        return .None
+    }
+    let rx = std.bytes.Bytes.with_capacity(1_024)
+    let chunk: Vec<u8> = Vec.filled(4_096, 0)
+    loop {
+        if rx.len() > 65_536 {
+            return .None
+        }
+        let now = std.sys.Clock.now()
+        if now >= dl {
+            return .None
+        }
+        let rem_ms = std.num.max((dl - now) / 1_000_000, 1).to_u32()
+        let want = std.num.min(65_537 - rx.len(), 4_096)
+        let n = conn.recv_chunk(mut chunk.items.slice_mut(0, want), rem_ms) catch {
+            hydraulics.media.native.IoSinkError.Timeout
+            | hydraulics.media.native.IoSinkError.Disconnected
+            | hydraulics.media.native.IoSinkError.Unavailable
+            | hydraulics.media.native.IoSinkError.InvalidHandle
+            | hydraulics.media.native.IoSinkError.InvalidArg
+            | hydraulics.media.native.IoSinkError.InteriorNul
+            | hydraulics.media.native.IoSinkError.UsbOpen { .. }
+            | hydraulics.media.native.IoSinkError.Failed { .. } => return .None
+        }
+        if n == 0 {
+            if rx.is_empty() {
+                return .None
+            }
+            return .Some(rx.into_str_lossy())
+        }
+        let got: [u8] = chunk[0..n]
+        rx.push_bytes(got)
+        let has_nl = for i in 0..n {
+            if got[i] == '\n' {
+                break true
+            }
+        } else {
+            false
+        }
+        if has_nl {
+            return .Some(rx.into_str_lossy())
+        }
+    }
+}
+
+/// Resolves `--node @eN --snapshot-id ID` via a 1ms read-only `HYD1_RPC_WAIT` probe so
+/// snapshot staleness is verified on Android without allocating a new snapshot ID.
+priv fn resolve_shot_node_with_snapshot_id(
+    options: hydraulics.core.Options,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
+) -> Result<(i32, i32, i32, i32), (str, RpcDispatch, str)> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+} {
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    w.field_u64("display_id", options.display_id.to_u64())
+    w.field_str("mode", "for")
+    w.field_u64("timeout_ms", 1)
+    w.field_str("condition", "present")
+    w.key("selector")
+    w.begin_object()
+    w.field_str("ref", options.rpc_shot_node)
+    w.field_str("snapshot_id", options.rpc_sel_snapshot_id)
+    w.end_object()
+    w.end_object()
+    let resp_bytes = match run_rpc_with_mux_or_direct(
+        options,
+        hydraulics.proto.HYD1_RPC_WAIT,
+        w.finish(),
+        DAEMON_AGENT_RPC_TIMEOUT_NS,
+        DAEMON_AGENT_COLD_RPC_TIMEOUT_NS,
+        sig_watcher_opt,
+    ) {
+        .Ok { payload, .. } => move payload
+        .PreDispatchErr { code, message } => return .Err((code, .PreDispatch, message))
+        .PostDispatchErr { code, message } => return .Err((code, .PostDispatch, message))
+    }
+    let (ok, code, json) = match validate_strict_rpc_result_json(resp_bytes.view_of()) {
+        .Ok(t) => t
+        .Err(msg) => return .Err(("io_error", .PostDispatch, msg)),
+    }
+    if !ok {
+        let out_code = if code == "timeout" { "not_found" } else { code }
+        let fallback_msg = "element ref '${options.rpc_shot_node}' not found in snapshot '${options.rpc_sel_snapshot_id}'"
+        let c = std.json.Cursor.new(std.bytes.of_str(json).view_of())
+        let err_msg = c.str_or("error", fallback_msg) catch { std.json.Bad { .. } => fallback_msg.clone() }
+        let msg = if !err_msg.is_empty() && out_code != "not_found" {
+            err_msg
+        } else {
+            fallback_msg
+        }
+        return .Err((out_code, .PreDispatch, msg))
+    }
+    let c = std.json.Cursor.new(std.bytes.of_str(json).view_of())
+    let target = c.field("target") catch {
+        std.json.Bad { .. } => return .Err(("io_error", .PostDispatch, "missing target in ref resolution response")),
+    }
+    let bounds = target.field("bounds") catch {
+        std.json.Bad { .. } => return .Err(("io_error", .PostDispatch, "missing target.bounds in ref resolution response")),
+    }
+    let vals: Vec<i32> = Vec.with_capacity(4)
+    loop {
+        let eo = bounds.next_elem() catch {
+            std.json.Bad { .. } => return .Err(("io_error", .PostDispatch, "malformed target.bounds")),
+        }
+        let .Some(ec) = eo else { break }
+        let v = ec.as_i64() catch {
+            std.json.Bad { .. } => return .Err(("io_error", .PostDispatch, "non-integer target.bounds")),
+        }
+        vals.push(v.to_i32())
+    }
+    if vals.len() != 4 {
+        return .Err(("io_error", .PostDispatch, "target.bounds must have 4 integers"))
+    }
+    .Ok((vals[0], vals[1], vals[2], vals[3]))
+}
+
+/// Implements `hydraulics shot` (including Wave 2 `--node`, `--annotate`, and `--diff-against`).
 pub fn run_rpc_shot(
     options: hydraulics.core.Options,
     sig_watcher_opt: Option<std.sys.SignalWatcher>,
@@ -3457,27 +4367,201 @@ pub fn run_rpc_shot(
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
 } {
-    let req = if options.rpc_crop_set {
+    if validate_shot_output_format(
+        options.rpc_format,
+        options.rpc_shot_annotate,
+        options.rpc_shot_diff_path,
+    ) is .Err(msg) {
+        return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, msg, 2)
+    }
+    let t_shot_start = std.sys.Clock.now()
+    let crop_set = options.rpc_crop_set
+    let crop_x = options.rpc_crop_x
+    let crop_y = options.rpc_crop_y
+    let crop_w = options.rpc_crop_w
+    let crop_h = options.rpc_crop_h
+    let snapshot_id = ""
+    let display_w: u32 = 0
+    let display_h: u32 = 0
+    let src_w: u32 = 0
+    let src_h: u32 = 0
+    let ann_elements: Vec<hydraulics.core.UiElement> = []
+    let node_resolved_by_sid = false
+
+    // When both --node and --snapshot-id are supplied, verify snapshot staleness and resolve
+    // live bounds on Android BEFORE (or instead of) fetching a new UI tree.
+    if !options.rpc_shot_node.is_empty() && !options.rpc_sel_snapshot_id.is_empty() {
+        let (nl, nt, nr, nb) = match resolve_shot_node_with_snapshot_id(options, sig_watcher_opt) {
+            .Ok(b) => b
+            .Err((code, dispatch, msg)) => return emit_rpc_error(options.json_output, code, dispatch, msg),
+        }
+        let x0: i64 = if nl < 0 { 0 } else { nl.to_i64() }
+        let y0: i64 = if nt < 0 { 0 } else { nt.to_i64() }
+        let x1: i64 = nr.to_i64()
+        let y1: i64 = nb.to_i64()
+        if x1 <= x0 || y1 <= y0 {
+            return emit_rpc_error_exit(
+                options.json_output,
+                "invalid_config",
+                .PreDispatch,
+                "element '${options.rpc_shot_node}' has empty bounds after clamping",
+                2,
+            )
+        }
+        crop_set = true
+        crop_x = x0.to_u32()
+        crop_y = y0.to_u32()
+        crop_w = (x1 - x0).to_u32()
+        crop_h = (y1 - y0).to_u32()
+        snapshot_id = options.rpc_sel_snapshot_id.clone()
+        node_resolved_by_sid = true
+    }
+
+    let need_tree = options.rpc_shot_annotate || (!options.rpc_shot_node.is_empty() && !node_resolved_by_sid)
+    let tree_opt: Option<hydraulics.core.CompactUiTree> = if need_tree {
+        match fetch_compact_ui_tree_for_shot(options, sig_watcher_opt) {
+            .Ok(t) => .Some(move t)
+            .Err((code, dispatch, msg)) => return emit_rpc_error(options.json_output, code, dispatch, msg),
+        }
+    } else {
+        .None
+    }
+
+    if tree_opt is .Some(tree) {
+        snapshot_id = tree.snapshot_id.clone()
+        display_w = tree.width
+        display_h = tree.height
+        src_w = tree.width
+        src_h = tree.height
+        if !options.rpc_shot_node.is_empty() && !node_resolved_by_sid {
+            let .Some(el) = hydraulics.core.find_ui_element_by_ref(tree, options.rpc_shot_node) else {
+                return emit_rpc_error(
+                    options.json_output,
+                    "not_found",
+                    .PreDispatch,
+                    "element ref '${options.rpc_shot_node}' not found in current UI tree",
+                )
+            }
+            let x0: i64 = if el.left < 0 { 0 } else { el.left.to_i64() }
+            let y0: i64 = if el.top < 0 { 0 } else { el.top.to_i64() }
+            let max_x: i64 = if tree.width > 0 { tree.width.to_i64() } else { el.right.to_i64() }
+            let max_y: i64 = if tree.height > 0 { tree.height.to_i64() } else { el.bottom.to_i64() }
+            let x1: i64 = if el.right.to_i64() > max_x { max_x } else { el.right.to_i64() }
+            let y1: i64 = if el.bottom.to_i64() > max_y { max_y } else { el.bottom.to_i64() }
+            if x1 <= x0 || y1 <= y0 {
+                return emit_rpc_error_exit(
+                    options.json_output,
+                    "invalid_config",
+                    .PreDispatch,
+                    "element '${options.rpc_shot_node}' has empty bounds after clamping",
+                    2,
+                )
+            }
+            crop_set = true
+            crop_x = x0.to_u32()
+            crop_y = y0.to_u32()
+            crop_w = (x1 - x0).to_u32()
+            crop_h = (y1 - y0).to_u32()
+        }
+        if options.rpc_shot_annotate {
+            if crop_set {
+                ann_elements = translate_elements_for_crop(
+                    tree.elements.view_of(),
+                    crop_x.to_i32(),
+                    crop_y.to_i32(),
+                    crop_w.to_i32(),
+                    crop_h.to_i32(),
+                )
+                src_w = crop_w
+                src_h = crop_h
+            } else {
+                for el in tree.elements {
+                    ann_elements.push(el.clone())
+                }
+            }
+        }
+    }
+
+    let need_host_rgba = options.rpc_shot_annotate || !options.rpc_shot_diff_path.is_empty()
+    let out_fmt = if options.rpc_format == "jpeg" { "jpeg" } else if options.rpc_format == "webp" && !need_host_rgba { "webp" } else { "png" }
+    let out_ext = if out_fmt == "jpeg" { "jpg" } else { out_fmt }
+    let out_path = if options.rpc_out_path.is_empty() {
+        let name_serial = options.serial.clone().unwrap_or("device")
+        "/tmp/hydraulics-shot-${sanitize_serial_for_filename(name_serial)}.$out_ext"
+    } else {
+        options.rpc_out_path.clone()
+    }
+
+    // Fast mirrored-session path for annotated PNG/JPEG without scaling or visual diff.
+    if options.rpc_shot_annotate
+        && options.max_size == 0
+        && options.rpc_shot_diff_path.is_empty()
+        && options.display_id == 0
+        && (out_fmt == "png" || out_fmt == "jpeg")
+    {
+        let mir_serial = options.serial.clone().unwrap_or("")
+        if try_mirror_shot_ipc(
+            MirrorShotTarget {
+                serial: mir_serial
+                peer: options.peer.clone()
+                out_path: out_path.clone()
+                format: out_fmt.clone()
+                display_w
+                display_h
+                crop_set
+                crop_x
+                crop_y
+                crop_w
+                crop_h
+            },
+            ann_elements.view_of(),
+            src_w,
+            src_h,
+        ) is .Some((mw, mh, mbytes, mmarks)) {
+            let elapsed_ms = std.sys.Clock.now().saturating_sub(t_shot_start) / 1_000_000
+            if options.json_output {
+                let w = std.json.Writer.with_capacity(288)
+                w.begin_object()
+                w.field_bool("ok", true)
+                w.field_str("path", out_path)
+                w.field_u64("width", mw.to_u64())
+                w.field_u64("height", mh.to_u64())
+                w.field_str("format", out_fmt)
+                w.field_u64("bytes", mbytes)
+                w.field_u64("elapsed_ms", elapsed_ms)
+                w.field_bool("warm", true)
+                w.field_bool("mirror_hit", true)
+                w.field_bool("annotated", true)
+                w.field_u64("marks", mmarks)
+                w.field_str("snapshot_id", snapshot_id)
+                w.end_object()
+                return if write_out_line(w.finish()) { 0 } else { 1 }
+            }
+            return if write_out_line("shot ${mw}x${mh} $out_fmt ${mbytes}B -> $out_path (${elapsed_ms}ms, mirror, marks=$mmarks)") { 0 } else { 1 }
+        }
+    }
+
+    let req_fmt = if need_host_rgba { "rgba" } else { options.rpc_format }
+    let req = if crop_set {
         build_rpc_snapshot_json_with_crop(
             options.display_id,
-            options.rpc_format,
+            req_fmt,
             options.rpc_quality,
             options.max_size,
             true,
-            options.rpc_crop_x,
-            options.rpc_crop_y,
-            options.rpc_crop_w,
-            options.rpc_crop_h,
+            crop_x,
+            crop_y,
+            crop_w,
+            crop_h,
         )
     } else {
         build_rpc_snapshot_json(
             options.display_id,
-            options.rpc_format,
+            req_fmt,
             options.rpc_quality,
             options.max_size,
         )
     }
-    let t_shot_start = std.sys.Clock.now()
     let (resp_bytes, warm_hit, _rpc_elapsed_ms) = match run_rpc_with_mux_or_direct(
         options,
         hydraulics.proto.HYD1_RPC_SNAPSHOT,
@@ -3498,24 +4582,135 @@ pub fn run_rpc_shot(
         .Ok(p) => p
         .Err(msg) => return emit_rpc_error(options.json_output, "io_error", .PostDispatch, msg),
     }
-    let out_ext = if parsed.format == "rgba" { "png" } else { parsed.ext }
-    let out_fmt = if parsed.format == "rgba" { "png" } else { parsed.format }
-    let out_path = if options.rpc_out_path.is_empty() {
-        let name_serial = options.serial.clone().unwrap_or("device")
-        "/tmp/hydraulics-shot-${sanitize_serial_for_filename(name_serial)}.$out_ext"
+
+    // If host-side RGBA processing is required and Android fell back to compressed PNG
+    // (e.g. a very high-resolution screen exceeding the HYD1 raw-RGBA frame budget), decode
+    // into RGBA8 here so visual diff and SoM annotation still succeed.
+    let raw_image_bytes = move parsed.image_bytes
+    let have_rgba = parsed.format == "rgba"
+    let (rgba_pixels, passthrough_bytes): (Vec<u8>, Vec<u8>) = if have_rgba {
+        (move raw_image_bytes, [])
+    } else if need_host_rgba {
+        let decoded = image.decode(raw_image_bytes.view_of(), image.Caps {}) catch {
+            e => return emit_rpc_error(
+                options.json_output,
+                "io_error",
+                .PostDispatch,
+                "failed decoding fallback ${parsed.format} snapshot to RGBA: ${e}",
+            ),
+        }
+        if decoded.w != parsed.width || decoded.h != parsed.height {
+            return emit_rpc_error(
+                options.json_output,
+                "io_error",
+                .PostDispatch,
+                "decoded fallback snapshot dimensions mismatch (${decoded.w}x${decoded.h} vs ${parsed.width}x${parsed.height})",
+            )
+        }
+        have_rgba = true
+        (move decoded.pixels, [])
     } else {
-        options.rpc_out_path.clone()
+        ([], move raw_image_bytes)
     }
-    let byte_count: u64 = if parsed.format == "rgba" {
-        let encoded = match encode_snapshot_bytes_native(
-            move parsed.image_bytes,
-            parsed.width,
-            parsed.height,
-            out_path,
-            "png",
-        ) {
-            .Ok(buf) => move buf
-            .Err(msg) => return emit_rpc_error(options.json_output, "io_error", .PostDispatch, msg),
+
+    // Run visual diff BEFORE drawing SoM overlays so annotations never pollute diff ratios.
+    let diff_opt: Option<hydraulics.core.VisualDiffSummary> = if !options.rpc_shot_diff_path.is_empty() {
+        let prev_bytes = std.sys.Fs.read(options.rpc_shot_diff_path) catch {
+            e => return emit_rpc_error(
+                options.json_output,
+                "io_error",
+                .PreDispatch,
+                "failed reading --diff-against '${options.rpc_shot_diff_path}': ${e}",
+            ),
+        }
+        let prev_img = image.decode(prev_bytes.view_of(), image.Caps {}) catch {
+            e => return emit_rpc_error_exit(
+                options.json_output,
+                "invalid_config",
+                .PreDispatch,
+                "failed decoding --diff-against '${options.rpc_shot_diff_path}': ${e}",
+                2,
+            ),
+        }
+        let total_px = parsed.width.to_u64().saturating_mul(parsed.height.to_u64())
+        if prev_img.w != parsed.width || prev_img.h != parsed.height {
+            // Dimension change (e.g. device rotation or resize) is reported as 100% changed.
+            .Some(hydraulics.core.evaluate_visual_diff(
+                total_px,
+                total_px,
+                0,
+                0,
+                parsed.width,
+                parsed.height,
+                options.rpc_shot_diff_threshold,
+            ))
+        } else {
+            let raw_diff = hydraulics.media.native.rgba_visual_diff(
+                prev_img.pixels.view_of(),
+                rgba_pixels.view_of(),
+                parsed.width,
+                parsed.height,
+                0,
+            ) catch {
+                e => return emit_rpc_error(options.json_output, "io_error", .PostDispatch, "visual diff failed: ${e}"),
+            }
+            .Some(hydraulics.core.evaluate_visual_diff(
+                raw_diff.changed_pixels,
+                total_px,
+                raw_diff.bbox_x,
+                raw_diff.bbox_y,
+                raw_diff.bbox_w,
+                raw_diff.bbox_h,
+                options.rpc_shot_diff_threshold,
+            ))
+        }
+    } else {
+        .None
+    }
+
+    let mark_count: u64 = 0
+    if options.rpc_shot_annotate && have_rgba {
+        let eff_sw = if src_w > 0 { src_w } else { parsed.width }
+        let eff_sh = if src_h > 0 { src_h } else { parsed.height }
+        let anns = hydraulics.core.plan_som_layout(ann_elements.view_of(), eff_sw, eff_sh, parsed.width, parsed.height)
+        mark_count = anns.len()
+        let boxes = som_annotations_to_ipc_boxes(anns.view_of())
+        if apply_som_boxes_to_rgba(mut rgba_pixels, parsed.width, parsed.height, boxes.view_of()) is .Err(msg) {
+            return emit_rpc_error(options.json_output, "io_error", .PostDispatch, msg)
+        }
+    }
+
+    let final_fmt = if have_rgba {
+        if options.rpc_format == "webp" {
+            return emit_rpc_error_exit(
+                options.json_output,
+                "invalid_config",
+                .PostDispatch,
+                "host-processed --annotate and --diff-against shots support --format png or --format jpeg (not webp)",
+                2,
+            )
+        }
+        if options.rpc_format == "jpeg" { "jpeg" } else { "png" }
+    } else {
+        parsed.format
+    }
+    let byte_count: u64 = if have_rgba {
+        let encoded: Vec<u8> = if final_fmt == "jpeg" {
+            let img = image.Image { w: parsed.width, h: parsed.height, pixels: move rgba_pixels }
+            image.jpeg_encode(img, options.rpc_quality) catch {
+                e => return emit_rpc_error(options.json_output, "io_error", .PostDispatch, "JPEG encode failed: ${e}"),
+            }
+        } else {
+            match encode_snapshot_bytes_native(
+                move rgba_pixels,
+                parsed.width,
+                parsed.height,
+                out_path,
+                "png",
+            ) {
+                .Ok(buf) => move buf
+                .Err(msg) => return emit_rpc_error(options.json_output, "io_error", .PostDispatch, msg),
+            }
         }
         let n = encoded.len()
         std.sys.Fs.write_atomic(out_path, encoded.view_of()) catch {
@@ -3528,8 +4723,8 @@ pub fn run_rpc_shot(
         }
         n
     } else {
-        let n = parsed.image_bytes.len()
-        std.sys.Fs.write_atomic(out_path, parsed.image_bytes) catch {
+        let n = passthrough_bytes.len()
+        std.sys.Fs.write_atomic(out_path, passthrough_bytes) catch {
             e => return emit_rpc_error(
                 options.json_output,
                 "io_error",
@@ -3541,28 +4736,51 @@ pub fn run_rpc_shot(
     }
     let elapsed_ms = std.sys.Clock.now().saturating_sub(t_shot_start) / 1_000_000
     if options.json_output {
-        let w = std.json.Writer.with_capacity(224)
+        let w = std.json.Writer.with_capacity(320)
         w.begin_object()
         w.field_bool("ok", true)
         w.field_str("path", out_path)
         w.field_u64("width", parsed.width.to_u64())
         w.field_u64("height", parsed.height.to_u64())
-        w.field_str("format", out_fmt)
+        w.field_str("format", final_fmt)
         w.field_u64("bytes", byte_count)
         w.field_u64("elapsed_ms", elapsed_ms)
         w.field_bool("warm", warm_hit)
+        if options.rpc_shot_annotate {
+            w.field_bool("annotated", true)
+            w.field_u64("marks", mark_count)
+            w.field_str("snapshot_id", snapshot_id)
+        }
+        if diff_opt is .Some(vd) {
+            w.key("visual_diff")
+            w.begin_object()
+            w.field_bool("changed", vd.changed)
+            w.field_f64("diff_ratio", vd.diff_ratio)
+            w.field_f64("threshold", vd.threshold)
+            w.field_u64("changed_pixels", vd.changed_pixels)
+            w.field_u64("total_pixels", vd.total_pixels)
+            w.key("bbox")
+            w.begin_array()
+            w.u64(vd.bbox_x.to_u64())
+            w.u64(vd.bbox_y.to_u64())
+            w.u64(vd.bbox_w.to_u64())
+            w.u64(vd.bbox_h.to_u64())
+            w.end_array()
+            w.end_object()
+        }
         w.end_object()
         return if write_out_line(w.finish()) { 0 } else { 1 }
     }
     let warm_label = if warm_hit { "warm" } else { "cold" }
-    if write_out_line("shot ${parsed.width}x${parsed.height} $out_fmt ${byte_count}B -> $out_path (${elapsed_ms}ms, $warm_label)") {
+    let ann_label = if options.rpc_shot_annotate { ", marks=$mark_count" } else { "" }
+    if write_out_line("shot ${parsed.width}x${parsed.height} $final_fmt ${byte_count}B -> $out_path (${elapsed_ms}ms, $warm_label$ann_label)") {
         0
     } else {
         1
     }
 }
 
-/// Implements `hydraulics ui`.
+/// Implements `hydraulics ui` (including Wave 2 `--compact` and `--diff <prev.json>`).
 pub fn run_rpc_ui(
     options: hydraulics.core.Options,
     sig_watcher_opt: Option<std.sys.SignalWatcher>,
@@ -3577,12 +4795,22 @@ pub fn run_rpc_ui(
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
 } {
-    let req = build_rpc_ui_tree_json(
-        options.display_id,
-        options.rpc_max_depth,
-        options.rpc_max_nodes,
-        options.rpc_include_invisible,
-    )
+    let req = if options.rpc_ui_compact {
+        build_rpc_ui_tree_json_ex(UiTreeRpcArgs {
+            display_id: options.display_id
+            max_depth: options.rpc_max_depth
+            max_nodes: options.rpc_max_nodes
+            include_invisible: options.rpc_include_invisible
+            compact: true
+        })
+    } else {
+        build_rpc_ui_tree_json(
+            options.display_id,
+            options.rpc_max_depth,
+            options.rpc_max_nodes,
+            options.rpc_include_invisible,
+        )
+    }
     let (resp_bytes, _warm_hit, _elapsed_ms) = match run_rpc_with_mux_or_direct(
         options,
         hydraulics.proto.HYD1_RPC_UI_TREE,
@@ -3599,11 +4827,230 @@ pub fn run_rpc_ui(
             return emit_rpc_error(options.json_output, code, .PostDispatch, message)
         }
     }
-    let json = match validate_rpc_json_payload(resp_bytes) {
+    let raw_json = match validate_rpc_json_payload(resp_bytes) {
         .Ok(s) => s
         .Err(msg) => return emit_rpc_error(options.json_output, "io_error", .PostDispatch, msg),
     }
-    if write_out_line(json) { 0 } else { 1 }
+    let out_json = if !options.rpc_ui_diff_path.is_empty() {
+        let prev_json = std.sys.Fs.read_text(options.rpc_ui_diff_path) catch {
+            std.sys.IoError { kind, path: ep } => return emit_rpc_error(
+                options.json_output,
+                "io_error",
+                .PreDispatch,
+                "failed reading --diff '$ep': ${kind.message()}",
+            ),
+            std.Malformed { .. } => return emit_rpc_error_exit(
+                options.json_output,
+                "invalid_config",
+                .PreDispatch,
+                "previous UI JSON '${options.rpc_ui_diff_path}' is not valid UTF-8",
+                2,
+            ),
+        }
+        match hydraulics.core.diff_ui_trees_json(prev_json, raw_json) {
+            .Ok(d) => d
+            .Err(msg) => return emit_rpc_error_exit(options.json_output, "invalid_config", .PostDispatch, msg, 2),
+        }
+    } else if options.rpc_ui_compact {
+        match hydraulics.core.compact_ui_tree_json(raw_json) {
+            .Ok(c) => c
+            .Err(msg) => return emit_rpc_error(options.json_output, "io_error", .PostDispatch, msg),
+        }
+    } else {
+        raw_json
+    }
+    if write_out_line(out_json) { 0 } else { 1 }
+}
+
+priv fn finish_strict_rpc_command(
+    json_output: bool,
+    label: str,
+    resp_bytes: [u8],
+    warm_hit: bool,
+    elapsed_ms: u64,
+) -> u8 needs { std.sys.Stdio } {
+    let (ok, code, json) = match validate_strict_rpc_result_json(resp_bytes) {
+        .Ok(t) => t
+        .Err(msg) => return emit_rpc_error(json_output, "io_error", .PostDispatch, msg),
+    }
+    if ok {
+        if json_output {
+            return if write_out_line(json) { 0 } else { 1 }
+        }
+        let warm_label = if warm_hit { "warm" } else { "cold" }
+        return if write_out_line("$label ok (${elapsed_ms}ms, $warm_label)") { 0 } else { 1 }
+    }
+    let exit_code: u8 = if code == "invalid_config" { 2 } else { 1 }
+    if json_output {
+        let _ = write_out_line(json)
+    } else {
+        std.sys.Stdio.eprintln("[hydraulics] error: $label failed ($code): $json")
+    }
+    exit_code
+}
+
+/// Implements `hydraulics act <tap|long-press|fill|scroll-to>`.
+pub fn run_rpc_act(
+    options: hydraulics.core.Options,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
+) -> u8 needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+} {
+    if options.no_control {
+        return emit_rpc_error(
+            options.json_output,
+            "control_disabled",
+            .PreDispatch,
+            "--no-control cannot be combined with mutating RPC 'act'",
+        )
+    }
+    let req = match build_rpc_semantic_action_json(options) {
+        .Ok(s) => s
+        .Err(msg) => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, msg, 2),
+    }
+    let warm_ns = compute_act_timeout_ns(options.rpc_act_kind, options.rpc_act_max_scrolls, false)
+    let cold_ns = compute_act_timeout_ns(options.rpc_act_kind, options.rpc_act_max_scrolls, true)
+    let (resp_bytes, warm_hit, elapsed_ms) = match run_rpc_with_mux_or_direct(
+        options,
+        hydraulics.proto.HYD1_RPC_SEMANTIC_ACTION,
+        req,
+        warm_ns,
+        cold_ns,
+        sig_watcher_opt,
+    ) {
+        .Ok { payload, warm, elapsed_ms } => (payload, warm, elapsed_ms)
+        .PreDispatchErr { code, message } => {
+            return emit_rpc_error(options.json_output, code, .PreDispatch, message)
+        }
+        .PostDispatchErr { code, message } => {
+            return emit_rpc_error(options.json_output, code, .PostDispatch, message)
+        }
+    }
+    finish_strict_rpc_command(options.json_output, "act ${options.rpc_act_kind}", resp_bytes.view_of(), warm_hit, elapsed_ms)
+}
+
+/// Implements `hydraulics wait <for|idle|change>`.
+pub fn run_rpc_wait(
+    options: hydraulics.core.Options,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
+) -> u8 needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+} {
+    let req = match build_rpc_wait_json(options) {
+        .Ok(s) => s
+        .Err(msg) => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, msg, 2),
+    }
+    let warm_ns = compute_bounded_rpc_timeout_ns(options.rpc_wait_timeout_ms, false)
+    let cold_ns = compute_bounded_rpc_timeout_ns(options.rpc_wait_timeout_ms, true)
+    let (resp_bytes, warm_hit, elapsed_ms) = match run_rpc_with_mux_or_direct(
+        options,
+        hydraulics.proto.HYD1_RPC_WAIT,
+        req,
+        warm_ns,
+        cold_ns,
+        sig_watcher_opt,
+    ) {
+        .Ok { payload, warm, elapsed_ms } => (payload, warm, elapsed_ms)
+        .PreDispatchErr { code, message } => {
+            return emit_rpc_error(options.json_output, code, .PreDispatch, message)
+        }
+        .PostDispatchErr { code, message } => {
+            return emit_rpc_error(options.json_output, code, .PostDispatch, message)
+        }
+    }
+    finish_strict_rpc_command(options.json_output, "wait ${options.rpc_wait_mode}", resp_bytes.view_of(), warm_hit, elapsed_ms)
+}
+
+/// Implements `hydraulics batch` (pre-validates steps strictly before dispatching any bytes).
+pub fn run_rpc_batch(
+    options: hydraulics.core.Options,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
+) -> u8 needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+} {
+    if options.no_control {
+        return emit_rpc_error(
+            options.json_output,
+            "control_disabled",
+            .PreDispatch,
+            "--no-control cannot be combined with mutating RPC 'batch'",
+        )
+    }
+    let raw_steps = if !options.rpc_batch_file.is_empty() {
+        std.sys.Fs.read_text(options.rpc_batch_file) catch {
+            std.sys.IoError { kind, path: ep } => return emit_rpc_error(
+                options.json_output,
+                "io_error",
+                .PreDispatch,
+                "failed reading batch file '$ep': ${kind.message()}",
+            ),
+            std.Malformed { .. } => return emit_rpc_error_exit(
+                options.json_output,
+                "invalid_config",
+                .PreDispatch,
+                "batch file '${options.rpc_batch_file}' is not valid UTF-8",
+                2,
+            ),
+        }
+    } else {
+        options.rpc_batch_steps.clone()
+    }
+    let validated = match hydraulics.core.validate_batch_steps_json(raw_steps) {
+        .Ok(v) => v
+        .Err(msg) => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, msg, 2),
+    }
+    let req = match build_rpc_batch_json(
+        options.display_id,
+        options.rpc_batch_timeout_ms,
+        options.rpc_batch_capture_on_error,
+        validated.normalized_steps_json,
+    ) {
+        .Ok(s) => s
+        .Err(msg) => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, msg, 2),
+    }
+    let warm_ns = compute_bounded_rpc_timeout_ns(options.rpc_batch_timeout_ms, false)
+    let cold_ns = compute_bounded_rpc_timeout_ns(options.rpc_batch_timeout_ms, true)
+    let (resp_bytes, warm_hit, elapsed_ms) = match run_rpc_with_mux_or_direct(
+        options,
+        hydraulics.proto.HYD1_RPC_BATCH,
+        req,
+        warm_ns,
+        cold_ns,
+        sig_watcher_opt,
+    ) {
+        .Ok { payload, warm, elapsed_ms } => (payload, warm, elapsed_ms)
+        .PreDispatchErr { code, message } => {
+            return emit_rpc_error(options.json_output, code, .PreDispatch, message)
+        }
+        .PostDispatchErr { code, message } => {
+            return emit_rpc_error(options.json_output, code, .PostDispatch, message)
+        }
+    }
+    finish_strict_rpc_command(options.json_output, "batch (${validated.step_count} steps)", resp_bytes.view_of(), warm_hit, elapsed_ms)
 }
 
 /// Implements `hydraulics input <tap|swipe|text|key>`.

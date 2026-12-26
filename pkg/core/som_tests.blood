@@ -1,0 +1,76 @@
+namespace hydraulics.core
+
+test "plan_som_layout scales coordinates safely, clamps bounds, avoids overlaps, and caps count" {
+    let els: Vec<UiElement> = [
+        UiElement { ref_id: "@e1", left: 0, top: 0, right: 200, bottom: 100, clickable: true },
+        UiElement { ref_id: "@e2", left: 0, top: 0, right: 200, bottom: 100, clickable: true },
+        // Outside image -> skipped
+        UiElement { ref_id: "@e3", left: 1200, top: 0, right: 1400, bottom: 100, clickable: true },
+        // Degenerate zero-width -> skipped
+        UiElement { ref_id: "@e4", left: 100, top: 100, right: 100, bottom: 200, clickable: true },
+        // Partially outside bottom-right -> clamped
+        UiElement { ref_id: "@e5", left: 900, top: 2200, right: 1500, bottom: 3000, clickable: true },
+    ]
+    let anns = plan_som_layout(els.view_of(), 1080, 2400, 540, 1200)
+    assert anns.len() == 3
+
+    // Scaled by 0.5x
+    assert anns[0].label == "@e1"
+    assert anns[0].box_x == 0 && anns[0].box_y == 0 && anns[0].box_w == 100 && anns[0].box_h == 50
+    assert anns[0].label_w == 24 && anns[0].label_h == 11
+    assert anns[0].label_x >= 0 && anns[0].label_y >= 0
+    assert anns[0].label_x + anns[0].label_w <= 540
+    assert anns[0].label_y + anns[0].label_h <= 1200
+
+    // Second overlapping element's pill must not overlap the first pill
+    assert anns[1].label == "@e2"
+    let ox = anns[0].label_x < anns[1].label_x + anns[1].label_w
+        && anns[0].label_x + anns[0].label_w > anns[1].label_x
+    let oy = anns[0].label_y < anns[1].label_y + anns[1].label_h
+        && anns[0].label_y + anns[0].label_h > anns[1].label_y
+    assert !(ox && oy)
+
+    // Clamped box
+    assert anns[2].label == "@e5"
+    assert anns[2].box_x == 450 && anns[2].box_y == 1100
+    assert anns[2].box_x + anns[2].box_w == 540
+    assert anns[2].box_y + anns[2].box_h == 1200
+
+    // Cap at SOM_MAX_ANNOTATIONS (256)
+    let many: Vec<UiElement> = []
+    for i in 0..300 {
+        let y = (i % 100).to_i32() * 10
+        many.push(UiElement {
+            ref_id: "@e${i + 1}"
+            left: 0
+            top: y
+            right: 100
+            bottom: y + 8
+            clickable: true
+        })
+    }
+    let capped = plan_som_layout(many.view_of(), 1080, 2400, 1080, 2400)
+    assert capped.len() == SOM_MAX_ANNOTATIONS
+
+    // Zero dimensions return empty
+    assert plan_som_layout(els.view_of(), 0, 100, 100, 100).is_empty()
+    assert plan_som_layout(els.view_of(), 100, 100, 0, 100).is_empty()
+}
+
+test "evaluate_visual_diff computes exact ratio and threshold transitions" {
+    let empty = evaluate_visual_diff(0, 0, 0, 0, 0, 0, 0.01)
+    assert !empty.changed && empty.diff_ratio == 0.0
+
+    let same = evaluate_visual_diff(0, 1000, 0, 0, 0, 0, 0.0)
+    assert !same.changed && same.diff_ratio == 0.0
+
+    let one_px_zero_thresh = evaluate_visual_diff(1, 1000, 5, 6, 1, 1, 0.0)
+    assert one_px_zero_thresh.changed
+    assert one_px_zero_thresh.bbox_x == 5 && one_px_zero_thresh.bbox_w == 1
+
+    let below = evaluate_visual_diff(9, 1000, 1, 2, 3, 3, 0.01)
+    assert !below.changed && below.changed_pixels == 9
+
+    let at_thresh = evaluate_visual_diff(10, 1000, 1, 2, 5, 2, 0.01)
+    assert at_thresh.changed && at_thresh.diff_ratio == 0.01
+}

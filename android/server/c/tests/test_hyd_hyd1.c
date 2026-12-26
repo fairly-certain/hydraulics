@@ -723,11 +723,50 @@ static void test_png_encode(void) {
     dlclose(z.lib);
 }
 
+static void test_peer_disconnected(void) {
+    /* Null handle reports disconnected. */
+    assert(hyd_hyd1_peer_disconnected(0u) == 1);
+
+    /* Connected socketpair reports still connected (both idle and with buffered data). */
+    uint64_t a = 0u;
+    uint64_t b = 0u;
+    make_conn_pair(&a, &b);
+    assert(hyd_hyd1_peer_disconnected(a) == 0);
+    assert(hyd_hyd1_peer_disconnected(b) == 0);
+
+    uint8_t ping_byte = 0x42u;
+    assert(send(hyd_hyd1_conn_get_fd(b), &ping_byte, 1u, 0) == 1);
+    assert(hyd_hyd1_peer_disconnected(a) == 0);
+
+    /* Consume buffered byte, confirm still connected. */
+    uint8_t sink = 0u;
+    assert(recv(hyd_hyd1_conn_get_fd(a), &sink, 1u, 0) == 1);
+    assert(sink == 0x42u);
+    assert(hyd_hyd1_peer_disconnected(a) == 0);
+
+    /* Closing peer fd reports disconnected on remaining handle. */
+    hyd_hyd1_conn_close(b);
+    assert(hyd_hyd1_peer_disconnected(a) == 1);
+    hyd_hyd1_conn_close(a);
+
+    /* Peer sending a byte and immediately closing still reports disconnected (POLLRDHUP/POLLHUP on Linux). */
+    make_conn_pair(&a, &b);
+    assert(send(hyd_hyd1_conn_get_fd(b), &ping_byte, 1u, 0) == 1);
+    hyd_hyd1_conn_close(b);
+#if defined(__linux__) && defined(POLLRDHUP)
+    assert(hyd_hyd1_peer_disconnected(a) == 1);
+#endif
+    hyd_hyd1_conn_shutdown(a);
+    assert(hyd_hyd1_peer_disconnected(a) == 1);
+    hyd_hyd1_conn_close(a);
+}
+
 int main(void) {
     test_consttime_eq();
     test_random_bytes_and_helpers();
     test_conn_roundtrip_and_bounds();
     test_conn_refcount_and_cached_read();
+    test_peer_disconnected();
     test_png_encode();
 #if defined(__linux__)
     test_linux_daemon_lifecycle();

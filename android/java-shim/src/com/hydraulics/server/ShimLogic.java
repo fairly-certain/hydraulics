@@ -6,12 +6,18 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CharsetDecoder;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 
 /**
  * Pure zero-Android-dependency production helpers shared by {@code Server},
@@ -94,6 +100,9 @@ public final class ShimLogic {
     public static final int HYD1_RPC_OPEN_URL = 13;
     public static final int HYD1_RPC_LAUNCH_APP = 14;
     public static final int HYD1_RPC_DEVICE_INFO = 15;
+    public static final int HYD1_RPC_WAIT = 16;
+    public static final int HYD1_RPC_SEMANTIC_ACTION = 17;
+    public static final int HYD1_RPC_BATCH = 18;
 
     // Snapshot RPC response header constants
     public static final int HYD1_SNAP_HEADER_LEN = 12;
@@ -104,10 +113,33 @@ public final class ShimLogic {
 
     // Agent RPC JSON validation limits
     public static final int MAX_RPC_JSON_BYTES = 65536;
+    public static final int MAX_BATCH_JSON_BYTES = 131072;
     public static final int MAX_RPC_JSON_DEPTH = 16;
     public static final int MAX_RPC_TEXT_CHARS = 4096;
     public static final int MAX_RPC_URL_BYTES = 4096;
     public static final int MAX_RPC_PACKAGE_BYTES = 256;
+    public static final int MAX_SNAPSHOT_CACHE = 16;
+    public static final int MAX_SELECTOR_INDEX = 10000;
+    public static final int MAX_ACTIVITY_CHARS = 256;
+    public static final int DEFAULT_WAIT_TIMEOUT_MS = 5000;
+    public static final int MAX_WAIT_TIMEOUT_MS = 30000;
+    public static final int DEFAULT_WAIT_QUIET_MS = 150;
+    public static final int MIN_WAIT_QUIET_MS = 10;
+    public static final int MAX_WAIT_QUIET_MS = 10000;
+    public static final int DEFAULT_SEMANTIC_SCROLLS = 5;
+    public static final int MAX_SEMANTIC_SCROLLS = 20;
+    public static final int DEFAULT_LONG_PRESS_MS = 600;
+    public static final int MIN_LONG_PRESS_MS = 100;
+    public static final int MAX_LONG_PRESS_MS = 5000;
+    public static final int MAX_BATCH_STEPS = 32;
+    public static final int DEFAULT_BATCH_TIMEOUT_MS = 30000;
+    public static final int MAX_BATCH_TIMEOUT_MS = 60000;
+    public static final int MAX_BATCH_RESPONSE_BYTES = 16 * 1024 * 1024;
+    public static final int BATCH_ENVELOPE_RESERVE_BYTES = 1 * 1024 * 1024;
+    public static final int BATCH_STEPS_BYTE_BUDGET = MAX_BATCH_RESPONSE_BYTES - BATCH_ENVELOPE_RESERVE_BYTES;
+    public static final long LOCK_WAIT_SLICE_MS = 50L;
+    public static final long WAIT_CANCEL_POLL_SLICE_MS = 50L;
+    public static final long DEFAULT_MUTATION_LOCK_TIMEOUT_MS = 30_000L;
 
     // TLV config tags (u16 tag + u16 len + value)
     public static final int HYD1_TLV_VIDEO = 0x0001;
@@ -1000,12 +1032,14 @@ public final class ShimLogic {
         public final int maxDepth;
         public final int maxNodes;
         public final boolean includeInvisible;
+        public final boolean compact;
 
-        UiTreeReq(int displayId, int maxDepth, int maxNodes, boolean includeInvisible) {
+        UiTreeReq(int displayId, int maxDepth, int maxNodes, boolean includeInvisible, boolean compact) {
             this.displayId = displayId;
             this.maxDepth = maxDepth;
             this.maxNodes = maxNodes;
             this.includeInvisible = includeInvisible;
+            this.compact = compact;
         }
     }
 
@@ -1061,8 +1095,11 @@ public final class ShimLogic {
     }
 
     public static SnapshotReq parseSnapshotReq(byte[] body) {
-        Map<String, Object> obj = parseJsonObject(body, true);
-        int displayId = getOptionalInt(obj, "display_id", 0);
+        return parseSnapshotMap(parseJsonObject(body, true), 0);
+    }
+
+    private static SnapshotReq parseSnapshotMap(Map<String, Object> obj, int defaultDisplayId) {
+        int displayId = getOptionalInt(obj, "display_id", defaultDisplayId);
         if (displayId < 0) {
             throw new IllegalArgumentException("display_id must be >= 0");
         }
@@ -1089,6 +1126,16 @@ public final class ShimLogic {
         }
         SnapshotCrop crop = parseOptionalCrop(obj);
         return new SnapshotReq(displayId, formatCode, quality, maxSize, crop);
+    }
+
+    public static String snapshotFormatName(int formatCode) {
+        switch (formatCode) {
+            case HYD1_SNAP_FMT_PNG: return "png";
+            case HYD1_SNAP_FMT_JPEG: return "jpeg";
+            case HYD1_SNAP_FMT_RGBA: return "rgba";
+            case HYD1_SNAP_FMT_WEBP: return "webp";
+            default: throw new IllegalArgumentException("invalid snapshot format code: " + formatCode);
+        }
     }
 
     private static SnapshotCrop parseOptionalCrop(Map<String, Object> obj) {
@@ -1276,8 +1323,11 @@ public final class ShimLogic {
     }
 
     public static UiTreeReq parseUiTreeReq(byte[] body) {
-        Map<String, Object> obj = parseJsonObject(body, true);
-        int displayId = getOptionalInt(obj, "display_id", 0);
+        return parseUiTreeMap(parseJsonObject(body, true), 0);
+    }
+
+    private static UiTreeReq parseUiTreeMap(Map<String, Object> obj, int defaultDisplayId) {
+        int displayId = getOptionalInt(obj, "display_id", defaultDisplayId);
         if (displayId < 0) {
             throw new IllegalArgumentException("display_id must be >= 0");
         }
@@ -1290,13 +1340,41 @@ public final class ShimLogic {
             throw new IllegalArgumentException("max_nodes must be in 1..10000");
         }
         boolean includeInvisible = getOptionalBool(obj, "include_invisible", false);
-        return new UiTreeReq(displayId, maxDepth, maxNodes, includeInvisible);
+        boolean compact = getOptionalBool(obj, "compact", false);
+        return new UiTreeReq(displayId, maxDepth, maxNodes, includeInvisible, compact);
+    }
+
+    public static OpenUrlReq parseOpenUrlReq(byte[] body) {
+        return parseOpenUrlMap(parseJsonObject(body, false), 0);
+    }
+
+    private static OpenUrlReq parseOpenUrlMap(Map<String, Object> obj, int defaultDisplayId) {
+        String url = getRequiredString(obj, "url");
+        if (url.isEmpty()) {
+            throw new IllegalArgumentException("url must not be empty");
+        }
+        int utf8Len = url.getBytes(StandardCharsets.UTF_8).length;
+        if (utf8Len > MAX_RPC_URL_BYTES) {
+            throw new IllegalArgumentException("url exceeds " + MAX_RPC_URL_BYTES + " bytes");
+        }
+        if (hasControlChar(url)) {
+            throw new IllegalArgumentException("url must not contain control characters");
+        }
+        int displayId = getOptionalInt(obj, "display_id", defaultDisplayId);
+        if (displayId < 0) {
+            throw new IllegalArgumentException("display_id must be >= 0");
+        }
+        return new OpenUrlReq(url, displayId);
     }
 
     public static InputReq parseInputReq(byte[] body) {
         Map<String, Object> obj = parseJsonObject(body, false);
         String kind = getRequiredString(obj, "kind");
-        int displayId = getOptionalInt(obj, "display_id", 0);
+        return parseInputMap(obj, kind, 0);
+    }
+
+    private static InputReq parseInputMap(Map<String, Object> obj, String kind, int defaultDisplayId) {
+        int displayId = getOptionalInt(obj, "display_id", defaultDisplayId);
         if (displayId < 0) {
             throw new IllegalArgumentException("display_id must be >= 0");
         }
@@ -1345,26 +1423,6 @@ public final class ShimLogic {
         }
     }
 
-    public static OpenUrlReq parseOpenUrlReq(byte[] body) {
-        Map<String, Object> obj = parseJsonObject(body, false);
-        String url = getRequiredString(obj, "url");
-        if (url.isEmpty()) {
-            throw new IllegalArgumentException("url must not be empty");
-        }
-        int utf8Len = url.getBytes(StandardCharsets.UTF_8).length;
-        if (utf8Len > MAX_RPC_URL_BYTES) {
-            throw new IllegalArgumentException("url exceeds " + MAX_RPC_URL_BYTES + " bytes");
-        }
-        if (hasControlChar(url)) {
-            throw new IllegalArgumentException("url must not contain control characters");
-        }
-        int displayId = getOptionalInt(obj, "display_id", 0);
-        if (displayId < 0) {
-            throw new IllegalArgumentException("display_id must be >= 0");
-        }
-        return new OpenUrlReq(url, displayId);
-    }
-
     public static String redactUrl(String url) {
         if (url == null || url.isEmpty()) {
             return "";
@@ -1386,7 +1444,10 @@ public final class ShimLogic {
     }
 
     public static LaunchAppReq parseLaunchAppReq(byte[] body) {
-        Map<String, Object> obj = parseJsonObject(body, false);
+        return parseLaunchAppMap(parseJsonObject(body, false), 0);
+    }
+
+    private static LaunchAppReq parseLaunchAppMap(Map<String, Object> obj, int defaultDisplayId) {
         String pkg = getRequiredString(obj, "package");
         if (pkg.isEmpty()) {
             throw new IllegalArgumentException("package must not be empty");
@@ -1406,7 +1467,7 @@ public final class ShimLogic {
             }
         }
         boolean forceStop = getOptionalBool(obj, "force_stop", false);
-        int displayId = getOptionalInt(obj, "display_id", 0);
+        int displayId = getOptionalInt(obj, "display_id", defaultDisplayId);
         if (displayId < 0) {
             throw new IllegalArgumentException("display_id must be >= 0");
         }
@@ -1417,15 +1478,1928 @@ public final class ShimLogic {
         parseJsonObject(body, true);
     }
 
+    // ---------- Wave 2: Ref-indexed snapshots, selectors, wait, semantic action, batch ----------
+
+    private static boolean isNonEmptyTrimmed(String s) {
+        if (s == null || s.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            if (!Character.isWhitespace(s.charAt(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String nullToEmpty(String s) {
+        return s != null ? s : "";
+    }
+
+    /**
+     * Pure deterministic rule for assigning short snapshot refs ({@code @e1}, {@code @e2}, ...).
+     * Requires non-empty bounds and either an interactive/stateful flag or non-empty trimmed
+     * {@code text}, {@code contentDesc}, or {@code resourceId}.
+     */
+    public static boolean isMeaningfulUiNode(int left, int top, int right, int bottom,
+                                             String text, String contentDesc, String resourceId,
+                                             boolean clickable, boolean scrollable, boolean focused,
+                                             boolean selected, boolean checked, boolean editable) {
+        if (right <= left || bottom <= top) {
+            return false;
+        }
+        if (clickable || scrollable || focused || selected || checked || editable) {
+            return true;
+        }
+        return isNonEmptyTrimmed(text) || isNonEmptyTrimmed(contentDesc) || isNonEmptyTrimmed(resourceId);
+    }
+
+    public static boolean isValidRef(String ref) {
+        if (ref == null || ref.length() < 3 || ref.length() > 16) {
+            return false;
+        }
+        if (ref.charAt(0) != '@' || ref.charAt(1) != 'e') {
+            return false;
+        }
+        char firstDigit = ref.charAt(2);
+        if (firstDigit < '1' || firstDigit > '9') {
+            return false;
+        }
+        for (int i = 3; i < ref.length(); i++) {
+            char c = ref.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public static final class UiNodeSnapshot {
+        public final int left;
+        public final int top;
+        public final int right;
+        public final int bottom;
+        public final String className;
+        public final String packageName;
+        public final String text;
+        public final String contentDesc;
+        public final String resourceId;
+        public final boolean clickable;
+        public final boolean scrollable;
+        public final boolean enabled;
+        public final boolean focused;
+        public final boolean selected;
+        public final boolean checked;
+        public final boolean editable;
+        public final int siblingCount;
+        public final int childIndex;
+
+        public UiNodeSnapshot(int left, int top, int right, int bottom,
+                              String className, String packageName, String text,
+                              String contentDesc, String resourceId,
+                              boolean clickable, boolean scrollable, boolean enabled,
+                              boolean focused, boolean selected, boolean checked, boolean editable) {
+            this(left, top, right, bottom, className, packageName, text, contentDesc, resourceId,
+                    clickable, scrollable, enabled, focused, selected, checked, editable, -1, -1);
+        }
+
+        public UiNodeSnapshot(int left, int top, int right, int bottom,
+                              String className, String packageName, String text,
+                              String contentDesc, String resourceId,
+                              boolean clickable, boolean scrollable, boolean enabled,
+                              boolean focused, boolean selected, boolean checked, boolean editable,
+                              int siblingCount, int childIndex) {
+            this.left = left;
+            this.top = top;
+            this.right = right;
+            this.bottom = bottom;
+            this.className = nullToEmpty(className);
+            this.packageName = nullToEmpty(packageName);
+            this.text = nullToEmpty(text);
+            this.contentDesc = nullToEmpty(contentDesc);
+            this.resourceId = nullToEmpty(resourceId);
+            this.clickable = clickable;
+            this.scrollable = scrollable;
+            this.enabled = enabled;
+            this.focused = focused;
+            this.selected = selected;
+            this.checked = checked;
+            this.editable = editable;
+            this.siblingCount = siblingCount;
+            this.childIndex = childIndex;
+        }
+
+        public int centerX() {
+            return left + (right - left) / 2;
+        }
+
+        public int centerY() {
+            return top + (bottom - top) / 2;
+        }
+    }
+
+    public static final class CachedRefTarget {
+        public final String ref;
+        public final int displayId;
+        public final int left;
+        public final int top;
+        public final int right;
+        public final int bottom;
+        public final String className;
+        public final String packageName;
+        public final String text;
+        public final String contentDesc;
+        public final String resourceId;
+        public final boolean clickable;
+        public final boolean scrollable;
+        public final boolean editable;
+        public final boolean enabled;
+        public final int occurrenceIndex;
+        public final int totalMatches;
+        public final int siblingCount;
+        public final int childIndex;
+
+        public CachedRefTarget(String ref, int displayId, int left, int top, int right, int bottom,
+                               String className, String packageName, String text,
+                               String contentDesc, String resourceId,
+                               boolean clickable, boolean scrollable, boolean editable,
+                               int occurrenceIndex) {
+            this(ref, displayId, left, top, right, bottom, className, packageName, text,
+                    contentDesc, resourceId, clickable, scrollable, editable, true,
+                    occurrenceIndex, -1, -1, -1);
+        }
+
+        public CachedRefTarget(String ref, int displayId, int left, int top, int right, int bottom,
+                               String className, String packageName, String text,
+                               String contentDesc, String resourceId,
+                               boolean clickable, boolean scrollable, boolean editable,
+                               boolean enabled, int occurrenceIndex, int totalMatches,
+                               int siblingCount, int childIndex) {
+            this.ref = ref;
+            this.displayId = displayId;
+            this.left = left;
+            this.top = top;
+            this.right = right;
+            this.bottom = bottom;
+            this.className = nullToEmpty(className);
+            this.packageName = nullToEmpty(packageName);
+            this.text = nullToEmpty(text);
+            this.contentDesc = nullToEmpty(contentDesc);
+            this.resourceId = nullToEmpty(resourceId);
+            this.clickable = clickable;
+            this.scrollable = scrollable;
+            this.editable = editable;
+            this.enabled = enabled;
+            this.occurrenceIndex = occurrenceIndex;
+            this.totalMatches = totalMatches;
+            this.siblingCount = siblingCount;
+            this.childIndex = childIndex;
+        }
+
+        public int centerX() {
+            return left + (right - left) / 2;
+        }
+
+        public int centerY() {
+            return top + (bottom - top) / 2;
+        }
+    }
+
+    /**
+     * Collision-free identity signature used for matching snapshot refs across tree dumps
+     * and live accessibility lookups.
+     */
+    public static String refIdentitySignature(String className, String resourceId,
+                                              String text, String contentDesc,
+                                              boolean clickable, boolean enabled) {
+        String c = nullToEmpty(className);
+        String r = nullToEmpty(resourceId);
+        String t = nullToEmpty(text);
+        String d = nullToEmpty(contentDesc);
+        return c.length() + ":" + c + "|"
+                + r.length() + ":" + r + "|"
+                + t.length() + ":" + t + "|"
+                + d.length() + ":" + d + "|"
+                + (clickable ? '1' : '0') + (enabled ? '1' : '0');
+    }
+
+    public static final class RefMatchResult {
+        public final int index;
+        public final String code;
+        public final String error;
+
+        private RefMatchResult(int index, String code, String error) {
+            this.index = index;
+            this.code = code;
+            this.error = error;
+        }
+
+        public boolean ok() {
+            return index >= 0;
+        }
+
+        static RefMatchResult matched(int index) {
+            return new RefMatchResult(index, null, null);
+        }
+
+        static RefMatchResult vanished(String error) {
+            return new RefMatchResult(-1, "ref_vanished", error);
+        }
+
+        static RefMatchResult stale(String error) {
+            return new RefMatchResult(-1, "stale_ref", error);
+        }
+    }
+
+    /**
+     * Strictly resolves a cached ref target among live visible nodes sharing its identity signature.
+     * Requires complete snapshot identity evidence ({@code totalMatches > 0}), exact occurrence index,
+     * matching total count, compatible sibling count / child index, and bounded geometry drift so
+     * shifted duplicate rows or truncated snapshots never resolve to the wrong node.
+     */
+    public static RefMatchResult selectCachedRefIndex(CachedRefTarget target,
+                                                      List<UiNodeSnapshot> matchingLiveNodes,
+                                                      UiSelector sel) {
+        if (target == null) {
+            return RefMatchResult.stale("missing cached ref target");
+        }
+        if (target.totalMatches <= 0) {
+            return RefMatchResult.stale(
+                    "ref '" + target.ref
+                            + "' cached ref identity is incomplete (truncated snapshot); refresh ui snapshot or use an explicit selector");
+        }
+        int liveCount = matchingLiveNodes != null ? matchingLiveNodes.size() : 0;
+        if (liveCount != target.totalMatches) {
+            return RefMatchResult.vanished(
+                    "ref '" + target.ref + "' identity match count changed ("
+                            + target.totalMatches + " -> " + liveCount + ")");
+        }
+        if (target.occurrenceIndex < 0 || target.occurrenceIndex >= liveCount) {
+            return RefMatchResult.vanished(
+                    "ref '" + target.ref + "' occurrence " + target.occurrenceIndex
+                            + " vanished (" + liveCount + " matching)");
+        }
+        UiNodeSnapshot candidate = matchingLiveNodes.get(target.occurrenceIndex);
+        if (!matchesCachedRefTarget(target, candidate)) {
+            return RefMatchResult.vanished(
+                    "ref '" + target.ref + "' at occurrence " + target.occurrenceIndex
+                            + " no longer matches cached identity");
+        }
+        if (sel != null && !matchesSelector(sel, candidate.className, candidate.text,
+                candidate.contentDesc, candidate.resourceId, candidate.clickable, candidate.enabled)) {
+            return RefMatchResult.vanished(
+                    "ref '" + target.ref + "' at occurrence " + target.occurrenceIndex
+                            + " no longer satisfies selector predicates");
+        }
+        if (target.siblingCount >= 0 && candidate.siblingCount >= 0
+                && candidate.siblingCount != target.siblingCount) {
+            return RefMatchResult.vanished(
+                    "ref '" + target.ref + "' sibling count changed ("
+                            + target.siblingCount + " -> " + candidate.siblingCount + ")");
+        }
+        if (target.childIndex >= 0 && candidate.childIndex >= 0
+                && candidate.childIndex != target.childIndex) {
+            return RefMatchResult.vanished(
+                    "ref '" + target.ref + "' child index changed ("
+                            + target.childIndex + " -> " + candidate.childIndex + ")");
+        }
+        int targetW = target.right - target.left;
+        int targetH = target.bottom - target.top;
+        int liveW = candidate.right - candidate.left;
+        int liveH = candidate.bottom - candidate.top;
+        if (targetW > 0 && targetH > 0) {
+            int maxDw = Math.max(8, targetW / 2);
+            int maxDh = Math.max(8, targetH / 2);
+            if (Math.abs((long) liveW - (long) targetW) > maxDw
+                    || Math.abs((long) liveH - (long) targetH) > maxDh) {
+                return RefMatchResult.vanished(
+                        "ref '" + target.ref + "' bounds size shifted incompatibly");
+            }
+            long dx = Math.abs((long) candidate.centerX() - (long) target.centerX());
+            long dy = Math.abs((long) candidate.centerY() - (long) target.centerY());
+            long maxDx = (target.totalMatches == 1) ? Math.max(24L, targetW) : Math.max(8L, targetW / 2);
+            long maxDy = (target.totalMatches == 1) ? Math.max(24L, targetH) : Math.max(8L, targetH / 2);
+            if (dx > maxDx || dy > maxDy) {
+                return RefMatchResult.vanished(
+                        "ref '" + target.ref + "' bounds position shifted incompatibly");
+            }
+        }
+        return RefMatchResult.matched(target.occurrenceIndex);
+    }
+
+    public static final class RefLookupResult {
+        public final boolean ok;
+        public final String code;
+        public final String error;
+        public final String snapshotId;
+        public final CachedRefTarget target;
+
+        private RefLookupResult(boolean ok, String code, String error, String snapshotId, CachedRefTarget target) {
+            this.ok = ok;
+            this.code = code;
+            this.error = error;
+            this.snapshotId = snapshotId;
+            this.target = target;
+        }
+
+        static RefLookupResult found(String snapshotId, CachedRefTarget target) {
+            return new RefLookupResult(true, null, null, snapshotId, target);
+        }
+
+        static RefLookupResult missing(String code, String error) {
+            return new RefLookupResult(false, code, error, null, null);
+        }
+    }
+
+    /**
+     * Thread-safe bounded snapshot cache mapping per-boot generation snapshot IDs
+     * ({@code "g<8-hex>-s1"}, {@code "g<8-hex>-s2"}, ...) and bounded per-display latest
+     * snapshot IDs to their {@code @eN} ref targets.
+     */
+    public static final class SnapshotCache {
+        private static final SecureRandom BOOT_RNG = new SecureRandom();
+
+        private static final class Entry {
+            final int displayId;
+            final Map<String, CachedRefTarget> refs;
+
+            Entry(int displayId, Map<String, CachedRefTarget> refs) {
+                this.displayId = displayId;
+                this.refs = refs;
+            }
+        }
+
+        private final int maxEntries;
+        private final String bootPrefix;
+        private long seq;
+        private final LinkedHashMap<String, Entry> entries = new LinkedHashMap<>();
+        private final Map<Integer, String> latestByDisplay = new LinkedHashMap<>();
+
+        private static String generateBootPrefix() {
+            int r = BOOT_RNG.nextInt();
+            return String.format(Locale.ROOT, "g%08x-", r);
+        }
+
+        public SnapshotCache(int maxEntries) {
+            this(maxEntries, generateBootPrefix());
+        }
+
+        public SnapshotCache(int maxEntries, String bootPrefix) {
+            if (maxEntries < 1) {
+                throw new IllegalArgumentException("maxEntries must be >= 1");
+            }
+            if (bootPrefix == null || bootPrefix.isEmpty() || bootPrefix.length() > 32
+                    || hasControlChar(bootPrefix)) {
+                throw new IllegalArgumentException("invalid bootPrefix");
+            }
+            this.maxEntries = maxEntries;
+            this.bootPrefix = bootPrefix;
+        }
+
+        public synchronized String record(int displayId, Map<String, CachedRefTarget> refs) {
+            seq++;
+            String snapshotId = bootPrefix + "s" + seq;
+            Map<String, CachedRefTarget> copy = new LinkedHashMap<>();
+            if (refs != null) {
+                copy.putAll(refs);
+            }
+            entries.put(snapshotId, new Entry(displayId, copy));
+            latestByDisplay.put(Integer.valueOf(displayId), snapshotId);
+            while (entries.size() > maxEntries) {
+                Iterator<Map.Entry<String, Entry>> it = entries.entrySet().iterator();
+                Map.Entry<String, Entry> oldest = it.next();
+                String oldestKey = oldest.getKey();
+                Integer evictedDisplay = Integer.valueOf(oldest.getValue().displayId);
+                it.remove();
+                if (oldestKey.equals(latestByDisplay.get(evictedDisplay))) {
+                    latestByDisplay.remove(evictedDisplay);
+                }
+            }
+            return snapshotId;
+        }
+
+        public synchronized String latestSnapshotId(int displayId) {
+            return latestByDisplay.get(Integer.valueOf(displayId));
+        }
+
+        public synchronized boolean isLatest(int displayId, String snapshotId) {
+            if (snapshotId == null || snapshotId.isEmpty()) {
+                return false;
+            }
+            return snapshotId.equals(latestByDisplay.get(Integer.valueOf(displayId)))
+                    && entries.containsKey(snapshotId);
+        }
+
+        public synchronized int size() {
+            return entries.size();
+        }
+
+        public synchronized int latestDisplayCount() {
+            return latestByDisplay.size();
+        }
+
+        public synchronized RefLookupResult resolve(int displayId, String requestedSnapshotId, String ref) {
+            if (!isValidRef(ref)) {
+                return RefLookupResult.missing("not_found", "invalid ref syntax: " + ref);
+            }
+            String latestId = latestByDisplay.get(Integer.valueOf(displayId));
+            String targetId;
+            if (requestedSnapshotId != null && !requestedSnapshotId.isEmpty()) {
+                Entry requested = entries.get(requestedSnapshotId);
+                if (requested == null) {
+                    return RefLookupResult.missing("stale_ref",
+                            "snapshot_id '" + requestedSnapshotId + "' is unknown or evicted");
+                }
+                if (requested.displayId != displayId) {
+                    return RefLookupResult.missing("stale_ref",
+                            "snapshot_id '" + requestedSnapshotId + "' belongs to display "
+                                    + requested.displayId + ", not " + displayId);
+                }
+                if (!requestedSnapshotId.equals(latestId)) {
+                    return RefLookupResult.missing("stale_ref",
+                            "snapshot_id '" + requestedSnapshotId + "' is stale (latest is '"
+                                    + latestId + "')");
+                }
+                targetId = requestedSnapshotId;
+            } else {
+                if (latestId == null) {
+                    return RefLookupResult.missing("stale_ref",
+                            "no ui snapshot cached for display " + displayId);
+                }
+                if (!entries.containsKey(latestId)) {
+                    return RefLookupResult.missing("stale_ref",
+                            "latest snapshot '" + latestId + "' for display " + displayId + " was evicted");
+                }
+                targetId = latestId;
+            }
+            Entry entry = entries.get(targetId);
+            CachedRefTarget target = entry.refs.get(ref);
+            if (target == null) {
+                return RefLookupResult.missing("not_found",
+                        "ref '" + ref + "' not found in snapshot '" + targetId + "'");
+            }
+            return RefLookupResult.found(targetId, target);
+        }
+    }
+
+    public static final class UiSelector {
+        public final String ref;
+        public final String snapshotId;
+        public final String text;
+        public final String textContains;
+        public final String resourceId;
+        public final String contentDesc;
+        public final String className;
+        public final int index;
+        public final Boolean clickable;
+        public final Boolean enabled;
+
+        UiSelector(String ref, String snapshotId, String text, String textContains,
+                   String resourceId, String contentDesc, String className,
+                   int index, Boolean clickable, Boolean enabled) {
+            this.ref = ref;
+            this.snapshotId = snapshotId;
+            this.text = text;
+            this.textContains = textContains;
+            this.resourceId = resourceId;
+            this.contentDesc = contentDesc;
+            this.className = className;
+            this.index = index;
+            this.clickable = clickable;
+            this.enabled = enabled;
+        }
+    }
+
+    public static UiSelector parseUiSelector(byte[] body) {
+        return parseUiSelectorMap(parseJsonObject(body, false), true);
+    }
+
+    private static UiSelector parseUiSelectorMap(Map<String, Object> obj, boolean requirePredicate) {
+        for (String key : obj.keySet()) {
+            switch (key) {
+                case "ref":
+                case "snapshot_id":
+                case "text":
+                case "text_contains":
+                case "resource_id":
+                case "content_desc":
+                case "class_name":
+                case "index":
+                case "clickable":
+                case "enabled":
+                    break;
+                default:
+                    throw new IllegalArgumentException("unknown selector field: " + key);
+            }
+        }
+        String ref = getOptionalNullableString(obj, "ref", "selector.ref");
+        if (ref != null && !isValidRef(ref)) {
+            throw new IllegalArgumentException("invalid selector ref (expected @e1, @e2, ...): " + ref);
+        }
+        String snapshotId = getOptionalNullableString(obj, "snapshot_id", "selector.snapshot_id");
+        if (snapshotId != null) {
+            if (snapshotId.isEmpty() || snapshotId.length() > 64 || hasControlChar(snapshotId)) {
+                throw new IllegalArgumentException("invalid selector snapshot_id");
+            }
+            if (ref == null) {
+                throw new IllegalArgumentException("selector snapshot_id requires ref");
+            }
+        }
+        String text = validateOptionalPredicateString(obj, "text");
+        String textContains = validateOptionalPredicateString(obj, "text_contains");
+        String resourceId = validateOptionalPredicateString(obj, "resource_id");
+        String contentDesc = validateOptionalPredicateString(obj, "content_desc");
+        String className = validateOptionalPredicateString(obj, "class_name");
+        int index = getOptionalInt(obj, "index", 0);
+        if (index < 0 || index > MAX_SELECTOR_INDEX) {
+            throw new IllegalArgumentException("selector index must be in 0.." + MAX_SELECTOR_INDEX);
+        }
+        if (ref != null && index > 0) {
+            throw new IllegalArgumentException("selector ref cannot be combined with index > 0");
+        }
+        Boolean clickable = getOptionalNullableBool(obj, "clickable", "selector.clickable");
+        Boolean enabled = getOptionalNullableBool(obj, "enabled", "selector.enabled");
+
+        boolean hasPredicate = ref != null
+                || text != null
+                || textContains != null
+                || resourceId != null
+                || contentDesc != null
+                || className != null
+                || clickable != null
+                || enabled != null;
+        if (requirePredicate && !hasPredicate) {
+            throw new IllegalArgumentException("selector must specify at least one predicate");
+        }
+        return new UiSelector(ref, snapshotId, text, textContains, resourceId, contentDesc,
+                className, index, clickable, enabled);
+    }
+
+    private static String validateOptionalPredicateString(Map<String, Object> obj, String key) {
+        String v = getOptionalNullableString(obj, key, "selector." + key);
+        if (v != null) {
+            if (v.length() > MAX_RPC_TEXT_CHARS) {
+                throw new IllegalArgumentException("selector." + key + " exceeds " + MAX_RPC_TEXT_CHARS + " chars");
+            }
+            if (v.indexOf('\0') >= 0) {
+                throw new IllegalArgumentException("selector." + key + " must not contain NUL bytes");
+            }
+        }
+        return v;
+    }
+
+    public static boolean matchesSelector(UiSelector sel, String className, String text,
+                                          String contentDesc, String resourceId,
+                                          boolean clickable, boolean enabled) {
+        if (sel == null) {
+            return false;
+        }
+        String nCls = nullToEmpty(className);
+        String nText = nullToEmpty(text);
+        String nDesc = nullToEmpty(contentDesc);
+        String nResId = nullToEmpty(resourceId);
+
+        if (sel.text != null && !sel.text.equals(nText)) {
+            return false;
+        }
+        if (sel.textContains != null && !nText.contains(sel.textContains)) {
+            return false;
+        }
+        if (sel.resourceId != null) {
+            boolean exact = sel.resourceId.equals(nResId);
+            boolean shortMatch = !sel.resourceId.contains(":") && nResId.endsWith(":id/" + sel.resourceId);
+            if (!exact && !shortMatch) {
+                return false;
+            }
+        }
+        if (sel.contentDesc != null && !sel.contentDesc.equals(nDesc)) {
+            return false;
+        }
+        if (sel.className != null) {
+            boolean exact = sel.className.equals(nCls);
+            boolean shortMatch = !sel.className.contains(".") && nCls.endsWith("." + sel.className);
+            if (!exact && !shortMatch) {
+                return false;
+            }
+        }
+        if (sel.clickable != null && sel.clickable.booleanValue() != clickable) {
+            return false;
+        }
+        if (sel.enabled != null && sel.enabled.booleanValue() != enabled) {
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Re-verifies a cached {@code @eN} ref target against a live accessibility node snapshot.
+     * Rejects nodes with empty bounds or drifted identity fields.
+     */
+    public static boolean matchesCachedRefTarget(CachedRefTarget target, UiNodeSnapshot live) {
+        if (target == null || live == null) {
+            return false;
+        }
+        if (live.right <= live.left || live.bottom <= live.top) {
+            return false;
+        }
+        boolean hasIdentity = false;
+        if (!target.resourceId.isEmpty()) {
+            hasIdentity = true;
+            if (!target.resourceId.equals(live.resourceId)) {
+                return false;
+            }
+        }
+        if (!target.className.isEmpty()) {
+            if (!target.className.equals(live.className)) {
+                return false;
+            }
+        }
+        if (!target.packageName.isEmpty()) {
+            if (!target.packageName.equals(live.packageName)) {
+                return false;
+            }
+        }
+        if (!target.text.isEmpty()) {
+            hasIdentity = true;
+            if (!target.text.equals(live.text)) {
+                return false;
+            }
+        }
+        if (!target.contentDesc.isEmpty()) {
+            hasIdentity = true;
+            if (!target.contentDesc.equals(live.contentDesc)) {
+                return false;
+            }
+        }
+        if (!hasIdentity) {
+            return live.clickable == target.clickable
+                    && live.scrollable == target.scrollable
+                    && live.editable == target.editable;
+        }
+        return true;
+    }
+
+    public static long cachedRefDistanceSq(CachedRefTarget target, UiNodeSnapshot live) {
+        long dx = (long) live.centerX() - (long) target.centerX();
+        long dy = (long) live.centerY() - (long) target.centerY();
+        return dx * dx + dy * dy;
+    }
+
+    // ---------- Wave 2 execution helpers (shared with AgentRpcBridge & ShimUnitTests) ----------
+
+    public static boolean isMutatingBatchOp(String op) {
+        if (op == null) {
+            return false;
+        }
+        switch (op) {
+            case "tap":
+            case "swipe":
+            case "key":
+            case "text":
+            case "semantic":
+            case "open":
+            case "launch":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    public static boolean batchContainsMutation(BatchReq req) {
+        if (req == null || req.steps == null) {
+            return false;
+        }
+        for (BatchStep step : req.steps) {
+            if (step != null && isMutatingBatchOp(step.op)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Acquires {@code lock} using bounded cancellation-aware wait slices.
+     * Returns {@code null} when acquired (caller must unlock in {@code finally}),
+     * or {@code "timeout"} / {@code "cancelled"} without holding the lock.
+     */
+    public static String acquireLockWithDeadline(ReentrantLock lock, long deadlineMs,
+                                                 LongSupplier nowMs, BooleanSupplier cancelled) {
+        if (isCancelledNow(cancelled)) {
+            return "cancelled";
+        }
+        while (true) {
+            if (isCancelledNow(cancelled)) {
+                return "cancelled";
+            }
+            long now = nowMs.getAsLong();
+            if (deadlineMs > 0L && now >= deadlineMs) {
+                return "timeout";
+            }
+            long sliceMs = (deadlineMs > 0L)
+                    ? Math.min(LOCK_WAIT_SLICE_MS, deadlineMs - now)
+                    : LOCK_WAIT_SLICE_MS;
+            if (sliceMs < 1L) {
+                sliceMs = 1L;
+            }
+            boolean locked;
+            try {
+                locked = lock.tryLock(sliceMs, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return "cancelled";
+            }
+            if (locked) {
+                if (isCancelledNow(cancelled)) {
+                    lock.unlock();
+                    return "cancelled";
+                }
+                if (deadlineMs > 0L && nowMs.getAsLong() >= deadlineMs) {
+                    lock.unlock();
+                    return "timeout";
+                }
+                return null;
+            }
+        }
+    }
+
+    /**
+     * Rejects gestures before dispatch if the caller is cancelled or lacks the full requested duration.
+     */
+    public static String checkGestureBudget(long remainingMs, int requestedDurationMs,
+                                            boolean hasDeadline, boolean cancelled) {
+        if (cancelled) {
+            return "cancelled";
+        }
+        if (hasDeadline && (remainingMs <= 0L || remainingMs < requestedDurationMs)) {
+            return "timeout";
+        }
+        return null;
+    }
+
+    public static final class FillOutcome {
+        public final boolean ok;
+        public final boolean dispatched;
+        public final String code;
+        public final String error;
+
+        public FillOutcome(boolean ok, boolean dispatched, String code, String error) {
+            this.ok = ok;
+            this.dispatched = dispatched;
+            this.code = code;
+            this.error = error;
+        }
+    }
+
+    public interface FillOps {
+        void focus() throws Throwable;
+        boolean setText(String targetText) throws Throwable;
+        String checkFallbackTextMappable(String value);
+        String tap();
+        String selectAllAndDelete();
+        String injectText(String value);
+    }
+
+    private static boolean isCancelledNow(BooleanSupplier cancelled) {
+        return Thread.currentThread().isInterrupted() || (cancelled != null && cancelled.getAsBoolean());
+    }
+
+    /**
+     * Executes semantic {@code fill} with strict no-replay semantics:
+     * <ul>
+     *   <li>Checks {@code supportsSetText} before calling {@code ACTION_SET_TEXT}.</li>
+     *   <li>If {@code ACTION_SET_TEXT} throws, returns {@code dispatched=true} without falling back.</li>
+     *   <li>Only falls back to tap + key injection when {@code ACTION_SET_TEXT} was unsupported or
+     *       returned {@code false} cleanly without throwing.</li>
+     * </ul>
+     */
+    public static FillOutcome executeFill(boolean supportsSetText, boolean focused,
+                                          boolean clear, boolean showingHint,
+                                          String existingText, String value,
+                                          long deadlineMs, LongSupplier nowMs,
+                                          BooleanSupplier cancelled,
+                                          BooleanSupplier refStillValid,
+                                          FillOps ops) {
+        String safeExisting = showingHint ? "" : nullToEmpty(existingText);
+        String safeValue = nullToEmpty(value);
+        String targetText = clear ? safeValue : (safeExisting + safeValue);
+
+        if (isCancelledNow(cancelled)) {
+            return new FillOutcome(false, false, "cancelled", "fill cancelled");
+        }
+        if (deadlineMs > 0L && nowMs.getAsLong() >= deadlineMs) {
+            return new FillOutcome(false, false, "timeout", "deadline exceeded before fill");
+        }
+        if (refStillValid != null && !refStillValid.getAsBoolean()) {
+            return new FillOutcome(false, false, "stale_ref", "ref became stale before fill");
+        }
+
+        boolean dispatched = false;
+        if (supportsSetText) {
+            if (!focused) {
+                if (isCancelledNow(cancelled)) {
+                    return new FillOutcome(false, false, "cancelled", "fill cancelled");
+                }
+                if (deadlineMs > 0L && nowMs.getAsLong() >= deadlineMs) {
+                    return new FillOutcome(false, false, "timeout", "deadline exceeded before focus");
+                }
+                dispatched = true;
+                try {
+                    ops.focus();
+                } catch (Throwable t) {
+                    String msg = t.getMessage();
+                    return new FillOutcome(false, true, "rpc_failed",
+                            "focus failed before ACTION_SET_TEXT: "
+                                    + (msg != null && !msg.isEmpty() ? msg : t.getClass().getSimpleName()));
+                }
+            }
+            if (isCancelledNow(cancelled)) {
+                return new FillOutcome(false, dispatched, "cancelled", "fill cancelled");
+            }
+            if (deadlineMs > 0L && nowMs.getAsLong() >= deadlineMs) {
+                return new FillOutcome(false, dispatched, "timeout", "deadline exceeded before ACTION_SET_TEXT");
+            }
+            if (refStillValid != null && !refStillValid.getAsBoolean()) {
+                return new FillOutcome(false, dispatched, "stale_ref", "ref became stale before ACTION_SET_TEXT");
+            }
+            boolean setOk;
+            try {
+                setOk = ops.setText(targetText);
+            } catch (Throwable t) {
+                String msg = t.getMessage();
+                return new FillOutcome(false, true, "rpc_failed",
+                        "ACTION_SET_TEXT failed ambiguously: "
+                                + (msg != null && !msg.isEmpty() ? msg : t.getClass().getSimpleName()));
+            }
+            if (setOk) {
+                return new FillOutcome(true, true, null, null);
+            }
+            // Clean false return from ACTION_SET_TEXT: no text mutation occurred, safe to fall back.
+        }
+
+        if (!clear && safeValue.isEmpty()) {
+            return new FillOutcome(true, dispatched, null, null);
+        }
+        if (!safeValue.isEmpty()) {
+            String mapErr = ops.checkFallbackTextMappable(safeValue);
+            if (mapErr != null) {
+                return new FillOutcome(false, dispatched, "rpc_failed", mapErr);
+            }
+        }
+        if (isCancelledNow(cancelled)) {
+            return new FillOutcome(false, dispatched, "cancelled", "fill cancelled");
+        }
+        if (deadlineMs > 0L && nowMs.getAsLong() >= deadlineMs) {
+            return new FillOutcome(false, dispatched, "timeout", "deadline exceeded before fill fallback");
+        }
+        if (refStillValid != null && !refStillValid.getAsBoolean()) {
+            return new FillOutcome(false, dispatched, "stale_ref", "ref became stale before fill fallback");
+        }
+        dispatched = true;
+        String tapErr = ops.tap();
+        if (tapErr != null) {
+            return new FillOutcome(false, true, "rpc_failed", tapErr);
+        }
+        if (clear) {
+            if (isCancelledNow(cancelled)) {
+                return new FillOutcome(false, true, "cancelled", "fill cancelled after tap");
+            }
+            if (deadlineMs > 0L && nowMs.getAsLong() >= deadlineMs) {
+                return new FillOutcome(false, true, "timeout", "deadline exceeded after tap before clear");
+            }
+            String clearErr = ops.selectAllAndDelete();
+            if (clearErr != null) {
+                return new FillOutcome(false, true, "rpc_failed", clearErr);
+            }
+        }
+        if (!safeValue.isEmpty()) {
+            if (isCancelledNow(cancelled)) {
+                return new FillOutcome(false, true, "cancelled", "fill cancelled before text injection");
+            }
+            if (deadlineMs > 0L && nowMs.getAsLong() >= deadlineMs) {
+                return new FillOutcome(false, true, "timeout", "deadline exceeded before text injection");
+            }
+            String txtErr = ops.injectText(safeValue);
+            if (txtErr != null) {
+                return new FillOutcome(false, true, "rpc_failed", txtErr);
+            }
+        }
+        return new FillOutcome(true, true, null, null);
+    }
+
+    public static final int WAIT_FLAG_EVENT = 1;
+    public static final int WAIT_FLAG_WINDOW_STATE = 2;
+    public static final int WAIT_FLAG_VISUAL_EVENT = 4;
+
+    public static final class WaitLoopResult {
+        public final boolean ok;
+        public final String code;
+        public final String error;
+        public final String reason;
+        public final long elapsedMs;
+
+        public WaitLoopResult(boolean ok, String code, String error, String reason, long elapsedMs) {
+            this.ok = ok;
+            this.code = code;
+            this.error = error;
+            this.reason = reason;
+            this.elapsedMs = elapsedMs;
+        }
+    }
+
+    public static final class WaitCheckResult {
+        public final boolean matched;
+        public final String errorCode;
+        public final String error;
+
+        public WaitCheckResult(boolean matched, String errorCode, String error) {
+            this.matched = matched;
+            this.errorCode = errorCode;
+            this.error = error;
+        }
+
+        public static WaitCheckResult ok(boolean matched) {
+            return new WaitCheckResult(matched, null, null);
+        }
+
+        public static WaitCheckResult fail(String code, String error) {
+            return new WaitCheckResult(false, code, error);
+        }
+    }
+
+    public interface WaitForDriver {
+        WaitCheckResult checkSelector();
+        WaitCheckResult checkActivity();
+        int awaitSlice(long sliceMs) throws InterruptedException;
+        void cleanup();
+    }
+
+    /**
+     * Event-driven {@code wait for} loop that caps idle sleeps to {@link #WAIT_CANCEL_POLL_SLICE_MS}
+     * solely to poll {@code cancelled} without re-traversing UI trees or polling activities on idle wakeups.
+     * Never reports {@code ok=true} once {@code now >= deadlineMs}.
+     */
+    public static WaitLoopResult runWaitForLoop(boolean hasSelector, boolean hasActivity,
+                                                long startMs, long deadlineMs,
+                                                LongSupplier nowMs, BooleanSupplier cancelled,
+                                                WaitForDriver driver) {
+        try {
+            boolean selectorOk = !hasSelector;
+            boolean activityOk = !hasActivity;
+            boolean needSelectorCheck = hasSelector;
+            boolean needActivityCheck = hasActivity;
+            while (true) {
+                if (isCancelledNow(cancelled)) {
+                    return new WaitLoopResult(false, "cancelled", "wait cancelled", null,
+                            Math.max(0L, nowMs.getAsLong() - startMs));
+                }
+                if (nowMs.getAsLong() >= deadlineMs) {
+                    String detail = hasActivity
+                            ? "timed out waiting for activity/selector condition"
+                            : "timed out waiting for selector condition";
+                    return new WaitLoopResult(false, "timeout", detail, null,
+                            Math.max(0L, nowMs.getAsLong() - startMs));
+                }
+                if (needSelectorCheck) {
+                    WaitCheckResult sr = driver.checkSelector();
+                    if (sr.errorCode != null) {
+                        return new WaitLoopResult(false, sr.errorCode, sr.error, null,
+                                Math.max(0L, nowMs.getAsLong() - startMs));
+                    }
+                    selectorOk = sr.matched;
+                    needSelectorCheck = false;
+                }
+                if (isCancelledNow(cancelled)) {
+                    return new WaitLoopResult(false, "cancelled", "wait cancelled", null,
+                            Math.max(0L, nowMs.getAsLong() - startMs));
+                }
+                if (nowMs.getAsLong() >= deadlineMs) {
+                    return new WaitLoopResult(false, "timeout", "wait deadline expired", null,
+                            Math.max(0L, nowMs.getAsLong() - startMs));
+                }
+                if (needActivityCheck) {
+                    WaitCheckResult ar = driver.checkActivity();
+                    if (ar.errorCode != null) {
+                        return new WaitLoopResult(false, ar.errorCode, ar.error, null,
+                                Math.max(0L, nowMs.getAsLong() - startMs));
+                    }
+                    activityOk = ar.matched;
+                    needActivityCheck = false;
+                }
+                long now = nowMs.getAsLong();
+                if (isCancelledNow(cancelled)) {
+                    return new WaitLoopResult(false, "cancelled", "wait cancelled", null,
+                            Math.max(0L, now - startMs));
+                }
+                if (now >= deadlineMs) {
+                    String detail = hasActivity
+                            ? "timed out waiting for activity/selector condition"
+                            : "timed out waiting for selector condition";
+                    return new WaitLoopResult(false, "timeout", detail, null,
+                            Math.max(0L, now - startMs));
+                }
+                if (selectorOk && activityOk) {
+                    return new WaitLoopResult(true, null, null, null,
+                            Math.max(0L, now - startMs));
+                }
+                long remMs = deadlineMs - now;
+                long sliceMs = Math.min(remMs, WAIT_CANCEL_POLL_SLICE_MS);
+                int flags;
+                try {
+                    flags = driver.awaitSlice(sliceMs);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return new WaitLoopResult(false, "cancelled", "wait cancelled", null,
+                            Math.max(0L, nowMs.getAsLong() - startMs));
+                }
+                if ((flags & WAIT_FLAG_EVENT) != 0 && hasSelector) {
+                    needSelectorCheck = true;
+                }
+                if ((flags & WAIT_FLAG_WINDOW_STATE) != 0 && hasActivity) {
+                    needActivityCheck = true;
+                }
+            }
+        } finally {
+            driver.cleanup();
+        }
+    }
+
+    public interface WaitChangeDriver {
+        boolean uiChanged();
+        boolean hasVisualBaseline();
+        boolean visualChanged();
+        int awaitSlice(long sliceMs) throws InterruptedException;
+        void cleanup();
+    }
+
+    /**
+     * Event-driven {@code wait change} loop. Never runs UI tree hashing on idle cancel-poll wakeups,
+     * checks visual changes on window/content events (or bounded fallback interval before deadline),
+     * and never captures or reports success once {@code now >= deadlineMs}.
+     */
+    public static WaitLoopResult runWaitChangeLoop(long startMs, long deadlineMs,
+                                                   long visualPollIntervalMs,
+                                                   LongSupplier nowMs, BooleanSupplier cancelled,
+                                                   WaitChangeDriver driver) {
+        try {
+            long lastVisualCheckMs = nowMs.getAsLong();
+            while (true) {
+                if (isCancelledNow(cancelled)) {
+                    return new WaitLoopResult(false, "cancelled", "wait cancelled", null,
+                            Math.max(0L, nowMs.getAsLong() - startMs));
+                }
+                long nowBefore = nowMs.getAsLong();
+                if (nowBefore >= deadlineMs) {
+                    return new WaitLoopResult(false, "timeout", "timed out waiting for UI or visual change", null,
+                            Math.max(0L, nowBefore - startMs));
+                }
+                long remMs = deadlineMs - nowBefore;
+                long sliceMs = Math.min(remMs, WAIT_CANCEL_POLL_SLICE_MS);
+                if (driver.hasVisualBaseline()) {
+                    long sinceVisual = Math.max(0L, nowBefore - lastVisualCheckMs);
+                    long untilVisual = Math.max(1L, visualPollIntervalMs - sinceVisual);
+                    sliceMs = Math.min(sliceMs, untilVisual);
+                }
+                int flags;
+                try {
+                    flags = driver.awaitSlice(sliceMs);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return new WaitLoopResult(false, "cancelled", "wait cancelled", null,
+                            Math.max(0L, nowMs.getAsLong() - startMs));
+                }
+                if (isCancelledNow(cancelled)) {
+                    return new WaitLoopResult(false, "cancelled", "wait cancelled", null,
+                            Math.max(0L, nowMs.getAsLong() - startMs));
+                }
+                if (nowMs.getAsLong() >= deadlineMs) {
+                    return new WaitLoopResult(false, "timeout", "timed out waiting for UI or visual change", null,
+                            Math.max(0L, nowMs.getAsLong() - startMs));
+                }
+                if ((flags & WAIT_FLAG_EVENT) != 0) {
+                    boolean changed = driver.uiChanged();
+                    long afterUi = nowMs.getAsLong();
+                    if (isCancelledNow(cancelled)) {
+                        return new WaitLoopResult(false, "cancelled", "wait cancelled", null,
+                                Math.max(0L, afterUi - startMs));
+                    }
+                    if (afterUi >= deadlineMs) {
+                        return new WaitLoopResult(false, "timeout", "timed out waiting for UI or visual change", null,
+                                Math.max(0L, afterUi - startMs));
+                    }
+                    if (changed) {
+                        return new WaitLoopResult(true, null, null, "ui_tree",
+                                Math.max(0L, afterUi - startMs));
+                    }
+                }
+                long nowVisual = nowMs.getAsLong();
+                boolean visualEvent = (flags & WAIT_FLAG_VISUAL_EVENT) != 0;
+                boolean fallbackDue = (nowVisual - lastVisualCheckMs) >= visualPollIntervalMs;
+                if (driver.hasVisualBaseline() && nowVisual < deadlineMs && !isCancelledNow(cancelled)
+                        && (visualEvent || fallbackDue)) {
+                    boolean changed = driver.visualChanged();
+                    long afterVisual = nowMs.getAsLong();
+                    lastVisualCheckMs = afterVisual;
+                    if (isCancelledNow(cancelled)) {
+                        return new WaitLoopResult(false, "cancelled", "wait cancelled", null,
+                                Math.max(0L, afterVisual - startMs));
+                    }
+                    if (afterVisual >= deadlineMs) {
+                        return new WaitLoopResult(false, "timeout", "timed out waiting for UI or visual change", null,
+                                Math.max(0L, afterVisual - startMs));
+                    }
+                    if (changed) {
+                        return new WaitLoopResult(true, null, null, "visual",
+                                Math.max(0L, afterVisual - startMs));
+                    }
+                }
+            }
+        } finally {
+            driver.cleanup();
+        }
+    }
+
+    public interface TextInputOps {
+        boolean hasMappableEvents(String text);
+        String injectPreparedEvents();
+    }
+
+    public static final class ActionOutcome {
+        public final boolean ok;
+        public final boolean dispatched;
+        public final String code;
+        public final String error;
+
+        public ActionOutcome(boolean ok, boolean dispatched, String code, String error) {
+            this.ok = ok;
+            this.dispatched = dispatched;
+            this.code = code;
+            this.error = error;
+        }
+    }
+
+    /**
+     * Validates non-empty mappable key events before flipping {@code dispatched} to {@code true}.
+     */
+    public static ActionOutcome executeTextInput(String text, long deadlineMs, LongSupplier nowMs,
+                                                 BooleanSupplier cancelled, TextInputOps ops) {
+        if (text == null || text.isEmpty()) {
+            return new ActionOutcome(false, false, "invalid_config", "text must not be empty");
+        }
+        if (isCancelledNow(cancelled)) {
+            return new ActionOutcome(false, false, "cancelled", "text cancelled");
+        }
+        if (deadlineMs > 0L && nowMs.getAsLong() >= deadlineMs) {
+            return new ActionOutcome(false, false, "timeout", "timeout");
+        }
+        if (!ops.hasMappableEvents(text)) {
+            return new ActionOutcome(false, false, "rpc_failed", "unmappable character in text");
+        }
+        if (isCancelledNow(cancelled)) {
+            return new ActionOutcome(false, false, "cancelled", "text cancelled");
+        }
+        if (deadlineMs > 0L && nowMs.getAsLong() >= deadlineMs) {
+            return new ActionOutcome(false, false, "timeout", "timeout");
+        }
+        String err = ops.injectPreparedEvents();
+        if (err != null) {
+            return new ActionOutcome(false, true, "rpc_failed", err);
+        }
+        return new ActionOutcome(true, true, null, null);
+    }
+
+    public interface LaunchAppOps {
+        boolean resolveLaunchIntent(String pkg);
+        boolean forceStop(String pkg);
+        String startActivity(String pkg);
+    }
+
+    /**
+     * Resolves the launch intent before flipping {@code dispatched} to {@code true}, ensuring
+     * nonexistent or non-launchable packages always report {@code dispatched=false}.
+     */
+    public static ActionOutcome executeLaunchApp(String pkg, boolean forceStop, long deadlineMs,
+                                                 LongSupplier nowMs, BooleanSupplier cancelled,
+                                                 LaunchAppOps ops) {
+        if (isCancelledNow(cancelled)) {
+            return new ActionOutcome(false, false, "cancelled", "launch cancelled");
+        }
+        if (deadlineMs > 0L && nowMs.getAsLong() >= deadlineMs) {
+            return new ActionOutcome(false, false, "timeout", "batch deadline exceeded before launch");
+        }
+        if (!ops.resolveLaunchIntent(pkg)) {
+            return new ActionOutcome(false, false, "not_found", "app not found or not launchable: " + pkg);
+        }
+        if (isCancelledNow(cancelled)) {
+            return new ActionOutcome(false, false, "cancelled", "launch cancelled");
+        }
+        if (deadlineMs > 0L && nowMs.getAsLong() >= deadlineMs) {
+            return new ActionOutcome(false, false, "timeout", "batch deadline exceeded before launch");
+        }
+        boolean dispatched = false;
+        if (forceStop) {
+            dispatched = true;
+            if (!ops.forceStop(pkg)) {
+                return new ActionOutcome(false, true, "rpc_failed", "force-stop failed for " + pkg);
+            }
+            if (isCancelledNow(cancelled)) {
+                return new ActionOutcome(false, true, "cancelled", "launch cancelled after force-stop");
+            }
+            if (deadlineMs > 0L && nowMs.getAsLong() >= deadlineMs) {
+                return new ActionOutcome(false, true, "timeout", "batch deadline exceeded after force-stop");
+            }
+        }
+        dispatched = true;
+        String err = ops.startActivity(pkg);
+        if (err != null) {
+            return new ActionOutcome(false, dispatched, "rpc_failed", err);
+        }
+        return new ActionOutcome(true, dispatched, null, null);
+    }
+
+    public interface ErrorDiagnosticOps {
+        void captureUi();
+        void captureShot();
+    }
+
+    /**
+     * Returns {@code true} when post-error diagnostic capture is enabled and neither cancelled
+     * nor at/past the batch deadline.
+     */
+    public static boolean shouldCaptureOnError(boolean captureOnError, long deadlineMs,
+                                               LongSupplier nowMs, BooleanSupplier cancelled) {
+        if (!captureOnError || isCancelledNow(cancelled)) {
+            return false;
+        }
+        return !(deadlineMs > 0L && nowMs.getAsLong() >= deadlineMs);
+    }
+
+    /**
+     * Runs best-effort post-error diagnostic captures (UI tree, then screenshot), skipping any
+     * capture once cancelled or at/past the batch deadline.
+     */
+    public static void runCaptureOnError(boolean captureOnError, long deadlineMs,
+                                         LongSupplier nowMs, BooleanSupplier cancelled,
+                                         ErrorDiagnosticOps ops) {
+        if (!shouldCaptureOnError(captureOnError, deadlineMs, nowMs, cancelled)) {
+            return;
+        }
+        ops.captureUi();
+        if (!shouldCaptureOnError(captureOnError, deadlineMs, nowMs, cancelled)) {
+            return;
+        }
+        ops.captureShot();
+    }
+
+    /**
+     * Tracks incremental UTF-8 byte budget while assembling batch responses so the HYD1 frame limit
+     * is never exceeded after mutations have executed.
+     */
+    public static final class BatchResponseBudget {
+        private final int maxBytes;
+        private int usedBytes;
+
+        public BatchResponseBudget(int maxBytes) {
+            if (maxBytes < 1) {
+                throw new IllegalArgumentException("maxBytes must be >= 1");
+            }
+            this.maxBytes = maxBytes;
+        }
+
+        public int remaining() {
+            return Math.max(0, maxBytes - usedBytes);
+        }
+
+        public int used() {
+            return usedBytes;
+        }
+
+        public boolean tryReserve(int bytes) {
+            if (bytes < 0 || bytes > maxBytes - usedBytes) {
+                return false;
+            }
+            usedBytes += bytes;
+            return true;
+        }
+
+        public boolean tryAppendUtf8(StringBuilder sb, String fragment) {
+            int len = fragment.getBytes(StandardCharsets.UTF_8).length;
+            if (!tryReserve(len)) {
+                return false;
+            }
+            sb.append(fragment);
+            return true;
+        }
+    }
+
+    /**
+     * Streaming 64-bit FNV-1a hasher used for UI tree structural and visual change fingerprints.
+     */
+    public static final class Fnv1a64 {
+        private static final long OFFSET_BASIS = 0xcbf29ce484222325L;
+        private static final long PRIME = 0x100000001b3L;
+        private long hash = OFFSET_BASIS;
+
+        public void updateByte(int b) {
+            hash ^= (b & 0xFFL);
+            hash *= PRIME;
+        }
+
+        public void updateInt(int v) {
+            updateByte(v);
+            updateByte(v >>> 8);
+            updateByte(v >>> 16);
+            updateByte(v >>> 24);
+        }
+
+        public void updateBool(boolean b) {
+            updateByte(b ? 1 : 0);
+        }
+
+        public void updateString(String s) {
+            if (s == null) {
+                updateInt(-1);
+                return;
+            }
+            updateInt(s.length());
+            for (int i = 0; i < s.length(); i++) {
+                char c = s.charAt(i);
+                updateByte(c & 0xFF);
+                updateByte((c >>> 8) & 0xFF);
+            }
+        }
+
+        public void updateBytes(byte[] bytes, int off, int len) {
+            updateInt(len);
+            for (int i = 0; i < len; i++) {
+                updateByte(bytes[off + i]);
+            }
+        }
+
+        public long digest() {
+            return hash;
+        }
+    }
+
+    public static final class WaitReq {
+        public final String mode;
+        public final int displayId;
+        public final int timeoutMs;
+        public final int quietMs;
+        public final String condition;
+        public final String activity;
+        public final UiSelector selector;
+
+        WaitReq(String mode, int displayId, int timeoutMs, int quietMs,
+                String condition, String activity, UiSelector selector) {
+            this.mode = mode;
+            this.displayId = displayId;
+            this.timeoutMs = timeoutMs;
+            this.quietMs = quietMs;
+            this.condition = condition;
+            this.activity = activity;
+            this.selector = selector;
+        }
+    }
+
+    public static WaitReq parseWaitReq(byte[] body) {
+        return parseWaitMap(parseJsonObject(body, false), 0);
+    }
+
+    private static WaitReq parseWaitMap(Map<String, Object> obj, int defaultDisplayId) {
+        for (String key : obj.keySet()) {
+            switch (key) {
+                case "mode":
+                case "display_id":
+                case "timeout_ms":
+                case "quiet_ms":
+                case "condition":
+                case "activity":
+                case "selector":
+                    break;
+                default:
+                    throw new IllegalArgumentException("unknown wait field: " + key);
+            }
+        }
+        String mode = getRequiredString(obj, "mode");
+        if (!"for".equals(mode) && !"idle".equals(mode) && !"change".equals(mode)) {
+            throw new IllegalArgumentException("unsupported wait mode: " + mode);
+        }
+        int displayId = getOptionalInt(obj, "display_id", defaultDisplayId);
+        if (displayId < 0) {
+            throw new IllegalArgumentException("display_id must be >= 0");
+        }
+        int timeoutMs = getOptionalInt(obj, "timeout_ms", DEFAULT_WAIT_TIMEOUT_MS);
+        if (timeoutMs < 1 || timeoutMs > MAX_WAIT_TIMEOUT_MS) {
+            throw new IllegalArgumentException("timeout_ms must be in 1.." + MAX_WAIT_TIMEOUT_MS);
+        }
+        int quietMs = getOptionalInt(obj, "quiet_ms", DEFAULT_WAIT_QUIET_MS);
+        if (quietMs < MIN_WAIT_QUIET_MS || quietMs > MAX_WAIT_QUIET_MS) {
+            throw new IllegalArgumentException("quiet_ms must be in " + MIN_WAIT_QUIET_MS + ".." + MAX_WAIT_QUIET_MS);
+        }
+        String condition = getOptionalString(obj, "condition", "present");
+        if (!"present".equals(condition) && !"gone".equals(condition)
+                && !"enabled".equals(condition) && !"focused".equals(condition)) {
+            throw new IllegalArgumentException("unsupported wait condition: " + condition);
+        }
+        String activity = getOptionalNullableString(obj, "activity", "activity");
+        if (activity != null) {
+            if (activity.length() > MAX_ACTIVITY_CHARS) {
+                throw new IllegalArgumentException("activity exceeds " + MAX_ACTIVITY_CHARS + " chars");
+            }
+            if (hasControlChar(activity)) {
+                throw new IllegalArgumentException("activity must not contain control characters");
+            }
+            if (activity.isEmpty()) {
+                activity = null;
+            }
+        }
+        UiSelector selector = parseOptionalSelectorField(obj, "selector", true);
+        if ("for".equals(mode) && selector == null && activity == null) {
+            throw new IllegalArgumentException("wait mode 'for' requires selector or non-empty activity");
+        }
+        return new WaitReq(mode, displayId, timeoutMs, quietMs, condition, activity, selector);
+    }
+
+    public static final class SemanticActionReq {
+        public final String action;
+        public final int displayId;
+        public final UiSelector selector;
+        public final String value;
+        public final boolean clear;
+        public final int maxScrolls;
+        public final String direction;
+        public final int durationMs;
+
+        SemanticActionReq(String action, int displayId, UiSelector selector, String value,
+                          boolean clear, int maxScrolls, String direction, int durationMs) {
+            this.action = action;
+            this.displayId = displayId;
+            this.selector = selector;
+            this.value = value;
+            this.clear = clear;
+            this.maxScrolls = maxScrolls;
+            this.direction = direction;
+            this.durationMs = durationMs;
+        }
+    }
+
+    public static SemanticActionReq parseSemanticActionReq(byte[] body) {
+        return parseSemanticActionMap(parseJsonObject(body, false), 0);
+    }
+
+    private static SemanticActionReq parseSemanticActionMap(Map<String, Object> obj, int defaultDisplayId) {
+        for (String key : obj.keySet()) {
+            switch (key) {
+                case "action":
+                case "display_id":
+                case "selector":
+                case "value":
+                case "clear":
+                case "max_scrolls":
+                case "direction":
+                case "duration_ms":
+                    break;
+                default:
+                    throw new IllegalArgumentException("unknown semantic action field: " + key);
+            }
+        }
+        String action = getRequiredString(obj, "action");
+        if (!"tap".equals(action) && !"long_press".equals(action)
+                && !"fill".equals(action) && !"scroll_to".equals(action)) {
+            throw new IllegalArgumentException("unsupported semantic action: " + action);
+        }
+        int displayId = getOptionalInt(obj, "display_id", defaultDisplayId);
+        if (displayId < 0) {
+            throw new IllegalArgumentException("display_id must be >= 0");
+        }
+        UiSelector selector = parseOptionalSelectorField(obj, "selector", true);
+        if (selector == null) {
+            throw new IllegalArgumentException("missing required object field: selector");
+        }
+        String value;
+        if ("fill".equals(action)) {
+            value = getRequiredString(obj, "value");
+            if (value.length() > MAX_RPC_TEXT_CHARS) {
+                throw new IllegalArgumentException("value length must be in 0.." + MAX_RPC_TEXT_CHARS);
+            }
+            if (value.indexOf('\0') >= 0) {
+                throw new IllegalArgumentException("value must not contain NUL bytes");
+            }
+        } else {
+            value = getOptionalNullableString(obj, "value", "value");
+            if (value != null) {
+                if (value.length() > MAX_RPC_TEXT_CHARS) {
+                    throw new IllegalArgumentException("value length must be in 0.." + MAX_RPC_TEXT_CHARS);
+                }
+                if (value.indexOf('\0') >= 0) {
+                    throw new IllegalArgumentException("value must not contain NUL bytes");
+                }
+            } else {
+                value = "";
+            }
+        }
+        boolean clear = getOptionalBool(obj, "clear", true);
+        int maxScrolls = getOptionalInt(obj, "max_scrolls", DEFAULT_SEMANTIC_SCROLLS);
+        if (maxScrolls < 1 || maxScrolls > MAX_SEMANTIC_SCROLLS) {
+            throw new IllegalArgumentException("max_scrolls must be in 1.." + MAX_SEMANTIC_SCROLLS);
+        }
+        String direction = getOptionalString(obj, "direction", "down");
+        if (!"down".equals(direction) && !"up".equals(direction)
+                && !"left".equals(direction) && !"right".equals(direction)) {
+            throw new IllegalArgumentException("unsupported scroll direction: " + direction);
+        }
+        int durationMs = getOptionalInt(obj, "duration_ms", DEFAULT_LONG_PRESS_MS);
+        if (durationMs < MIN_LONG_PRESS_MS || durationMs > MAX_LONG_PRESS_MS) {
+            throw new IllegalArgumentException("duration_ms must be in " + MIN_LONG_PRESS_MS + ".." + MAX_LONG_PRESS_MS);
+        }
+        return new SemanticActionReq(action, displayId, selector, value, clear, maxScrolls, direction, durationMs);
+    }
+
+    private static UiSelector parseOptionalSelectorField(Map<String, Object> obj, String key,
+                                                         boolean requirePredicate) {
+        if (!obj.containsKey(key) || obj.get(key) == null) {
+            return null;
+        }
+        Object raw = obj.get(key);
+        if (!(raw instanceof Map<?, ?>)) {
+            throw new IllegalArgumentException("field " + key + " must be a JSON object");
+        }
+        return parseUiSelectorMap(asStringObjectMap((Map<?, ?>) raw, key), requirePredicate);
+    }
+
+    private static Map<String, Object> asStringObjectMap(Map<?, ?> raw, String label) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        for (Map.Entry<?, ?> e : raw.entrySet()) {
+            if (!(e.getKey() instanceof String)) {
+                throw new IllegalArgumentException("non-string key in " + label);
+            }
+            out.put((String) e.getKey(), e.getValue());
+        }
+        return out;
+    }
+
+    /**
+     * Resolves a human-readable Android key name (case-insensitive) to its {@code KeyEvent.KEYCODE_*} value.
+     */
+    public static int resolveKeyName(String keyName) {
+        if (keyName == null || keyName.isEmpty()) {
+            throw new IllegalArgumentException("key name must not be empty");
+        }
+        String norm = keyName.toLowerCase(Locale.ROOT);
+        if (norm.startsWith("keycode_") && norm.length() > 8) {
+            norm = norm.substring(8);
+        }
+        if (norm.length() == 1) {
+            char c = norm.charAt(0);
+            if (c >= '0' && c <= '9') {
+                return 7 + (c - '0');
+            }
+            if (c >= 'a' && c <= 'z') {
+                return 29 + (c - 'a');
+            }
+        }
+        switch (norm) {
+            case "home": return 3;
+            case "back": return 4;
+            case "call": return 5;
+            case "endcall": return 6;
+            case "up":
+            case "dpad_up": return 19;
+            case "down":
+            case "dpad_down": return 20;
+            case "left":
+            case "dpad_left": return 21;
+            case "right":
+            case "dpad_right": return 22;
+            case "center":
+            case "dpad_center": return 23;
+            case "volume_up":
+            case "vol_up": return 24;
+            case "volume_down":
+            case "vol_down": return 25;
+            case "power": return 26;
+            case "camera": return 27;
+            case "clear": return 28;
+            case "tab": return 61;
+            case "space": return 62;
+            case "enter":
+            case "return": return 66;
+            case "del":
+            case "delete":
+            case "backspace": return 67;
+            case "menu": return 82;
+            case "search": return 84;
+            case "play_pause":
+            case "media_play_pause": return 85;
+            case "media_next": return 87;
+            case "media_prev":
+            case "media_previous": return 88;
+            case "page_up": return 92;
+            case "page_down": return 93;
+            case "escape":
+            case "esc": return 111;
+            case "forward_del": return 112;
+            case "move_home": return 122;
+            case "move_end": return 123;
+            case "mute":
+            case "volume_mute": return 164;
+            case "app_switch":
+            case "recent":
+            case "recents":
+            case "overview": return 187;
+            case "sleep": return 223;
+            case "wake":
+            case "wakeup": return 224;
+            case "cut": return 277;
+            case "copy": return 278;
+            case "paste": return 279;
+            default:
+                throw new IllegalArgumentException("unknown key name: " + keyName);
+        }
+    }
+
+    /**
+     * Pure activity matcher accepting full component ({@code pkg/pkg.Activity}), short component
+     * ({@code pkg/.Activity}), short class suffix ({@code .Activity}), or package substring.
+     */
+    public static boolean matchesActivity(String fgFull, String fgShort,
+                                          String lastWinPkg, String lastWinCls,
+                                          String expected) {
+        if (expected == null || expected.isEmpty()) {
+            return true;
+        }
+        if (fgFull != null && !fgFull.isEmpty()) {
+            if (fgFull.equals(expected) || fgFull.contains(expected)) {
+                return true;
+            }
+            if (fgShort != null && !fgShort.isEmpty()
+                    && (fgShort.equals(expected) || fgShort.contains(expected))) {
+                return true;
+            }
+            return false;
+        }
+        String pkg = nullToEmpty(lastWinPkg);
+        String cls = nullToEmpty(lastWinCls);
+        if (pkg.isEmpty() && cls.isEmpty()) {
+            return false;
+        }
+        String eventFull = (!pkg.isEmpty() && !cls.isEmpty()) ? (pkg + "/" + cls) : pkg;
+        if (!eventFull.isEmpty() && (eventFull.equals(expected) || eventFull.contains(expected))) {
+            return true;
+        }
+        if (!pkg.isEmpty() && cls.startsWith(pkg + ".")) {
+            String eventShort = pkg + "/" + cls.substring(pkg.length());
+            if (eventShort.equals(expected) || eventShort.contains(expected)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static final class BatchStep {
+        public final int stepIndex;
+        public final String op;
+        public final int displayId;
+        public final InputReq inputReq;
+        public final SemanticActionReq semanticReq;
+        public final OpenUrlReq openUrlReq;
+        public final LaunchAppReq launchAppReq;
+        public final WaitReq waitReq;
+        public final UiTreeReq uiTreeReq;
+        public final SnapshotReq snapshotReq;
+
+        BatchStep(int stepIndex, String op, int displayId,
+                  InputReq inputReq, SemanticActionReq semanticReq,
+                  OpenUrlReq openUrlReq, LaunchAppReq launchAppReq,
+                  WaitReq waitReq, UiTreeReq uiTreeReq, SnapshotReq snapshotReq) {
+            this.stepIndex = stepIndex;
+            this.op = op;
+            this.displayId = displayId;
+            this.inputReq = inputReq;
+            this.semanticReq = semanticReq;
+            this.openUrlReq = openUrlReq;
+            this.launchAppReq = launchAppReq;
+            this.waitReq = waitReq;
+            this.uiTreeReq = uiTreeReq;
+            this.snapshotReq = snapshotReq;
+        }
+    }
+
+    public static final class BatchReq {
+        public final int displayId;
+        public final int timeoutMs;
+        public final boolean captureOnError;
+        public final List<BatchStep> steps;
+
+        BatchReq(int displayId, int timeoutMs, boolean captureOnError, List<BatchStep> steps) {
+            this.displayId = displayId;
+            this.timeoutMs = timeoutMs;
+            this.captureOnError = captureOnError;
+            this.steps = steps;
+        }
+    }
+
+    public static BatchReq parseBatchReq(byte[] body) {
+        Map<String, Object> obj = parseJsonObject(body, false, MAX_BATCH_JSON_BYTES);
+        for (String key : obj.keySet()) {
+            switch (key) {
+                case "display_id":
+                case "timeout_ms":
+                case "capture_on_error":
+                case "steps":
+                    break;
+                default:
+                    throw new IllegalArgumentException("unknown batch field: " + key);
+            }
+        }
+        int displayId = getOptionalInt(obj, "display_id", 0);
+        if (displayId < 0) {
+            throw new IllegalArgumentException("display_id must be >= 0");
+        }
+        int timeoutMs = getOptionalInt(obj, "timeout_ms", DEFAULT_BATCH_TIMEOUT_MS);
+        if (timeoutMs < 1 || timeoutMs > MAX_BATCH_TIMEOUT_MS) {
+            throw new IllegalArgumentException("timeout_ms must be in 1.." + MAX_BATCH_TIMEOUT_MS);
+        }
+        boolean captureOnError = getOptionalBool(obj, "capture_on_error", false);
+        if (!obj.containsKey("steps") || !(obj.get("steps") instanceof List<?>)) {
+            throw new IllegalArgumentException("missing required array field: steps");
+        }
+        List<?> rawSteps = (List<?>) obj.get("steps");
+        if (rawSteps.isEmpty() || rawSteps.size() > MAX_BATCH_STEPS) {
+            throw new IllegalArgumentException("steps length must be in 1.." + MAX_BATCH_STEPS);
+        }
+        List<BatchStep> steps = new ArrayList<>(rawSteps.size());
+        for (int i = 0; i < rawSteps.size(); i++) {
+            Object rawStep = rawSteps.get(i);
+            if (!(rawStep instanceof Map<?, ?>)) {
+                throw new IllegalArgumentException("step " + i + ": must be a JSON object");
+            }
+            Map<String, Object> stepMap = asStringObjectMap((Map<?, ?>) rawStep, "step " + i);
+            try {
+                steps.add(parseBatchStep(i, stepMap, displayId));
+            } catch (IllegalArgumentException e) {
+                throw new IllegalArgumentException("step " + i + ": " + e.getMessage(), e);
+            }
+        }
+        return new BatchReq(displayId, timeoutMs, captureOnError, steps);
+    }
+
+    private static void requireAllowedKeys(Map<String, Object> obj, String label, String... allowed) {
+        for (String key : obj.keySet()) {
+            boolean ok = false;
+            for (String a : allowed) {
+                if (a.equals(key)) {
+                    ok = true;
+                    break;
+                }
+            }
+            if (!ok) {
+                throw new IllegalArgumentException("unknown " + label + " field: " + key);
+            }
+        }
+    }
+
+    private static BatchStep parseBatchStep(int idx, Map<String, Object> stepMap, int defaultDisplayId) {
+        String op = getRequiredString(stepMap, "op");
+        Map<String, Object> payload = new LinkedHashMap<>(stepMap);
+        payload.remove("op");
+        switch (op) {
+            case "tap": {
+                requireAllowedKeys(payload, "tap", "display_id", "x", "y");
+                InputReq in = parseInputMap(payload, "tap", defaultDisplayId);
+                return new BatchStep(idx, op, in.displayId, in, null, null, null, null, null, null);
+            }
+            case "swipe": {
+                requireAllowedKeys(payload, "swipe", "display_id", "x1", "y1", "x2", "y2", "duration_ms");
+                InputReq in = parseInputMap(payload, "swipe", defaultDisplayId);
+                return new BatchStep(idx, op, in.displayId, in, null, null, null, null, null, null);
+            }
+            case "key": {
+                requireAllowedKeys(payload, "key", "display_id", "keycode", "key");
+                boolean hasCode = payload.containsKey("keycode") && payload.get("keycode") != null;
+                boolean hasName = payload.containsKey("key") && payload.get("key") != null;
+                if (hasCode == hasName) {
+                    throw new IllegalArgumentException("key step requires exactly one of keycode or key");
+                }
+                int displayId = getOptionalInt(payload, "display_id", defaultDisplayId);
+                if (displayId < 0) {
+                    throw new IllegalArgumentException("display_id must be >= 0");
+                }
+                int keycode;
+                if (hasCode) {
+                    keycode = getRequiredInt(payload, "keycode");
+                    if (keycode < 0) {
+                        throw new IllegalArgumentException("keycode must be >= 0");
+                    }
+                } else {
+                    keycode = resolveKeyName(getRequiredString(payload, "key"));
+                }
+                InputReq in = new InputReq("key", displayId, 0, 0, 0, 0, 0, 0, 0, keycode, "");
+                return new BatchStep(idx, op, displayId, in, null, null, null, null, null, null);
+            }
+            case "text": {
+                requireAllowedKeys(payload, "text", "display_id", "text");
+                InputReq in = parseInputMap(payload, "text", defaultDisplayId);
+                return new BatchStep(idx, op, in.displayId, in, null, null, null, null, null, null);
+            }
+            case "semantic": {
+                SemanticActionReq sem = parseSemanticActionMap(payload, defaultDisplayId);
+                return new BatchStep(idx, op, sem.displayId, null, sem, null, null, null, null, null);
+            }
+            case "open": {
+                requireAllowedKeys(payload, "open", "display_id", "url");
+                OpenUrlReq open = parseOpenUrlMap(payload, defaultDisplayId);
+                return new BatchStep(idx, op, open.displayId, null, null, open, null, null, null, null);
+            }
+            case "launch": {
+                requireAllowedKeys(payload, "launch", "display_id", "package", "force_stop");
+                LaunchAppReq launch = parseLaunchAppMap(payload, defaultDisplayId);
+                return new BatchStep(idx, op, launch.displayId, null, null, null, launch, null, null, null);
+            }
+            case "wait": {
+                WaitReq wait = parseWaitMap(payload, defaultDisplayId);
+                return new BatchStep(idx, op, wait.displayId, null, null, null, null, wait, null, null);
+            }
+            case "ui": {
+                requireAllowedKeys(payload, "ui", "display_id", "compact", "max_depth", "max_nodes", "include_invisible");
+                UiTreeReq ui = parseUiTreeMap(payload, defaultDisplayId);
+                return new BatchStep(idx, op, ui.displayId, null, null, null, null, null, ui, null);
+            }
+            case "shot": {
+                requireAllowedKeys(payload, "shot", "display_id", "format", "quality", "max_size", "crop");
+                SnapshotReq snap = parseSnapshotMap(payload, defaultDisplayId);
+                return new BatchStep(idx, op, snap.displayId, null, null, null, null, null, null, snap);
+            }
+            default:
+                throw new IllegalArgumentException("unsupported op: " + op);
+        }
+    }
+
+    private static final char[] BASE64_ALPHABET =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".toCharArray();
+
+    /**
+     * Pure RFC 4648 standard Base64 encoder (no line wraps, {@code =} padded).
+     */
+    public static String encodeBase64(byte[] data) {
+        if (data == null || data.length == 0) {
+            return "";
+        }
+        return encodeBase64(data, 0, data.length);
+    }
+
+    public static String encodeBase64(byte[] data, int off, int len) {
+        if (data == null || len == 0) {
+            return "";
+        }
+        if (off < 0 || len < 0 || off > data.length || len > data.length - off) {
+            throw new IllegalArgumentException("Base64 slice out of bounds");
+        }
+        int outLen = ((len + 2) / 3) * 4;
+        char[] out = new char[outLen];
+        int i = off;
+        int end = off + len;
+        int o = 0;
+        while (i + 3 <= end) {
+            int n = ((data[i] & 0xFF) << 16)
+                    | ((data[i + 1] & 0xFF) << 8)
+                    | (data[i + 2] & 0xFF);
+            out[o++] = BASE64_ALPHABET[(n >>> 18) & 0x3F];
+            out[o++] = BASE64_ALPHABET[(n >>> 12) & 0x3F];
+            out[o++] = BASE64_ALPHABET[(n >>> 6) & 0x3F];
+            out[o++] = BASE64_ALPHABET[n & 0x3F];
+            i += 3;
+        }
+        int rem = end - i;
+        if (rem == 1) {
+            int n = (data[i] & 0xFF) << 16;
+            out[o++] = BASE64_ALPHABET[(n >>> 18) & 0x3F];
+            out[o++] = BASE64_ALPHABET[(n >>> 12) & 0x3F];
+            out[o++] = '=';
+            out[o] = '=';
+        } else if (rem == 2) {
+            int n = ((data[i] & 0xFF) << 16) | ((data[i + 1] & 0xFF) << 8);
+            out[o++] = BASE64_ALPHABET[(n >>> 18) & 0x3F];
+            out[o++] = BASE64_ALPHABET[(n >>> 12) & 0x3F];
+            out[o++] = BASE64_ALPHABET[(n >>> 6) & 0x3F];
+            out[o] = '=';
+        }
+        return new String(out);
+    }
+
     public static Map<String, Object> parseJsonObject(byte[] body, boolean allowEmpty) {
+        return parseJsonObject(body, allowEmpty, MAX_RPC_JSON_BYTES);
+    }
+
+    public static Map<String, Object> parseJsonObject(byte[] body, boolean allowEmpty, int maxBytes) {
         if (body == null || body.length == 0) {
             if (allowEmpty) {
                 return new LinkedHashMap<>();
             }
             throw new IllegalArgumentException("JSON object body required");
         }
-        if (body.length > MAX_RPC_JSON_BYTES) {
-            throw new IllegalArgumentException("JSON body exceeds " + MAX_RPC_JSON_BYTES + " bytes");
+        if (body.length > maxBytes) {
+            throw new IllegalArgumentException("JSON body exceeds " + maxBytes + " bytes");
         }
         String text = decodeStrictUtf8(body);
         JsonParser p = new JsonParser(text);
@@ -1508,6 +3482,28 @@ public final class ShimLogic {
             return defaultVal;
         }
         return getRequiredString(obj, key);
+    }
+
+    private static String getOptionalNullableString(Map<String, Object> obj, String key, String label) {
+        if (!obj.containsKey(key) || obj.get(key) == null) {
+            return null;
+        }
+        Object v = obj.get(key);
+        if (!(v instanceof String)) {
+            throw new IllegalArgumentException("field " + label + " must be a string");
+        }
+        return (String) v;
+    }
+
+    private static Boolean getOptionalNullableBool(Map<String, Object> obj, String key, String label) {
+        if (!obj.containsKey(key) || obj.get(key) == null) {
+            return null;
+        }
+        Object v = obj.get(key);
+        if (!(v instanceof Boolean)) {
+            throw new IllegalArgumentException("field " + label + " must be a boolean");
+        }
+        return (Boolean) v;
     }
 
     private static final class JsonParser {

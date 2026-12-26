@@ -35,9 +35,14 @@ test "ipc parse_ipc_command parses all JSON-lines v2 commands and rejects invali
     assert parse_ipc_command("{\"op\":\"ping\"}") == .Ping { json_reply: true }
     assert parse_ipc_command("{\"op\":\"quit\"}") == .Quit
     assert parse_ipc_command("{\"op\":\"stats\"}") == .Stats
-    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.png\"}") == .Snapshot { path: "/tmp/a.png", format: "png" }
-    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.jpg\"}") == .Snapshot { path: "/tmp/a.jpg", format: "jpeg" }
-    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.out\",\"format\":\"JPEG\"}") == .Snapshot { path: "/tmp/a.out", format: "jpeg" }
+    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.png\"}") == .Snapshot { path: "/tmp/a.png", format: "png", crop: .None, boxes: [] }
+    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.jpg\"}") == .Snapshot { path: "/tmp/a.jpg", format: "jpeg", crop: .None, boxes: [] }
+    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.out\",\"format\":\"JPEG\"}") == .Snapshot { path: "/tmp/a.out", format: "jpeg", crop: .None, boxes: [] }
+    let snap_ext = parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.png\",\"crop\":[10,20,100,80],\"boxes\":[{\"x\":1,\"y\":2,\"w\":30,\"h\":20,\"lx\":1,\"ly\":2,\"lw\":24,\"lh\":11,\"color\":3869180159,\"label\":\"@e1\"}]}")
+    assert snap_ext is .Snapshot { path: "/tmp/a.png", format: "png", crop: .Some(IpcCropRect { x: 10, y: 20, w: 100, h: 80 }), .. }
+    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.png\",\"crop\":[1,2,0,4]}") is .Invalid { json_reply: true, .. }
+    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.png\",\"boxes\":[{\"x\":1,\"y\":2}]}") is .Invalid { json_reply: true, .. }
+    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.png\",\"boxes\":[{\"x\":1,\"x\":2,\"y\":2,\"w\":3,\"h\":4,\"lx\":1,\"ly\":2,\"lw\":3,\"lh\":4,\"color\":255,\"label\":\"@e1\"}]}") is .Invalid { json_reply: true, .. }
     assert parse_ipc_command("{\"op\":\"open_url\",\"url\":\"https://example.com/a?b=1\"}") == .OpenUrl { url: "https://example.com/a?b=1" }
     assert parse_ipc_command("{\"op\":\"input\",\"kind\":\"key\",\"keycode\":4}") == .InputKey { keycode: 4 }
     assert parse_ipc_command("{\"op\":\"input\",\"kind\":\"tap\",\"x\":120,\"y\":340}") == .InputTap { x: 120, y: 340 }
@@ -118,12 +123,34 @@ test "ipc json formatters produce valid newline-terminated JSON objects" {
     let cv = std.json.Cursor.new(std.bytes.of_str(ev_json.trim()))
     assert cv.str_or("event", "")? == "stats"
 
-    let snap_json = format_ipc_snapshot_json("/tmp/x.png", 128, 128, 4096, 3)
+    let snap_json = format_ipc_snapshot_json("/tmp/x.png", 128, 128, 4096, 3, IpcSnapshotFlags { cropped: false, annotated: false })
     assert snap_json.ends_with("\n")
     let cp = std.json.Cursor.new(std.bytes.of_str(snap_json.trim()))
     assert cp.bool_or("ok", false)?
+    assert cp.u64_or("width", 0)? == 128
+    assert cp.u64_or("height", 0)? == 128
     assert cp.u64_or("bytes", 0)? == 4096
     assert cp.u64_or("elapsed_ms", 99)? == 3
+    assert !cp.bool_or("cropped", true)?
+    assert !cp.bool_or("annotated", true)?
+
+    let snap_ext_json = format_ipc_snapshot_json("/tmp/c.png", 320, 240, 2048, 7, IpcSnapshotFlags { cropped: true, annotated: true })
+    let cpe = std.json.Cursor.new(std.bytes.of_str(snap_ext_json.trim()))
+    assert cpe.bool_or("ok", false)?
+    assert cpe.u64_or("width", 0)? == 320
+    assert cpe.u64_or("height", 0)? == 240
+    assert cpe.bool_or("cropped", false)?
+    assert cpe.bool_or("annotated", false)?
+
+    let snap_ann_only = format_ipc_snapshot_json("/tmp/a.png", 1080, 2400, 9000, 5, IpcSnapshotFlags { cropped: false, annotated: true })
+    let cpa = std.json.Cursor.new(std.bytes.of_str(snap_ann_only.trim()))
+    assert !cpa.bool_or("cropped", true)?
+    assert cpa.bool_or("annotated", false)?
+
+    let snap_crop_only = format_ipc_snapshot_json("/tmp/cr.png", 400, 300, 5000, 4, IpcSnapshotFlags { cropped: true, annotated: false })
+    let cpc = std.json.Cursor.new(std.bytes.of_str(snap_crop_only.trim()))
+    assert cpc.bool_or("cropped", false)?
+    assert !cpc.bool_or("annotated", true)?
 
     let cl_json = format_ipc_event_closing_json("ser-1", "mac", 99)
     assert cl_json.ends_with("\n")

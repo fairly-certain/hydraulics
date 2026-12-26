@@ -485,6 +485,45 @@ pub struct Options {
     pub rpc_crop_y: u32 = 0
     pub rpc_crop_w: u32 = 0
     pub rpc_crop_h: u32 = 0
+
+    // Wave 2 agent-native options (ui --compact/--diff, act, wait, batch, shot --annotate/--node/--diff)
+    pub rpc_ui_compact: bool = false
+    pub rpc_ui_diff_path: str = ""
+    pub rpc_act_kind: str = ""
+    pub rpc_sel_ref: str = ""
+    pub rpc_sel_snapshot_id: str = ""
+    pub rpc_sel_text_set: bool = false
+    pub rpc_sel_text: str = ""
+    pub rpc_sel_text_contains_set: bool = false
+    pub rpc_sel_text_contains: str = ""
+    pub rpc_sel_id: str = ""
+    pub rpc_sel_desc: str = ""
+    pub rpc_sel_class: str = ""
+    pub rpc_sel_index_set: bool = false
+    pub rpc_sel_index: i32 = 0
+    pub rpc_sel_clickable_set: bool = false
+    pub rpc_sel_clickable: bool = true
+    pub rpc_sel_enabled_set: bool = false
+    pub rpc_sel_enabled: bool = true
+    pub rpc_act_value_set: bool = false
+    pub rpc_act_value: str = ""
+    pub rpc_act_clear: bool = true
+    pub rpc_act_max_scrolls: u32 = 5
+    pub rpc_act_direction: str = "down"
+    pub rpc_act_duration_ms: u32 = 600
+    pub rpc_wait_mode: str = ""
+    pub rpc_wait_timeout_ms: u32 = 5_000
+    pub rpc_wait_quiet_ms: u32 = 150
+    pub rpc_wait_activity: str = ""
+    pub rpc_wait_condition: str = ""
+    pub rpc_batch_file: str = ""
+    pub rpc_batch_steps: str = ""
+    pub rpc_batch_capture_on_error: bool = false
+    pub rpc_batch_timeout_ms: u32 = 30_000
+    pub rpc_shot_annotate: bool = false
+    pub rpc_shot_node: str = ""
+    pub rpc_shot_diff_path: str = ""
+    pub rpc_shot_diff_threshold: f64 = 0.01
 }
 
 /// Returns default scrcpy v5.2 + hydraulics options.

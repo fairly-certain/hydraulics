@@ -79,8 +79,11 @@ extern "C" {
 #define HYD1_RPC_UI_TREE     11u
 #define HYD1_RPC_INPUT       12u
 #define HYD1_RPC_OPEN_URL    13u
-#define HYD1_RPC_LAUNCH_APP  14u
-#define HYD1_RPC_DEVICE_INFO 15u
+#define HYD1_RPC_LAUNCH_APP      14u
+#define HYD1_RPC_DEVICE_INFO     15u
+#define HYD1_RPC_WAIT            16u
+#define HYD1_RPC_SEMANTIC_ACTION 17u
+#define HYD1_RPC_BATCH           18u
 
 /* Snapshot RPC response header constants */
 #define HYD1_SNAP_HEADER_LEN 12u
@@ -180,6 +183,9 @@ uint64_t hyd_hyd1_conn_wrap(int fd);
 void hyd_hyd1_conn_retain(uint64_t conn_handle);
 void hyd_hyd1_conn_release(uint64_t conn_handle);
 int32_t hyd_hyd1_conn_get_fd(uint64_t conn_handle);
+/* Non-blockingly checks whether the peer has disconnected or the handle is closed.
+ * Returns 1 if disconnected/closed/error, 0 if still connected. */
+int32_t hyd_hyd1_peer_disconnected(uint64_t conn_handle);
 void hyd_hyd1_conn_shutdown(uint64_t conn_handle);
 void hyd_hyd1_conn_close(uint64_t conn_handle);
 

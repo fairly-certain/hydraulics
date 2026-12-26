@@ -289,6 +289,35 @@ int32_t hyd_png_encode_rgba(const uint8_t *rgba, uint64_t rgba_len,
                             uint32_t width, uint32_t height,
                             uint8_t *out_buf, uint32_t out_cap);
 
+/* --- Set-of-Mark RGBA8 Overlay & Visual Diff (zero-dependency C11) --- */
+
+/* Draws up to 1024 clipped 2px high-contrast bounding boxes and filled label
+ * pills with a built-in 5x7 ASCII bitmap font directly onto tightly packed
+ * RGBA8 pixels. `rects8` stores `8 * count` int32_t entries:
+ *   [box_x, box_y, box_w, box_h, label_x, label_y, label_w, label_h].
+ * `colors` stores packed `0xRRGGBBAA` colors (alpha forced to 255 on draw).
+ * Returns 0 on success or HYD_IO_ERR_INVALID_ARG on invalid arguments/bounds. */
+int32_t hyd_som_draw_rgba(uint8_t *rgba, uint64_t rgba_len,
+                          uint32_t width, uint32_t height,
+                          uint32_t count,
+                          const int32_t *rects8,
+                          const uint32_t *colors,
+                          const uint8_t *labels_buf, uint64_t labels_buf_len,
+                          const uint32_t *label_offsets,
+                          const uint32_t *label_lens);
+
+/* Compares two tightly packed RGBA8 frames of equal dimensions (`width x height`).
+ * A pixel is counted as changed iff any RGB channel differs by strictly more
+ * than `channel_tolerance`. Writes changed count to `*out_changed_pixels` and
+ * tight bbox `[x, y, w, h]` (all zeros when unchanged) to `out_bbox4`.
+ * Returns 0 on success or HYD_IO_ERR_INVALID_ARG on invalid arguments/bounds. */
+int32_t hyd_rgba_visual_diff(const uint8_t *prev_rgba, uint64_t prev_len,
+                             const uint8_t *curr_rgba, uint64_t curr_len,
+                             uint32_t width, uint32_t height,
+                             uint8_t channel_tolerance,
+                             uint64_t *out_changed_pixels,
+                             uint32_t out_bbox4[4]);
+
 #ifdef __cplusplus
 }
 #endif

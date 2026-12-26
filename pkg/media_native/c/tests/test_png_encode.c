@@ -340,6 +340,131 @@ static void test_ipc_helpers(void) {
     assert(rmdir(dir) == 0);
 }
 
+static void test_som_and_visual_diff(void) {
+    const uint32_t w = 64u;
+    const uint32_t h = 48u;
+    const uint64_t nbytes = (uint64_t)w * (uint64_t)h * 4u;
+    uint8_t *img = (uint8_t *)calloc((size_t)nbytes, 1u);
+    assert(img != NULL);
+
+    /* Reject invalid arguments and oversized dimensions. */
+    assert(hyd_som_draw_rgba(NULL, nbytes, w, h, 0u, NULL, NULL, NULL, 0u, NULL, NULL) == HYD_IO_ERR_INVALID_ARG);
+    assert(hyd_som_draw_rgba(img, nbytes, 0u, h, 0u, NULL, NULL, NULL, 0u, NULL, NULL) == HYD_IO_ERR_INVALID_ARG);
+    assert(hyd_som_draw_rgba(img, nbytes, 16385u, h, 0u, NULL, NULL, NULL, 0u, NULL, NULL) == HYD_IO_ERR_INVALID_ARG);
+    assert(hyd_som_draw_rgba(img, nbytes - 1u, w, h, 0u, NULL, NULL, NULL, 0u, NULL, NULL) == HYD_IO_ERR_INVALID_ARG);
+    assert(hyd_som_draw_rgba(img, nbytes, w, h, 1025u, NULL, NULL, NULL, 0u, NULL, NULL) == HYD_IO_ERR_INVALID_ARG);
+    /* count == 0 is a safe no-op. */
+    assert(hyd_som_draw_rgba(img, nbytes, w, h, 0u, NULL, NULL, NULL, 0u, NULL, NULL) == 0);
+
+    /* Truncated labels_buf rejected cleanly before drawing. */
+    const int32_t bad_rect[8] = {2, 2, 20, 20, 2, 2, 24, 11};
+    const uint32_t bad_color[1] = {0xE69F00FFu};
+    const uint32_t bad_off[1] = {2u};
+    const uint32_t bad_len[1] = {4u};
+    const uint8_t short_lbl[4] = {'@', 'e', '1', '0'};
+    assert(hyd_som_draw_rgba(img, nbytes, w, h, 1u, bad_rect, bad_color, short_lbl, sizeof(short_lbl), bad_off, bad_len) == HYD_IO_ERR_INVALID_ARG);
+    assert(img[0] == 0u && img[3] == 0u);
+
+    /* Valid bright-yellow pill (dark ink) + dark-blue box (white ink) + overflow/clipping boxes. */
+    const uint8_t labels[] = "@e1@e2";
+    const int32_t rects[48] = {
+        /* 0: clean box + pill with dark ink on bright yellow */
+        10, 14, 24, 20, 10, 3, 24, 11,
+        /* 1: dark blue box partially clipped at bottom-right */
+        50, 36, 40, 40, 42, 38, 24, 11,
+        /* 2: negative & INT32_MIN coords */
+        INT32_MIN, INT32_MIN, 100, 100, -10, -5, 20, 11,
+        /* 3: INT32_MAX overflow coords */
+        INT32_MAX, INT32_MAX, INT32_MAX, INT32_MAX, INT32_MAX, 10, 30, 11,
+        /* 4: zero-size box and empty label */
+        5, 5, 0, 0, 5, 5, 0, 0,
+        /* 5: completely outside image */
+        200, 200, 30, 30, 200, 200, 20, 11,
+    };
+    const uint32_t colors[6] = {
+        0xF0E442FFu, /* yellow (lum > 160 -> black text) */
+        0x0072B2FFu, /* blue (lum <= 160 -> white text) */
+        0x009E73FFu,
+        0xD55E00FFu,
+        0xCC79A7FFu,
+        0xB2182BFFu,
+    };
+    const uint32_t offsets[6] = {0u, 3u, 0u, 0u, 0u, 0u};
+    const uint32_t lens[6] = {3u, 3u, 0u, 0u, 0u, 0u};
+    assert(hyd_som_draw_rgba(img, nbytes, w, h, 6u, rects, colors, labels, 6u, offsets, lens) == 0);
+
+    /* Box 0 top border pixel at (10, 14) is yellow with alpha=255. */
+    uint64_t b0 = ((uint64_t)14u * w + 10u) * 4u;
+    assert(img[b0 + 0u] == 0xF0u && img[b0 + 1u] == 0xE4u && img[b0 + 2u] == 0x42u && img[b0 + 3u] == 255u);
+    /* Box 0 interior pixel at (22, 24) remains untouched black/alpha=0. */
+    uint64_t b0_in = ((uint64_t)24u * w + 22u) * 4u;
+    assert(img[b0_in + 0u] == 0u && img[b0_in + 3u] == 0u);
+    /* Pill 0 has at least one dark ink pixel (0,0,0,255) and yellow background pixel. */
+    int saw_dark_ink = 0;
+    int saw_pill_bg = 0;
+    for (uint32_t y = 3u; y < 14u; y++) {
+        for (uint32_t x = 10u; x < 34u; x++) {
+            uint64_t off = ((uint64_t)y * w + x) * 4u;
+            assert(img[off + 3u] == 255u);
+            if (img[off] == 0u && img[off + 1u] == 0u && img[off + 2u] == 0u) saw_dark_ink = 1;
+            if (img[off] == 0xF0u && img[off + 1u] == 0xE4u && img[off + 2u] == 0x42u) saw_pill_bg = 1;
+        }
+    }
+    assert(saw_dark_ink == 1 && saw_pill_bg == 1);
+    /* Pill 1 (blue bg) has white ink pixels (255,255,255,255). */
+    int saw_white_ink = 0;
+    for (uint32_t y = 38u; y < 48u; y++) {
+        for (uint32_t x = 42u; x < 64u; x++) {
+            uint64_t off = ((uint64_t)y * w + x) * 4u;
+            assert(img[off + 3u] == 255u);
+            if (img[off] == 255u && img[off + 1u] == 255u && img[off + 2u] == 255u) saw_white_ink = 1;
+        }
+    }
+    assert(saw_white_ink == 1);
+
+    /* Visual diff tests. */
+    uint8_t *prev = (uint8_t *)calloc((size_t)nbytes, 1u);
+    uint8_t *curr = (uint8_t *)calloc((size_t)nbytes, 1u);
+    assert(prev != NULL && curr != NULL);
+    uint64_t changed = 99u;
+    uint32_t bbox[4] = {9u, 9u, 9u, 9u};
+
+    assert(hyd_rgba_visual_diff(NULL, nbytes, curr, nbytes, w, h, 0u, &changed, bbox) == HYD_IO_ERR_INVALID_ARG);
+    assert(hyd_rgba_visual_diff(prev, nbytes - 1u, curr, nbytes, w, h, 0u, &changed, bbox) == HYD_IO_ERR_INVALID_ARG);
+    assert(hyd_rgba_visual_diff(prev, nbytes, curr, nbytes, 0u, h, 0u, &changed, bbox) == HYD_IO_ERR_INVALID_ARG);
+    assert(hyd_rgba_visual_diff(prev, nbytes, curr, nbytes, 16385u, h, 0u, &changed, bbox) == HYD_IO_ERR_INVALID_ARG);
+
+    /* Identical images -> changed=0, bbox=[0,0,0,0]. */
+    assert(hyd_rgba_visual_diff(prev, nbytes, curr, nbytes, w, h, 0u, &changed, bbox) == 0);
+    assert(changed == 0u && bbox[0] == 0u && bbox[1] == 0u && bbox[2] == 0u && bbox[3] == 0u);
+
+    /* Change within tolerance ignored. */
+    curr[((uint64_t)5u * w + 7u) * 4u + 1u] = 4u;
+    assert(hyd_rgba_visual_diff(prev, nbytes, curr, nbytes, w, h, 4u, &changed, bbox) == 0);
+    assert(changed == 0u && bbox[0] == 0u && bbox[2] == 0u);
+
+    /* Single corner pixel at (0,0) and (w-1, h-1). */
+    memset(curr, 0, (size_t)nbytes);
+    curr[0] = 10u;
+    assert(hyd_rgba_visual_diff(prev, nbytes, curr, nbytes, w, h, 0u, &changed, bbox) == 0);
+    assert(changed == 1u && bbox[0] == 0u && bbox[1] == 0u && bbox[2] == 1u && bbox[3] == 1u);
+
+    curr[((uint64_t)(h - 1u) * w + (w - 1u)) * 4u + 2u] = 200u;
+    assert(hyd_rgba_visual_diff(prev, nbytes, curr, nbytes, w, h, 0u, &changed, bbox) == 0);
+    assert(changed == 2u && bbox[0] == 0u && bbox[1] == 0u && bbox[2] == w && bbox[3] == h);
+
+    /* Tight interior bbox. */
+    memset(curr, 0, (size_t)nbytes);
+    curr[((uint64_t)10u * w + 12u) * 4u + 0u] = 20u;
+    curr[((uint64_t)15u * w + 20u) * 4u + 1u] = 25u;
+    assert(hyd_rgba_visual_diff(prev, nbytes, curr, nbytes, w, h, 5u, &changed, bbox) == 0);
+    assert(changed == 2u && bbox[0] == 12u && bbox[1] == 10u && bbox[2] == 9u && bbox[3] == 6u);
+
+    free(curr);
+    free(prev);
+    free(img);
+}
+
 int main(void) {
     /* Invalid dimension bounds checks. */
     assert(hyd_png_encode_bound(0u, 10u) == 0u);
@@ -372,6 +497,7 @@ int main(void) {
 
     dlclose(z.lib);
     test_ipc_helpers();
+    test_som_and_visual_diff();
     printf("[test_png_encode] all tests passed\n");
     return 0;
 }

@@ -27,6 +27,8 @@ public final class ShimUnitTests {
         testHyd1HandshakeAndControlCodecs();
         testDaemonStateAndArgs();
         testAgentRpcCodecsAndValidators();
+        testWave2RefSnapshotSelectorsWaitSemanticBatch();
+        testWave2ReviewExecutionRegressions();
         System.out.println("ShimUnitTests: " + passed + " checks passed");
     }
 
@@ -963,6 +965,1104 @@ public final class ShimUnitTests {
         ShimLogic.parseDeviceInfoReq(utf8("{}"));
         expectThrows(() -> ShimLogic.parseDeviceInfoReq(new byte[]{(byte) 0xFF, (byte) 0xFE}), "reject invalid UTF-8");
         expectThrows(() -> ShimLogic.parseDeviceInfoReq(utf8("{\"a\":1,}")), "reject trailing comma");
+    }
+
+    private static void testWave2RefSnapshotSelectorsWaitSemanticBatch() {
+        // Wave 2 opcode constants
+        assertEquals(16, ShimLogic.HYD1_RPC_WAIT, "opcode wait");
+        assertEquals(17, ShimLogic.HYD1_RPC_SEMANTIC_ACTION, "opcode semantic_action");
+        assertEquals(18, ShimLogic.HYD1_RPC_BATCH, "opcode batch");
+
+        // UiTreeReq compact flag
+        ShimLogic.UiTreeReq uCompactDef = ShimLogic.parseUiTreeReq(utf8("{}"));
+        assertFalse(uCompactDef.compact, "ui compact default false");
+        ShimLogic.UiTreeReq uCompactFalse = ShimLogic.parseUiTreeReq(utf8("{\"compact\":false}"));
+        assertFalse(uCompactFalse.compact, "ui compact explicit false");
+        ShimLogic.UiTreeReq uCompactTrue = ShimLogic.parseUiTreeReq(utf8("{\"compact\":true,\"max_nodes\":50}"));
+        assertTrue(uCompactTrue.compact, "ui compact explicit true");
+        assertEquals(50, uCompactTrue.maxNodes, "ui compact max_nodes");
+        expectThrows(() -> ShimLogic.parseUiTreeReq(utf8("{\"compact\":\"yes\"}")), "ui compact reject string");
+        expectThrows(() -> ShimLogic.parseUiTreeReq(utf8("{\"compact\":true,\"compact\":false}")), "ui compact reject dup");
+
+        // isMeaningfulUiNode boundary cases
+        assertFalse(ShimLogic.isMeaningfulUiNode(10, 10, 10, 50, "ok", "", "", true, false, false, false, false, false),
+                "zero-width node not meaningful");
+        assertFalse(ShimLogic.isMeaningfulUiNode(10, 20, 50, 20, "ok", "", "", true, false, false, false, false, false),
+                "zero-height node not meaningful");
+        assertFalse(ShimLogic.isMeaningfulUiNode(50, 10, 10, 40, "ok", "", "", true, false, false, false, false, false),
+                "inverted-x bounds not meaningful");
+        assertFalse(ShimLogic.isMeaningfulUiNode(0, 0, 100, 100, "", "", "", false, false, false, false, false, false),
+                "empty container wrapper not meaningful");
+        assertFalse(ShimLogic.isMeaningfulUiNode(0, 0, 100, 100, "   ", "\t\n", " ", false, false, false, false, false, false),
+                "whitespace-only metadata not meaningful");
+        assertTrue(ShimLogic.isMeaningfulUiNode(0, 0, 100, 100, "", "", "", true, false, false, false, false, false),
+                "clickable meaningful");
+        assertTrue(ShimLogic.isMeaningfulUiNode(0, 0, 100, 100, "", "", "", false, true, false, false, false, false),
+                "scrollable meaningful");
+        assertTrue(ShimLogic.isMeaningfulUiNode(0, 0, 100, 100, "", "", "", false, false, true, false, false, false),
+                "focused meaningful");
+        assertTrue(ShimLogic.isMeaningfulUiNode(0, 0, 100, 100, "", "", "", false, false, false, true, false, false),
+                "selected meaningful");
+        assertTrue(ShimLogic.isMeaningfulUiNode(0, 0, 100, 100, "", "", "", false, false, false, false, true, false),
+                "checked meaningful");
+        assertTrue(ShimLogic.isMeaningfulUiNode(0, 0, 100, 100, "", "", "", false, false, false, false, false, true),
+                "editable meaningful");
+        assertTrue(ShimLogic.isMeaningfulUiNode(0, 0, 10, 10, "Save", "", "", false, false, false, false, false, false),
+                "text-only meaningful");
+        assertTrue(ShimLogic.isMeaningfulUiNode(0, 0, 10, 10, "", "Close", "", false, false, false, false, false, false),
+                "content_desc-only meaningful");
+        assertTrue(ShimLogic.isMeaningfulUiNode(0, 0, 10, 10, "", "", "com.a:id/b", false, false, false, false, false, false),
+                "resource_id-only meaningful");
+
+        // SnapshotCache monotonic IDs with boot-gen prefix, staleness, display isolation, bounded eviction at 16
+        ShimLogic.SnapshotCache cache = new ShimLogic.SnapshotCache(ShimLogic.MAX_SNAPSHOT_CACHE, "g01234567-");
+        ShimLogic.RefLookupResult emptyLookup = cache.resolve(0, null, "@e1");
+        assertFalse(emptyLookup.ok, "empty cache fails");
+        assertEquals("stale_ref", emptyLookup.code, "empty cache returns stale_ref");
+
+        java.util.Map<String, ShimLogic.CachedRefTarget> refs1 = new java.util.LinkedHashMap<>();
+        refs1.put("@e1", new ShimLogic.CachedRefTarget(
+                "@e1", 0, 10, 20, 110, 70, "android.widget.Button", "com.app", "OK", "", "com.app:id/ok",
+                true, false, false, 0));
+        String s1 = cache.record(0, refs1);
+        assertEquals("g01234567-s1", s1, "first snapshot g01234567-s1");
+        assertEquals("g01234567-s1", cache.latestSnapshotId(0), "latest display 0 is g01234567-s1");
+
+        ShimLogic.RefLookupResult hit1 = cache.resolve(0, "g01234567-s1", "@e1");
+        assertTrue(hit1.ok && hit1.target != null && "OK".equals(hit1.target.text), "resolve s1 @e1");
+        ShimLogic.RefLookupResult hitLatest = cache.resolve(0, null, "@e1");
+        assertTrue(hitLatest.ok && "g01234567-s1".equals(hitLatest.snapshotId), "resolve omitted snapshot_id uses latest");
+        ShimLogic.RefLookupResult missRef = cache.resolve(0, "g01234567-s1", "@e9");
+        assertFalse(missRef.ok, "unknown @e9 rejected");
+        assertEquals("not_found", missRef.code, "unknown @e9 returns not_found");
+        ShimLogic.RefLookupResult wrongDisp = cache.resolve(1, "g01234567-s1", "@e1");
+        assertFalse(wrongDisp.ok, "cross-display snapshot rejected");
+        assertEquals("stale_ref", wrongDisp.code, "cross-display snapshot code stale_ref");
+        ShimLogic.RefLookupResult bareLegacy = cache.resolve(0, "s1", "@e1");
+        assertFalse(bareLegacy.ok, "bare legacy s1 rejected");
+        assertEquals("stale_ref", bareLegacy.code, "bare legacy s1 stale_ref");
+
+        String s2 = cache.record(0, refs1);
+        assertEquals("g01234567-s2", s2, "second snapshot g01234567-s2");
+        ShimLogic.RefLookupResult stale1 = cache.resolve(0, "g01234567-s1", "@e1");
+        assertFalse(stale1.ok, "s1 stale once s2 recorded");
+        assertEquals("stale_ref", stale1.code, "s1 stale code");
+        assertTrue(cache.resolve(0, "g01234567-s2", "@e1").ok, "s2 active");
+
+        // Display 1 snapshot does not invalidate display 0's s2
+        String s3Disp1 = cache.record(1, refs1);
+        assertEquals("g01234567-s3", s3Disp1, "third snapshot g01234567-s3 on display 1");
+        assertTrue(cache.resolve(0, "g01234567-s2", "@e1").ok, "display 0 s2 still latest after display 1 s3");
+        assertTrue(cache.resolve(1, "g01234567-s3", "@e1").ok, "display 1 s3 latest");
+
+        // Evict s1 and s2 by pushing 15 more snapshots on display 1 (total 18 > 16)
+        for (int i = 0; i < 15; i++) {
+            cache.record(1, refs1);
+        }
+        assertEquals(16, cache.size(), "cache bounded at 16");
+        ShimLogic.RefLookupResult evictedDisp0 = cache.resolve(0, null, "@e1");
+        assertFalse(evictedDisp0.ok, "evicted display 0 latest rejected");
+        assertEquals("stale_ref", evictedDisp0.code, "evicted display 0 latest stale_ref");
+        ShimLogic.RefLookupResult evictedExplicit = cache.resolve(1, "g01234567-s3", "@e1");
+        assertFalse(evictedExplicit.ok, "evicted s3 rejected");
+        assertEquals("stale_ref", evictedExplicit.code, "evicted s3 stale_ref");
+        assertTrue(cache.resolve(1, "g01234567-s18", "@e1").ok, "latest s18 resolves");
+
+        // isValidRef & UiSelector parsing & validation
+        assertTrue(ShimLogic.isValidRef("@e1"), "valid @e1");
+        assertTrue(ShimLogic.isValidRef("@e42"), "valid @e42");
+        assertFalse(ShimLogic.isValidRef(null), "reject null ref");
+        assertFalse(ShimLogic.isValidRef(""), "reject empty ref");
+        assertFalse(ShimLogic.isValidRef("@e0"), "reject @e0");
+        assertFalse(ShimLogic.isValidRef("@e01"), "reject @e01");
+        assertFalse(ShimLogic.isValidRef("e1"), "reject e1 without @");
+        assertFalse(ShimLogic.isValidRef("@e"), "reject @e");
+        assertFalse(ShimLogic.isValidRef("@e1a"), "reject @e1a");
+
+        ShimLogic.UiSelector selRef = ShimLogic.parseUiSelector(utf8("{\"ref\":\"@e4\",\"snapshot_id\":\"s2\"}"));
+        assertEquals("@e4", selRef.ref, "selector ref");
+        assertEquals("s2", selRef.snapshotId, "selector snapshot_id");
+        assertEquals(0, selRef.index, "selector default index");
+
+        ShimLogic.UiSelector selFull = ShimLogic.parseUiSelector(utf8(
+                "{\"text\":\"Save\",\"text_contains\":\"av\",\"resource_id\":\"save_btn\","
+                        + "\"content_desc\":\"Save item\",\"class_name\":\"Button\",\"index\":2,"
+                        + "\"clickable\":true,\"enabled\":false}"));
+        assertEquals("Save", selFull.text, "sel text");
+        assertEquals("av", selFull.textContains, "sel text_contains");
+        assertEquals("save_btn", selFull.resourceId, "sel resource_id");
+        assertEquals("Save item", selFull.contentDesc, "sel content_desc");
+        assertEquals("Button", selFull.className, "sel class_name");
+        assertEquals(2, selFull.index, "sel index");
+        assertEquals(Boolean.TRUE, selFull.clickable, "sel clickable");
+        assertEquals(Boolean.FALSE, selFull.enabled, "sel enabled");
+
+        expectThrows(() -> ShimLogic.parseUiSelector(utf8("{}")), "empty selector rejected");
+        expectThrows(() -> ShimLogic.parseUiSelector(utf8("{\"index\":0}")), "index-only selector rejected");
+        expectThrows(() -> ShimLogic.parseUiSelector(utf8("{\"snapshot_id\":\"s1\"}")), "snapshot_id without ref rejected");
+        expectThrows(() -> ShimLogic.parseUiSelector(utf8("{\"ref\":\"@e0\"}")), "selector @e0 rejected");
+        expectThrows(() -> ShimLogic.parseUiSelector(utf8("{\"ref\":\"@e1\",\"index\":1}")), "ref with index>0 rejected");
+        expectThrows(() -> ShimLogic.parseUiSelector(utf8("{\"text\":\"a\",\"index\":-1}")), "negative index rejected");
+        expectThrows(() -> ShimLogic.parseUiSelector(utf8("{\"text\":\"a\",\"index\":10001}")), "index > 10000 rejected");
+        expectThrows(() -> ShimLogic.parseUiSelector(utf8("{\"bogus\":1}")), "unknown selector key rejected");
+        expectThrows(() -> ShimLogic.parseUiSelector(utf8("{\"text\":\"a\",\"text\":\"b\"}")), "duplicate selector key rejected");
+        expectThrows(() -> ShimLogic.parseUiSelector(utf8("{\"text\":\"a\",\"t\\u0065xt\":\"b\"}")), "escaped dup selector key rejected");
+        expectThrows(() -> ShimLogic.parseUiSelector(utf8("{\"clickable\":\"true\"}")), "string clickable rejected");
+        expectThrows(() -> ShimLogic.parseUiSelector(utf8("{\"text\":123}")), "int text rejected");
+
+        // matchesSelector
+        assertTrue(ShimLogic.matchesSelector(
+                ShimLogic.parseUiSelector(utf8("{\"text\":\"Submit\"}")),
+                "android.widget.Button", "Submit", "", "com.app:id/btn", true, true), "exact text match");
+        assertFalse(ShimLogic.matchesSelector(
+                ShimLogic.parseUiSelector(utf8("{\"text\":\"Submit\"}")),
+                "android.widget.Button", "Submit Now", "", "com.app:id/btn", true, true), "exact text rejects substring");
+        assertTrue(ShimLogic.matchesSelector(
+                ShimLogic.parseUiSelector(utf8("{\"text_contains\":\"mit\"}")),
+                "android.widget.Button", "Submit Now", "", "", true, true), "text_contains match");
+        assertTrue(ShimLogic.matchesSelector(
+                ShimLogic.parseUiSelector(utf8("{\"resource_id\":\"submit\"}")),
+                "android.widget.Button", "", "", "com.example:id/submit", true, true), "short resource_id match");
+        assertFalse(ShimLogic.matchesSelector(
+                ShimLogic.parseUiSelector(utf8("{\"resource_id\":\"submit\"}")),
+                "android.widget.Button", "", "", "com.example:id/my_submit", true, true), "short resource_id whole token");
+        assertTrue(ShimLogic.matchesSelector(
+                ShimLogic.parseUiSelector(utf8("{\"resource_id\":\"com.example:id/submit\"}")),
+                "android.widget.Button", "", "", "com.example:id/submit", true, true), "full resource_id match");
+        assertTrue(ShimLogic.matchesSelector(
+                ShimLogic.parseUiSelector(utf8("{\"class_name\":\"Button\"}")),
+                "android.widget.Button", "", "", "", true, true), "short class_name match");
+        assertFalse(ShimLogic.matchesSelector(
+                ShimLogic.parseUiSelector(utf8("{\"class_name\":\"Button\"}")),
+                "android.widget.ImageButton", "", "", "", true, true), "short class_name whole token");
+        assertTrue(ShimLogic.matchesSelector(
+                ShimLogic.parseUiSelector(utf8("{\"content_desc\":\"Back\",\"clickable\":true,\"enabled\":false}")),
+                "android.widget.ImageView", "", "Back", "", true, false), "combined desc+flags match");
+        assertFalse(ShimLogic.matchesSelector(
+                ShimLogic.parseUiSelector(utf8("{\"content_desc\":\"Back\",\"enabled\":true}")),
+                "android.widget.ImageView", "", "Back", "", true, false), "enabled mismatch rejected");
+
+        // matchesCachedRefTarget + distance scoring
+        ShimLogic.CachedRefTarget targetBtn = new ShimLogic.CachedRefTarget(
+                "@e1", 0, 100, 200, 300, 280, "android.widget.Button", "com.app", "Save", "Save btn",
+                "com.app:id/save", true, false, false, 0);
+        ShimLogic.UiNodeSnapshot exactLive = new ShimLogic.UiNodeSnapshot(
+                104, 202, 304, 282, "android.widget.Button", "com.app", "Save", "Save btn",
+                "com.app:id/save", true, false, true, false, false, false, false);
+        assertTrue(ShimLogic.matchesCachedRefTarget(targetBtn, exactLive), "cached ref matches live node");
+        ShimLogic.UiNodeSnapshot driftedText = new ShimLogic.UiNodeSnapshot(
+                100, 200, 300, 280, "android.widget.Button", "com.app", "Delete", "Save btn",
+                "com.app:id/save", true, false, true, false, false, false, false);
+        assertFalse(ShimLogic.matchesCachedRefTarget(targetBtn, driftedText), "cached ref rejects drifted text");
+        ShimLogic.UiNodeSnapshot driftedId = new ShimLogic.UiNodeSnapshot(
+                100, 200, 300, 280, "android.widget.Button", "com.app", "Save", "Save btn",
+                "com.app:id/other", true, false, true, false, false, false, false);
+        assertFalse(ShimLogic.matchesCachedRefTarget(targetBtn, driftedId), "cached ref rejects drifted id");
+        ShimLogic.UiNodeSnapshot driftedPkg = new ShimLogic.UiNodeSnapshot(
+                100, 200, 300, 280, "android.widget.Button", "com.other", "Save", "Save btn",
+                "com.app:id/save", true, false, true, false, false, false, false);
+        assertFalse(ShimLogic.matchesCachedRefTarget(targetBtn, driftedPkg), "cached ref rejects drifted package");
+        ShimLogic.UiNodeSnapshot zeroBounds = new ShimLogic.UiNodeSnapshot(
+                100, 200, 100, 280, "android.widget.Button", "com.app", "Save", "Save btn",
+                "com.app:id/save", true, false, true, false, false, false, false);
+        assertFalse(ShimLogic.matchesCachedRefTarget(targetBtn, zeroBounds), "cached ref rejects empty bounds");
+
+        // EditText originally empty matches after text entered if resourceId+class match
+        ShimLogic.CachedRefTarget targetEdit = new ShimLogic.CachedRefTarget(
+                "@e2", 0, 10, 10, 200, 60, "android.widget.EditText", "com.app", "", "",
+                "com.app:id/email", true, false, true, 0);
+        ShimLogic.UiNodeSnapshot filledEdit = new ShimLogic.UiNodeSnapshot(
+                10, 10, 200, 60, "android.widget.EditText", "com.app", "a@b.com", "",
+                "com.app:id/email", true, false, true, true, false, false, true);
+        assertTrue(ShimLogic.matchesCachedRefTarget(targetEdit, filledEdit), "empty edit ref matches after fill");
+
+        // Interactive-only node with no text/desc/resId checks flags
+        ShimLogic.CachedRefTarget targetIcon = new ShimLogic.CachedRefTarget(
+                "@e3", 0, 0, 0, 50, 50, "android.view.View", "com.app", "", "", "", true, false, false, 0);
+        ShimLogic.UiNodeSnapshot nonClickIcon = new ShimLogic.UiNodeSnapshot(
+                0, 0, 50, 50, "android.view.View", "com.app", "", "", "", false, false, true, false, false, false, false);
+        assertFalse(ShimLogic.matchesCachedRefTarget(targetIcon, nonClickIcon), "interactive-only ref checks flags");
+
+        ShimLogic.UiNodeSnapshot farLive = new ShimLogic.UiNodeSnapshot(
+                500, 600, 700, 680, "android.widget.Button", "com.app", "Save", "Save btn",
+                "com.app:id/save", true, false, true, false, false, false, false);
+        assertTrue(ShimLogic.cachedRefDistanceSq(targetBtn, exactLive)
+                < ShimLogic.cachedRefDistanceSq(targetBtn, farLive), "distanceSq picks closer sibling");
+
+        // Fnv1a64 determinism and boundary framing
+        ShimLogic.Fnv1a64 h1 = new ShimLogic.Fnv1a64();
+        h1.updateString("ab");
+        h1.updateString("c");
+        ShimLogic.Fnv1a64 h2 = new ShimLogic.Fnv1a64();
+        h2.updateString("a");
+        h2.updateString("bc");
+        assertTrue(h1.digest() != h2.digest(), "Fnv1a64 length-prefixed strings differ");
+
+        // WaitReq parsing & validation
+        ShimLogic.WaitReq wForSel = ShimLogic.parseWaitReq(utf8(
+                "{\"mode\":\"for\",\"selector\":{\"text\":\"Done\"},\"condition\":\"enabled\",\"timeout_ms\":1200}"));
+        assertEquals("for", wForSel.mode, "wait for mode");
+        assertEquals("enabled", wForSel.condition, "wait enabled condition");
+        assertEquals(1200, wForSel.timeoutMs, "wait timeout");
+        assertEquals(150, wForSel.quietMs, "wait default quiet_ms");
+        assertTrue(wForSel.selector != null && "Done".equals(wForSel.selector.text), "wait selector");
+
+        ShimLogic.WaitReq wForAct = ShimLogic.parseWaitReq(utf8(
+                "{\"mode\":\"for\",\"activity\":\"com.app/.MainActivity\",\"timeout_ms\":1}"));
+        assertEquals("com.app/.MainActivity", wForAct.activity, "wait activity");
+        assertEquals(1, wForAct.timeoutMs, "wait min timeout 1");
+        assertEquals("present", wForAct.condition, "wait default condition present");
+
+        ShimLogic.WaitReq wIdle = ShimLogic.parseWaitReq(utf8(
+                "{\"mode\":\"idle\",\"quiet_ms\":10,\"timeout_ms\":30000}"));
+        assertEquals("idle", wIdle.mode, "wait idle");
+        assertEquals(10, wIdle.quietMs, "wait min quiet_ms 10");
+        assertEquals(30000, wIdle.timeoutMs, "wait max timeout 30000");
+
+        ShimLogic.WaitReq wChange = ShimLogic.parseWaitReq(utf8("{\"mode\":\"change\",\"quiet_ms\":10000}"));
+        assertEquals("change", wChange.mode, "wait change");
+        assertEquals(10000, wChange.quietMs, "wait max quiet_ms 10000");
+
+        expectThrows(() -> ShimLogic.parseWaitReq(utf8("{\"mode\":\"for\"}")), "wait for requires selector or activity");
+        expectThrows(() -> ShimLogic.parseWaitReq(utf8("{\"mode\":\"for\",\"activity\":\"\"}")), "wait for empty activity rejected");
+        expectThrows(() -> ShimLogic.parseWaitReq(utf8("{\"mode\":\"sleep\"}")), "wait invalid mode rejected");
+        expectThrows(() -> ShimLogic.parseWaitReq(utf8("{\"mode\":\"idle\",\"timeout_ms\":0}")), "wait timeout 0 rejected");
+        expectThrows(() -> ShimLogic.parseWaitReq(utf8("{\"mode\":\"idle\",\"timeout_ms\":30001}")), "wait timeout 30001 rejected");
+        expectThrows(() -> ShimLogic.parseWaitReq(utf8("{\"mode\":\"idle\",\"quiet_ms\":9}")), "wait quiet 9 rejected");
+        expectThrows(() -> ShimLogic.parseWaitReq(utf8("{\"mode\":\"idle\",\"quiet_ms\":10001}")), "wait quiet 10001 rejected");
+        expectThrows(() -> ShimLogic.parseWaitReq(utf8("{\"mode\":\"for\",\"activity\":\"a\",\"condition\":\"visible\"}")), "wait bad condition rejected");
+        expectThrows(() -> ShimLogic.parseWaitReq(utf8("{\"mode\":\"for\",\"activity\":\"a\\nb\"}")), "wait activity control char rejected");
+        expectThrows(() -> ShimLogic.parseWaitReq(utf8("{\"mode\":\"idle\",\"extra\":1}")), "wait unknown key rejected");
+        expectThrows(() -> ShimLogic.parseWaitReq(utf8("{\"mode\":\"idle\",\"mode\":\"change\"}")), "wait dup key rejected");
+        StringBuilder longAct = new StringBuilder(300);
+        longAct.append("{\"mode\":\"for\",\"activity\":\"");
+        for (int i = 0; i < 257; i++) { longAct.append('a'); }
+        longAct.append("\"}");
+        expectThrows(() -> ShimLogic.parseWaitReq(utf8(longAct.toString())), "wait activity > 256 rejected");
+
+        // SemanticActionReq parsing & validation
+        ShimLogic.SemanticActionReq semTap = ShimLogic.parseSemanticActionReq(utf8(
+                "{\"action\":\"tap\",\"selector\":{\"ref\":\"@e3\",\"snapshot_id\":\"s1\"}}"));
+        assertEquals("tap", semTap.action, "sem tap");
+        assertEquals("@e3", semTap.selector.ref, "sem tap ref");
+        assertEquals(600, semTap.durationMs, "sem default duration_ms");
+        assertEquals(5, semTap.maxScrolls, "sem default max_scrolls");
+        assertEquals("down", semTap.direction, "sem default direction");
+        assertTrue(semTap.clear, "sem default clear");
+
+        ShimLogic.SemanticActionReq semLong = ShimLogic.parseSemanticActionReq(utf8(
+                "{\"action\":\"long_press\",\"selector\":{\"text\":\"Hold\"},\"duration_ms\":5000}"));
+        assertEquals(5000, semLong.durationMs, "sem long_press max 5000");
+
+        ShimLogic.SemanticActionReq semFill = ShimLogic.parseSemanticActionReq(utf8(
+                "{\"action\":\"fill\",\"selector\":{\"resource_id\":\"email\"},\"value\":\"\",\"clear\":false}"));
+        assertEquals("fill", semFill.action, "sem fill");
+        assertEquals("", semFill.value, "sem fill allows empty value");
+        assertFalse(semFill.clear, "sem fill clear false");
+
+        ShimLogic.SemanticActionReq semScroll = ShimLogic.parseSemanticActionReq(utf8(
+                "{\"action\":\"scroll_to\",\"selector\":{\"text_contains\":\"Terms\"},\"max_scrolls\":20,\"direction\":\"right\"}"));
+        assertEquals(20, semScroll.maxScrolls, "sem scroll max 20");
+        assertEquals("right", semScroll.direction, "sem scroll right");
+
+        expectThrows(() -> ShimLogic.parseSemanticActionReq(utf8("{\"action\":\"tap\"}")), "sem missing selector rejected");
+        expectThrows(() -> ShimLogic.parseSemanticActionReq(utf8("{\"action\":\"tap\",\"selector\":{}}")), "sem empty selector rejected");
+        expectThrows(() -> ShimLogic.parseSemanticActionReq(utf8("{\"action\":\"drag\",\"selector\":{\"text\":\"x\"}}")), "sem bad action rejected");
+        expectThrows(() -> ShimLogic.parseSemanticActionReq(utf8("{\"action\":\"fill\",\"selector\":{\"text\":\"x\"}}")), "sem fill missing value rejected");
+        expectThrows(() -> ShimLogic.parseSemanticActionReq(utf8("{\"action\":\"fill\",\"selector\":{\"text\":\"x\"},\"value\":\"a\\u0000b\"}")), "sem fill NUL rejected");
+        expectThrows(() -> ShimLogic.parseSemanticActionReq(utf8("{\"action\":\"scroll_to\",\"selector\":{\"text\":\"x\"},\"max_scrolls\":0}")), "sem scroll 0 rejected");
+        expectThrows(() -> ShimLogic.parseSemanticActionReq(utf8("{\"action\":\"scroll_to\",\"selector\":{\"text\":\"x\"},\"max_scrolls\":21}")), "sem scroll 21 rejected");
+        expectThrows(() -> ShimLogic.parseSemanticActionReq(utf8("{\"action\":\"scroll_to\",\"selector\":{\"text\":\"x\"},\"direction\":\"diag\"}")), "sem bad direction rejected");
+        expectThrows(() -> ShimLogic.parseSemanticActionReq(utf8("{\"action\":\"long_press\",\"selector\":{\"text\":\"x\"},\"duration_ms\":99}")), "sem long_press 99 rejected");
+        expectThrows(() -> ShimLogic.parseSemanticActionReq(utf8("{\"action\":\"long_press\",\"selector\":{\"text\":\"x\"},\"duration_ms\":5001}")), "sem long_press 5001 rejected");
+        expectThrows(() -> ShimLogic.parseSemanticActionReq(utf8("{\"action\":\"tap\",\"selector\":{\"text\":\"x\"},\"unknown\":1}")), "sem unknown key rejected");
+        StringBuilder longVal = new StringBuilder(4150);
+        longVal.append("{\"action\":\"fill\",\"selector\":{\"text\":\"x\"},\"value\":\"");
+        for (int i = 0; i < 4097; i++) { longVal.append('v'); }
+        longVal.append("\"}");
+        expectThrows(() -> ShimLogic.parseSemanticActionReq(utf8(longVal.toString())), "sem fill value > 4096 rejected");
+
+        // resolveKeyName
+        assertEquals(3, ShimLogic.resolveKeyName("home"), "key home");
+        assertEquals(4, ShimLogic.resolveKeyName("BACK"), "key BACK");
+        assertEquals(66, ShimLogic.resolveKeyName("enter"), "key enter");
+        assertEquals(66, ShimLogic.resolveKeyName("KEYCODE_ENTER"), "key KEYCODE_ENTER");
+        assertEquals(67, ShimLogic.resolveKeyName("backspace"), "key backspace");
+        assertEquals(187, ShimLogic.resolveKeyName("recents"), "key recents");
+        assertEquals(29, ShimLogic.resolveKeyName("a"), "key a");
+        assertEquals(7, ShimLogic.resolveKeyName("0"), "key 0");
+        expectThrows(() -> ShimLogic.resolveKeyName(""), "key empty rejected");
+        expectThrows(() -> ShimLogic.resolveKeyName("super_invalid_key"), "key unknown rejected");
+
+        // encodeBase64 RFC 4648 golden vectors
+        assertEquals("", ShimLogic.encodeBase64(new byte[0]), "b64 empty");
+        assertEquals("Zg==", ShimLogic.encodeBase64(utf8("f")), "b64 f");
+        assertEquals("Zm8=", ShimLogic.encodeBase64(utf8("fo")), "b64 fo");
+        assertEquals("Zm9v", ShimLogic.encodeBase64(utf8("foo")), "b64 foo");
+        assertEquals("Zm9vYg==", ShimLogic.encodeBase64(utf8("foob")), "b64 foob");
+        assertEquals("Zm9vYmE=", ShimLogic.encodeBase64(utf8("fooba")), "b64 fooba");
+        assertEquals("Zm9vYmFy", ShimLogic.encodeBase64(utf8("foobar")), "b64 foobar");
+        assertEquals("//4A", ShimLogic.encodeBase64(new byte[]{(byte) 0xFF, (byte) 0xFE, 0x00}), "b64 binary");
+        assertEquals("Zm8=", ShimLogic.encodeBase64(utf8("xfooy"), 1, 2), "b64 slice");
+
+        // BatchReq with all 10 supported ops + display_id inheritance/override
+        ShimLogic.BatchReq batch = ShimLogic.parseBatchReq(utf8(
+                "{\"display_id\":2,\"timeout_ms\":15000,\"capture_on_error\":true,\"steps\":["
+                        + "{\"op\":\"tap\",\"x\":10,\"y\":20},"
+                        + "{\"op\":\"swipe\",\"x1\":1,\"y1\":2,\"x2\":3,\"y2\":4,\"duration_ms\":100},"
+                        + "{\"op\":\"key\",\"keycode\":4},"
+                        + "{\"op\":\"key\",\"key\":\"enter\",\"display_id\":0},"
+                        + "{\"op\":\"text\",\"text\":\"hello\"},"
+                        + "{\"op\":\"semantic\",\"action\":\"tap\",\"selector\":{\"text\":\"OK\"}},"
+                        + "{\"op\":\"open\",\"url\":\"https://example.com\"},"
+                        + "{\"op\":\"launch\",\"package\":\"com.android.settings\",\"force_stop\":true},"
+                        + "{\"op\":\"wait\",\"mode\":\"idle\",\"quiet_ms\":50},"
+                        + "{\"op\":\"ui\"},"
+                        + "{\"op\":\"shot\"}"
+                        + "]}"));
+        assertEquals(2, batch.displayId, "batch display_id");
+        assertEquals(15000, batch.timeoutMs, "batch timeout_ms");
+        assertTrue(batch.captureOnError, "batch capture_on_error");
+        assertEquals(11, batch.steps.size(), "batch 11 steps");
+        assertEquals(2, batch.steps.get(0).displayId, "step 0 inherits display_id 2");
+        assertEquals(0, batch.steps.get(3).displayId, "step 3 overrides display_id 0");
+        assertEquals(66, batch.steps.get(3).inputReq.keycode, "step 3 resolved enter keycode 66");
+        assertFalse(batch.steps.get(9).uiTreeReq.compact, "batch ui default compact=false");
+        assertEquals(ShimLogic.HYD1_SNAP_FMT_PNG, batch.steps.get(10).snapshotReq.formatCode, "batch shot default png");
+
+        // Batch bounds: 32 ok, 0 and 33 rejected, timeout bounds
+        StringBuilder b32 = new StringBuilder();
+        b32.append("{\"timeout_ms\":60000,\"steps\":[");
+        for (int i = 0; i < 32; i++) {
+            if (i > 0) { b32.append(','); }
+            b32.append("{\"op\":\"tap\",\"x\":1,\"y\":1}");
+        }
+        b32.append("]}");
+        assertEquals(32, ShimLogic.parseBatchReq(utf8(b32.toString())).steps.size(), "batch 32 steps ok");
+        assertEquals(1, ShimLogic.parseBatchReq(utf8("{\"timeout_ms\":1,\"steps\":[{\"op\":\"ui\",\"compact\":true}]}")).timeoutMs,
+                "batch min timeout 1");
+
+        StringBuilder b33 = new StringBuilder();
+        b33.append("{\"steps\":[");
+        for (int i = 0; i < 33; i++) {
+            if (i > 0) { b33.append(','); }
+            b33.append("{\"op\":\"tap\",\"x\":1,\"y\":1}");
+        }
+        b33.append("]}");
+        expectThrows(() -> ShimLogic.parseBatchReq(utf8(b33.toString())), "batch 33 steps rejected");
+        expectThrows(() -> ShimLogic.parseBatchReq(utf8("{\"steps\":[]}")), "batch 0 steps rejected");
+        expectThrows(() -> ShimLogic.parseBatchReq(utf8("{\"timeout_ms\":0,\"steps\":[{\"op\":\"ui\"}]}")), "batch timeout 0 rejected");
+        expectThrows(() -> ShimLogic.parseBatchReq(utf8("{\"timeout_ms\":60001,\"steps\":[{\"op\":\"ui\"}]}")), "batch timeout 60001 rejected");
+        expectThrows(() -> ShimLogic.parseBatchReq(utf8("{\"unknown\":1,\"steps\":[{\"op\":\"ui\"}]}")), "batch unknown top key rejected");
+        expectThrows(() -> ShimLogic.parseBatchReq(utf8("{\"steps\":[{\"op\":\"tap\",\"x\":1,\"y\":2,\"extra\":3}]}")), "batch unknown step key rejected");
+        expectThrows(() -> ShimLogic.parseBatchReq(utf8("{\"steps\":[{\"op\":\"key\",\"keycode\":4,\"key\":\"back\"}]}")), "batch ambiguous key rejected");
+        expectThrows(() -> ShimLogic.parseBatchReq(utf8("{\"steps\":[{\"op\":\"key\"}]}")), "batch missing key rejected");
+        // Step 5 invalid fails whole batch eagerly
+        expectThrows(() -> ShimLogic.parseBatchReq(utf8(
+                "{\"steps\":["
+                        + "{\"op\":\"tap\",\"x\":1,\"y\":1},"
+                        + "{\"op\":\"tap\",\"x\":2,\"y\":2},"
+                        + "{\"op\":\"tap\",\"x\":3,\"y\":3},"
+                        + "{\"op\":\"tap\",\"x\":4,\"y\":4},"
+                        + "{\"op\":\"tap\",\"x\":5,\"y\":5},"
+                        + "{\"op\":\"semantic\",\"action\":\"fill\",\"selector\":{\"text\":\"x\"}}"
+                        + "]}")), "batch invalid step 5 fails eagerly");
+
+        // Key name aliases and activity short/full component matching
+        assertEquals(187, ShimLogic.resolveKeyName("recent"), "resolveKeyName recent");
+        assertEquals(187, ShimLogic.resolveKeyName("recents"), "resolveKeyName recents");
+        assertEquals(187, ShimLogic.resolveKeyName("overview"), "resolveKeyName overview");
+        assertEquals(85, ShimLogic.resolveKeyName("play_pause"), "resolveKeyName play_pause");
+        assertEquals(88, ShimLogic.resolveKeyName("media_prev"), "resolveKeyName media_prev");
+
+        assertTrue(ShimLogic.matchesActivity(
+                "com.example.shop/com.example.shop.CheckoutActivity",
+                "com.example.shop/.CheckoutActivity",
+                "", "", "com.example.shop/.CheckoutActivity"), "matchesActivity short component");
+        assertTrue(ShimLogic.matchesActivity(
+                "com.example.shop/com.example.shop.CheckoutActivity",
+                "com.example.shop/.CheckoutActivity",
+                "", "", ".CheckoutActivity"), "matchesActivity short suffix");
+        assertTrue(ShimLogic.matchesActivity(
+                "com.example.shop/com.example.shop.CheckoutActivity",
+                "com.example.shop/.CheckoutActivity",
+                "", "", "com.example.shop/com.example.shop.CheckoutActivity"), "matchesActivity full component");
+        assertFalse(ShimLogic.matchesActivity(
+                "com.example.shop/com.example.shop.HomeActivity",
+                "com.example.shop/.HomeActivity",
+                "com.example.shop", "com.example.shop.CheckoutActivity",
+                ".CheckoutActivity"), "matchesActivity prefers live fg over stale event");
+        assertTrue(ShimLogic.matchesActivity(
+                "", "",
+                "com.example.shop", "com.example.shop.CheckoutActivity",
+                "com.example.shop/.CheckoutActivity"), "matchesActivity falls back to event short component");
+        assertFalse(ShimLogic.matchesActivity(
+                "", "", "", "", ".CheckoutActivity"), "matchesActivity empty returns false");
+    }
+
+    private static void testWave2ReviewExecutionRegressions() {
+        testB1FillNoReplayAndFallback();
+        testB3CrossClientMutationIsolation();
+        testB4StrictGestureAndLockDeadlines();
+        testB5CachedRefIdentityAndBootPrefix();
+        testB6PeerDisconnectCancelsWaitAndSuppressesNextStep();
+        testM1ExactDispatchedTracking();
+        testM2EventDrivenWaitsAndPostExpiry();
+        testM6BatchResponseByteBudget();
+        testN1LatestByDisplayBounded();
+    }
+
+    private static void testB1FillNoReplayAndFallback() {
+        // 1. ACTION_SET_TEXT throws -> dispatched=true, NO fallback tap/key injection.
+        boolean[] fallbackCalled = new boolean[1];
+        ShimLogic.FillOutcome thrown = ShimLogic.executeFill(
+                true, true, true, false, "old", "new",
+                0L, System::currentTimeMillis, () -> false, null,
+                new ShimLogic.FillOps() {
+                    @Override public void focus() { throw new AssertionError("focus not expected"); }
+                    @Override public boolean setText(String t) { throw new RuntimeException("binder died"); }
+                    @Override public String checkFallbackTextMappable(String v) { fallbackCalled[0] = true; return null; }
+                    @Override public String tap() { fallbackCalled[0] = true; return null; }
+                    @Override public String selectAllAndDelete() { fallbackCalled[0] = true; return null; }
+                    @Override public String injectText(String v) { fallbackCalled[0] = true; return null; }
+                });
+        assertFalse(thrown.ok, "B1 throwing setText fails");
+        assertTrue(thrown.dispatched, "B1 throwing setText reports dispatched=true");
+        assertFalse(fallbackCalled[0], "B1 throwing setText must NOT invoke fallback");
+
+        // 2. ACTION_SET_TEXT unsupported -> skips focus/setText and runs fallback cleanly.
+        java.util.List<String> trace = new java.util.ArrayList<>();
+        ShimLogic.FillOutcome unsupported = ShimLogic.executeFill(
+                false, false, true, false, "old", "abc",
+                0L, System::currentTimeMillis, () -> false, null,
+                new ShimLogic.FillOps() {
+                    @Override public void focus() { trace.add("focus"); }
+                    @Override public boolean setText(String t) { trace.add("setText:" + t); return true; }
+                    @Override public String checkFallbackTextMappable(String v) { trace.add("check:" + v); return null; }
+                    @Override public String tap() { trace.add("tap"); return null; }
+                    @Override public String selectAllAndDelete() { trace.add("clear"); return null; }
+                    @Override public String injectText(String v) { trace.add("inject:" + v); return null; }
+                });
+        assertTrue(unsupported.ok && unsupported.dispatched, "B1 unsupported setText falls back cleanly");
+        assertEquals(java.util.Arrays.asList("check:abc", "tap", "clear", "inject:abc"), trace,
+                "B1 unsupported fallback call order");
+
+        // 3. Clean false return from ACTION_SET_TEXT with clear=false skips selectAllAndDelete.
+        java.util.List<String> appendTrace = new java.util.ArrayList<>();
+        ShimLogic.FillOutcome cleanFalse = ShimLogic.executeFill(
+                true, false, false, false, "hi ", "there",
+                0L, System::currentTimeMillis, () -> false, null,
+                new ShimLogic.FillOps() {
+                    @Override public void focus() { appendTrace.add("focus"); }
+                    @Override public boolean setText(String t) { appendTrace.add("setText:" + t); return false; }
+                    @Override public String checkFallbackTextMappable(String v) { appendTrace.add("check:" + v); return null; }
+                    @Override public String tap() { appendTrace.add("tap"); return null; }
+                    @Override public String selectAllAndDelete() { appendTrace.add("clear"); return null; }
+                    @Override public String injectText(String v) { appendTrace.add("inject:" + v); return null; }
+                });
+        assertTrue(cleanFalse.ok && cleanFalse.dispatched, "B1 clean false falls back");
+        assertEquals(java.util.Arrays.asList("focus", "setText:hi there", "check:there", "tap", "inject:there"),
+                appendTrace, "B1 no-clear fallback skips select-all/delete");
+
+        // 4. --no-clear with showingHint=true passes only value to setText (never hint + value).
+        String[] seenText = new String[1];
+        ShimLogic.FillOutcome hintRes = ShimLogic.executeFill(
+                true, true, false, true, "Enter email", "a@b.com",
+                0L, System::currentTimeMillis, () -> false, null,
+                new ShimLogic.FillOps() {
+                    @Override public void focus() {}
+                    @Override public boolean setText(String t) { seenText[0] = t; return true; }
+                    @Override public String checkFallbackTextMappable(String v) { return null; }
+                    @Override public String tap() { return null; }
+                    @Override public String selectAllAndDelete() { return null; }
+                    @Override public String injectText(String v) { return null; }
+                });
+        assertTrue(hintRes.ok && hintRes.dispatched, "B1 hint fill succeeds");
+        assertEquals("a@b.com", seenText[0], "B1 showingHint excluded from no-clear append");
+
+        // 5. Fallback with unmappable text rejects before tapping (dispatched=false).
+        boolean[] tapped = new boolean[1];
+        ShimLogic.FillOutcome unmappable = ShimLogic.executeFill(
+                false, true, true, false, "", "\u2603",
+                0L, System::currentTimeMillis, () -> false, null,
+                new ShimLogic.FillOps() {
+                    @Override public void focus() {}
+                    @Override public boolean setText(String t) { return true; }
+                    @Override public String checkFallbackTextMappable(String v) { return "unmappable character in text"; }
+                    @Override public String tap() { tapped[0] = true; return null; }
+                    @Override public String selectAllAndDelete() { return null; }
+                    @Override public String injectText(String v) { return null; }
+                });
+        assertFalse(unmappable.ok, "B1/M1 unmappable fallback fails");
+        assertFalse(unmappable.dispatched, "B1/M1 unmappable fallback reports dispatched=false");
+        assertFalse(tapped[0], "B1/M1 unmappable fallback must NOT tap");
+    }
+
+    private static void testB3CrossClientMutationIsolation() {
+        ShimLogic.BatchReq mutBatch = ShimLogic.parseBatchReq(utf8(
+                "{\"steps\":[{\"op\":\"tap\",\"x\":1,\"y\":1},{\"op\":\"wait\",\"mode\":\"idle\",\"quiet_ms\":20},{\"op\":\"semantic\",\"action\":\"fill\",\"selector\":{\"text\":\"Email\"},\"value\":\"a\"}]}"));
+        ShimLogic.BatchReq roBatch = ShimLogic.parseBatchReq(utf8(
+                "{\"steps\":[{\"op\":\"ui\"},{\"op\":\"wait\",\"mode\":\"idle\",\"quiet_ms\":20}]}"));
+        assertTrue(ShimLogic.batchContainsMutation(mutBatch), "B3 mutating batch detected");
+        assertFalse(ShimLogic.batchContainsMutation(roBatch), "B3 read-only batch skips mutation lock");
+
+        final java.util.concurrent.locks.ReentrantLock lock = new java.util.concurrent.locks.ReentrantLock(true);
+        final java.util.concurrent.CountDownLatch aHolding = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch allowARelease = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch bStarted = new java.util.concurrent.CountDownLatch(1);
+        final java.util.List<String> events = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+        final java.util.concurrent.atomic.AtomicReference<Throwable> threadErr =
+                new java.util.concurrent.atomic.AtomicReference<>();
+
+        Thread batchA = new Thread(() -> {
+            try {
+                String err = ShimLogic.acquireLockWithDeadline(
+                        lock, System.currentTimeMillis() + 5000L, System::currentTimeMillis, () -> false);
+                if (err != null) { throw new AssertionError("A failed to lock: " + err); }
+                try {
+                    events.add("A:tap");
+                    aHolding.countDown();
+                    if (!allowARelease.await(2, java.util.concurrent.TimeUnit.SECONDS)) {
+                        throw new AssertionError("A timed out waiting to release");
+                    }
+                    events.add("A:fill");
+                } finally {
+                    lock.unlock();
+                }
+            } catch (Throwable t) {
+                threadErr.compareAndSet(null, t);
+            }
+        });
+
+        Thread clientB = new Thread(() -> {
+            try {
+                if (!aHolding.await(2, java.util.concurrent.TimeUnit.SECONDS)) {
+                    throw new AssertionError("B timed out waiting for A");
+                }
+                bStarted.countDown();
+                String err = ShimLogic.acquireLockWithDeadline(
+                        lock, System.currentTimeMillis() + 5000L, System::currentTimeMillis, () -> false);
+                if (err != null) { throw new AssertionError("B failed to lock: " + err); }
+                try {
+                    events.add("B:tap");
+                } finally {
+                    lock.unlock();
+                }
+            } catch (Throwable t) {
+                threadErr.compareAndSet(null, t);
+            }
+        });
+
+        batchA.start();
+        clientB.start();
+        try {
+            assertTrue(aHolding.await(2, java.util.concurrent.TimeUnit.SECONDS), "B3 A acquired lock");
+            assertTrue(bStarted.await(2, java.util.concurrent.TimeUnit.SECONDS), "B3 B waiting on lock");
+
+            // Client C times out cleanly while Batch A still holds the lock.
+            String cErr = ShimLogic.acquireLockWithDeadline(
+                    lock, System.currentTimeMillis() + 60L, System::currentTimeMillis, () -> false);
+            assertEquals("timeout", cErr, "B3 contending mutation times out cleanly");
+            assertFalse(lock.isHeldByCurrentThread(), "B3 timed-out caller does not hold lock");
+
+            // Read-only observer does not touch mutationLock and proceeds immediately while A holds it.
+            assertFalse(ShimLogic.batchContainsMutation(roBatch), "B3 observer unblocked while A holds lock");
+            events.add("observer:ui");
+
+            allowARelease.countDown();
+            batchA.join(2000L);
+            clientB.join(2000L);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("B3 test interrupted", e);
+        }
+        assertNull(threadErr.get(), "B3 worker threads clean");
+        assertEquals(java.util.Arrays.asList("A:tap", "observer:ui", "A:fill", "B:tap"), events,
+                "B3 Batch A isolated from Client B while observer unblocked");
+    }
+
+    private static void testB4StrictGestureAndLockDeadlines() {
+        assertEquals("timeout", ShimLogic.checkGestureBudget(80L, 600, true, false),
+                "B4 600ms long press rejected with 80ms remaining");
+        assertNull(ShimLogic.checkGestureBudget(600L, 600, true, false),
+                "B4 exact 600ms budget allowed");
+        assertEquals("timeout", ShimLogic.checkGestureBudget(0L, 100, true, false),
+                "B4 zero budget rejected");
+        assertNull(ShimLogic.checkGestureBudget(0L, 600, false, false),
+                "B4 standalone without deadline allowed");
+        assertEquals("cancelled", ShimLogic.checkGestureBudget(1000L, 600, true, true),
+                "B4 cancelled gesture rejected");
+
+        // Expired deadline right after lock acquisition unlocks and reports timeout.
+        java.util.concurrent.locks.ReentrantLock lock = new java.util.concurrent.locks.ReentrantLock(true);
+        long[] clock = new long[]{100L};
+        java.util.function.LongSupplier advClock = () -> {
+            long v = clock[0];
+            clock[0] += 60L; // 100 on pre-check (<150), 160 on post-lock check (>=150)
+            return v;
+        };
+        String err = ShimLogic.acquireLockWithDeadline(lock, 150L, advClock, () -> false);
+        assertEquals("timeout", err, "B4 post-lock expired deadline returns timeout");
+        assertFalse(lock.isLocked(), "B4 expired acquisition releases lock");
+
+        // Expired deadline before fill never invokes any op and returns dispatched=false.
+        boolean[] called = new boolean[1];
+        ShimLogic.FillOutcome expFill = ShimLogic.executeFill(
+                true, true, true, false, "", "x",
+                100L, () -> 100L, () -> false, null,
+                new ShimLogic.FillOps() {
+                    @Override public void focus() { called[0] = true; }
+                    @Override public boolean setText(String t) { called[0] = true; return true; }
+                    @Override public String checkFallbackTextMappable(String v) { called[0] = true; return null; }
+                    @Override public String tap() { called[0] = true; return null; }
+                    @Override public String selectAllAndDelete() { called[0] = true; return null; }
+                    @Override public String injectText(String v) { called[0] = true; return null; }
+                });
+        assertFalse(expFill.ok, "B4 expired fill rejected");
+        assertEquals("timeout", expFill.code, "B4 expired fill code timeout");
+        assertFalse(expFill.dispatched, "B4 expired fill dispatched=false");
+        assertFalse(called[0], "B4 expired fill touches zero ops");
+
+        // Fallback tap advancing mock clock to deadline stops immediately without clear or text injection.
+        long[] fillClock = new long[]{99L};
+        java.util.List<String> fillTrace = new java.util.ArrayList<>();
+        ShimLogic.FillOutcome tapExpFill = ShimLogic.executeFill(
+                false, true, true, false, "old", "abc",
+                100L, () -> fillClock[0], () -> false, null,
+                new ShimLogic.FillOps() {
+                    @Override public void focus() { fillTrace.add("focus"); }
+                    @Override public boolean setText(String t) { fillTrace.add("setText"); return true; }
+                    @Override public String checkFallbackTextMappable(String v) { fillTrace.add("check"); return null; }
+                    @Override public String tap() { fillTrace.add("tap"); fillClock[0] = 100L; return null; }
+                    @Override public String selectAllAndDelete() { fillTrace.add("clear"); return null; }
+                    @Override public String injectText(String v) { fillTrace.add("inject"); return null; }
+                });
+        assertFalse(tapExpFill.ok, "B4 fallback tap expiry fails");
+        assertEquals("timeout", tapExpFill.code, "B4 fallback tap expiry returns timeout");
+        assertTrue(tapExpFill.dispatched, "B4 fallback tap expiry reports dispatched=true");
+        assertEquals(java.util.Arrays.asList("check", "tap"), fillTrace,
+                "B4 fallback tap expiry executes zero clear/inject calls");
+
+        // No-clear fallback tap advancing mock clock to deadline skips text injection.
+        long[] noClearClock = new long[]{99L};
+        java.util.List<String> noClearTrace = new java.util.ArrayList<>();
+        ShimLogic.FillOutcome noClearExp = ShimLogic.executeFill(
+                false, true, false, false, "", "abc",
+                100L, () -> noClearClock[0], () -> false, null,
+                new ShimLogic.FillOps() {
+                    @Override public void focus() { noClearTrace.add("focus"); }
+                    @Override public boolean setText(String t) { noClearTrace.add("setText"); return true; }
+                    @Override public String checkFallbackTextMappable(String v) { noClearTrace.add("check"); return null; }
+                    @Override public String tap() { noClearTrace.add("tap"); noClearClock[0] = 100L; return null; }
+                    @Override public String selectAllAndDelete() { noClearTrace.add("clear"); return null; }
+                    @Override public String injectText(String v) { noClearTrace.add("inject"); return null; }
+                });
+        assertFalse(noClearExp.ok, "B4 no-clear fallback tap expiry fails");
+        assertEquals("timeout", noClearExp.code, "B4 no-clear fallback tap expiry returns timeout");
+        assertTrue(noClearExp.dispatched, "B4 no-clear fallback tap expiry reports dispatched=true");
+        assertEquals(java.util.Arrays.asList("check", "tap"), noClearTrace,
+                "B4 no-clear fallback tap expiry executes zero inject calls");
+
+        // Launch forceStop advancing mock clock past deadline stops without calling startActivity.
+        long[] launchClock = new long[]{99L};
+        java.util.List<String> launchTrace = new java.util.ArrayList<>();
+        ShimLogic.ActionOutcome launchExp = ShimLogic.executeLaunchApp(
+                "com.android.settings", true, 100L, () -> launchClock[0], () -> false,
+                new ShimLogic.LaunchAppOps() {
+                    @Override public boolean resolveLaunchIntent(String pkg) { launchTrace.add("resolve"); return true; }
+                    @Override public boolean forceStop(String pkg) {
+                        launchTrace.add("forceStop");
+                        launchClock[0] = 101L;
+                        return true;
+                    }
+                    @Override public String startActivity(String pkg) { launchTrace.add("start"); return null; }
+                });
+        assertFalse(launchExp.ok, "B4 launch forceStop expiry fails");
+        assertEquals("timeout", launchExp.code, "B4 launch forceStop expiry returns timeout");
+        assertTrue(launchExp.dispatched, "B4 launch forceStop expiry reports dispatched=true");
+        assertEquals(java.util.Arrays.asList("resolve", "forceStop"), launchTrace,
+                "B4 launch forceStop expiry executes zero startActivity calls");
+
+        // Diagnostic capture skipped when disabled, cancelled, or at/past deadline.
+        assertFalse(ShimLogic.shouldCaptureOnError(false, 100L, () -> 50L, () -> false),
+                "B4 diagnostic capture disabled");
+        assertFalse(ShimLogic.shouldCaptureOnError(true, 100L, () -> 100L, () -> false),
+                "B4 diagnostic capture blocked at deadline");
+        assertFalse(ShimLogic.shouldCaptureOnError(true, 100L, () -> 101L, () -> false),
+                "B4 diagnostic capture blocked past deadline");
+        assertFalse(ShimLogic.shouldCaptureOnError(true, 100L, () -> 50L, () -> true),
+                "B4 diagnostic capture blocked when cancelled");
+        assertTrue(ShimLogic.shouldCaptureOnError(true, 100L, () -> 99L, () -> false),
+                "B4 diagnostic capture allowed before deadline");
+
+        java.util.List<String> diagTrace = new java.util.ArrayList<>();
+        ShimLogic.runCaptureOnError(true, 100L, () -> 100L, () -> false,
+                new ShimLogic.ErrorDiagnosticOps() {
+                    @Override public void captureUi() { diagTrace.add("ui"); }
+                    @Override public void captureShot() { diagTrace.add("shot"); }
+                });
+        assertTrue(diagTrace.isEmpty(), "B4 expired diagnostic capture skips ui and shot");
+
+        ShimLogic.runCaptureOnError(true, 100L, () -> 50L, () -> true,
+                new ShimLogic.ErrorDiagnosticOps() {
+                    @Override public void captureUi() { diagTrace.add("ui"); }
+                    @Override public void captureShot() { diagTrace.add("shot"); }
+                });
+        assertTrue(diagTrace.isEmpty(), "B4 cancelled diagnostic capture skips ui and shot");
+
+        long[] diagClock = new long[]{95L};
+        ShimLogic.runCaptureOnError(true, 100L, () -> diagClock[0], () -> false,
+                new ShimLogic.ErrorDiagnosticOps() {
+                    @Override public void captureUi() { diagTrace.add("ui"); diagClock[0] = 100L; }
+                    @Override public void captureShot() { diagTrace.add("shot"); }
+                });
+        assertEquals(java.util.Collections.singletonList("ui"), diagTrace,
+                "B4 diagnostic shot skipped after ui capture reaches deadline");
+
+        diagTrace.clear();
+        long[] okDiagClock = new long[]{90L};
+        ShimLogic.runCaptureOnError(true, 100L, () -> okDiagClock[0], () -> false,
+                new ShimLogic.ErrorDiagnosticOps() {
+                    @Override public void captureUi() { diagTrace.add("ui"); okDiagClock[0] = 95L; }
+                    @Override public void captureShot() { diagTrace.add("shot"); }
+                });
+        assertEquals(java.util.Arrays.asList("ui", "shot"), diagTrace,
+                "B4 diagnostic ui and shot run before deadline");
+    }
+
+    private static void testB5CachedRefIdentityAndBootPrefix() {
+        // Distinct boot-generation prefixes match ^g[0-9a-f]{8}-s1$ and differ across instances.
+        ShimLogic.SnapshotCache bootA = new ShimLogic.SnapshotCache(ShimLogic.MAX_SNAPSHOT_CACHE);
+        ShimLogic.SnapshotCache bootB = new ShimLogic.SnapshotCache(ShimLogic.MAX_SNAPSHOT_CACHE);
+        java.util.Map<String, ShimLogic.CachedRefTarget> refs = new java.util.LinkedHashMap<>();
+        refs.put("@e1", new ShimLogic.CachedRefTarget(
+                "@e1", 0, 0, 100, 200, 160, "android.widget.Button", "com.app", "Delete", "",
+                "com.app:id/del", true, false, false, true, 0, 2, 2, 0));
+        String snapA = bootA.record(0, refs);
+        String snapB = bootB.record(0, refs);
+        assertTrue(snapA.matches("^g[0-9a-f]{8}-s1$"), "B5 bootA snapshot_id format: " + snapA);
+        assertTrue(snapB.matches("^g[0-9a-f]{8}-s1$"), "B5 bootB snapshot_id format: " + snapB);
+        assertTrue(!snapA.equals(snapB), "B5 distinct boots produce distinct snapshot IDs");
+        assertEquals("stale_ref", bootB.resolve(0, snapA, "@e1").code, "B5 restarted daemon rejects old boot ref");
+        assertEquals("stale_ref", bootB.resolve(0, "s1", "@e1").code, "B5 restarted daemon rejects bare s1");
+        assertTrue(bootA.isLatest(0, snapA), "B5 isLatest true before update");
+        String snapA2 = bootA.record(0, refs);
+        assertFalse(bootA.isLatest(0, snapA), "B5 isLatest false after newer snapshot");
+        assertTrue(bootA.isLatest(0, snapA2), "B5 isLatest true for newest snapshot");
+
+        // Two identical sibling buttons: row 0 vanishes and row 1 shifts into row 0's exact bounds.
+        ShimLogic.CachedRefTarget row0 = new ShimLogic.CachedRefTarget(
+                "@e1", 0, 0, 100, 200, 160, "android.widget.Button", "com.app", "Delete", "",
+                "com.app:id/del", true, false, false, true, 0, 2, 2, 0);
+        ShimLogic.CachedRefTarget row1 = new ShimLogic.CachedRefTarget(
+                "@e2", 0, 0, 200, 200, 260, "android.widget.Button", "com.app", "Delete", "",
+                "com.app:id/del", true, false, false, true, 1, 2, 2, 1);
+
+        // Both present and unshifted -> exact occurrence matched.
+        ShimLogic.UiNodeSnapshot liveRow0 = new ShimLogic.UiNodeSnapshot(
+                0, 100, 200, 160, "android.widget.Button", "com.app", "Delete", "",
+                "com.app:id/del", true, false, true, false, false, false, false, 2, 0);
+        ShimLogic.UiNodeSnapshot liveRow1 = new ShimLogic.UiNodeSnapshot(
+                0, 200, 200, 260, "android.widget.Button", "com.app", "Delete", "",
+                "com.app:id/del", true, false, true, false, false, false, false, 2, 1);
+        java.util.List<ShimLogic.UiNodeSnapshot> both = java.util.Arrays.asList(liveRow0, liveRow1);
+        assertEquals(0, ShimLogic.selectCachedRefIndex(row0, both, null).index, "B5 row 0 matches index 0");
+        assertEquals(1, ShimLogic.selectCachedRefIndex(row1, both, null).index, "B5 row 1 matches index 1");
+
+        // Row 0 vanished, row 1 shifted into row 0's exact spot (count drops 2 -> 1).
+        ShimLogic.UiNodeSnapshot shiftedRow1 = new ShimLogic.UiNodeSnapshot(
+                0, 100, 200, 160, "android.widget.Button", "com.app", "Delete", "",
+                "com.app:id/del", true, false, true, false, false, false, false, 1, 0);
+        ShimLogic.RefMatchResult vanishedRow0 = ShimLogic.selectCachedRefIndex(
+                row0, java.util.Collections.singletonList(shiftedRow1), null);
+        assertFalse(vanishedRow0.ok(), "B5 row 0 REJECTED when row 1 shifted into its spot");
+
+        // Backfilled list (count stays 2) but siblingCount changed (2 -> 3) -> still rejected.
+        ShimLogic.UiNodeSnapshot backfill0 = new ShimLogic.UiNodeSnapshot(
+                0, 100, 200, 160, "android.widget.Button", "com.app", "Delete", "",
+                "com.app:id/del", true, false, true, false, false, false, false, 3, 0);
+        ShimLogic.UiNodeSnapshot backfill1 = new ShimLogic.UiNodeSnapshot(
+                0, 200, 200, 260, "android.widget.Button", "com.app", "Delete", "",
+                "com.app:id/del", true, false, true, false, false, false, false, 3, 1);
+        assertFalse(ShimLogic.selectCachedRefIndex(row0, java.util.Arrays.asList(backfill0, backfill1), null).ok(),
+                "B5 sibling count shift rejected");
+
+        // Bounds jumped dramatically on matching duplicate -> rejected.
+        ShimLogic.UiNodeSnapshot movedRow0 = new ShimLogic.UiNodeSnapshot(
+                0, 300, 200, 360, "android.widget.Button", "com.app", "Delete", "",
+                "com.app:id/del", true, false, true, false, false, false, false, 2, 0);
+        assertFalse(ShimLogic.selectCachedRefIndex(row0, java.util.Arrays.asList(movedRow0, liveRow1), null).ok(),
+                "B5 large bounds shift on duplicate rejected");
+
+        // Truncated snapshot ref (totalMatches = -1) MUST fail closed with stale_ref even when a live
+        // replacement Delete button occupies the exact original position with identical parent metadata.
+        ShimLogic.CachedRefTarget truncatedRow0 = new ShimLogic.CachedRefTarget(
+                "@e1", 0, 0, 100, 200, 160, "android.widget.Button", "com.app", "Delete", "",
+                "com.app:id/del", true, false, false, true, 0, -1, 2, 0);
+        ShimLogic.RefMatchResult truncatedMatch = ShimLogic.selectCachedRefIndex(
+                truncatedRow0, java.util.Collections.singletonList(liveRow0), null);
+        assertFalse(truncatedMatch.ok(), "B5 truncated snapshot ref rejected");
+        assertEquals("stale_ref", truncatedMatch.code, "B5 truncated snapshot ref returns stale_ref");
+
+        ShimLogic.CachedRefTarget zeroTotalRow0 = new ShimLogic.CachedRefTarget(
+                "@e1", 0, 0, 100, 200, 160, "android.widget.Button", "com.app", "Delete", "",
+                "com.app:id/del", true, false, false, true, 0, 0, 2, 0);
+        ShimLogic.RefMatchResult zeroTotalMatch = ShimLogic.selectCachedRefIndex(
+                zeroTotalRow0, java.util.Collections.singletonList(liveRow0), null);
+        assertFalse(zeroTotalMatch.ok(), "B5 zero totalMatches ref rejected");
+        assertEquals("stale_ref", zeroTotalMatch.code, "B5 zero totalMatches ref returns stale_ref");
+    }
+
+    private static void testB6PeerDisconnectCancelsWaitAndSuppressesNextStep() {
+        java.util.concurrent.atomic.AtomicBoolean disconnected = new java.util.concurrent.atomic.AtomicBoolean(false);
+        boolean[] listenerRemoved = new boolean[1];
+        boolean[] tapExecuted = new boolean[1];
+        long[] now = new long[]{0L};
+
+        ShimLogic.WaitLoopResult waitRes = ShimLogic.runWaitForLoop(
+                true, false, 0L, 5000L,
+                () -> now[0],
+                disconnected::get,
+                new ShimLogic.WaitForDriver() {
+                    @Override public ShimLogic.WaitCheckResult checkSelector() {
+                        return ShimLogic.WaitCheckResult.ok(false);
+                    }
+                    @Override public ShimLogic.WaitCheckResult checkActivity() {
+                        return ShimLogic.WaitCheckResult.ok(true);
+                    }
+                    @Override public int awaitSlice(long sliceMs) {
+                        assertTrue(sliceMs <= ShimLogic.WAIT_CANCEL_POLL_SLICE_MS, "B6 wait slice capped at 50ms");
+                        now[0] += sliceMs;
+                        disconnected.set(true);
+                        return 0;
+                    }
+                    @Override public void cleanup() {
+                        listenerRemoved[0] = true;
+                    }
+                });
+
+        // Simulate batch gate: wait_for -> tap (must suppress tap once wait fails with cancelled).
+        if (waitRes.ok && !disconnected.get()) {
+            tapExecuted[0] = true;
+        }
+        assertFalse(waitRes.ok, "B6 disconnect aborts wait_for");
+        assertEquals("cancelled", waitRes.code, "B6 disconnect returns cancelled");
+        assertTrue(listenerRemoved[0], "B6 disconnect removes listener in finally");
+        assertFalse(tapExecuted[0], "B6 disconnect suppresses subsequent tap step");
+    }
+
+    private static void testM1ExactDispatchedTracking() {
+        // Nonexistent package launch -> dispatched=false, code=not_found, neither forceStop nor startActivity called.
+        boolean[] sideEffect = new boolean[1];
+        ShimLogic.ActionOutcome missingPkg = ShimLogic.executeLaunchApp(
+                "com.does.not.exist", true, 0L, System::currentTimeMillis, () -> false,
+                new ShimLogic.LaunchAppOps() {
+                    @Override public boolean resolveLaunchIntent(String pkg) { return false; }
+                    @Override public boolean forceStop(String pkg) { sideEffect[0] = true; return true; }
+                    @Override public String startActivity(String pkg) { sideEffect[0] = true; return null; }
+                });
+        assertFalse(missingPkg.ok, "M1 nonexistent package fails");
+        assertEquals("not_found", missingPkg.code, "M1 nonexistent package code not_found");
+        assertFalse(missingPkg.dispatched, "M1 nonexistent package dispatched=false");
+        assertFalse(sideEffect[0], "M1 nonexistent package triggers zero side effects");
+
+        // Valid package launch flips dispatched=true only at forceStop / startActivity boundary.
+        java.util.List<String> launchTrace = new java.util.ArrayList<>();
+        ShimLogic.ActionOutcome validPkg = ShimLogic.executeLaunchApp(
+                "com.android.settings", false, 0L, System::currentTimeMillis, () -> false,
+                new ShimLogic.LaunchAppOps() {
+                    @Override public boolean resolveLaunchIntent(String pkg) { launchTrace.add("resolve"); return true; }
+                    @Override public boolean forceStop(String pkg) { launchTrace.add("forceStop"); return true; }
+                    @Override public String startActivity(String pkg) { launchTrace.add("start"); return null; }
+                });
+        assertTrue(validPkg.ok && validPkg.dispatched, "M1 valid package succeeds with dispatched=true");
+        assertEquals(java.util.Arrays.asList("resolve", "start"), launchTrace, "M1 launch order");
+
+        // Unmappable text -> dispatched=false, injectPreparedEvents never called.
+        boolean[] injected = new boolean[1];
+        ShimLogic.ActionOutcome badText = ShimLogic.executeTextInput(
+                "\u2603", 0L, System::currentTimeMillis, () -> false,
+                new ShimLogic.TextInputOps() {
+                    @Override public boolean hasMappableEvents(String text) { return false; }
+                    @Override public String injectPreparedEvents() { injected[0] = true; return null; }
+                });
+        assertFalse(badText.ok, "M1 unmappable text fails");
+        assertFalse(badText.dispatched, "M1 unmappable text dispatched=false");
+        assertFalse(injected[0], "M1 unmappable text never injects");
+
+        // focus() succeeds then clock advances past deadline -> timeout with dispatched=true, zero setText.
+        long[] focusClock = new long[]{99L};
+        java.util.List<String> focusTrace = new java.util.ArrayList<>();
+        ShimLogic.FillOutcome focusExp = ShimLogic.executeFill(
+                true, false, true, false, "old", "new",
+                100L, () -> focusClock[0], () -> false, null,
+                new ShimLogic.FillOps() {
+                    @Override public void focus() { focusTrace.add("focus"); focusClock[0] = 101L; }
+                    @Override public boolean setText(String t) { focusTrace.add("setText"); return true; }
+                    @Override public String checkFallbackTextMappable(String v) { focusTrace.add("check"); return null; }
+                    @Override public String tap() { focusTrace.add("tap"); return null; }
+                    @Override public String selectAllAndDelete() { focusTrace.add("clear"); return null; }
+                    @Override public String injectText(String v) { focusTrace.add("inject"); return null; }
+                });
+        assertFalse(focusExp.ok, "M1 focus followed by expiry fails");
+        assertEquals("timeout", focusExp.code, "M1 focus followed by expiry returns timeout");
+        assertTrue(focusExp.dispatched, "M1 focus followed by expiry reports dispatched=true");
+        assertEquals(java.util.Collections.singletonList("focus"), focusTrace,
+                "M1 focus followed by expiry executes zero setText/fallback calls");
+
+        // focus() succeeds then cancellation fires -> cancelled with dispatched=true.
+        boolean[] cancelFlag = new boolean[]{false};
+        java.util.List<String> focusCancelTrace = new java.util.ArrayList<>();
+        ShimLogic.FillOutcome focusCancel = ShimLogic.executeFill(
+                true, false, true, false, "old", "new",
+                500L, () -> 50L, () -> cancelFlag[0], null,
+                new ShimLogic.FillOps() {
+                    @Override public void focus() { focusCancelTrace.add("focus"); cancelFlag[0] = true; }
+                    @Override public boolean setText(String t) { focusCancelTrace.add("setText"); return true; }
+                    @Override public String checkFallbackTextMappable(String v) { focusCancelTrace.add("check"); return null; }
+                    @Override public String tap() { focusCancelTrace.add("tap"); return null; }
+                    @Override public String selectAllAndDelete() { focusCancelTrace.add("clear"); return null; }
+                    @Override public String injectText(String v) { focusCancelTrace.add("inject"); return null; }
+                });
+        assertFalse(focusCancel.ok, "M1 focus followed by cancel fails");
+        assertEquals("cancelled", focusCancel.code, "M1 focus followed by cancel returns cancelled");
+        assertTrue(focusCancel.dispatched, "M1 focus followed by cancel reports dispatched=true");
+        assertEquals(java.util.Collections.singletonList("focus"), focusCancelTrace,
+                "M1 focus followed by cancel executes zero setText/fallback calls");
+
+        // focus() throws -> rpc_failed with dispatched=true.
+        ShimLogic.FillOutcome focusThrow = ShimLogic.executeFill(
+                true, false, true, false, "old", "new",
+                500L, () -> 50L, () -> false, null,
+                new ShimLogic.FillOps() {
+                    @Override public void focus() { throw new RuntimeException("binder died"); }
+                    @Override public boolean setText(String t) { throw new AssertionError("setText not expected"); }
+                    @Override public String checkFallbackTextMappable(String v) { return null; }
+                    @Override public String tap() { return null; }
+                    @Override public String selectAllAndDelete() { return null; }
+                    @Override public String injectText(String v) { return null; }
+                });
+        assertFalse(focusThrow.ok, "M1 throwing focus fails");
+        assertEquals("rpc_failed", focusThrow.code, "M1 throwing focus returns rpc_failed");
+        assertTrue(focusThrow.dispatched, "M1 throwing focus reports dispatched=true");
+    }
+
+    private static void testM2EventDrivenWaitsAndPostExpiry() {
+        // 1. Activity wait does NOT poll on idle 50ms cancel-poll wakeups; wakes immediately on WINDOW_STATE event.
+        int[] activityChecks = new int[1];
+        int[] sliceCount = new int[1];
+        long[] clock = new long[]{0L};
+        ShimLogic.WaitLoopResult actRes = ShimLogic.runWaitForLoop(
+                false, true, 0L, 1000L,
+                () -> clock[0],
+                () -> false,
+                new ShimLogic.WaitForDriver() {
+                    @Override public ShimLogic.WaitCheckResult checkSelector() {
+                        throw new AssertionError("selector must not be checked");
+                    }
+                    @Override public ShimLogic.WaitCheckResult checkActivity() {
+                        activityChecks[0]++;
+                        return ShimLogic.WaitCheckResult.ok(activityChecks[0] >= 2);
+                    }
+                    @Override public int awaitSlice(long sliceMs) {
+                        clock[0] += sliceMs;
+                        sliceCount[0]++;
+                        // 5 idle wakeups, then a window-state event on slice 6.
+                        return sliceCount[0] == 6 ? ShimLogic.WAIT_FLAG_WINDOW_STATE : 0;
+                    }
+                    @Override public void cleanup() {}
+                });
+        assertTrue(actRes.ok, "M2 activity wait succeeds on window-state event");
+        assertEquals(2, activityChecks[0], "M2 zero blind activity polling during 5 idle slices");
+
+        // 2. Post-expiry wakeup does NOT return ok=true even when selector would match.
+        long[] expClock = new long[]{0L};
+        ShimLogic.WaitLoopResult postExp = ShimLogic.runWaitForLoop(
+                true, false, 0L, 100L,
+                () -> expClock[0],
+                () -> false,
+                new ShimLogic.WaitForDriver() {
+                    @Override public ShimLogic.WaitCheckResult checkSelector() {
+                        // First check happens at t=0 (unmatched); second would match if called after deadline.
+                        if (expClock[0] == 0L) {
+                            return ShimLogic.WaitCheckResult.ok(false);
+                        }
+                        return ShimLogic.WaitCheckResult.ok(true);
+                    }
+                    @Override public ShimLogic.WaitCheckResult checkActivity() {
+                        return ShimLogic.WaitCheckResult.ok(true);
+                    }
+                    @Override public int awaitSlice(long sliceMs) {
+                        expClock[0] = 105L; // past deadlineMs=100
+                        return ShimLogic.WAIT_FLAG_EVENT;
+                    }
+                    @Override public void cleanup() {}
+                });
+        assertFalse(postExp.ok, "M2 post-expiry wait_for must NOT return ok=true");
+        assertEquals("timeout", postExp.code, "M2 post-expiry wait_for returns timeout");
+
+        // 3. wait_change skips uiChanged on idle wakeups and never captures after deadlineMs.
+        int[] uiChecks = new int[1];
+        int[] visChecks = new int[1];
+        long[] chgClock = new long[]{0L};
+        int[] chgSlice = new int[1];
+        ShimLogic.WaitLoopResult chgRes = ShimLogic.runWaitChangeLoop(
+                0L, 120L, 200L,
+                () -> chgClock[0],
+                () -> false,
+                new ShimLogic.WaitChangeDriver() {
+                    @Override public boolean uiChanged() { uiChecks[0]++; return true; }
+                    @Override public boolean hasVisualBaseline() { return true; }
+                    @Override public boolean visualChanged() { visChecks[0]++; return true; }
+                    @Override public int awaitSlice(long sliceMs) {
+                        chgSlice[0]++;
+                        if (chgSlice[0] <= 2) {
+                            chgClock[0] += 40L;
+                            return 0; // idle wakeup
+                        }
+                        chgClock[0] = 125L; // expired on event arrival
+                        return ShimLogic.WAIT_FLAG_EVENT | ShimLogic.WAIT_FLAG_VISUAL_EVENT;
+                    }
+                    @Override public void cleanup() {}
+                });
+        assertFalse(chgRes.ok, "M2 post-expiry wait_change must NOT return ok=true");
+        assertEquals("timeout", chgRes.code, "M2 post-expiry wait_change returns timeout");
+        assertEquals(0, uiChecks[0], "M2 wait_change skips uiChanged on idle & post-expiry");
+        assertEquals(0, visChecks[0], "M2 wait_change skips visualChanged post-expiry");
+    }
+
+    private static void testM6BatchResponseByteBudget() {
+        assertEquals(16 * 1024 * 1024, ShimLogic.MAX_BATCH_RESPONSE_BYTES, "M6 max batch response 16 MiB");
+        assertEquals(1 * 1024 * 1024, ShimLogic.BATCH_ENVELOPE_RESERVE_BYTES, "M6 envelope reserve 1 MiB");
+        assertEquals(15 * 1024 * 1024, ShimLogic.BATCH_STEPS_BYTE_BUDGET, "M6 steps budget 15 MiB");
+
+        ShimLogic.BatchResponseBudget budget = new ShimLogic.BatchResponseBudget(20);
+        StringBuilder sb = new StringBuilder();
+        assertTrue(budget.tryAppendUtf8(sb, "{\"ok\":true}"), "M6 first 11-byte step fits");
+        assertEquals(9, budget.remaining(), "M6 remaining 9 bytes");
+        // Multi-byte UTF-8: four '€' chars = 12 bytes > 9 remaining even though char length is 4.
+        assertFalse(budget.tryAppendUtf8(sb, "\u20ac\u20ac\u20ac\u20ac"), "M6 UTF-8 byte cap rejects 12 bytes");
+        assertEquals("{\"ok\":true}", sb.toString(), "M6 rejected step preserves prior buffer");
+        assertEquals(9, budget.remaining(), "M6 rejected step leaves remaining unchanged");
+        assertTrue(budget.tryAppendUtf8(sb, "\u20ac\u20ac\u20ac"), "M6 exact 9-byte UTF-8 fits");
+        assertEquals(0, budget.remaining(), "M6 zero remaining");
+    }
+
+    private static void testN1LatestByDisplayBounded() {
+        ShimLogic.SnapshotCache cache = new ShimLogic.SnapshotCache(ShimLogic.MAX_SNAPSHOT_CACHE);
+        java.util.Map<String, ShimLogic.CachedRefTarget> refs = new java.util.LinkedHashMap<>();
+        refs.put("@e1", new ShimLogic.CachedRefTarget(
+                "@e1", 0, 0, 0, 100, 100, "android.widget.Button", "com.app", "OK", "", "",
+                true, false, false, 0));
+        for (int displayId = 0; displayId < 32; displayId++) {
+            cache.record(displayId, refs);
+        }
+        assertEquals(16, cache.size(), "N1 entries bounded at 16");
+        assertEquals(16, cache.latestDisplayCount(), "N1 latestByDisplay bounded at 16");
+        assertNull(cache.latestSnapshotId(0), "N1 evicted display 0 removed from latestByDisplay");
+        assertNull(cache.latestSnapshotId(15), "N1 evicted display 15 removed from latestByDisplay");
+        assertTrue(cache.latestSnapshotId(16) != null, "N1 surviving display 16 retained");
+        assertTrue(cache.latestSnapshotId(31) != null, "N1 surviving display 31 retained");
     }
 
     private static void expectThrows(Runnable r, String msg) {

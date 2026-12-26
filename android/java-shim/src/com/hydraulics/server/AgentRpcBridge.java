@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.hydraulics.server;
 
+import android.accessibilityservice.AccessibilityServiceInfo;
 import android.annotation.SuppressLint;
 import android.annotation.TargetApi;
 import android.app.ActivityOptions;
@@ -19,6 +20,7 @@ import android.media.ImageReader;
 import android.net.Uri;
 import android.os.BatteryManager;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.DeadObjectException;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -30,6 +32,7 @@ import android.view.InputDevice;
 import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 import java.io.ByteArrayOutputStream;
@@ -42,15 +45,22 @@ import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 
 /**
  * Thread-safe Android Binder RPC handlers for the resident {@code hydraulics-daemon}
- * (opcodes {@code 10..=15}): headless snapshot, accessibility UI tree, direct input injection,
- * URL launch, app launch, and device info.
+ * (opcodes {@code 10..=18}): headless snapshot, ref-indexed/compact accessibility UI tree,
+ * direct input injection, URL launch, app launch, device info, event-driven waits,
+ * live semantic actions, and atomic multi-step batch macros.
  */
 @SuppressLint("PrivateApi,BlockedPrivateApi,SoonBlockedPrivateApi,DiscouragedPrivateApi")
 final class AgentRpcBridge {
@@ -59,6 +69,15 @@ final class AgentRpcBridge {
     private static final long UI_AUTO_INITIAL_RETRY_SLEEP_MS = 50L;
     private static final long UI_AUTO_IDLE_DISCONNECT_MS = 15_000L;
     private static final int UI_TREE_MAX_BYTES = 8 * 1024 * 1024;
+    private static final int UI_TREE_MAX_VISITED_SAFETY = 50_000;
+    private static final int UI_SEARCH_MAX_DEPTH = 60;
+    private static final int UI_FINGERPRINT_MAX_NODES = 5_000;
+    private static final int VISUAL_FINGERPRINT_MAX_SIZE = 64;
+    private static final long VISUAL_CHANGE_POLL_MS = 200L;
+    private static final int SCROLL_TO_SWIPE_DURATION_MS = 250;
+    private static final int SCROLL_TO_SETTLE_QUIET_MS = 120;
+    private static final int SCROLL_TO_SETTLE_TIMEOUT_MS = 600;
+    private static final int ERROR_UI_MAX_NODES = 500;
     private static final int BATTERY_PROP_CAPACITY = 4;
     private static final int BATTERY_PROP_STATUS = 6;
     private static final String SYSFS_BATTERY_CAPACITY = "/sys/class/power_supply/battery/capacity";
@@ -91,25 +110,152 @@ final class AgentRpcBridge {
     private final Object snapLock = new Object();
     private final Object inputLock = new Object();
     private final Object swipeCancelLock = new Object();
+    private final ReentrantLock mutationLock = new ReentrantLock(true);
+    private final ShimLogic.SnapshotCache snapshotCache = new ShimLogic.SnapshotCache(ShimLogic.MAX_SNAPSHOT_CACHE);
+    private final CopyOnWriteArrayList<AccessibilityWaiter> waitListeners = new CopyOnWriteArrayList<>();
     private volatile boolean closed;
 
     private HandlerThread uiAutoThread;
     private Handler uiAutoHandler;
     private UiAutomation uiAutomation;
+    private int activeUiUsers;
     private final Runnable uiAutoIdleTask = () -> {
         synchronized (uiAutoLock) {
-            disconnectUiAutomationLocked();
+            if (activeUiUsers == 0) {
+                disconnectUiAutomationLocked();
+            }
         }
     };
     private HandlerThread snapThread;
     private Handler snapHandler;
     private KeyCharacterMap charMap;
 
+    private static final class AcquiredUi {
+        final UiAutomation uia;
+        final boolean fresh;
+
+        AcquiredUi(UiAutomation uia, boolean fresh) {
+            this.uia = uia;
+            this.fresh = fresh;
+        }
+    }
+
+    private static final class AccessibilityWaiter {
+        final Object monitor = new Object();
+        boolean eventSeen;
+        boolean windowStateEventSeen;
+        boolean visualRelevantEventSeen;
+        long lastRelevantEventMs;
+        String lastWindowStatePkg = "";
+        String lastWindowStateCls = "";
+        volatile boolean cancelled;
+
+        AccessibilityWaiter(long startMs) {
+            this.lastRelevantEventMs = startMs;
+        }
+
+        void resetIdleBase(long nowMs) {
+            synchronized (monitor) {
+                this.lastRelevantEventMs = nowMs;
+            }
+        }
+
+        void clearEventFlags() {
+            synchronized (monitor) {
+                eventSeen = false;
+                windowStateEventSeen = false;
+                visualRelevantEventSeen = false;
+            }
+        }
+
+        void onEvent(int eventType, String pkg, String cls, long nowMs) {
+            synchronized (monitor) {
+                eventSeen = true;
+                if ((eventType & AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) != 0) {
+                    windowStateEventSeen = true;
+                    if (!pkg.isEmpty()) {
+                        lastWindowStatePkg = pkg;
+                    }
+                    if (!cls.isEmpty()) {
+                        lastWindowStateCls = cls;
+                    }
+                }
+                if (isIdleRelevantEvent(eventType)) {
+                    visualRelevantEventSeen = true;
+                    lastRelevantEventMs = nowMs;
+                }
+                monitor.notifyAll();
+            }
+        }
+
+        int awaitSlice(long sliceMs, BooleanSupplier extCancelled, boolean shuttingDown)
+                throws InterruptedException {
+            synchronized (monitor) {
+                if (!eventSeen && !cancelled && !shuttingDown
+                        && !Thread.currentThread().isInterrupted()
+                        && (extCancelled == null || !extCancelled.getAsBoolean())) {
+                    monitor.wait(Math.max(1L, sliceMs));
+                }
+                int flags = 0;
+                if (eventSeen) {
+                    flags |= ShimLogic.WAIT_FLAG_EVENT;
+                }
+                if (windowStateEventSeen) {
+                    flags |= ShimLogic.WAIT_FLAG_WINDOW_STATE;
+                }
+                if (visualRelevantEventSeen) {
+                    flags |= ShimLogic.WAIT_FLAG_VISUAL_EVENT;
+                }
+                eventSeen = false;
+                windowStateEventSeen = false;
+                visualRelevantEventSeen = false;
+                return flags;
+            }
+        }
+
+        void cancel() {
+            cancelled = true;
+            synchronized (monitor) {
+                monitor.notifyAll();
+            }
+        }
+    }
+
+    private static boolean isIdleRelevantEvent(int eventType) {
+        return (eventType & (AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                | AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+                | AccessibilityEvent.TYPE_WINDOWS_CHANGED
+                | AccessibilityEvent.TYPE_VIEW_SCROLLED)) != 0;
+    }
+
     AgentRpcBridge() {}
 
+    private boolean isCancelled(BooleanSupplier cancelled) {
+        return closed || Thread.currentThread().isInterrupted()
+                || (cancelled != null && cancelled.getAsBoolean());
+    }
+
+    private String cancelCode() {
+        return closed ? "rpc_failed" : "cancelled";
+    }
+
+    private String cancelMessage() {
+        return closed ? "daemon shutting down" : "peer disconnected";
+    }
+
     RpcOutcome dispatch(int opcode, byte[] body) {
-        if (closed) {
-            return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, "daemon shutting down");
+        return dispatch(opcode, body, null);
+    }
+
+    RpcOutcome dispatch(int opcode, byte[] body, BooleanSupplier cancelled) {
+        boolean structuredOpcode = opcode == ShimLogic.HYD1_RPC_WAIT
+                || opcode == ShimLogic.HYD1_RPC_SEMANTIC_ACTION
+                || opcode == ShimLogic.HYD1_RPC_BATCH;
+        if (isCancelled(cancelled)) {
+            if (structuredOpcode) {
+                return RpcOutcome.okJson(structuredErrorJson(cancelCode(), false, 0L, cancelMessage()));
+            }
+            return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, cancelMessage());
         }
         try {
             switch (opcode) {
@@ -118,31 +264,56 @@ final class AgentRpcBridge {
                 case ShimLogic.HYD1_RPC_UI_TREE:
                     return handleUiTree(ShimLogic.parseUiTreeReq(body));
                 case ShimLogic.HYD1_RPC_INPUT:
-                    return handleInput(ShimLogic.parseInputReq(body));
+                    return handleInput(ShimLogic.parseInputReq(body), cancelled);
                 case ShimLogic.HYD1_RPC_OPEN_URL:
-                    return handleOpenUrl(ShimLogic.parseOpenUrlReq(body));
+                    return handleOpenUrl(ShimLogic.parseOpenUrlReq(body), cancelled);
                 case ShimLogic.HYD1_RPC_LAUNCH_APP:
-                    return handleLaunchApp(ShimLogic.parseLaunchAppReq(body));
+                    return handleLaunchApp(ShimLogic.parseLaunchAppReq(body), cancelled);
                 case ShimLogic.HYD1_RPC_DEVICE_INFO:
                     ShimLogic.parseDeviceInfoReq(body);
                     return handleDeviceInfo();
+                case ShimLogic.HYD1_RPC_WAIT:
+                    return handleWait(ShimLogic.parseWaitReq(body), cancelled);
+                case ShimLogic.HYD1_RPC_SEMANTIC_ACTION:
+                    return handleSemanticAction(ShimLogic.parseSemanticActionReq(body), cancelled);
+                case ShimLogic.HYD1_RPC_BATCH:
+                    return handleBatch(ShimLogic.parseBatchReq(body), cancelled);
                 default:
                     return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, "unknown rpc opcode " + opcode);
             }
         } catch (IllegalArgumentException e) {
+            if (structuredOpcode) {
+                return RpcOutcome.okJson(structuredErrorJson("invalid_config", false, 0L, e.getMessage()));
+            }
             return RpcOutcome.err(ShimLogic.HYD1_ERR_INVALID_CONFIG, e.getMessage());
         } catch (Throwable t) {
             Log.w("AgentRpcBridge opcode=" + opcode + " failed", t);
             String msg = t.getMessage();
-            return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED,
-                    (msg != null && !msg.isEmpty()) ? msg : t.getClass().getSimpleName());
+            String safe = (msg != null && !msg.isEmpty()) ? msg : t.getClass().getSimpleName();
+            if (structuredOpcode) {
+                boolean failClosedDispatched = opcode == ShimLogic.HYD1_RPC_SEMANTIC_ACTION
+                        || opcode == ShimLogic.HYD1_RPC_BATCH;
+                return RpcOutcome.okJson(structuredErrorJson("rpc_failed", failClosedDispatched, 0L, safe));
+            }
+            return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, safe);
         }
+    }
+
+    private static String structuredErrorJson(String code, boolean dispatched, long elapsedMs, String error) {
+        String safe = (error != null && !error.isEmpty()) ? error : code;
+        return "{\"ok\":false,\"code\":\"" + ShimLogic.escapeJsonString(code)
+                + "\",\"dispatched\":" + dispatched
+                + ",\"elapsed_ms\":" + elapsedMs
+                + ",\"error\":\"" + ShimLogic.escapeJsonString(safe) + "\"}";
     }
 
     void signalShutdown() {
         closed = true;
         synchronized (swipeCancelLock) {
             swipeCancelLock.notifyAll();
+        }
+        for (AccessibilityWaiter waiter : waitListeners) {
+            waiter.cancel();
         }
     }
 
@@ -630,13 +801,18 @@ final class AgentRpcBridge {
 
     // ---------- HYD1_RPC_UI_TREE (11) ----------
 
-    private static final int UI_TREE_ENVELOPE_RESERVE_BYTES = 256;
+    private static final int UI_TREE_ENVELOPE_RESERVE_BYTES = 384;
 
     private static final class UiDumpState {
         int nodeCount;
+        int visitedCount;
+        int refSeq;
         int utf8Bytes = UI_TREE_ENVELOPE_RESERVE_BYTES;
         boolean truncated;
         final Rect bounds = new Rect();
+        final Map<String, ShimLogic.CachedRefTarget> refMap = new LinkedHashMap<>();
+        final Map<String, String> refSignatures = new LinkedHashMap<>();
+        final Map<String, Integer> occurrenceCounts = new HashMap<>();
     }
 
     private RpcOutcome handleUiTree(ShimLogic.UiTreeReq req) {
@@ -644,54 +820,122 @@ final class AgentRpcBridge {
         int width = info != null ? info.width : 0;
         int height = info != null ? info.height : 0;
 
+        AcquiredUi acquired = acquireUiAutomation();
+        if (acquired == null) {
+            return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, "daemon shutting down");
+        }
+        try {
+            UiAutomation curUia = acquired.uia;
+            boolean fresh = acquired.fresh;
+            for (int attempt = 0; attempt < 2; attempt++) {
+                List<AccessibilityNodeInfo> roots = null;
+                try {
+                    synchronized (uiAutoLock) {
+                        if (closed) {
+                            return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, "daemon shutting down");
+                        }
+                        if (uiAutomation == null) {
+                            boolean f = ensureUiAutomationLocked();
+                            curUia = uiAutomation;
+                            fresh = f;
+                        }
+                        roots = collectRootsLocked(curUia, req.displayId);
+                    }
+                    if (fresh && roots.isEmpty()) {
+                        for (AccessibilityNodeInfo r : roots) {
+                            recycleQuietly(r);
+                        }
+                        roots = null;
+                        SystemClock.sleep(UI_AUTO_INITIAL_RETRY_SLEEP_MS);
+                        synchronized (uiAutoLock) {
+                            if (closed) {
+                                return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, "daemon shutting down");
+                            }
+                            if (uiAutomation != null) {
+                                curUia = uiAutomation;
+                                roots = collectRootsLocked(curUia, req.displayId);
+                            } else {
+                                roots = new ArrayList<>();
+                            }
+                        }
+                    }
+                    String json = serializeUiTree(req, width, height, roots);
+                    return RpcOutcome.okJson(json);
+                } catch (IllegalStateException | DeadObjectException e) {
+                    reconnectUiAutomationIfCurrent(curUia);
+                    if (attempt == 1) {
+                        throw new IllegalStateException("UiAutomation failed after reconnect: " + e.getMessage(), e);
+                    }
+                    fresh = true;
+                } catch (RuntimeException e) {
+                    if (e.getCause() instanceof DeadObjectException) {
+                        reconnectUiAutomationIfCurrent(curUia);
+                        if (attempt == 1) {
+                            throw e;
+                        }
+                        fresh = true;
+                    } else {
+                        throw e;
+                    }
+                } finally {
+                    if (roots != null) {
+                        for (AccessibilityNodeInfo r : roots) {
+                            recycleQuietly(r);
+                        }
+                    }
+                }
+            }
+        } finally {
+            releaseUiAutomation();
+        }
+        return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, "ui_tree unavailable");
+    }
+
+    private AcquiredUi acquireUiAutomation() {
         synchronized (uiAutoLock) {
             if (closed) {
-                return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, "daemon shutting down");
+                return null;
             }
             if (uiAutoHandler != null) {
                 uiAutoHandler.removeCallbacks(uiAutoIdleTask);
             }
-            try {
-                for (int attempt = 0; attempt < 2; attempt++) {
-                    boolean fresh = ensureUiAutomationLocked();
-                    List<AccessibilityNodeInfo> roots = null;
-                    try {
-                        roots = collectRootsLocked(uiAutomation, req.displayId);
-                        if (fresh && roots.isEmpty()) {
-                            SystemClock.sleep(UI_AUTO_INITIAL_RETRY_SLEEP_MS);
-                            roots = collectRootsLocked(uiAutomation, req.displayId);
-                        }
-                        String json = serializeUiTree(req, width, height, roots);
-                        return RpcOutcome.okJson(json);
-                    } catch (IllegalStateException | DeadObjectException e) {
-                        disconnectUiAutomationLocked();
-                        if (attempt == 1) {
-                            throw new IllegalStateException("UiAutomation failed after reconnect: " + e.getMessage(), e);
-                        }
-                    } catch (RuntimeException e) {
-                        if (e.getCause() instanceof DeadObjectException) {
-                            disconnectUiAutomationLocked();
-                            if (attempt == 1) {
-                                throw e;
-                            }
-                        } else {
-                            throw e;
-                        }
-                    } finally {
-                        if (roots != null) {
-                            for (AccessibilityNodeInfo r : roots) {
-                                recycleQuietly(r);
-                            }
-                        }
-                    }
-                }
-            } finally {
-                if (!closed && uiAutomation != null && uiAutoHandler != null) {
-                    uiAutoHandler.postDelayed(uiAutoIdleTask, UI_AUTO_IDLE_DISCONNECT_MS);
-                }
+            boolean fresh = ensureUiAutomationLocked();
+            activeUiUsers++;
+            return new AcquiredUi(uiAutomation, fresh);
+        }
+    }
+
+    private void releaseUiAutomation() {
+        synchronized (uiAutoLock) {
+            if (activeUiUsers > 0) {
+                activeUiUsers--;
+            }
+            if (activeUiUsers == 0 && !closed && uiAutomation != null && uiAutoHandler != null) {
+                uiAutoHandler.removeCallbacks(uiAutoIdleTask);
+                uiAutoHandler.postDelayed(uiAutoIdleTask, UI_AUTO_IDLE_DISCONNECT_MS);
             }
         }
-        return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, "ui_tree unavailable");
+    }
+
+    private void reconnectUiAutomationIfCurrent(UiAutomation failed) {
+        synchronized (uiAutoLock) {
+            if (failed != null && uiAutomation == failed) {
+                disconnectUiAutomationLocked();
+            }
+        }
+    }
+
+    private void onAccessibilityEvent(AccessibilityEvent event) {
+        if (event == null || waitListeners.isEmpty()) {
+            return;
+        }
+        int eventType = event.getEventType();
+        String pkg = seqToString(event.getPackageName());
+        String cls = seqToString(event.getClassName());
+        long nowMs = SystemClock.elapsedRealtime();
+        for (AccessibilityWaiter waiter : waitListeners) {
+            waiter.onEvent(eventType, pkg, cls, nowMs);
+        }
     }
 
     private boolean ensureUiAutomationLocked() {
@@ -718,6 +962,14 @@ final class AgentRpcBridge {
             } catch (NoSuchMethodException e) {
                 UiAutomation.class.getMethod("connect").invoke(uia);
             }
+            try {
+                AccessibilityServiceInfo info = uia.getServiceInfo();
+                if (info != null && info.eventTypes == 0) {
+                    info.eventTypes = AccessibilityEvent.TYPES_ALL_MASK;
+                    uia.setServiceInfo(info);
+                }
+            } catch (Throwable ignored) {}
+            uia.setOnAccessibilityEventListener(this::onAccessibilityEvent);
             uiAutomation = uia;
             return true;
         } catch (ReflectiveOperationException e) {
@@ -731,6 +983,9 @@ final class AgentRpcBridge {
         UiAutomation uia = uiAutomation;
         uiAutomation = null;
         if (uia != null) {
+            try {
+                uia.setOnAccessibilityEventListener(null);
+            } catch (Throwable ignored) {}
             try {
                 UiAutomation.class.getMethod("disconnect").invoke(uia);
             } catch (Throwable ignored) {}
@@ -853,59 +1108,121 @@ final class AgentRpcBridge {
         }
     }
 
-    private static String serializeUiTree(ShimLogic.UiTreeReq req, int width, int height,
-                                          List<AccessibilityNodeInfo> roots) {
+    private String serializeUiTree(ShimLogic.UiTreeReq req, int width, int height,
+                                   List<AccessibilityNodeInfo> roots) {
         UiDumpState state = new UiDumpState();
-        StringBuilder rootsJson = new StringBuilder(1024);
-        boolean wroteRoot = false;
+        StringBuilder bodyJson = new StringBuilder(1024);
+        boolean wroteItem = false;
         for (AccessibilityNodeInfo root : roots) {
             if (root == null) { continue; }
-            if (state.nodeCount >= req.maxNodes || state.utf8Bytes >= UI_TREE_MAX_BYTES) {
+            if (state.nodeCount >= req.maxNodes || state.utf8Bytes >= UI_TREE_MAX_BYTES
+                    || state.visitedCount >= UI_TREE_MAX_VISITED_SAFETY) {
                 state.truncated = true;
                 break;
             }
-            if (appendUiNode(rootsJson, root, 0, req, state, wroteRoot)) {
-                wroteRoot = true;
+            if (req.compact) {
+                wroteItem = appendCompactUiNodes(bodyJson, root, 0, -1, -1, req, state, wroteItem);
+            } else {
+                if (appendUiNode(bodyJson, root, 0, -1, -1, req, state, wroteItem)) {
+                    wroteItem = true;
+                }
             }
         }
-        StringBuilder sb = new StringBuilder(rootsJson.length() + 128);
+        Map<String, ShimLogic.CachedRefTarget> finalRefs = new LinkedHashMap<>(state.refMap.size());
+        for (Map.Entry<String, ShimLogic.CachedRefTarget> entry : state.refMap.entrySet()) {
+            String ref = entry.getKey();
+            ShimLogic.CachedRefTarget t = entry.getValue();
+            String sig = state.refSignatures.get(ref);
+            int total = (!state.truncated && sig != null && t.occurrenceIndex >= 0)
+                    ? state.occurrenceCounts.getOrDefault(sig, -1)
+                    : -1;
+            finalRefs.put(ref, new ShimLogic.CachedRefTarget(
+                    t.ref, t.displayId, t.left, t.top, t.right, t.bottom,
+                    t.className, t.packageName, t.text, t.contentDesc, t.resourceId,
+                    t.clickable, t.scrollable, t.editable, t.enabled,
+                    t.occurrenceIndex, total, t.siblingCount, t.childIndex));
+        }
+        String snapshotId = snapshotCache.record(req.displayId, finalRefs);
+        StringBuilder sb = new StringBuilder(bodyJson.length() + 192);
         sb.append("{\"display_id\":").append(req.displayId)
           .append(",\"width\":").append(width)
           .append(",\"height\":").append(height)
-          .append(",\"node_count\":").append(state.nodeCount)
-          .append(",\"truncated\":").append(state.truncated)
-          .append(",\"roots\":[").append(rootsJson).append("]}");
+          .append(",\"snapshot_id\":\"").append(snapshotId).append('"');
+        if (req.compact) {
+            sb.append(",\"compact\":true")
+              .append(",\"node_count\":").append(state.nodeCount)
+              .append(",\"truncated\":").append(state.truncated)
+              .append(",\"elements\":[").append(bodyJson).append("]}");
+        } else {
+            sb.append(",\"node_count\":").append(state.nodeCount)
+              .append(",\"truncated\":").append(state.truncated)
+              .append(",\"roots\":[").append(bodyJson).append("]}");
+        }
         return sb.toString();
     }
 
+    private static int nextOccurrenceIndex(UiDumpState state, String sig) {
+        Integer prev = state.occurrenceCounts.get(sig);
+        int idx = prev != null ? prev.intValue() : 0;
+        state.occurrenceCounts.put(sig, Integer.valueOf(idx + 1));
+        return idx;
+    }
+
     private static boolean appendUiNode(StringBuilder sb, AccessibilityNodeInfo node, int depth,
+                                        int siblingCount, int childIndex,
                                         ShimLogic.UiTreeReq req, UiDumpState state, boolean needComma) {
         if (state.nodeCount >= req.maxNodes || state.utf8Bytes >= UI_TREE_MAX_BYTES) {
             state.truncated = true;
             return false;
         }
-        if (!req.includeInvisible && !node.isVisibleToUser()) {
+        boolean visible = node.isVisibleToUser();
+        if (!req.includeInvisible && !visible) {
             return false;
         }
         node.getBoundsInScreen(state.bounds);
+        int left = state.bounds.left;
+        int top = state.bounds.top;
+        int right = state.bounds.right;
+        int bottom = state.bounds.bottom;
+        String cls = seqToString(node.getClassName());
+        String pkg = seqToString(node.getPackageName());
+        String text = seqToString(node.getText());
+        String desc = seqToString(node.getContentDescription());
+        String resId = seqToString(node.getViewIdResourceName());
+        boolean clickable = node.isClickable();
+        boolean scrollable = node.isScrollable();
+        boolean enabled = node.isEnabled();
+        boolean focused = node.isFocused();
+        boolean selected = node.isSelected();
+        boolean checked = node.isChecked();
+        boolean editable = node.isEditable();
+
+        boolean meaningful = ShimLogic.isMeaningfulUiNode(left, top, right, bottom,
+                text, desc, resId, clickable, scrollable, focused, selected, checked, editable);
+        String ref = meaningful ? ("@e" + (state.refSeq + 1)) : null;
+
         StringBuilder prefix = new StringBuilder(256);
         if (needComma) {
             prefix.append(',');
         }
-        prefix.append("{\"class\":\"").append(ShimLogic.escapeJsonString(seqToString(node.getClassName())))
-              .append("\",\"package\":\"").append(ShimLogic.escapeJsonString(seqToString(node.getPackageName())))
-              .append("\",\"text\":\"").append(ShimLogic.escapeJsonString(seqToString(node.getText())))
-              .append("\",\"content_desc\":\"").append(ShimLogic.escapeJsonString(seqToString(node.getContentDescription())))
-              .append("\",\"resource_id\":\"").append(ShimLogic.escapeJsonString(seqToString(node.getViewIdResourceName())))
-              .append("\",\"bounds\":[").append(state.bounds.left).append(',').append(state.bounds.top)
-              .append(',').append(state.bounds.right).append(',').append(state.bounds.bottom)
-              .append("],\"clickable\":").append(node.isClickable())
-              .append(",\"scrollable\":").append(node.isScrollable())
-              .append(",\"enabled\":").append(node.isEnabled())
-              .append(",\"focused\":").append(node.isFocused())
-              .append(",\"selected\":").append(node.isSelected())
-              .append(",\"checked\":").append(node.isChecked())
-              .append(",\"editable\":").append(node.isEditable())
+        prefix.append('{');
+        if (ref != null) {
+            prefix.append("\"ref\":\"").append(ref).append("\",");
+        }
+        prefix.append("\"class\":\"").append(ShimLogic.escapeJsonString(cls))
+              .append("\",\"package\":\"").append(ShimLogic.escapeJsonString(pkg))
+              .append("\",\"text\":\"").append(ShimLogic.escapeJsonString(text))
+              .append("\",\"content_desc\":\"").append(ShimLogic.escapeJsonString(desc))
+              .append("\",\"resource_id\":\"").append(ShimLogic.escapeJsonString(resId))
+              .append("\",\"bounds\":[").append(left).append(',').append(top)
+              .append(',').append(right).append(',').append(bottom)
+              .append("],\"clickable\":").append(clickable)
+              .append(",\"scrollable\":").append(scrollable)
+              .append(",\"enabled\":").append(enabled)
+              .append(",\"focused\":").append(focused)
+              .append(",\"selected\":").append(selected)
+              .append(",\"checked\":").append(checked)
+              .append(",\"editable\":").append(editable)
               .append(",\"children\":[");
         String prefixStr = prefix.toString();
         // Reserve exact UTF-8 bytes for this node's prefix, its closing "]}", and all open ancestor "]}".
@@ -916,7 +1233,22 @@ final class AgentRpcBridge {
             return false;
         }
         state.nodeCount++;
+        state.visitedCount++;
         state.utf8Bytes += nodeBytes;
+        if (ref != null) {
+            state.refSeq++;
+            String sig = null;
+            int occ = -1;
+            if (visible) {
+                sig = ShimLogic.refIdentitySignature(cls, resId, text, desc, clickable, enabled);
+                occ = nextOccurrenceIndex(state, sig);
+                state.refSignatures.put(ref, sig);
+            }
+            state.refMap.put(ref, new ShimLogic.CachedRefTarget(
+                    ref, req.displayId, left, top, right, bottom,
+                    cls, pkg, text, desc, resId, clickable, scrollable, editable,
+                    enabled, occ, -1, siblingCount, childIndex));
+        }
         sb.append(prefixStr);
         int childCount = node.getChildCount();
         if (childCount > 0) {
@@ -932,7 +1264,7 @@ final class AgentRpcBridge {
                     AccessibilityNodeInfo child = node.getChild(i);
                     if (child == null) { continue; }
                     try {
-                        if (appendUiNode(sb, child, depth + 1, req, state, wroteChild)) {
+                        if (appendUiNode(sb, child, depth + 1, childCount, i, req, state, wroteChild)) {
                             wroteChild = true;
                         }
                     } finally {
@@ -943,6 +1275,118 @@ final class AgentRpcBridge {
         }
         sb.append("]}");
         return true;
+    }
+
+    private static boolean appendCompactUiNodes(StringBuilder sb, AccessibilityNodeInfo node, int depth,
+                                                int siblingCount, int childIndex,
+                                                ShimLogic.UiTreeReq req, UiDumpState state, boolean wroteItem) {
+        if (state.nodeCount >= req.maxNodes || state.utf8Bytes >= UI_TREE_MAX_BYTES
+                || state.visitedCount >= UI_TREE_MAX_VISITED_SAFETY) {
+            state.truncated = true;
+            return wroteItem;
+        }
+        boolean visible = node.isVisibleToUser();
+        if (!req.includeInvisible && !visible) {
+            return wroteItem;
+        }
+        state.visitedCount++;
+        node.getBoundsInScreen(state.bounds);
+        int left = state.bounds.left;
+        int top = state.bounds.top;
+        int right = state.bounds.right;
+        int bottom = state.bounds.bottom;
+        String cls = seqToString(node.getClassName());
+        String pkg = seqToString(node.getPackageName());
+        String text = seqToString(node.getText());
+        String desc = seqToString(node.getContentDescription());
+        String resId = seqToString(node.getViewIdResourceName());
+        boolean clickable = node.isClickable();
+        boolean scrollable = node.isScrollable();
+        boolean enabled = node.isEnabled();
+        boolean focused = node.isFocused();
+        boolean selected = node.isSelected();
+        boolean checked = node.isChecked();
+        boolean editable = node.isEditable();
+
+        boolean meaningful = ShimLogic.isMeaningfulUiNode(left, top, right, bottom,
+                text, desc, resId, clickable, scrollable, focused, selected, checked, editable);
+        if (meaningful) {
+            String ref = "@e" + (state.refSeq + 1);
+            StringBuilder elem = new StringBuilder(160);
+            if (wroteItem) {
+                elem.append(',');
+            }
+            elem.append("{\"ref\":\"").append(ref).append('"');
+            if (!cls.isEmpty()) {
+                elem.append(",\"class\":\"").append(ShimLogic.escapeJsonString(cls)).append('"');
+            }
+            if (!pkg.isEmpty()) {
+                elem.append(",\"package\":\"").append(ShimLogic.escapeJsonString(pkg)).append('"');
+            }
+            if (!text.isEmpty()) {
+                elem.append(",\"text\":\"").append(ShimLogic.escapeJsonString(text)).append('"');
+            }
+            if (!desc.isEmpty()) {
+                elem.append(",\"content_desc\":\"").append(ShimLogic.escapeJsonString(desc)).append('"');
+            }
+            if (!resId.isEmpty()) {
+                elem.append(",\"resource_id\":\"").append(ShimLogic.escapeJsonString(resId)).append('"');
+            }
+            elem.append(",\"bounds\":[").append(left).append(',').append(top)
+                .append(',').append(right).append(',').append(bottom).append(']');
+            if (clickable) { elem.append(",\"clickable\":true"); }
+            if (scrollable) { elem.append(",\"scrollable\":true"); }
+            if (!enabled) { elem.append(",\"enabled\":false"); }
+            if (focused) { elem.append(",\"focused\":true"); }
+            if (selected) { elem.append(",\"selected\":true"); }
+            if (checked) { elem.append(",\"checked\":true"); }
+            if (editable) { elem.append(",\"editable\":true"); }
+            elem.append('}');
+            String elemStr = elem.toString();
+            int elemBytes = elemStr.getBytes(StandardCharsets.UTF_8).length;
+            if (state.utf8Bytes + elemBytes > UI_TREE_MAX_BYTES) {
+                state.truncated = true;
+                return wroteItem;
+            }
+            state.nodeCount++;
+            state.refSeq++;
+            state.utf8Bytes += elemBytes;
+            int occ = -1;
+            if (visible) {
+                String sig = ShimLogic.refIdentitySignature(cls, resId, text, desc, clickable, enabled);
+                occ = nextOccurrenceIndex(state, sig);
+                state.refSignatures.put(ref, sig);
+            }
+            state.refMap.put(ref, new ShimLogic.CachedRefTarget(
+                    ref, req.displayId, left, top, right, bottom,
+                    cls, pkg, text, desc, resId, clickable, scrollable, editable,
+                    enabled, occ, -1, siblingCount, childIndex));
+            sb.append(elemStr);
+            wroteItem = true;
+        }
+
+        int childCount = node.getChildCount();
+        if (childCount > 0) {
+            if (depth + 1 >= req.maxDepth) {
+                state.truncated = true;
+            } else {
+                for (int i = 0; i < childCount; i++) {
+                    if (state.nodeCount >= req.maxNodes || state.utf8Bytes >= UI_TREE_MAX_BYTES
+                            || state.visitedCount >= UI_TREE_MAX_VISITED_SAFETY) {
+                        state.truncated = true;
+                        break;
+                    }
+                    AccessibilityNodeInfo child = node.getChild(i);
+                    if (child == null) { continue; }
+                    try {
+                        wroteItem = appendCompactUiNodes(sb, child, depth + 1, childCount, i, req, state, wroteItem);
+                    } finally {
+                        recycleQuietly(child);
+                    }
+                }
+            }
+        }
+        return wroteItem;
     }
 
     private static String seqToString(CharSequence cs) {
@@ -959,114 +1403,1893 @@ final class AgentRpcBridge {
         try { window.recycle(); } catch (Throwable ignored) {}
     }
 
+    // ---------- Shared live selector resolution ----------
+
+    private static final class LiveNodeMatch {
+        AccessibilityNodeInfo node; // owned by caller when keepNode == true; always recycle!
+        final String ref;
+        final String snapshotId;
+        final String className;
+        final String packageName;
+        final String text;
+        final String contentDesc;
+        final String resourceId;
+        final int left;
+        final int top;
+        final int right;
+        final int bottom;
+        final boolean clickable;
+        final boolean scrollable;
+        final boolean enabled;
+        final boolean focused;
+        final boolean selected;
+        final boolean checked;
+        final boolean editable;
+        final boolean showingHint;
+
+        LiveNodeMatch(AccessibilityNodeInfo node, String ref, String snapshotId,
+                      ShimLogic.UiNodeSnapshot snap, boolean showingHint) {
+            this.node = node;
+            this.ref = ref;
+            this.snapshotId = snapshotId;
+            this.className = snap.className;
+            this.packageName = snap.packageName;
+            this.text = snap.text;
+            this.contentDesc = snap.contentDesc;
+            this.resourceId = snap.resourceId;
+            this.left = snap.left;
+            this.top = snap.top;
+            this.right = snap.right;
+            this.bottom = snap.bottom;
+            this.clickable = snap.clickable;
+            this.scrollable = snap.scrollable;
+            this.enabled = snap.enabled;
+            this.focused = snap.focused;
+            this.selected = snap.selected;
+            this.checked = snap.checked;
+            this.editable = snap.editable;
+            this.showingHint = showingHint;
+        }
+
+        int centerX() {
+            return left + (right - left) / 2;
+        }
+
+        int centerY() {
+            return top + (bottom - top) / 2;
+        }
+
+        String toTargetJson(int displayW, int displayH) {
+            int cx = clampCoord(centerX(), displayW);
+            int cy = clampCoord(centerY(), displayH);
+            StringBuilder sb = new StringBuilder(192);
+            sb.append("{\"ref\":");
+            if (ref != null && !ref.isEmpty()) {
+                sb.append('"').append(ShimLogic.escapeJsonString(ref)).append('"');
+            } else {
+                sb.append("null");
+            }
+            sb.append(",\"class\":\"").append(ShimLogic.escapeJsonString(className))
+              .append("\",\"text\":\"").append(ShimLogic.escapeJsonString(text))
+              .append("\",\"content_desc\":\"").append(ShimLogic.escapeJsonString(contentDesc))
+              .append("\",\"resource_id\":\"").append(ShimLogic.escapeJsonString(resourceId))
+              .append("\",\"bounds\":[").append(left).append(',').append(top)
+              .append(',').append(right).append(',').append(bottom)
+              .append("],\"center\":[").append(cx).append(',').append(cy).append("]}");
+            return sb.toString();
+        }
+    }
+
+    private static int clampCoord(int coord, int maxDim) {
+        if (maxDim <= 0) {
+            return Math.max(0, coord);
+        }
+        if (coord < 0) {
+            return 0;
+        }
+        return Math.min(coord, maxDim - 1);
+    }
+
+    private static final class ResolveResult {
+        final boolean ok;
+        final String code;
+        final String error;
+        final LiveNodeMatch match;
+        final boolean rootsEmpty;
+
+        private ResolveResult(boolean ok, String code, String error, LiveNodeMatch match, boolean rootsEmpty) {
+            this.ok = ok;
+            this.code = code;
+            this.error = error;
+            this.match = match;
+            this.rootsEmpty = rootsEmpty;
+        }
+
+        static ResolveResult found(LiveNodeMatch match) {
+            return new ResolveResult(true, null, null, match, false);
+        }
+
+        static ResolveResult missing(String code, String error, boolean rootsEmpty) {
+            return new ResolveResult(false, code, error, null, rootsEmpty);
+        }
+    }
+
+    private static final class SearchState {
+        final Rect bounds = new Rect();
+        int visited;
+        int matchIdx;
+        LiveNodeMatch best;
+        List<AccessibilityNodeInfo> deferred;
+        final List<ShimLogic.UiNodeSnapshot> matchingSnaps = new ArrayList<>();
+        final List<AccessibilityNodeInfo> matchingNodes = new ArrayList<>();
+    }
+
+    private static ShimLogic.UiNodeSnapshot snapshotOf(AccessibilityNodeInfo node, Rect bounds,
+                                                       int siblingCount, int childIndex) {
+        node.getBoundsInScreen(bounds);
+        return new ShimLogic.UiNodeSnapshot(
+                bounds.left, bounds.top, bounds.right, bounds.bottom,
+                seqToString(node.getClassName()),
+                seqToString(node.getPackageName()),
+                seqToString(node.getText()),
+                seqToString(node.getContentDescription()),
+                seqToString(node.getViewIdResourceName()),
+                node.isClickable(),
+                node.isScrollable(),
+                node.isEnabled(),
+                node.isFocused(),
+                node.isSelected(),
+                node.isChecked(),
+                node.isEditable(),
+                siblingCount,
+                childIndex);
+    }
+
+    private static boolean isShowingHint(AccessibilityNodeInfo node) {
+        if (Build.VERSION.SDK_INT >= 26) {
+            return node.isShowingHintText();
+        }
+        return false;
+    }
+
+    private ResolveResult resolveLiveSelector(int displayId, ShimLogic.UiSelector sel,
+                                              boolean keepNode, boolean retryIfEmptyOnFresh) {
+        if (sel.ref != null) {
+            ShimLogic.RefLookupResult lookup = snapshotCache.resolve(displayId, sel.snapshotId, sel.ref);
+            if (!lookup.ok) {
+                return ResolveResult.missing(lookup.code, lookup.error, false);
+            }
+            return resolveLiveWithCachedRef(displayId, sel, lookup, keepNode, retryIfEmptyOnFresh);
+        }
+        return resolveLiveByPredicate(displayId, sel, keepNode, retryIfEmptyOnFresh);
+    }
+
+    private ResolveResult resolveLiveWithCachedRef(int displayId, ShimLogic.UiSelector sel,
+                                                   ShimLogic.RefLookupResult lookup,
+                                                   boolean keepNode, boolean retryIfEmptyOnFresh) {
+        for (int attempt = 0; attempt < 2; attempt++) {
+            UiAutomation curUia = null;
+            List<AccessibilityNodeInfo> roots = null;
+            SearchState st = new SearchState();
+            if (keepNode) {
+                st.deferred = new ArrayList<>();
+            }
+            boolean transferred = false;
+            boolean deferredHasRoots = false;
+            try {
+                synchronized (uiAutoLock) {
+                    if (closed) {
+                        return ResolveResult.missing("rpc_failed", "daemon shutting down", false);
+                    }
+                    if (uiAutomation == null) {
+                        ensureUiAutomationLocked();
+                    }
+                    curUia = uiAutomation;
+                    roots = collectRootsLocked(curUia, displayId);
+                    if (retryIfEmptyOnFresh && attempt == 0 && roots.isEmpty()) {
+                        // Retry once after cold connect.
+                    } else {
+                        if (st.deferred != null) {
+                            st.deferred.addAll(roots);
+                            deferredHasRoots = true;
+                        }
+                        String targetSig = ShimLogic.refIdentitySignature(
+                                lookup.target.className, lookup.target.resourceId,
+                                lookup.target.text, lookup.target.contentDesc,
+                                lookup.target.clickable, lookup.target.enabled);
+                        for (AccessibilityNodeInfo root : roots) {
+                            if (root == null || st.visited >= UI_TREE_MAX_VISITED_SAFETY) {
+                                continue;
+                            }
+                            searchCachedRefLocked(root, 0, -1, -1, lookup.target, targetSig, keepNode, st);
+                        }
+                        ShimLogic.RefMatchResult picked = ShimLogic.selectCachedRefIndex(
+                                lookup.target, st.matchingSnaps, sel);
+                        if (picked.ok()) {
+                            AccessibilityNodeInfo pickedNode = keepNode ? st.matchingNodes.get(picked.index) : null;
+                            ShimLogic.UiNodeSnapshot pickedSnap = st.matchingSnaps.get(picked.index);
+                            st.best = new LiveNodeMatch(pickedNode, lookup.target.ref, lookup.snapshotId,
+                                    pickedSnap, keepNode && isShowingHint(pickedNode));
+                            transferred = true;
+                            return ResolveResult.found(st.best);
+                        }
+                        return ResolveResult.missing(picked.code, picked.error, roots.isEmpty());
+                    }
+                }
+                if (roots != null) {
+                    for (AccessibilityNodeInfo r : roots) {
+                        recycleQuietly(r);
+                    }
+                    roots = null;
+                }
+                SystemClock.sleep(UI_AUTO_INITIAL_RETRY_SLEEP_MS);
+            } catch (IllegalStateException | DeadObjectException e) {
+                reconnectUiAutomationIfCurrent(curUia);
+                if (attempt == 1) {
+                    return ResolveResult.missing("rpc_failed",
+                            "UiAutomation failed: " + e.getMessage(), false);
+                }
+            } catch (RuntimeException e) {
+                if (e.getCause() instanceof DeadObjectException && attempt == 0) {
+                    reconnectUiAutomationIfCurrent(curUia);
+                } else {
+                    throw e;
+                }
+            } finally {
+                AccessibilityNodeInfo keptNode = (transferred && st.best != null) ? st.best.node : null;
+                if (st.deferred != null) {
+                    for (AccessibilityNodeInfo n : st.deferred) {
+                        if (n != null && n != keptNode) {
+                            recycleQuietly(n);
+                        }
+                    }
+                    st.deferred.clear();
+                } else if (!transferred && st.best != null && st.best.node != null) {
+                    recycleQuietly(st.best.node);
+                    st.best.node = null;
+                }
+                if (roots != null && !deferredHasRoots) {
+                    for (AccessibilityNodeInfo r : roots) {
+                        if (r != null && r != keptNode) {
+                            recycleQuietly(r);
+                        }
+                    }
+                }
+                if (!transferred && st.best != null) {
+                    st.best.node = null;
+                }
+            }
+        }
+        return ResolveResult.missing("ref_vanished", "ref '" + sel.ref + "' unavailable", true);
+    }
+
+    private static void searchCachedRefLocked(AccessibilityNodeInfo node, int depth,
+                                              int siblingCount, int childIndex,
+                                              ShimLogic.CachedRefTarget target,
+                                              String targetSig,
+                                              boolean keepNode, SearchState st) {
+        if (st.visited >= UI_TREE_MAX_VISITED_SAFETY || !node.isVisibleToUser()) {
+            return;
+        }
+        st.visited++;
+        ShimLogic.UiNodeSnapshot snap = snapshotOf(node, st.bounds, siblingCount, childIndex);
+        if (snap.right > snap.left && snap.bottom > snap.top
+                && ShimLogic.isMeaningfulUiNode(snap.left, snap.top, snap.right, snap.bottom,
+                        snap.text, snap.contentDesc, snap.resourceId,
+                        snap.clickable, snap.scrollable, snap.focused,
+                        snap.selected, snap.checked, snap.editable)) {
+            String sig = ShimLogic.refIdentitySignature(snap.className, snap.resourceId,
+                    snap.text, snap.contentDesc, snap.clickable, snap.enabled);
+            if (targetSig.equals(sig)
+                    && (target.packageName.isEmpty() || target.packageName.equals(snap.packageName))) {
+                st.matchingSnaps.add(snap);
+                st.matchingNodes.add(keepNode ? node : null);
+            }
+        }
+        if (depth + 1 >= UI_SEARCH_MAX_DEPTH) {
+            return;
+        }
+        int childCount = node.getChildCount();
+        for (int i = 0; i < childCount; i++) {
+            if (st.visited >= UI_TREE_MAX_VISITED_SAFETY) {
+                break;
+            }
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child == null) { continue; }
+            if (st.deferred != null) {
+                st.deferred.add(child);
+                searchCachedRefLocked(child, depth + 1, childCount, i, target, targetSig, keepNode, st);
+            } else {
+                try {
+                    searchCachedRefLocked(child, depth + 1, childCount, i, target, targetSig, keepNode, st);
+                } finally {
+                    recycleQuietly(child);
+                }
+            }
+        }
+    }
+
+    private ResolveResult resolveLiveByPredicate(int displayId, ShimLogic.UiSelector sel,
+                                                 boolean keepNode, boolean retryIfEmptyOnFresh) {
+        for (int attempt = 0; attempt < 2; attempt++) {
+            UiAutomation curUia = null;
+            List<AccessibilityNodeInfo> roots = null;
+            SearchState st = new SearchState();
+            boolean transferred = false;
+            try {
+                synchronized (uiAutoLock) {
+                    if (closed) {
+                        return ResolveResult.missing("rpc_failed", "daemon shutting down", false);
+                    }
+                    if (uiAutomation == null) {
+                        ensureUiAutomationLocked();
+                    }
+                    curUia = uiAutomation;
+                    roots = collectRootsLocked(curUia, displayId);
+                    if (retryIfEmptyOnFresh && attempt == 0 && roots.isEmpty()) {
+                        // Retry once after cold connect.
+                    } else {
+                        for (AccessibilityNodeInfo root : roots) {
+                            if (root == null || st.best != null || st.visited >= UI_TREE_MAX_VISITED_SAFETY) {
+                                continue;
+                            }
+                            searchByPredicateLocked(root, 0, sel, keepNode, st);
+                        }
+                        if (st.best != null) {
+                            transferred = true;
+                            return ResolveResult.found(st.best);
+                        }
+                        return ResolveResult.missing("not_found",
+                                "no live node matched selector (index=" + sel.index + ")",
+                                roots.isEmpty());
+                    }
+                }
+                if (roots != null) {
+                    for (AccessibilityNodeInfo r : roots) {
+                        recycleQuietly(r);
+                    }
+                    roots = null;
+                }
+                SystemClock.sleep(UI_AUTO_INITIAL_RETRY_SLEEP_MS);
+            } catch (IllegalStateException | DeadObjectException e) {
+                reconnectUiAutomationIfCurrent(curUia);
+                if (attempt == 1) {
+                    return ResolveResult.missing("rpc_failed",
+                            "UiAutomation failed: " + e.getMessage(), false);
+                }
+            } catch (RuntimeException e) {
+                if (e.getCause() instanceof DeadObjectException && attempt == 0) {
+                    reconnectUiAutomationIfCurrent(curUia);
+                } else {
+                    throw e;
+                }
+            } finally {
+                AccessibilityNodeInfo keptNode = (transferred && st.best != null) ? st.best.node : null;
+                if (!transferred && st.best != null && st.best.node != null) {
+                    recycleQuietly(st.best.node);
+                    st.best.node = null;
+                }
+                if (roots != null) {
+                    for (AccessibilityNodeInfo r : roots) {
+                        if (r != null && r != keptNode) {
+                            recycleQuietly(r);
+                        }
+                    }
+                }
+            }
+        }
+        return ResolveResult.missing("not_found", "no live node matched selector", true);
+    }
+
+    private static void searchByPredicateLocked(AccessibilityNodeInfo node, int depth,
+                                                ShimLogic.UiSelector sel,
+                                                boolean keepNode, SearchState st) {
+        if (st.best != null || st.visited >= UI_TREE_MAX_VISITED_SAFETY || !node.isVisibleToUser()) {
+            return;
+        }
+        st.visited++;
+        ShimLogic.UiNodeSnapshot snap = snapshotOf(node, st.bounds, -1, -1);
+        if (snap.right > snap.left && snap.bottom > snap.top
+                && ShimLogic.matchesSelector(sel, snap.className, snap.text, snap.contentDesc,
+                        snap.resourceId, snap.clickable, snap.enabled)) {
+            if (st.matchIdx == sel.index) {
+                st.best = new LiveNodeMatch(keepNode ? node : null, null, null, snap,
+                        keepNode && isShowingHint(node));
+                return;
+            }
+            st.matchIdx++;
+        }
+        if (depth + 1 >= UI_SEARCH_MAX_DEPTH) {
+            return;
+        }
+        int childCount = node.getChildCount();
+        for (int i = 0; i < childCount; i++) {
+            if (st.best != null || st.visited >= UI_TREE_MAX_VISITED_SAFETY) {
+                break;
+            }
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child == null) { continue; }
+            try {
+                searchByPredicateLocked(child, depth + 1, sel, keepNode, st);
+            } finally {
+                if (st.best == null || st.best.node != child) {
+                    recycleQuietly(child);
+                }
+            }
+        }
+    }
+
+    private long computeUiTreeFingerprint(int displayId) {
+        for (int attempt = 0; attempt < 2; attempt++) {
+            UiAutomation curUia = null;
+            List<AccessibilityNodeInfo> roots = null;
+            try {
+                synchronized (uiAutoLock) {
+                    if (closed) {
+                        return 0L;
+                    }
+                    if (uiAutomation == null) {
+                        ensureUiAutomationLocked();
+                    }
+                    curUia = uiAutomation;
+                    roots = collectRootsLocked(curUia, displayId);
+                    ShimLogic.Fnv1a64 hasher = new ShimLogic.Fnv1a64();
+                    Rect bounds = new Rect();
+                    int[] visited = new int[]{0};
+                    for (AccessibilityNodeInfo root : roots) {
+                        if (root == null || visited[0] >= UI_FINGERPRINT_MAX_NODES) {
+                            continue;
+                        }
+                        hashUiNodeLocked(root, 0, bounds, visited, hasher);
+                    }
+                    return hasher.digest();
+                }
+            } catch (IllegalStateException | DeadObjectException e) {
+                reconnectUiAutomationIfCurrent(curUia);
+                if (attempt == 1) {
+                    throw new IllegalStateException("UiAutomation fingerprint failed: " + e.getMessage(), e);
+                }
+            } catch (RuntimeException e) {
+                if (e.getCause() instanceof DeadObjectException && attempt == 0) {
+                    reconnectUiAutomationIfCurrent(curUia);
+                } else {
+                    throw e;
+                }
+            } finally {
+                if (roots != null) {
+                    for (AccessibilityNodeInfo r : roots) {
+                        recycleQuietly(r);
+                    }
+                }
+            }
+        }
+        return 0L;
+    }
+
+    private static void hashUiNodeLocked(AccessibilityNodeInfo node, int depth, Rect bounds,
+                                         int[] visited, ShimLogic.Fnv1a64 hasher) {
+        if (visited[0] >= UI_FINGERPRINT_MAX_NODES || !node.isVisibleToUser()) {
+            return;
+        }
+        visited[0]++;
+        node.getBoundsInScreen(bounds);
+        hasher.updateInt(depth);
+        hasher.updateString(seqToString(node.getClassName()));
+        hasher.updateString(seqToString(node.getText()));
+        hasher.updateString(seqToString(node.getContentDescription()));
+        hasher.updateString(seqToString(node.getViewIdResourceName()));
+        hasher.updateInt(bounds.left);
+        hasher.updateInt(bounds.top);
+        hasher.updateInt(bounds.right);
+        hasher.updateInt(bounds.bottom);
+        hasher.updateBool(node.isClickable());
+        hasher.updateBool(node.isEnabled());
+        hasher.updateBool(node.isFocused());
+        hasher.updateBool(node.isChecked());
+        hasher.updateBool(node.isSelected());
+        if (depth + 1 >= UI_SEARCH_MAX_DEPTH) {
+            return;
+        }
+        int childCount = node.getChildCount();
+        for (int i = 0; i < childCount; i++) {
+            if (visited[0] >= UI_FINGERPRINT_MAX_NODES) {
+                break;
+            }
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child == null) { continue; }
+            try {
+                hashUiNodeLocked(child, depth + 1, bounds, visited, hasher);
+            } finally {
+                recycleQuietly(child);
+            }
+        }
+    }
+
+    @TargetApi(29)
+    private Long captureVisualFingerprint(int displayId) {
+        if (displayId != 0 || Build.VERSION.SDK_INT < 29) {
+            return null;
+        }
+        IBinder token = primaryPhysicalDisplayToken();
+        if (token == null) {
+            return null;
+        }
+        BinderShim.DisplayInfo info = BinderShim.displayManager().getDisplayInfo(displayId);
+        int displayW = (info != null && info.width > 0) ? info.width : 0;
+        int displayH = (info != null && info.height > 0) ? info.height : 0;
+        int reqW = 0;
+        int reqH = 0;
+        float reqScale = 1.0f;
+        if (displayW > 0 && displayH > 0) {
+            int[] sz = ShimLogic.computeScaledSize(displayW, displayH, VISUAL_FINGERPRINT_MAX_SIZE);
+            reqW = sz[0];
+            reqH = sz[1];
+            reqScale = ShimLogic.computeFrameScale(displayW, displayH, VISUAL_FINGERPRINT_MAX_SIZE);
+        }
+        String[] classes = Build.VERSION.SDK_INT >= 34
+                ? new String[]{"android.window.ScreenCapture", "android.view.SurfaceControl"}
+                : new String[]{"android.view.SurfaceControl", "android.window.ScreenCapture"};
+        for (String clsName : classes) {
+            Bitmap rawBmp = null;
+            Bitmap scaledBmp = null;
+            try {
+                Class<?> capCls = Class.forName(clsName);
+                Class<?> argsCls = Class.forName(clsName + "$DisplayCaptureArgs");
+                Class<?> builderCls = Class.forName(clsName + "$DisplayCaptureArgs$Builder");
+                rawBmp = captureDisplayBitmap(capCls, argsCls, builderCls, token, null, reqW, reqH, reqScale);
+                if (rawBmp == null || rawBmp.getWidth() <= 0 || rawBmp.getHeight() <= 0) {
+                    continue;
+                }
+                scaledBmp = maybeScaleBitmap(rawBmp, VISUAL_FINGERPRINT_MAX_SIZE);
+                int w = scaledBmp.getWidth();
+                int h = scaledBmp.getHeight();
+                long byteCount = (long) w * (long) h * 4L;
+                if (w <= 0 || h <= 0 || byteCount <= 0L || byteCount > 64L * 64L * 4L * 4L) {
+                    continue;
+                }
+                ByteBuffer bb = ByteBuffer.allocate((int) byteCount);
+                scaledBmp.copyPixelsToBuffer(bb);
+                ShimLogic.Fnv1a64 hasher = new ShimLogic.Fnv1a64();
+                hasher.updateInt(w);
+                hasher.updateInt(h);
+                byte[] pixels = bb.array();
+                hasher.updateBytes(pixels, 0, pixels.length);
+                return Long.valueOf(hasher.digest());
+            } catch (Throwable ignored) {
+                // Visual change fallback is best-effort.
+            } finally {
+                if (scaledBmp != null && scaledBmp != rawBmp) {
+                    scaledBmp.recycle();
+                }
+                if (rawBmp != null) {
+                    rawBmp.recycle();
+                }
+            }
+        }
+        return null;
+    }
+
+    // ---------- HYD1_RPC_WAIT (16) ----------
+
+    private static final class WaitOutcome {
+        final boolean ok;
+        final String code;
+        final String error;
+        final String json;
+
+        WaitOutcome(boolean ok, String code, String error, String json) {
+            this.ok = ok;
+            this.code = code;
+            this.error = error;
+            this.json = json;
+        }
+    }
+
+    private RpcOutcome handleWait(ShimLogic.WaitReq req, BooleanSupplier cancelled) {
+        WaitOutcome out = executeWait(req, 0L, cancelled);
+        return RpcOutcome.okJson(out.json);
+    }
+
+    private WaitOutcome executeWait(ShimLogic.WaitReq req, long deadlineOverrideMs, BooleanSupplier cancelled) {
+        long startMs = SystemClock.elapsedRealtime();
+        if (isCancelled(cancelled)) {
+            return waitError(req.mode, cancelCode(), startMs, cancelMessage());
+        }
+        long timeoutMs = req.timeoutMs;
+        if (deadlineOverrideMs > 0L) {
+            timeoutMs = Math.min(timeoutMs, Math.max(0L, deadlineOverrideMs - startMs));
+        }
+        if (timeoutMs <= 0L) {
+            return waitError(req.mode, "timeout", startMs, "wait timeout budget exhausted");
+        }
+        long deadlineMs = startMs + timeoutMs;
+
+        AcquiredUi acquired = acquireUiAutomation();
+        if (acquired == null) {
+            return waitError(req.mode, "rpc_failed", startMs, "daemon shutting down");
+        }
+        AccessibilityWaiter waiter = new AccessibilityWaiter(startMs);
+        waitListeners.add(waiter);
+        try {
+            if ("for".equals(req.mode)) {
+                return executeWaitFor(req, startMs, deadlineMs, acquired.fresh, waiter, cancelled);
+            } else if ("idle".equals(req.mode)) {
+                return executeWaitIdle(req, startMs, deadlineMs, waiter, cancelled);
+            } else {
+                return executeWaitChange(req, startMs, deadlineMs, acquired.fresh, waiter, cancelled);
+            }
+        } finally {
+            waitListeners.remove(waiter);
+            releaseUiAutomation();
+        }
+    }
+
+    private WaitOutcome executeWaitFor(ShimLogic.WaitReq req, long startMs, long deadlineMs,
+                                       boolean fresh, AccessibilityWaiter waiter, BooleanSupplier cancelled) {
+        if (fresh) {
+            // Give a freshly connected UiAutomation one short window before trusting an empty tree (e.g. gone).
+            long rem = deadlineMs - SystemClock.elapsedRealtime();
+            if (rem > 0L && !isCancelled(cancelled)) {
+                try {
+                    waiter.awaitSlice(Math.min(rem, UI_AUTO_INITIAL_RETRY_SLEEP_MS), cancelled, closed);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return waitError(req.mode, "cancelled", startMs, "wait cancelled");
+                }
+            }
+            waiter.clearEventFlags();
+        }
+
+        boolean hasSelector = req.selector != null;
+        boolean hasActivity = req.activity != null && !req.activity.isEmpty();
+        final String[] lastFgComponent = new String[]{""};
+        final ResolveResult[] lastSelRes = new ResolveResult[]{null};
+
+        ShimLogic.WaitLoopResult loopRes = ShimLogic.runWaitForLoop(
+                hasSelector,
+                hasActivity,
+                startMs,
+                deadlineMs,
+                SystemClock::elapsedRealtime,
+                () -> isCancelled(cancelled),
+                new ShimLogic.WaitForDriver() {
+                    @Override
+                    public ShimLogic.WaitCheckResult checkSelector() {
+                        ResolveResult res = resolveLiveSelector(req.displayId, req.selector, false, false);
+                        lastSelRes[0] = res;
+                        if ("stale_ref".equals(res.code)) {
+                            return ShimLogic.WaitCheckResult.fail("stale_ref", res.error);
+                        }
+                        if ("rpc_failed".equals(res.code)) {
+                            return ShimLogic.WaitCheckResult.fail("rpc_failed", res.error);
+                        }
+                        switch (req.condition) {
+                            case "present":
+                                return ShimLogic.WaitCheckResult.ok(res.ok);
+                            case "gone":
+                                return ShimLogic.WaitCheckResult.ok(!res.ok);
+                            case "enabled":
+                                return ShimLogic.WaitCheckResult.ok(res.ok && res.match.enabled);
+                            case "focused":
+                                return ShimLogic.WaitCheckResult.ok(res.ok && res.match.focused);
+                            default:
+                                return ShimLogic.WaitCheckResult.fail("invalid_config",
+                                        "unsupported wait condition: " + req.condition);
+                        }
+                    }
+
+                    @Override
+                    public ShimLogic.WaitCheckResult checkActivity() {
+                        ComponentName fgCn = queryForegroundComponentName();
+                        String fgComponent = "";
+                        String fgShort = "";
+                        if (fgCn != null) {
+                            String fgPkg = fgCn.getPackageName();
+                            String fgCls = fgCn.getClassName();
+                            if (fgPkg != null && !fgPkg.isEmpty()) {
+                                fgComponent = (fgCls != null && !fgCls.isEmpty())
+                                        ? (fgPkg + "/" + fgCls) : fgPkg;
+                            }
+                            String s = fgCn.flattenToShortString();
+                            if (s != null) {
+                                fgShort = s;
+                            }
+                        }
+                        lastFgComponent[0] = fgComponent;
+                        String lastPkg;
+                        String lastCls;
+                        synchronized (waiter.monitor) {
+                            lastPkg = waiter.lastWindowStatePkg;
+                            lastCls = waiter.lastWindowStateCls;
+                        }
+                        boolean ok = ShimLogic.matchesActivity(
+                                fgComponent, fgShort, lastPkg, lastCls, req.activity);
+                        return ShimLogic.WaitCheckResult.ok(ok);
+                    }
+
+                    @Override
+                    public int awaitSlice(long sliceMs) throws InterruptedException {
+                        return waiter.awaitSlice(sliceMs, cancelled, closed);
+                    }
+
+                    @Override
+                    public void cleanup() {
+                        waitListeners.remove(waiter);
+                    }
+                });
+
+        if (!loopRes.ok) {
+            String errCode = (closed && "cancelled".equals(loopRes.code)) ? "rpc_failed" : loopRes.code;
+            String errMsg = (closed && "cancelled".equals(loopRes.code)) ? "daemon shutting down" : loopRes.error;
+            return waitError(req.mode, errCode, startMs, errMsg);
+        }
+        StringBuilder sb = new StringBuilder(192);
+        sb.append("{\"ok\":true,\"dispatched\":false,\"mode\":\"for\",\"matched\":true,\"elapsed_ms\":")
+          .append(loopRes.elapsedMs)
+          .append(",\"condition\":\"").append(ShimLogic.escapeJsonString(req.condition)).append('"');
+        if (hasActivity) {
+            String act = !lastFgComponent[0].isEmpty() ? lastFgComponent[0] : req.activity;
+            sb.append(",\"activity\":\"").append(ShimLogic.escapeJsonString(act)).append('"');
+        }
+        ResolveResult res = lastSelRes[0];
+        if (res != null && res.ok && res.match != null) {
+            BinderShim.DisplayInfo d = BinderShim.displayManager().getDisplayInfo(req.displayId);
+            int dw = d != null ? d.width : 0;
+            int dh = d != null ? d.height : 0;
+            sb.append(",\"target\":").append(res.match.toTargetJson(dw, dh));
+        }
+        sb.append('}');
+        return new WaitOutcome(true, null, null, sb.toString());
+    }
+
+    private WaitOutcome executeWaitIdle(ShimLogic.WaitReq req, long startMs, long deadlineMs,
+                                        AccessibilityWaiter waiter, BooleanSupplier cancelled) {
+        waiter.resetIdleBase(SystemClock.elapsedRealtime());
+        while (true) {
+            if (isCancelled(cancelled)) {
+                return waitError(req.mode, cancelCode(), startMs, cancelMessage());
+            }
+            long now = SystemClock.elapsedRealtime();
+            if (now >= deadlineMs) {
+                return waitError(req.mode, "timeout", startMs,
+                        "timed out waiting for " + req.quietMs + "ms idle window");
+            }
+            long lastEv;
+            synchronized (waiter.monitor) {
+                lastEv = waiter.lastRelevantEventMs;
+            }
+            long quietElapsed = now - lastEv;
+            if (quietElapsed >= req.quietMs) {
+                long elapsed = Math.max(0L, now - startMs);
+                String json = "{\"ok\":true,\"dispatched\":false,\"mode\":\"idle\",\"matched\":true,\"elapsed_ms\":"
+                        + elapsed + ",\"quiet_ms\":" + req.quietMs + "}";
+                return new WaitOutcome(true, null, null, json);
+            }
+            long remQuiet = req.quietMs - quietElapsed;
+            long remTotal = deadlineMs - now;
+            long waitMs = Math.min(Math.min(remQuiet, remTotal), ShimLogic.WAIT_CANCEL_POLL_SLICE_MS);
+            synchronized (waiter.monitor) {
+                if (!waiter.cancelled && !closed && !Thread.currentThread().isInterrupted()
+                        && (cancelled == null || !cancelled.getAsBoolean())
+                        && waiter.lastRelevantEventMs == lastEv) {
+                    try {
+                        waiter.monitor.wait(Math.max(1L, waitMs));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return waitError(req.mode, "cancelled", startMs, "wait cancelled");
+                    }
+                }
+                waiter.eventSeen = false;
+                waiter.windowStateEventSeen = false;
+                waiter.visualRelevantEventSeen = false;
+            }
+        }
+    }
+
+    private WaitOutcome executeWaitChange(ShimLogic.WaitReq req, long startMs, long deadlineMs,
+                                          boolean fresh, AccessibilityWaiter waiter, BooleanSupplier cancelled) {
+        if (fresh) {
+            long rem = deadlineMs - SystemClock.elapsedRealtime();
+            if (rem > 0L && !isCancelled(cancelled)) {
+                try {
+                    waiter.awaitSlice(Math.min(rem, UI_AUTO_INITIAL_RETRY_SLEEP_MS), cancelled, closed);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return waitError(req.mode, "cancelled", startMs, "wait cancelled");
+                }
+            }
+            waiter.clearEventFlags();
+        }
+        if (isCancelled(cancelled)) {
+            return waitError(req.mode, cancelCode(), startMs, cancelMessage());
+        }
+        if (SystemClock.elapsedRealtime() >= deadlineMs) {
+            return waitError(req.mode, "timeout", startMs, "timed out waiting for UI or visual change");
+        }
+        final long baseUiHash = computeUiTreeFingerprint(req.displayId);
+        if (isCancelled(cancelled)) {
+            return waitError(req.mode, cancelCode(), startMs, cancelMessage());
+        }
+        if (SystemClock.elapsedRealtime() >= deadlineMs) {
+            return waitError(req.mode, "timeout", startMs, "timed out waiting for UI or visual change");
+        }
+        final Long baseVisualHash = captureVisualFingerprint(req.displayId);
+
+        ShimLogic.WaitLoopResult loopRes = ShimLogic.runWaitChangeLoop(
+                startMs,
+                deadlineMs,
+                VISUAL_CHANGE_POLL_MS,
+                SystemClock::elapsedRealtime,
+                () -> isCancelled(cancelled),
+                new ShimLogic.WaitChangeDriver() {
+                    @Override
+                    public boolean uiChanged() {
+                        return computeUiTreeFingerprint(req.displayId) != baseUiHash;
+                    }
+
+                    @Override
+                    public boolean hasVisualBaseline() {
+                        return baseVisualHash != null;
+                    }
+
+                    @Override
+                    public boolean visualChanged() {
+                        Long cur = captureVisualFingerprint(req.displayId);
+                        return cur != null && !cur.equals(baseVisualHash);
+                    }
+
+                    @Override
+                    public int awaitSlice(long sliceMs) throws InterruptedException {
+                        return waiter.awaitSlice(sliceMs, cancelled, closed);
+                    }
+
+                    @Override
+                    public void cleanup() {
+                        waitListeners.remove(waiter);
+                    }
+                });
+
+        if (!loopRes.ok) {
+            String errCode = (closed && "cancelled".equals(loopRes.code)) ? "rpc_failed" : loopRes.code;
+            String errMsg = (closed && "cancelled".equals(loopRes.code)) ? "daemon shutting down" : loopRes.error;
+            return waitError(req.mode, errCode, startMs, errMsg);
+        }
+        String reason = loopRes.reason != null ? loopRes.reason : "ui_tree";
+        String json = "{\"ok\":true,\"dispatched\":false,\"mode\":\"change\",\"matched\":true,\"elapsed_ms\":"
+                + loopRes.elapsedMs + ",\"reason\":\"" + ShimLogic.escapeJsonString(reason) + "\"}";
+        return new WaitOutcome(true, null, null, json);
+    }
+
+    private static WaitOutcome waitError(String mode, String code, long startMs, String error) {
+        long elapsed = Math.max(0L, SystemClock.elapsedRealtime() - startMs);
+        String safe = (error != null && !error.isEmpty()) ? error : code;
+        String json = "{\"ok\":false,\"code\":\"" + ShimLogic.escapeJsonString(code)
+                + "\",\"dispatched\":false,\"mode\":\"" + ShimLogic.escapeJsonString(mode)
+                + "\",\"matched\":false,\"elapsed_ms\":" + elapsed
+                + ",\"error\":\"" + ShimLogic.escapeJsonString(safe) + "\"}";
+        return new WaitOutcome(false, code, safe, json);
+    }
+
+    private static String semanticResolveErrorCode(String code) {
+        return "ref_vanished".equals(code) ? "stale_ref" : code;
+    }
+
+    // ---------- HYD1_RPC_SEMANTIC_ACTION (17) ----------
+
+    private static final class SemanticOutcome {
+        final boolean ok;
+        final boolean dispatched;
+        final String code;
+        final String error;
+        final String json;
+
+        SemanticOutcome(boolean ok, boolean dispatched, String code, String error, String json) {
+            this.ok = ok;
+            this.dispatched = dispatched;
+            this.code = code;
+            this.error = error;
+            this.json = json;
+        }
+    }
+
+    private RpcOutcome handleSemanticAction(ShimLogic.SemanticActionReq req, BooleanSupplier cancelled) {
+        long startMs = SystemClock.elapsedRealtime();
+        long lockDeadlineMs = startMs + ShimLogic.DEFAULT_MUTATION_LOCK_TIMEOUT_MS;
+        String lockErr = ShimLogic.acquireLockWithDeadline(
+                mutationLock, lockDeadlineMs, SystemClock::elapsedRealtime, () -> isCancelled(cancelled));
+        if (lockErr != null) {
+            String code = "cancelled".equals(lockErr) ? cancelCode() : lockErr;
+            String msg = "cancelled".equals(lockErr) ? cancelMessage() : "mutation lock timeout";
+            return RpcOutcome.okJson(semanticError(req.action, code, false, startMs, 0, msg).json);
+        }
+        try {
+            return RpcOutcome.okJson(executeSemanticActionLocked(req, 0L, cancelled).json);
+        } finally {
+            mutationLock.unlock();
+        }
+    }
+
+    private static boolean supportsSetText(AccessibilityNodeInfo node) {
+        if (node == null) {
+            return false;
+        }
+        List<AccessibilityNodeInfo.AccessibilityAction> actions = node.getActionList();
+        if (actions != null) {
+            for (AccessibilityNodeInfo.AccessibilityAction action : actions) {
+                if (action != null && action.getId() == AccessibilityNodeInfo.ACTION_SET_TEXT) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private SemanticOutcome executeSemanticActionLocked(ShimLogic.SemanticActionReq req,
+                                                        long deadlineOverrideMs,
+                                                        BooleanSupplier cancelled) {
+        long startMs = SystemClock.elapsedRealtime();
+        boolean dispatched = false;
+        if (isCancelled(cancelled)) {
+            return semanticError(req.action, cancelCode(), false, startMs, 0, cancelMessage());
+        }
+        if (deadlineOverrideMs > 0L && startMs >= deadlineOverrideMs) {
+            return semanticError(req.action, "timeout", false, startMs, 0,
+                    "batch deadline exceeded before " + req.action);
+        }
+        AcquiredUi acquired = acquireUiAutomation();
+        if (acquired == null) {
+            return semanticError(req.action, "rpc_failed", false, startMs, 0, "daemon shutting down");
+        }
+        try {
+            BinderShim.DisplayInfo d = BinderShim.displayManager().getDisplayInfo(req.displayId);
+            int displayW = d != null ? d.width : 0;
+            int displayH = d != null ? d.height : 0;
+            switch (req.action) {
+                case "tap": {
+                    ResolveResult res = resolveLiveSelector(req.displayId, req.selector, false, acquired.fresh);
+                    if (!res.ok) {
+                        return semanticError(req.action, semanticResolveErrorCode(res.code), false, startMs, 0, res.error);
+                    }
+                    if (isCancelled(cancelled)) {
+                        return semanticError(req.action, cancelCode(), false, startMs, 0, cancelMessage());
+                    }
+                    if (deadlineOverrideMs > 0L && SystemClock.elapsedRealtime() >= deadlineOverrideMs) {
+                        return semanticError(req.action, "timeout", false, startMs, 0,
+                                "batch deadline exceeded before tap");
+                    }
+                    if (res.match.snapshotId != null
+                            && !snapshotCache.isLatest(req.displayId, res.match.snapshotId)) {
+                        return semanticError(req.action, "stale_ref", false, startMs, 0,
+                                "snapshot '" + res.match.snapshotId + "' became stale before tap");
+                    }
+                    int cx = clampCoord(res.match.centerX(), displayW);
+                    int cy = clampCoord(res.match.centerY(), displayH);
+                    synchronized (inputLock) {
+                        if (isCancelled(cancelled)) {
+                            return semanticError(req.action, cancelCode(), false, startMs, 0, cancelMessage());
+                        }
+                        if (deadlineOverrideMs > 0L && SystemClock.elapsedRealtime() >= deadlineOverrideMs) {
+                            return semanticError(req.action, "timeout", false, startMs, 0,
+                                    "batch deadline exceeded before tap");
+                        }
+                        dispatched = true;
+                        String err = performTapLocked(cx, cy, req.displayId);
+                        if (err != null) {
+                            return semanticError(req.action, "rpc_failed", true, startMs, 0, err);
+                        }
+                    }
+                    return semanticOk(req.action, true, startMs, 0, res.match.toTargetJson(displayW, displayH));
+                }
+                case "long_press": {
+                    ResolveResult res = resolveLiveSelector(req.displayId, req.selector, false, acquired.fresh);
+                    if (!res.ok) {
+                        return semanticError(req.action, semanticResolveErrorCode(res.code), false, startMs, 0, res.error);
+                    }
+                    long rem = deadlineOverrideMs > 0L
+                            ? (deadlineOverrideMs - SystemClock.elapsedRealtime()) : Long.MAX_VALUE;
+                    String budgetErr = ShimLogic.checkGestureBudget(
+                            rem, req.durationMs, deadlineOverrideMs > 0L, isCancelled(cancelled));
+                    if (budgetErr != null) {
+                        String errCode = "cancelled".equals(budgetErr) ? cancelCode() : "timeout";
+                        String errMsg = "cancelled".equals(budgetErr)
+                                ? cancelMessage() : "insufficient deadline budget for long_press";
+                        return semanticError(req.action, errCode, false, startMs, 0, errMsg);
+                    }
+                    if (res.match.snapshotId != null
+                            && !snapshotCache.isLatest(req.displayId, res.match.snapshotId)) {
+                        return semanticError(req.action, "stale_ref", false, startMs, 0,
+                                "snapshot '" + res.match.snapshotId + "' became stale before long_press");
+                    }
+                    int cx = clampCoord(res.match.centerX(), displayW);
+                    int cy = clampCoord(res.match.centerY(), displayH);
+                    synchronized (inputLock) {
+                        long remLocked = deadlineOverrideMs > 0L
+                                ? (deadlineOverrideMs - SystemClock.elapsedRealtime()) : Long.MAX_VALUE;
+                        String lockedBudgetErr = ShimLogic.checkGestureBudget(
+                                remLocked, req.durationMs, deadlineOverrideMs > 0L, isCancelled(cancelled));
+                        if (lockedBudgetErr != null) {
+                            String errCode = "cancelled".equals(lockedBudgetErr) ? cancelCode() : "timeout";
+                            String errMsg = "cancelled".equals(lockedBudgetErr)
+                                    ? cancelMessage() : "insufficient deadline budget for long_press";
+                            return semanticError(req.action, errCode, false, startMs, 0, errMsg);
+                        }
+                        dispatched = true;
+                        String err = performLongPressLocked(cx, cy, req.durationMs, req.displayId,
+                                deadlineOverrideMs, cancelled);
+                        if (err != null) {
+                            String errCode = "timeout".equals(err) ? "timeout"
+                                    : ("cancelled".equals(err) ? cancelCode() : "rpc_failed");
+                            return semanticError(req.action, errCode, true, startMs, 0, err);
+                        }
+                    }
+                    return semanticOk(req.action, true, startMs, 0, res.match.toTargetJson(displayW, displayH));
+                }
+                case "fill": {
+                    ResolveResult res = resolveLiveSelector(req.displayId, req.selector, true, acquired.fresh);
+                    if (!res.ok) {
+                        return semanticError(req.action, semanticResolveErrorCode(res.code), false, startMs, 0, res.error);
+                    }
+                    final LiveNodeMatch match = res.match;
+                    final AccessibilityNodeInfo fillNode = match.node;
+                    final boolean canSetText = supportsSetText(fillNode);
+                    final int cx = clampCoord(match.centerX(), displayW);
+                    final int cy = clampCoord(match.centerY(), displayH);
+                    final KeyEvent[][] preparedEvents = new KeyEvent[1][];
+                    BooleanSupplier refStillValid = (match.snapshotId != null)
+                            ? () -> snapshotCache.isLatest(req.displayId, match.snapshotId)
+                            : null;
+                    ShimLogic.FillOutcome fillOut;
+                    try {
+                        fillOut = ShimLogic.executeFill(
+                                canSetText,
+                                match.focused,
+                                req.clear,
+                                match.showingHint,
+                                match.text,
+                                req.value,
+                                deadlineOverrideMs,
+                                SystemClock::elapsedRealtime,
+                                () -> isCancelled(cancelled),
+                                refStillValid,
+                                new ShimLogic.FillOps() {
+                                    @Override
+                                    public void focus() {
+                                        fillNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+                                    }
+
+                                    @Override
+                                    public boolean setText(String targetText) {
+                                        Bundle args = new Bundle();
+                                        args.putCharSequence(
+                                                AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                                                targetText);
+                                        return fillNode.performAction(
+                                                AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+                                    }
+
+                                    @Override
+                                    public String checkFallbackTextMappable(String value) {
+                                        synchronized (inputLock) {
+                                            KeyEvent[] evs = prepareTextEventsLocked(value);
+                                            if (evs == null) {
+                                                return "unmappable character in text";
+                                            }
+                                            preparedEvents[0] = evs;
+                                            return null;
+                                        }
+                                    }
+
+                                    @Override
+                                    public String tap() {
+                                        synchronized (inputLock) {
+                                            return performTapLocked(cx, cy, req.displayId);
+                                        }
+                                    }
+
+                                    @Override
+                                    public String selectAllAndDelete() {
+                                        synchronized (inputLock) {
+                                            if (!injectKeyChordLocked(KeyEvent.KEYCODE_A,
+                                                    KeyEvent.META_CTRL_ON, req.displayId)) {
+                                                return "injectInputEvent rejected select-all";
+                                            }
+                                            if (!BinderShim.pressReleaseKey(KeyEvent.KEYCODE_DEL,
+                                                    req.displayId, BinderShim.INJECT_ASYNC)) {
+                                                return "injectInputEvent rejected delete";
+                                            }
+                                            return null;
+                                        }
+                                    }
+
+                                    @Override
+                                    public String injectText(String value) {
+                                        synchronized (inputLock) {
+                                            KeyEvent[] evs = preparedEvents[0];
+                                            if (evs == null) {
+                                                evs = prepareTextEventsLocked(value);
+                                            }
+                                            if (evs == null) {
+                                                return "unmappable character in text";
+                                            }
+                                            return injectPreparedEventsLocked(evs, req.displayId);
+                                        }
+                                    }
+                                });
+                    } finally {
+                        if (match.node != null) {
+                            recycleQuietly(match.node);
+                            match.node = null;
+                        }
+                    }
+                    dispatched = fillOut.dispatched;
+                    if (fillOut.ok) {
+                        return semanticOk(req.action, fillOut.dispatched, startMs, 0,
+                                match.toTargetJson(displayW, displayH));
+                    }
+                    String errCode = (closed && "cancelled".equals(fillOut.code)) ? "rpc_failed" : fillOut.code;
+                    String errMsg = (closed && "cancelled".equals(fillOut.code))
+                            ? "daemon shutting down" : fillOut.error;
+                    return semanticError(req.action, errCode, fillOut.dispatched, startMs, 0, errMsg);
+                }
+                case "scroll_to": {
+                    ResolveResult initial = resolveLiveSelector(req.displayId, req.selector, false, acquired.fresh);
+                    if (initial.ok) {
+                        return semanticOk(req.action, false, startMs, 0,
+                                initial.match.toTargetJson(displayW, displayH));
+                    }
+                    String initCode = semanticResolveErrorCode(initial.code);
+                    if ("stale_ref".equals(initCode) || "rpc_failed".equals(initCode)) {
+                        return semanticError(req.action, initCode, false, startMs, 0, initial.error);
+                    }
+                    if (displayW <= 0 || displayH <= 0) {
+                        return semanticError(req.action, "rpc_failed", false, startMs, 0,
+                                "display dimensions unavailable for scroll_to");
+                    }
+                    int x1;
+                    int y1;
+                    int x2;
+                    int y2;
+                    switch (req.direction) {
+                        case "down":
+                            x1 = displayW / 2; y1 = (displayH * 3) / 4;
+                            x2 = displayW / 2; y2 = displayH / 4;
+                            break;
+                        case "up":
+                            x1 = displayW / 2; y1 = displayH / 4;
+                            x2 = displayW / 2; y2 = (displayH * 3) / 4;
+                            break;
+                        case "right":
+                            x1 = (displayW * 3) / 4; y1 = displayH / 2;
+                            x2 = displayW / 4; y2 = displayH / 2;
+                            break;
+                        case "left":
+                            x1 = displayW / 4; y1 = displayH / 2;
+                            x2 = (displayW * 3) / 4; y2 = displayH / 2;
+                            break;
+                        default:
+                            return semanticError(req.action, "invalid_config", false, startMs, 0,
+                                    "unsupported direction: " + req.direction);
+                    }
+                    ShimLogic.WaitReq settleReq = new ShimLogic.WaitReq(
+                            "idle", req.displayId, SCROLL_TO_SETTLE_TIMEOUT_MS,
+                            SCROLL_TO_SETTLE_QUIET_MS, "present", null, null);
+                    int performed = 0;
+                    for (int s = 1; s <= req.maxScrolls; s++) {
+                        long rem = deadlineOverrideMs > 0L
+                                ? (deadlineOverrideMs - SystemClock.elapsedRealtime()) : Long.MAX_VALUE;
+                        String budgetErr = ShimLogic.checkGestureBudget(
+                                rem, SCROLL_TO_SWIPE_DURATION_MS, deadlineOverrideMs > 0L, isCancelled(cancelled));
+                        if (budgetErr != null) {
+                            String errCode = "cancelled".equals(budgetErr) ? cancelCode() : "timeout";
+                            String errMsg = "cancelled".equals(budgetErr)
+                                    ? cancelMessage() : "insufficient deadline budget during scroll_to";
+                            return semanticError(req.action, errCode, dispatched, startMs, performed, errMsg);
+                        }
+                        synchronized (inputLock) {
+                            long remLocked = deadlineOverrideMs > 0L
+                                    ? (deadlineOverrideMs - SystemClock.elapsedRealtime()) : Long.MAX_VALUE;
+                            String lockedBudgetErr = ShimLogic.checkGestureBudget(
+                                    remLocked, SCROLL_TO_SWIPE_DURATION_MS,
+                                    deadlineOverrideMs > 0L, isCancelled(cancelled));
+                            if (lockedBudgetErr != null) {
+                                String errCode = "cancelled".equals(lockedBudgetErr) ? cancelCode() : "timeout";
+                                String errMsg = "cancelled".equals(lockedBudgetErr)
+                                        ? cancelMessage() : "insufficient deadline budget during scroll_to";
+                                return semanticError(req.action, errCode, dispatched, startMs, performed, errMsg);
+                            }
+                            dispatched = true;
+                            performed = s;
+                            String swipeErr = performSwipeLocked(x1, y1, x2, y2,
+                                    SCROLL_TO_SWIPE_DURATION_MS, req.displayId, deadlineOverrideMs, cancelled);
+                            if (swipeErr != null) {
+                                String errCode = "timeout".equals(swipeErr) ? "timeout"
+                                        : ("cancelled".equals(swipeErr) ? cancelCode() : "rpc_failed");
+                                String errMsg = "timeout".equals(swipeErr)
+                                        ? "batch deadline exceeded during scroll_to"
+                                        : ("cancelled".equals(swipeErr) ? cancelMessage() : swipeErr);
+                                return semanticError(req.action, errCode, true, startMs, performed, errMsg);
+                            }
+                        }
+                        executeWait(settleReq, deadlineOverrideMs, cancelled);
+                        if (isCancelled(cancelled)) {
+                            return semanticError(req.action, cancelCode(), true, startMs, performed, cancelMessage());
+                        }
+                        ResolveResult check = resolveLiveSelector(req.displayId, req.selector, false, false);
+                        if (check.ok) {
+                            return semanticOk(req.action, true, startMs, performed,
+                                    check.match.toTargetJson(displayW, displayH));
+                        }
+                        String checkCode = semanticResolveErrorCode(check.code);
+                        if ("stale_ref".equals(checkCode) || "rpc_failed".equals(checkCode)) {
+                            return semanticError(req.action, checkCode, true, startMs, performed, check.error);
+                        }
+                    }
+                    return semanticError(req.action, "not_found", true, startMs, performed,
+                            "target not found after " + performed + " scrolls");
+                }
+                default:
+                    return semanticError(req.action, "invalid_config", false, startMs, 0,
+                            "unsupported semantic action: " + req.action);
+            }
+        } catch (Throwable t) {
+            String msg = t.getMessage();
+            String safe = (msg != null && !msg.isEmpty()) ? msg : t.getClass().getSimpleName();
+            return semanticError(req.action, "rpc_failed", dispatched, startMs, 0, safe);
+        } finally {
+            releaseUiAutomation();
+        }
+    }
+
+    private static SemanticOutcome semanticOk(String action, boolean dispatched, long startMs,
+                                              int scrolls, String targetJson) {
+        long elapsed = Math.max(0L, SystemClock.elapsedRealtime() - startMs);
+        String json = "{\"ok\":true,\"dispatched\":" + dispatched
+                + ",\"action\":\"" + ShimLogic.escapeJsonString(action)
+                + "\",\"elapsed_ms\":" + elapsed
+                + ",\"scrolls\":" + scrolls
+                + ",\"target\":" + targetJson + "}";
+        return new SemanticOutcome(true, dispatched, null, null, json);
+    }
+
+    private static SemanticOutcome semanticError(String action, String code, boolean dispatched,
+                                                 long startMs, int scrolls, String error) {
+        long elapsed = Math.max(0L, SystemClock.elapsedRealtime() - startMs);
+        String safe = (error != null && !error.isEmpty()) ? error : code;
+        String json = "{\"ok\":false,\"code\":\"" + ShimLogic.escapeJsonString(code)
+                + "\",\"dispatched\":" + dispatched
+                + ",\"action\":\"" + ShimLogic.escapeJsonString(action)
+                + "\",\"scrolls\":" + scrolls
+                + ",\"elapsed_ms\":" + elapsed
+                + ",\"error\":\"" + ShimLogic.escapeJsonString(safe) + "\"}";
+        return new SemanticOutcome(false, dispatched, code, safe, json);
+    }
+
+    // ---------- HYD1_RPC_BATCH (18) ----------
+
+    private RpcOutcome handleBatch(ShimLogic.BatchReq req, BooleanSupplier cancelled) {
+        long startMs = SystemClock.elapsedRealtime();
+        long deadlineMs = startMs + req.timeoutMs;
+        boolean needMutationLock = ShimLogic.batchContainsMutation(req);
+        boolean lockHeld = false;
+        if (needMutationLock) {
+            String lockErr = ShimLogic.acquireLockWithDeadline(
+                    mutationLock, deadlineMs, SystemClock::elapsedRealtime, () -> isCancelled(cancelled));
+            if (lockErr != null) {
+                String code = "cancelled".equals(lockErr) ? cancelCode() : "timeout";
+                String msg = "cancelled".equals(lockErr)
+                        ? cancelMessage() : "batch deadline exceeded waiting for mutation lock";
+                long elapsed = Math.max(0L, SystemClock.elapsedRealtime() - startMs);
+                return RpcOutcome.okJson(structuredErrorJson(code, false, elapsed, msg));
+            }
+            lockHeld = true;
+        }
+        try {
+            return executeBatchLocked(req, startMs, deadlineMs, cancelled);
+        } finally {
+            if (lockHeld) {
+                mutationLock.unlock();
+            }
+        }
+    }
+
+    private RpcOutcome executeBatchLocked(ShimLogic.BatchReq req, long startMs, long deadlineMs,
+                                          BooleanSupplier cancelled) {
+        boolean anyDispatched = false;
+        int failedStep = -1;
+        String failCode = null;
+        String failError = null;
+        StringBuilder stepsJson = new StringBuilder(512);
+        ShimLogic.BatchResponseBudget budget =
+                new ShimLogic.BatchResponseBudget(ShimLogic.BATCH_STEPS_BYTE_BUDGET);
+
+        for (int i = 0; i < req.steps.size(); i++) {
+            ShimLogic.BatchStep step = req.steps.get(i);
+            long stepStartMs = SystemClock.elapsedRealtime();
+            boolean stepOk = false;
+            boolean[] stepDispatchedRef = new boolean[]{false};
+            String[] stepCodeOverride = new String[]{null};
+            String stepCode = null;
+            String stepError = null;
+            String stepResultJson = null;
+
+            if (isCancelled(cancelled)) {
+                stepCode = cancelCode();
+                stepError = cancelMessage();
+            } else if (stepStartMs >= deadlineMs) {
+                stepCode = "timeout";
+                stepError = "batch deadline exceeded before step " + i;
+            } else {
+                try {
+                    switch (step.op) {
+                        case "tap":
+                        case "swipe":
+                        case "key":
+                        case "text": {
+                            RpcOutcome inOut = handleInputLocked(
+                                    step.inputReq, deadlineMs, cancelled, stepDispatchedRef, stepCodeOverride);
+                            if (inOut.status == 0) {
+                                stepOk = true;
+                                stepResultJson = new String(inOut.payload, StandardCharsets.UTF_8);
+                            } else {
+                                String payloadStr = new String(inOut.payload, StandardCharsets.UTF_8);
+                                if (stepCodeOverride[0] != null) {
+                                    stepCode = stepCodeOverride[0];
+                                    stepError = payloadStr;
+                                } else if ("timeout".equals(payloadStr)) {
+                                    stepCode = "timeout";
+                                    stepError = "batch deadline exceeded during " + step.op;
+                                } else if ("cancelled".equals(payloadStr)) {
+                                    stepCode = cancelCode();
+                                    stepError = cancelMessage();
+                                } else {
+                                    stepCode = outcomeErrorCode(inOut.status);
+                                    stepError = payloadStr;
+                                }
+                            }
+                            break;
+                        }
+                        case "semantic": {
+                            SemanticOutcome sem = executeSemanticActionLocked(
+                                    step.semanticReq, deadlineMs, cancelled);
+                            stepDispatchedRef[0] = sem.dispatched;
+                            stepOk = sem.ok;
+                            stepCode = sem.code;
+                            stepError = sem.error;
+                            stepResultJson = sem.json;
+                            break;
+                        }
+                        case "open": {
+                            RpcOutcome openOut = handleOpenUrlLocked(
+                                    step.openUrlReq, deadlineMs, cancelled, stepDispatchedRef, stepCodeOverride);
+                            if (openOut.status == 0) {
+                                stepOk = true;
+                                stepResultJson = new String(openOut.payload, StandardCharsets.UTF_8);
+                            } else {
+                                stepCode = stepCodeOverride[0] != null
+                                        ? stepCodeOverride[0] : outcomeErrorCode(openOut.status);
+                                stepError = new String(openOut.payload, StandardCharsets.UTF_8);
+                            }
+                            break;
+                        }
+                        case "launch": {
+                            RpcOutcome launchOut = handleLaunchAppLocked(
+                                    step.launchAppReq, deadlineMs, cancelled, stepDispatchedRef, stepCodeOverride);
+                            if (launchOut.status == 0) {
+                                stepOk = true;
+                                stepResultJson = new String(launchOut.payload, StandardCharsets.UTF_8);
+                            } else {
+                                stepCode = stepCodeOverride[0] != null
+                                        ? stepCodeOverride[0] : outcomeErrorCode(launchOut.status);
+                                stepError = new String(launchOut.payload, StandardCharsets.UTF_8);
+                            }
+                            break;
+                        }
+                        case "wait": {
+                            WaitOutcome waitOut = executeWait(step.waitReq, deadlineMs, cancelled);
+                            stepOk = waitOut.ok;
+                            stepCode = waitOut.code;
+                            stepError = waitOut.error;
+                            stepResultJson = waitOut.json;
+                            break;
+                        }
+                        case "ui": {
+                            RpcOutcome uiOut = handleUiTree(step.uiTreeReq);
+                            if (uiOut.status == 0) {
+                                stepOk = true;
+                                stepResultJson = new String(uiOut.payload, StandardCharsets.UTF_8);
+                            } else {
+                                stepCode = outcomeErrorCode(uiOut.status);
+                                stepError = new String(uiOut.payload, StandardCharsets.UTF_8);
+                            }
+                            break;
+                        }
+                        case "shot": {
+                            RpcOutcome snapOut = handleSnapshot(step.snapshotReq);
+                            if (snapOut.status == 0 && snapOut.payload.length >= ShimLogic.HYD1_SNAP_HEADER_LEN) {
+                                int w = ShimLogic.getI32Be(snapOut.payload, 0);
+                                int h = ShimLogic.getI32Be(snapOut.payload, 4);
+                                int fmtCode = snapOut.payload[8] & 0xFF;
+                                int imgLen = snapOut.payload.length - ShimLogic.HYD1_SNAP_HEADER_LEN;
+                                long estB64Len = ((long) imgLen + 2L) / 3L * 4L;
+                                if (estB64Len + 256L > budget.remaining()) {
+                                    stepCode = "response_too_large";
+                                    stepError = "batch response exceeded "
+                                            + ShimLogic.MAX_BATCH_RESPONSE_BYTES + " byte budget";
+                                } else {
+                                    String fmtName = ShimLogic.snapshotFormatName(fmtCode);
+                                    String b64 = ShimLogic.encodeBase64(snapOut.payload,
+                                            ShimLogic.HYD1_SNAP_HEADER_LEN, imgLen);
+                                    stepOk = true;
+                                    stepResultJson = "{\"width\":" + w
+                                            + ",\"height\":" + h
+                                            + ",\"format\":\"" + fmtName
+                                            + "\",\"bytes\":" + imgLen
+                                            + ",\"data_b64\":\"" + b64 + "\"}";
+                                }
+                            } else {
+                                stepCode = outcomeErrorCode(snapOut.status);
+                                stepError = snapOut.status == 0
+                                        ? "truncated snapshot payload"
+                                        : new String(snapOut.payload, StandardCharsets.UTF_8);
+                            }
+                            break;
+                        }
+                        default:
+                            stepCode = "invalid_config";
+                            stepError = "unsupported batch op: " + step.op;
+                            break;
+                    }
+                } catch (Throwable t) {
+                    String msg = t.getMessage();
+                    stepCode = (t instanceof IllegalArgumentException) ? "invalid_config" : "rpc_failed";
+                    stepError = (msg != null && !msg.isEmpty()) ? msg : t.getClass().getSimpleName();
+                }
+            }
+
+            boolean stepDispatched = stepDispatchedRef[0];
+            anyDispatched |= stepDispatched;
+            long stepElapsed = Math.max(0L, SystemClock.elapsedRealtime() - stepStartMs);
+            StringBuilder stepFrag = new StringBuilder(stepResultJson != null ? stepResultJson.length() + 128 : 192);
+            if (i > 0) {
+                stepFrag.append(',');
+            }
+            stepFrag.append("{\"step_index\":").append(i)
+                    .append(",\"op\":\"").append(ShimLogic.escapeJsonString(step.op))
+                    .append("\",\"ok\":").append(stepOk)
+                    .append(",\"elapsed_ms\":").append(stepElapsed)
+                    .append(",\"dispatched\":").append(stepDispatched);
+            if (stepOk) {
+                if (stepResultJson != null) {
+                    stepFrag.append(",\"result\":").append(stepResultJson);
+                }
+            } else {
+                String safeCode = (stepCode != null && !stepCode.isEmpty()) ? stepCode : "rpc_failed";
+                String safeErr = (stepError != null && !stepError.isEmpty()) ? stepError : safeCode;
+                stepFrag.append(",\"code\":\"").append(ShimLogic.escapeJsonString(safeCode))
+                        .append("\",\"error\":\"").append(ShimLogic.escapeJsonString(safeErr)).append('"');
+                failedStep = i;
+                failCode = safeCode;
+                failError = safeErr;
+            }
+            stepFrag.append('}');
+
+            String fragStr = stepFrag.toString();
+            if (stepOk && !budget.tryAppendUtf8(stepsJson, fragStr)) {
+                stepOk = false;
+                failedStep = i;
+                failCode = "response_too_large";
+                failError = "batch response exceeded " + ShimLogic.MAX_BATCH_RESPONSE_BYTES + " byte budget";
+                StringBuilder overflowFrag = new StringBuilder(192);
+                if (i > 0) {
+                    overflowFrag.append(',');
+                }
+                overflowFrag.append("{\"step_index\":").append(i)
+                            .append(",\"op\":\"").append(ShimLogic.escapeJsonString(step.op))
+                            .append("\",\"ok\":false,\"elapsed_ms\":").append(stepElapsed)
+                            .append(",\"dispatched\":").append(stepDispatched)
+                            .append(",\"code\":\"response_too_large\",\"error\":\"")
+                            .append(ShimLogic.escapeJsonString(failError)).append("\"}");
+                stepsJson.append(overflowFrag);
+                break;
+            } else if (!stepOk) {
+                stepsJson.append(fragStr);
+                break;
+            }
+        }
+
+        int stepsBytes = stepsJson.toString().getBytes(StandardCharsets.UTF_8).length;
+        String errorUiJson = null;
+        String errorShotB64 = null;
+        if (failedStep >= 0) {
+            final int[] remBudget = new int[]{Math.max(0, ShimLogic.MAX_BATCH_RESPONSE_BYTES - stepsBytes - 1024)};
+            final String[] uiHolder = new String[]{null};
+            final String[] shotHolder = new String[]{null};
+            ShimLogic.runCaptureOnError(
+                    req.captureOnError,
+                    deadlineMs,
+                    SystemClock::elapsedRealtime,
+                    () -> isCancelled(cancelled),
+                    new ShimLogic.ErrorDiagnosticOps() {
+                        @Override
+                        public void captureUi() {
+                            try {
+                                RpcOutcome uiOut = handleUiTree(
+                                        new ShimLogic.UiTreeReq(req.displayId, 48, ERROR_UI_MAX_NODES, false, true));
+                                if (uiOut.status == 0
+                                        && ShimLogic.shouldCaptureOnError(true, deadlineMs,
+                                                SystemClock::elapsedRealtime, () -> isCancelled(cancelled))) {
+                                    String candidate = new String(uiOut.payload, StandardCharsets.UTF_8);
+                                    int uiBytes = candidate.getBytes(StandardCharsets.UTF_8).length + 16;
+                                    if (uiBytes <= remBudget[0]) {
+                                        uiHolder[0] = candidate;
+                                        remBudget[0] -= uiBytes;
+                                    }
+                                }
+                            } catch (Throwable ignored) {}
+                        }
+
+                        @Override
+                        public void captureShot() {
+                            if (remBudget[0] <= 64) {
+                                return;
+                            }
+                            try {
+                                RpcOutcome snapOut = handleSnapshot(new ShimLogic.SnapshotReq(
+                                        req.displayId, ShimLogic.HYD1_SNAP_FMT_JPEG, 75, 720, null));
+                                if (snapOut.status == 0
+                                        && snapOut.payload.length > ShimLogic.HYD1_SNAP_HEADER_LEN
+                                        && ShimLogic.shouldCaptureOnError(true, deadlineMs,
+                                                SystemClock::elapsedRealtime, () -> isCancelled(cancelled))) {
+                                    int imgLen = snapOut.payload.length - ShimLogic.HYD1_SNAP_HEADER_LEN;
+                                    long estB64Len = ((long) imgLen + 2L) / 3L * 4L;
+                                    if (estB64Len + 32L <= remBudget[0]) {
+                                        shotHolder[0] = ShimLogic.encodeBase64(snapOut.payload,
+                                                ShimLogic.HYD1_SNAP_HEADER_LEN, imgLen);
+                                    }
+                                }
+                            } catch (Throwable ignored) {}
+                        }
+                    });
+            errorUiJson = uiHolder[0];
+            errorShotB64 = shotHolder[0];
+        }
+
+        long totalElapsed = Math.max(0L, SystemClock.elapsedRealtime() - startMs);
+        StringBuilder out = new StringBuilder(stepsJson.length()
+                + (errorUiJson != null ? errorUiJson.length() : 0)
+                + (errorShotB64 != null ? errorShotB64.length() : 0)
+                + 192);
+        out.append("{\"ok\":").append(failedStep < 0)
+           .append(",\"dispatched\":").append(anyDispatched)
+           .append(",\"elapsed_ms\":").append(totalElapsed)
+           .append(",\"steps\":[").append(stepsJson).append(']');
+        if (failedStep >= 0) {
+            out.append(",\"failed_step\":").append(failedStep)
+               .append(",\"code\":\"").append(ShimLogic.escapeJsonString(failCode))
+               .append("\",\"error\":\"").append(ShimLogic.escapeJsonString(failError)).append('"');
+            if (errorUiJson != null) {
+                out.append(",\"error_ui\":").append(errorUiJson);
+            }
+            if (errorShotB64 != null) {
+                out.append(",\"error_shot_b64\":\"").append(errorShotB64).append('"');
+            }
+        }
+        out.append('}');
+        return RpcOutcome.okJson(out.toString());
+    }
+
+    private static String outcomeErrorCode(int status) {
+        if (status == ShimLogic.HYD1_ERR_INVALID_CONFIG) {
+            return "invalid_config";
+        }
+        if (status == ShimLogic.HYD1_ERR_DISPLAY_GONE) {
+            return "display_gone";
+        }
+        return "rpc_failed";
+    }
+
     // ---------- HYD1_RPC_INPUT (12) ----------
 
-    private RpcOutcome handleInput(ShimLogic.InputReq req) {
+    private RpcOutcome handleInput(ShimLogic.InputReq req, BooleanSupplier cancelled) {
+        long lockDeadlineMs = SystemClock.elapsedRealtime() + ShimLogic.DEFAULT_MUTATION_LOCK_TIMEOUT_MS;
+        String lockErr = ShimLogic.acquireLockWithDeadline(
+                mutationLock, lockDeadlineMs, SystemClock::elapsedRealtime, () -> isCancelled(cancelled));
+        if (lockErr != null) {
+            return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED,
+                    "cancelled".equals(lockErr) ? cancelMessage() : "mutation lock timeout");
+        }
+        try {
+            return handleInputLocked(req, 0L, cancelled, new boolean[]{false}, new String[]{null});
+        } finally {
+            mutationLock.unlock();
+        }
+    }
+
+    private RpcOutcome handleInputLocked(ShimLogic.InputReq req, long deadlineOverrideMs,
+                                         BooleanSupplier cancelled, boolean[] dispatchedOut,
+                                         String[] codeOut) {
+        if (isCancelled(cancelled)) {
+            codeOut[0] = cancelCode();
+            return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, cancelMessage());
+        }
+        if (deadlineOverrideMs > 0L && SystemClock.elapsedRealtime() >= deadlineOverrideMs) {
+            codeOut[0] = "timeout";
+            return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, "timeout");
+        }
         synchronized (inputLock) {
+            if (isCancelled(cancelled)) {
+                codeOut[0] = cancelCode();
+                return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, cancelMessage());
+            }
+            if (deadlineOverrideMs > 0L && SystemClock.elapsedRealtime() >= deadlineOverrideMs) {
+                codeOut[0] = "timeout";
+                return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, "timeout");
+            }
             switch (req.kind) {
                 case "tap": {
-                    long downTime = SystemClock.uptimeMillis();
-                    if (!injectTouch(downTime, downTime, MotionEvent.ACTION_DOWN, req.x, req.y, req.displayId)) {
-                        return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, "injectInputEvent rejected by Android");
-                    }
-                    if (!injectTouch(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, req.x, req.y, req.displayId)) {
-                        return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, "injectInputEvent rejected by Android");
+                    dispatchedOut[0] = true;
+                    String err = performTapLocked(req.x, req.y, req.displayId);
+                    if (err != null) {
+                        return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, err);
                     }
                     return RpcOutcome.okJson("{\"ok\":true}");
                 }
                 case "swipe": {
-                    if (closed || Thread.currentThread().isInterrupted()) {
-                        return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, "daemon shutting down");
+                    long rem = deadlineOverrideMs > 0L
+                            ? (deadlineOverrideMs - SystemClock.elapsedRealtime()) : Long.MAX_VALUE;
+                    String budgetErr = ShimLogic.checkGestureBudget(
+                            rem, req.durationMs, deadlineOverrideMs > 0L, isCancelled(cancelled));
+                    if (budgetErr != null) {
+                        codeOut[0] = "cancelled".equals(budgetErr) ? cancelCode() : "timeout";
+                        String msg = "cancelled".equals(budgetErr) ? cancelMessage() : "timeout";
+                        return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, msg);
                     }
-                    long startMs = SystemClock.uptimeMillis();
-                    int steps = Math.max(1, (req.durationMs + 15) / 16);
-                    if (!injectTouch(startMs, startMs, MotionEvent.ACTION_DOWN, req.x1, req.y1, req.displayId)) {
-                        return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, "injectInputEvent rejected by Android");
-                    }
-                    boolean sentUp = false;
-                    boolean aborted = false;
-                    float lastX = req.x1;
-                    float lastY = req.y1;
-                    try {
-                        for (int i = 1; i <= steps; i++) {
-                            if (closed || Thread.currentThread().isInterrupted()) {
-                                aborted = true;
-                                break;
-                            }
-                            long targetMs = startMs + ((long) req.durationMs * i) / steps;
-                            synchronized (swipeCancelLock) {
-                                while (!closed && !Thread.currentThread().isInterrupted()) {
-                                    long waitMs = targetMs - SystemClock.uptimeMillis();
-                                    if (waitMs <= 0L) {
-                                        break;
-                                    }
-                                    try {
-                                        swipeCancelLock.wait(Math.min(waitMs, 25L));
-                                    } catch (InterruptedException e) {
-                                        Thread.currentThread().interrupt();
-                                        aborted = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            if (aborted || closed || Thread.currentThread().isInterrupted()) {
-                                aborted = true;
-                                break;
-                            }
-                            float frac = (float) i / (float) steps;
-                            float x = req.x1 + (req.x2 - req.x1) * frac;
-                            float y = req.y1 + (req.y2 - req.y1) * frac;
-                            lastX = x;
-                            lastY = y;
-                            int action = (i == steps) ? MotionEvent.ACTION_UP : MotionEvent.ACTION_MOVE;
-                            if (!injectTouch(startMs, SystemClock.uptimeMillis(), action, x, y, req.displayId)) {
-                                return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED,
-                                        "injectInputEvent rejected by Android");
-                            }
-                            if (i == steps) {
-                                sentUp = true;
-                            }
+                    dispatchedOut[0] = true;
+                    String err = performSwipeLocked(req.x1, req.y1, req.x2, req.y2,
+                            req.durationMs, req.displayId, deadlineOverrideMs, cancelled);
+                    if (err != null) {
+                        if ("timeout".equals(err)) {
+                            codeOut[0] = "timeout";
+                        } else if ("cancelled".equals(err)) {
+                            codeOut[0] = cancelCode();
                         }
-                    } finally {
-                        if (!sentUp) {
-                            injectTouch(startMs, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP,
-                                    lastX, lastY, req.displayId);
-                        }
-                    }
-                    if (aborted) {
-                        return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, "daemon shutting down");
+                        return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, err);
                     }
                     return RpcOutcome.okJson("{\"ok\":true}");
                 }
                 case "key": {
+                    dispatchedOut[0] = true;
                     if (!BinderShim.pressReleaseKey(req.keycode, req.displayId, BinderShim.INJECT_ASYNC)) {
                         return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, "injectInputEvent rejected by Android");
                     }
                     return RpcOutcome.okJson("{\"ok\":true}");
                 }
                 case "text": {
-                    if (charMap == null) {
-                        charMap = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
-                    }
-                    KeyEvent[] events = charMap.getEvents(req.text.toCharArray());
-                    if (events == null || events.length == 0) {
-                        return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, "unmappable character in text");
-                    }
-                    for (KeyEvent ev : events) {
-                        if (ev == null) {
-                            return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, "unmappable character in text");
-                        }
-                        if (!BinderShim.injectEvent(ev, req.displayId, BinderShim.INJECT_ASYNC)) {
-                            return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED,
-                                    "injectInputEvent rejected by Android");
-                        }
+                    final KeyEvent[][] prepared = new KeyEvent[1][];
+                    ShimLogic.ActionOutcome textOut = ShimLogic.executeTextInput(
+                            req.text,
+                            deadlineOverrideMs,
+                            SystemClock::elapsedRealtime,
+                            () -> isCancelled(cancelled),
+                            new ShimLogic.TextInputOps() {
+                                @Override
+                                public boolean hasMappableEvents(String text) {
+                                    KeyEvent[] evs = prepareTextEventsLocked(text);
+                                    if (evs == null) {
+                                        return false;
+                                    }
+                                    prepared[0] = evs;
+                                    return true;
+                                }
+
+                                @Override
+                                public String injectPreparedEvents() {
+                                    dispatchedOut[0] = true;
+                                    return injectPreparedEventsLocked(prepared[0], req.displayId);
+                                }
+                            });
+                    dispatchedOut[0] = textOut.dispatched;
+                    if (!textOut.ok) {
+                        codeOut[0] = (closed && "cancelled".equals(textOut.code)) ? "rpc_failed" : textOut.code;
+                        String msg = (closed && "cancelled".equals(textOut.code))
+                                ? "daemon shutting down" : textOut.error;
+                        int errStatus = "invalid_config".equals(textOut.code)
+                                ? ShimLogic.HYD1_ERR_INVALID_CONFIG : ShimLogic.HYD1_ERR_RPC_FAILED;
+                        return RpcOutcome.err(errStatus, msg);
                     }
                     return RpcOutcome.okJson("{\"ok\":true}");
                 }
                 default:
+                    codeOut[0] = "invalid_config";
                     return RpcOutcome.err(ShimLogic.HYD1_ERR_INVALID_CONFIG, "unsupported input kind: " + req.kind);
             }
         }
+    }
+
+    private static String performTapLocked(float x, float y, int displayId) {
+        long downTime = SystemClock.uptimeMillis();
+        if (!injectTouch(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, displayId)) {
+            return "injectInputEvent rejected by Android";
+        }
+        if (!injectTouch(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x, y, displayId)) {
+            return "injectInputEvent rejected by Android";
+        }
+        return null;
+    }
+
+    private String performLongPressLocked(float x, float y, int durationMs, int displayId,
+                                          long deadlineOverrideMs, BooleanSupplier cancelled) {
+        if (isCancelled(cancelled)) {
+            return "cancelled";
+        }
+        long downTime = SystemClock.uptimeMillis();
+        if (!injectTouch(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, displayId)) {
+            return "injectInputEvent rejected by Android";
+        }
+        boolean aborted = false;
+        boolean timedOut = false;
+        boolean upOk = false;
+        try {
+            long targetMs = downTime + durationMs;
+            synchronized (swipeCancelLock) {
+                while (!isCancelled(cancelled)) {
+                    long waitMs = targetMs - SystemClock.uptimeMillis();
+                    if (waitMs <= 0L) {
+                        break;
+                    }
+                    if (deadlineOverrideMs > 0L) {
+                        long remDl = deadlineOverrideMs - SystemClock.elapsedRealtime();
+                        if (remDl <= 0L) {
+                            timedOut = true;
+                            break;
+                        }
+                        waitMs = Math.min(waitMs, remDl);
+                    }
+                    try {
+                        swipeCancelLock.wait(Math.min(waitMs, 25L));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        aborted = true;
+                        break;
+                    }
+                }
+            }
+            if (!timedOut && isCancelled(cancelled)) {
+                aborted = true;
+            }
+        } finally {
+            upOk = injectTouch(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x, y, displayId);
+        }
+        if (timedOut) {
+            return "timeout";
+        }
+        if (aborted) {
+            return "cancelled";
+        }
+        return upOk ? null : "injectInputEvent rejected by Android";
+    }
+
+    private String performSwipeLocked(int x1, int y1, int x2, int y2, int durationMs,
+                                      int displayId, long deadlineOverrideMs, BooleanSupplier cancelled) {
+        if (isCancelled(cancelled)) {
+            return "cancelled";
+        }
+        if (deadlineOverrideMs > 0L && SystemClock.elapsedRealtime() >= deadlineOverrideMs) {
+            return "timeout";
+        }
+        long startMs = SystemClock.uptimeMillis();
+        int steps = Math.max(1, (durationMs + 15) / 16);
+        if (!injectTouch(startMs, startMs, MotionEvent.ACTION_DOWN, x1, y1, displayId)) {
+            return "injectInputEvent rejected by Android";
+        }
+        boolean sentUp = false;
+        boolean aborted = false;
+        boolean timedOut = false;
+        float lastX = x1;
+        float lastY = y1;
+        try {
+            for (int i = 1; i <= steps; i++) {
+                if (isCancelled(cancelled)) {
+                    aborted = true;
+                    break;
+                }
+                if (deadlineOverrideMs > 0L && SystemClock.elapsedRealtime() >= deadlineOverrideMs) {
+                    timedOut = true;
+                    break;
+                }
+                long targetMs = startMs + ((long) durationMs * i) / steps;
+                synchronized (swipeCancelLock) {
+                    while (!isCancelled(cancelled)) {
+                        long waitMs = targetMs - SystemClock.uptimeMillis();
+                        if (waitMs <= 0L) {
+                            break;
+                        }
+                        if (deadlineOverrideMs > 0L) {
+                            long remDl = deadlineOverrideMs - SystemClock.elapsedRealtime();
+                            if (remDl <= 0L) {
+                                timedOut = true;
+                                break;
+                            }
+                            waitMs = Math.min(waitMs, remDl);
+                        }
+                        try {
+                            swipeCancelLock.wait(Math.min(waitMs, 25L));
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            aborted = true;
+                            break;
+                        }
+                    }
+                }
+                if (timedOut) {
+                    break;
+                }
+                if (aborted || isCancelled(cancelled)) {
+                    aborted = true;
+                    break;
+                }
+                float frac = (float) i / (float) steps;
+                float x = x1 + (x2 - x1) * frac;
+                float y = y1 + (y2 - y1) * frac;
+                lastX = x;
+                lastY = y;
+                int action = (i == steps) ? MotionEvent.ACTION_UP : MotionEvent.ACTION_MOVE;
+                if (!injectTouch(startMs, SystemClock.uptimeMillis(), action, x, y, displayId)) {
+                    return "injectInputEvent rejected by Android";
+                }
+                if (i == steps) {
+                    sentUp = true;
+                }
+            }
+        } finally {
+            if (!sentUp) {
+                injectTouch(startMs, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP,
+                        lastX, lastY, displayId);
+            }
+        }
+        if (timedOut) {
+            return "timeout";
+        }
+        return aborted ? "cancelled" : null;
+    }
+
+    private KeyEvent[] prepareTextEventsLocked(String text) {
+        if (text == null || text.isEmpty()) {
+            return null;
+        }
+        if (charMap == null) {
+            charMap = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
+        }
+        KeyEvent[] events = charMap.getEvents(text.toCharArray());
+        if (events == null || events.length == 0) {
+            return null;
+        }
+        for (KeyEvent ev : events) {
+            if (ev == null) {
+                return null;
+            }
+        }
+        return events;
+    }
+
+    private static String injectPreparedEventsLocked(KeyEvent[] events, int displayId) {
+        for (KeyEvent ev : events) {
+            if (!BinderShim.injectEvent(ev, displayId, BinderShim.INJECT_ASYNC)) {
+                return "injectInputEvent rejected by Android";
+            }
+        }
+        return null;
+    }
+
+    private static boolean injectKeyChordLocked(int keycode, int metaState, int displayId) {
+        long now = SystemClock.uptimeMillis();
+        KeyEvent down = new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keycode, 0, metaState);
+        if (!BinderShim.injectEvent(down, displayId, BinderShim.INJECT_ASYNC)) {
+            return false;
+        }
+        long upTime = SystemClock.uptimeMillis();
+        KeyEvent up = new KeyEvent(now, upTime, KeyEvent.ACTION_UP, keycode, 0, metaState);
+        return BinderShim.injectEvent(up, displayId, BinderShim.INJECT_ASYNC);
     }
 
     private static boolean injectTouch(long downTime, long eventTime, int action, float x, float y, int displayId) {
@@ -1081,13 +3304,39 @@ final class AgentRpcBridge {
 
     // ---------- HYD1_RPC_OPEN_URL (13) ----------
 
-    private RpcOutcome handleOpenUrl(ShimLogic.OpenUrlReq req) {
+    private RpcOutcome handleOpenUrl(ShimLogic.OpenUrlReq req, BooleanSupplier cancelled) {
+        long lockDeadlineMs = SystemClock.elapsedRealtime() + ShimLogic.DEFAULT_MUTATION_LOCK_TIMEOUT_MS;
+        String lockErr = ShimLogic.acquireLockWithDeadline(
+                mutationLock, lockDeadlineMs, SystemClock::elapsedRealtime, () -> isCancelled(cancelled));
+        if (lockErr != null) {
+            return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED,
+                    "cancelled".equals(lockErr) ? cancelMessage() : "mutation lock timeout");
+        }
+        try {
+            return handleOpenUrlLocked(req, 0L, cancelled, new boolean[]{false}, new String[]{null});
+        } finally {
+            mutationLock.unlock();
+        }
+    }
+
+    private RpcOutcome handleOpenUrlLocked(ShimLogic.OpenUrlReq req, long deadlineOverrideMs,
+                                           BooleanSupplier cancelled, boolean[] dispatchedOut,
+                                           String[] codeOut) {
         String redacted = ShimLogic.redactUrl(req.url);
         try {
             Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(req.url));
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             ActivityOptions opts = ActivityOptions.makeBasic();
             opts.setLaunchDisplayId(req.displayId);
+            if (isCancelled(cancelled)) {
+                codeOut[0] = cancelCode();
+                return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, cancelMessage());
+            }
+            if (deadlineOverrideMs > 0L && SystemClock.elapsedRealtime() >= deadlineOverrideMs) {
+                codeOut[0] = "timeout";
+                return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, "batch deadline exceeded before open");
+            }
+            dispatchedOut[0] = true;
             int rc = BinderShim.activityManager().startActivityWithResult(intent, opts.toBundle());
             if (rc >= 0) {
                 return RpcOutcome.okJson("{\"ok\":true,\"result_code\":" + rc + "}");
@@ -1106,38 +3355,82 @@ final class AgentRpcBridge {
 
     // ---------- HYD1_RPC_LAUNCH_APP (14) ----------
 
-    private RpcOutcome handleLaunchApp(ShimLogic.LaunchAppReq req) {
-        PackageManager pkgMgr = FakeContext.get().getPackageManager();
-        Intent launch = pkgMgr.getLaunchIntentForPackage(req.pkg);
-        if (launch == null) {
-            launch = pkgMgr.getLeanbackLaunchIntentForPackage(req.pkg);
-        }
-        if (launch == null) {
+    private RpcOutcome handleLaunchApp(ShimLogic.LaunchAppReq req, BooleanSupplier cancelled) {
+        long lockDeadlineMs = SystemClock.elapsedRealtime() + ShimLogic.DEFAULT_MUTATION_LOCK_TIMEOUT_MS;
+        String lockErr = ShimLogic.acquireLockWithDeadline(
+                mutationLock, lockDeadlineMs, SystemClock::elapsedRealtime, () -> isCancelled(cancelled));
+        if (lockErr != null) {
             return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED,
-                    "app not found or not launchable: " + req.pkg);
-        }
-        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        ActivityOptions opts = ActivityOptions.makeBasic();
-        opts.setLaunchDisplayId(req.displayId);
-        if (req.forceStop) {
-            if (!BinderShim.activityManager().forceStopPackageChecked(req.pkg)) {
-                return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED,
-                        "force-stop failed for " + req.pkg);
-            }
+                    "cancelled".equals(lockErr) ? cancelMessage() : "mutation lock timeout");
         }
         try {
-            int rc = BinderShim.activityManager().startActivityWithResult(launch, opts.toBundle());
-            if (rc >= 0) {
-                return RpcOutcome.okJson("{\"ok\":true,\"package\":\""
-                        + ShimLogic.escapeJsonString(req.pkg) + "\",\"result_code\":" + rc + "}");
-            }
-            return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED,
-                    "startActivity failed for " + req.pkg + " (rc=" + rc + ")");
-        } catch (Throwable t) {
-            String msg = t.getMessage();
-            return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED,
-                    "launch_app failed for " + req.pkg + (msg != null && !msg.isEmpty() ? ": " + msg : ""));
+            return handleLaunchAppLocked(req, 0L, cancelled, new boolean[]{false}, new String[]{null});
+        } finally {
+            mutationLock.unlock();
         }
+    }
+
+    private RpcOutcome handleLaunchAppLocked(ShimLogic.LaunchAppReq req, long deadlineOverrideMs,
+                                             BooleanSupplier cancelled, boolean[] dispatchedOut,
+                                             String[] codeOut) {
+        final Intent[] resolvedLaunch = new Intent[1];
+        final int[] resultCode = new int[1];
+        ShimLogic.ActionOutcome out = ShimLogic.executeLaunchApp(
+                req.pkg,
+                req.forceStop,
+                deadlineOverrideMs,
+                SystemClock::elapsedRealtime,
+                () -> isCancelled(cancelled),
+                new ShimLogic.LaunchAppOps() {
+                    @Override
+                    public boolean resolveLaunchIntent(String pkg) {
+                        PackageManager pkgMgr = FakeContext.get().getPackageManager();
+                        Intent launch = pkgMgr.getLaunchIntentForPackage(pkg);
+                        if (launch == null) {
+                            launch = pkgMgr.getLeanbackLaunchIntentForPackage(pkg);
+                        }
+                        if (launch == null) {
+                            return false;
+                        }
+                        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        resolvedLaunch[0] = launch;
+                        return true;
+                    }
+
+                    @Override
+                    public boolean forceStop(String pkg) {
+                        dispatchedOut[0] = true;
+                        return BinderShim.activityManager().forceStopPackageChecked(pkg);
+                    }
+
+                    @Override
+                    public String startActivity(String pkg) {
+                        dispatchedOut[0] = true;
+                        try {
+                            ActivityOptions opts = ActivityOptions.makeBasic();
+                            opts.setLaunchDisplayId(req.displayId);
+                            int rc = BinderShim.activityManager()
+                                    .startActivityWithResult(resolvedLaunch[0], opts.toBundle());
+                            resultCode[0] = rc;
+                            if (rc >= 0) {
+                                return null;
+                            }
+                            return "startActivity failed for " + pkg + " (rc=" + rc + ")";
+                        } catch (Throwable t) {
+                            String msg = t.getMessage();
+                            return "launch_app failed for " + pkg
+                                    + (msg != null && !msg.isEmpty() ? ": " + msg : "");
+                        }
+                    }
+                });
+        dispatchedOut[0] = out.dispatched;
+        if (!out.ok) {
+            codeOut[0] = (closed && "cancelled".equals(out.code)) ? "rpc_failed" : out.code;
+            String msg = (closed && "cancelled".equals(out.code)) ? "daemon shutting down" : out.error;
+            return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, msg);
+        }
+        return RpcOutcome.okJson("{\"ok\":true,\"package\":\""
+                + ShimLogic.escapeJsonString(req.pkg) + "\",\"result_code\":" + resultCode[0] + "}");
     }
 
     // ---------- HYD1_RPC_DEVICE_INFO (15) ----------
@@ -1256,15 +3549,24 @@ final class AgentRpcBridge {
     }
 
     private static String queryForegroundPackage() {
+        ComponentName cn = queryForegroundComponentName();
+        if (cn == null) {
+            return "";
+        }
+        String pkg = cn.getPackageName();
+        return pkg != null ? pkg : "";
+    }
+
+    private static ComponentName queryForegroundComponentName() {
         try {
             Method getSvc = Class.forName("android.os.ServiceManager").getDeclaredMethod("getService", String.class);
             IBinder atmBinder = (IBinder) getSvc.invoke(null, "activity_task");
             if (atmBinder != null) {
                 Object atm = Class.forName("android.app.IActivityTaskManager$Stub")
                         .getMethod("asInterface", IBinder.class).invoke(null, atmBinder);
-                String pkg = topTaskPackage(atm);
-                if (!pkg.isEmpty()) {
-                    return pkg;
+                ComponentName cn = topTaskComponent(atm);
+                if (cn != null) {
+                    return cn;
                 }
             }
         } catch (Throwable ignored) {}
@@ -1272,13 +3574,13 @@ final class AgentRpcBridge {
             Object am = Class.forName("android.app.ActivityManagerNative")
                     .getDeclaredMethod("getDefault").invoke(null);
             if (am != null) {
-                return topTaskPackage(am);
+                return topTaskComponent(am);
             }
         } catch (Throwable ignored) {}
-        return "";
+        return null;
     }
 
-    private static String topTaskPackage(Object mgr) {
+    private static ComponentName topTaskComponent(Object mgr) {
         Object res = null;
         try {
             res = mgr.getClass().getMethod("getTasks", int.class).invoke(mgr, 1);
@@ -1291,30 +3593,29 @@ final class AgentRpcBridge {
                     res = mgr.getClass().getMethod("getTasks", int.class, boolean.class, boolean.class, int.class)
                             .invoke(mgr, 1, false, false, 0);
                 } catch (Throwable ignored) {
-                    return "";
+                    return null;
                 }
             } catch (Throwable ignored) {
-                return "";
+                return null;
             }
         } catch (Throwable ignored) {
-            return "";
+            return null;
         }
         if (!(res instanceof List<?>)) {
-            return "";
+            return null;
         }
         List<?> tasks = (List<?>) res;
         if (tasks.isEmpty() || tasks.get(0) == null) {
-            return "";
+            return null;
         }
         Object task = tasks.get(0);
         try {
             Field f = task.getClass().getField("topActivity");
             Object cn = f.get(task);
             if (cn instanceof ComponentName) {
-                String pkg = ((ComponentName) cn).getPackageName();
-                return pkg != null ? pkg : "";
+                return (ComponentName) cn;
             }
         } catch (Throwable ignored) {}
-        return "";
+        return null;
     }
 }

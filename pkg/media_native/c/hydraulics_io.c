@@ -3196,3 +3196,303 @@ int32_t hyd_png_encode_rgba(const uint8_t *rgba, uint64_t rgba_len,
 
     return (int32_t)(iend_off + 12u);
 }
+
+/* ==========================================================================
+ * 7. Set-of-Mark RGBA8 Overlay & Visual Diff (zero-dependency C11)
+ * ========================================================================== */
+
+#define HYD_SOM_MAX_COUNT 1024u
+
+/* Built-in 5x7 ASCII bitmap font (7 rows, low 5 bits left-to-right). */
+static const uint8_t *hyd_som_glyph_5x7(uint8_t ch) {
+    static const uint8_t g_blank[7] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    static const uint8_t g_at[7]    = {0x0E, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0E};
+    static const uint8_t g_hash[7]  = {0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A};
+    static const uint8_t g_dash[7]  = {0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00};
+    static const uint8_t g_under[7] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F};
+    static const uint8_t g_qmark[7] = {0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04};
+    static const uint8_t g_digits[10][7] = {
+        {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E}, /* 0 */
+        {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E}, /* 1 */
+        {0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F}, /* 2 */
+        {0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E}, /* 3 */
+        {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02}, /* 4 */
+        {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E}, /* 5 */
+        {0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E}, /* 6 */
+        {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08}, /* 7 */
+        {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E}, /* 8 */
+        {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C}, /* 9 */
+    };
+    static const uint8_t g_upper[26][7] = {
+        {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}, /* A */
+        {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E}, /* B */
+        {0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E}, /* C */
+        {0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C}, /* D */
+        {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F}, /* E */
+        {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10}, /* F */
+        {0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F}, /* G */
+        {0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}, /* H */
+        {0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E}, /* I */
+        {0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C}, /* J */
+        {0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11}, /* K */
+        {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F}, /* L */
+        {0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11}, /* M */
+        {0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11}, /* N */
+        {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E}, /* O */
+        {0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10}, /* P */
+        {0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D}, /* Q */
+        {0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11}, /* R */
+        {0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E}, /* S */
+        {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04}, /* T */
+        {0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E}, /* U */
+        {0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04}, /* V */
+        {0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11}, /* W */
+        {0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11}, /* X */
+        {0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04}, /* Y */
+        {0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F}, /* Z */
+    };
+    static const uint8_t g_lower[26][7] = {
+        {0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F}, /* a */
+        {0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x1E}, /* b */
+        {0x00, 0x00, 0x0E, 0x10, 0x10, 0x11, 0x0E}, /* c */
+        {0x01, 0x01, 0x0F, 0x11, 0x11, 0x11, 0x0F}, /* d */
+        {0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E}, /* e */
+        {0x06, 0x08, 0x1E, 0x08, 0x08, 0x08, 0x08}, /* f */
+        {0x00, 0x00, 0x0F, 0x11, 0x0F, 0x01, 0x0E}, /* g */
+        {0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x11}, /* h */
+        {0x04, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E}, /* i */
+        {0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0C}, /* j */
+        {0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12}, /* k */
+        {0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E}, /* l */
+        {0x00, 0x00, 0x1A, 0x15, 0x15, 0x11, 0x11}, /* m */
+        {0x00, 0x00, 0x1E, 0x11, 0x11, 0x11, 0x11}, /* n */
+        {0x00, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E}, /* o */
+        {0x00, 0x00, 0x1E, 0x11, 0x1E, 0x10, 0x10}, /* p */
+        {0x00, 0x00, 0x0F, 0x11, 0x0F, 0x01, 0x01}, /* q */
+        {0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10}, /* r */
+        {0x00, 0x00, 0x0F, 0x10, 0x0E, 0x01, 0x1E}, /* s */
+        {0x08, 0x08, 0x1E, 0x08, 0x08, 0x09, 0x06}, /* t */
+        {0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0D}, /* u */
+        {0x00, 0x00, 0x11, 0x11, 0x11, 0x0A, 0x04}, /* v */
+        {0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0A}, /* w */
+        {0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11}, /* x */
+        {0x00, 0x00, 0x11, 0x11, 0x0F, 0x01, 0x0E}, /* y */
+        {0x00, 0x00, 0x1F, 0x02, 0x04, 0x08, 0x1F}, /* z */
+    };
+
+    if (ch == '@') return g_at;
+    if (ch >= '0' && ch <= '9') return g_digits[ch - '0'];
+    if (ch >= 'A' && ch <= 'Z') return g_upper[ch - 'A'];
+    if (ch >= 'a' && ch <= 'z') return g_lower[ch - 'a'];
+    if (ch == '-') return g_dash;
+    if (ch == '_') return g_under;
+    if (ch == '#') return g_hash;
+    if (ch == '?') return g_qmark;
+    if (ch == ' ') return g_blank;
+    return g_qmark;
+}
+
+static void hyd_som_fill_rect_clipped(uint8_t *rgba, uint32_t width, uint32_t height,
+                                      int64_t x0, int64_t y0, int64_t x1, int64_t y1,
+                                      uint8_t r, uint8_t g, uint8_t b) {
+    if (x1 <= x0 || y1 <= y0) {
+        return;
+    }
+    int64_t iw = (int64_t)width;
+    int64_t ih = (int64_t)height;
+    int64_t cx0 = (x0 < 0) ? 0 : x0;
+    int64_t cy0 = (y0 < 0) ? 0 : y0;
+    int64_t cx1 = (x1 > iw) ? iw : x1;
+    int64_t cy1 = (y1 > ih) ? ih : y1;
+    if (cx1 <= cx0 || cy1 <= cy0) {
+        return;
+    }
+    uint64_t stride = (uint64_t)width * 4u;
+    for (int64_t y = cy0; y < cy1; y++) {
+        uint8_t *row = rgba + (uint64_t)y * stride + (uint64_t)cx0 * 4u;
+        for (int64_t x = cx0; x < cx1; x++) {
+            row[0] = r;
+            row[1] = g;
+            row[2] = b;
+            row[3] = 255u;
+            row += 4u;
+        }
+    }
+}
+
+int32_t hyd_som_draw_rgba(uint8_t *rgba, uint64_t rgba_len,
+                          uint32_t width, uint32_t height,
+                          uint32_t count,
+                          const int32_t *rects8,
+                          const uint32_t *colors,
+                          const uint8_t *labels_buf, uint64_t labels_buf_len,
+                          const uint32_t *label_offsets,
+                          const uint32_t *label_lens) {
+    if (!rgba || width == 0u || height == 0u || width > HYD_IO_MAX_DIM || height > HYD_IO_MAX_DIM) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    uint64_t expected = (uint64_t)width * (uint64_t)height * 4u;
+    if (rgba_len < expected || count > HYD_SOM_MAX_COUNT) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    if (count == 0u) {
+        return 0;
+    }
+    if (!rects8 || !colors || !label_offsets || !label_lens) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    /* Validate all label slice bounds up front so errors fail cleanly before mutating pixels. */
+    for (uint32_t i = 0u; i < count; i++) {
+        uint64_t off = (uint64_t)label_offsets[i];
+        uint64_t len = (uint64_t)label_lens[i];
+        if (len > 0u) {
+            if (!labels_buf || off > labels_buf_len || len > labels_buf_len - off) {
+                return HYD_IO_ERR_INVALID_ARG;
+            }
+        }
+    }
+
+    int64_t iw = (int64_t)width;
+    int64_t ih = (int64_t)height;
+    uint64_t stride = (uint64_t)width * 4u;
+
+    for (uint32_t i = 0u; i < count; i++) {
+        const int32_t *r8 = rects8 + (uint64_t)i * 8u;
+        int64_t bx = (int64_t)r8[0];
+        int64_t by = (int64_t)r8[1];
+        int64_t bw = (int64_t)r8[2];
+        int64_t bh = (int64_t)r8[3];
+        int64_t lx = (int64_t)r8[4];
+        int64_t ly = (int64_t)r8[5];
+        int64_t lw = (int64_t)r8[6];
+        int64_t lh = (int64_t)r8[7];
+
+        uint32_t col = colors[i];
+        uint8_t cr = (uint8_t)((col >> 24) & 0xFFu);
+        uint8_t cg = (uint8_t)((col >> 16) & 0xFFu);
+        uint8_t cb = (uint8_t)((col >> 8) & 0xFFu);
+
+        if (bw > 0 && bh > 0) {
+            int64_t bx1 = bx + bw;
+            int64_t by1 = by + bh;
+            int64_t thick = 2;
+            int64_t top_end = (by + thick < by1) ? (by + thick) : by1;
+            int64_t bot_start = (by1 - thick > by) ? (by1 - thick) : by;
+            int64_t left_end = (bx + thick < bx1) ? (bx + thick) : bx1;
+            int64_t right_start = (bx1 - thick > bx) ? (bx1 - thick) : bx;
+            hyd_som_fill_rect_clipped(rgba, width, height, bx, by, bx1, top_end, cr, cg, cb);
+            hyd_som_fill_rect_clipped(rgba, width, height, bx, bot_start, bx1, by1, cr, cg, cb);
+            hyd_som_fill_rect_clipped(rgba, width, height, bx, by, left_end, by1, cr, cg, cb);
+            hyd_som_fill_rect_clipped(rgba, width, height, right_start, by, bx1, by1, cr, cg, cb);
+        }
+
+        if (lw > 0 && lh > 0) {
+            int64_t lx1 = lx + lw;
+            int64_t ly1 = ly + lh;
+            hyd_som_fill_rect_clipped(rgba, width, height, lx, ly, lx1, ly1, cr, cg, cb);
+
+            uint32_t llen = label_lens[i];
+            if (llen > 0u) {
+                uint32_t lum = (299u * (uint32_t)cr + 587u * (uint32_t)cg + 114u * (uint32_t)cb) / 1000u;
+                uint8_t ir = (lum > 160u) ? 0u : 255u;
+                uint8_t ig = ir;
+                uint8_t ib = ir;
+                const uint8_t *text = labels_buf + (uint64_t)label_offsets[i];
+                int64_t gx = lx + 3;
+                int64_t gy = ly + 2;
+                int64_t clip_lx1 = (lx1 > iw) ? iw : lx1;
+                int64_t clip_ly1 = (ly1 > ih) ? ih : ly1;
+                for (uint32_t ci = 0u; ci < llen; ci++) {
+                    if (gx >= clip_lx1) {
+                        break;
+                    }
+                    const uint8_t *glyph = hyd_som_glyph_5x7(text[ci]);
+                    for (int64_t ry = 0; ry < 7; ry++) {
+                        int64_t py = gy + ry;
+                        if (py < 0 || py >= clip_ly1 || py < ly) {
+                            continue;
+                        }
+                        uint8_t bits = glyph[ry];
+                        uint8_t *row_ptr = rgba + (uint64_t)py * stride;
+                        for (int64_t rx = 0; rx < 5; rx++) {
+                            if ((bits & (uint8_t)(1u << (4 - rx))) == 0u) {
+                                continue;
+                            }
+                            int64_t px = gx + rx;
+                            if (px >= 0 && px >= lx && px < clip_lx1) {
+                                uint8_t *p = row_ptr + (uint64_t)px * 4u;
+                                p[0] = ir;
+                                p[1] = ig;
+                                p[2] = ib;
+                                p[3] = 255u;
+                            }
+                        }
+                    }
+                    gx += 6;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+int32_t hyd_rgba_visual_diff(const uint8_t *prev_rgba, uint64_t prev_len,
+                             const uint8_t *curr_rgba, uint64_t curr_len,
+                             uint32_t width, uint32_t height,
+                             uint8_t channel_tolerance,
+                             uint64_t *out_changed_pixels,
+                             uint32_t out_bbox4[4]) {
+    if (!prev_rgba || !curr_rgba || !out_changed_pixels || !out_bbox4) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    if (width == 0u || height == 0u || width > HYD_IO_MAX_DIM || height > HYD_IO_MAX_DIM) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    uint64_t expected = (uint64_t)width * (uint64_t)height * 4u;
+    if (prev_len < expected || curr_len < expected) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+
+    int tol = (int)channel_tolerance;
+    uint64_t changed = 0u;
+    uint32_t min_x = width;
+    uint32_t min_y = height;
+    uint32_t max_x = 0u;
+    uint32_t max_y = 0u;
+    const uint8_t *p = prev_rgba;
+    const uint8_t *c = curr_rgba;
+
+    for (uint32_t y = 0u; y < height; y++) {
+        for (uint32_t x = 0u; x < width; x++) {
+            int dr = (int)p[0] - (int)c[0];
+            int dg = (int)p[1] - (int)c[1];
+            int db = (int)p[2] - (int)c[2];
+            if (dr < 0) dr = -dr;
+            if (dg < 0) dg = -dg;
+            if (db < 0) db = -db;
+            if (dr > tol || dg > tol || db > tol) {
+                changed++;
+                if (x < min_x) min_x = x;
+                if (y < min_y) min_y = y;
+                if (x > max_x) max_x = x;
+                if (y > max_y) max_y = y;
+            }
+            p += 4u;
+            c += 4u;
+        }
+    }
+
+    *out_changed_pixels = changed;
+    if (changed == 0u) {
+        out_bbox4[0] = 0u;
+        out_bbox4[1] = 0u;
+        out_bbox4[2] = 0u;
+        out_bbox4[3] = 0u;
+    } else {
+        out_bbox4[0] = min_x;
+        out_bbox4[1] = min_y;
+        out_bbox4[2] = max_x - min_x + 1u;
+        out_bbox4[3] = max_y - min_y + 1u;
+    }
+    return 0;
+}

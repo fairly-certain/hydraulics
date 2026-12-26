@@ -1627,7 +1627,7 @@ priv fn dispatch_ipc_v2_command(
             )
             ipc_reply_str(mut ipc_server, mut poller, format_ipc_stats_json(st))
         }
-        .Snapshot { path, format } => {
+        .Snapshot { path, format, crop, boxes } => {
             if !has_decoded_frame {
                 ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json("no decoded frame available"))
             } else {
@@ -1642,13 +1642,38 @@ priv fn dispatch_ipc_v2_command(
                 }
                 match move snap_res {
                     .Ok((rgba, w, h)) => {
-                        match encode_and_write_snapshot(move rgba, w, h, path, format) {
+                        let was_cropped = crop.is_some()
+                        let (work_rgba, out_w, out_h) = match crop {
+                            .None => (move rgba, w, h)
+                            .Some(cr) => match crop_rgba_buffer(rgba.view_of(), w, h, cr) {
+                                .Ok(cropped) => (move cropped, cr.w, cr.h)
+                                .Err(msg) => {
+                                    ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json(msg))
+                                    return false
+                                }
+                            }
+                        }
+                        let was_annotated = !boxes.is_empty()
+                        if was_annotated {
+                            if apply_som_boxes_to_rgba(mut work_rgba, out_w, out_h, boxes.view_of()) is .Err(msg) {
+                                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json(msg))
+                                return false
+                            }
+                        }
+                        match encode_and_write_snapshot(move work_rgba, out_w, out_h, path, format) {
                             .Ok(written) => {
                                 let elapsed_ms = std.sys.Clock.now().saturating_sub(t0) / 1_000_000
                                 ipc_reply_str(
                                     mut ipc_server,
                                     mut poller,
-                                    format_ipc_snapshot_json(path, w, h, written, elapsed_ms),
+                                    format_ipc_snapshot_json(
+                                        path,
+                                        out_w,
+                                        out_h,
+                                        written,
+                                        elapsed_ms,
+                                        IpcSnapshotFlags { cropped: was_cropped, annotated: was_annotated },
+                                    ),
                                 )
                             }
                             .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json(msg))

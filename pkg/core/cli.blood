@@ -1176,9 +1176,31 @@ priv fn is_subcommand_name(s: str) -> bool {
     match s {
         "mirror" | "sessions" | "focus" | "doctor" | "version"
         | "shot" | "ui" | "input" | "open" | "launch" | "device-info"
+        | "act" | "wait" | "batch"
         | "daemon" | "serve" | "mux" => true
         _ => false
     }
+}
+
+priv fn parse_diff_threshold(s: str) -> Result<f64, str> {
+    let v = std.num.parse_f64(s) catch {
+        std.Malformed { .. } => return .Err("invalid --diff-threshold '$s' (expected number in 0.0..=1.0)"),
+    }
+    if !(v >= 0.0 && v <= 1.0) {
+        return .Err("invalid --diff-threshold '$s' (expected finite number in 0.0..=1.0)")
+    }
+    .Ok(v)
+}
+
+priv fn has_selector_predicate(opts: Options) -> bool {
+    !opts.rpc_sel_ref.is_empty()
+        || opts.rpc_sel_text_set
+        || opts.rpc_sel_text_contains_set
+        || !opts.rpc_sel_id.is_empty()
+        || !opts.rpc_sel_desc.is_empty()
+        || !opts.rpc_sel_class.is_empty()
+        || opts.rpc_sel_clickable_set
+        || opts.rpc_sel_enabled_set
 }
 
 priv fn parse_shot_format(s: str) -> Result<str, str> {
@@ -1494,6 +1516,307 @@ priv fn apply_subcmd_long_option(
             if eq_val is .Some(_) { return .Err("--include-invisible does not take a value") }
             opts.rpc_include_invisible = true
         }
+        "compact" => {
+            if cmd != "ui" {
+                return .Err("unknown option for $cmd: --compact")
+            }
+            if eq_val is .Some(_) { return .Err("--compact does not take a value") }
+            opts.rpc_ui_compact = true
+        }
+        "diff" => {
+            if cmd != "ui" {
+                return .Err("unknown option for $cmd: --diff")
+            }
+            let path = take_value(args, mut idx, move eq_val, "--diff")?
+            if path.is_empty() || !has_no_ascii_ctrl(path) {
+                return .Err("invalid --diff path")
+            }
+            opts.rpc_ui_diff_path = path
+        }
+        "annotate" => {
+            if cmd != "shot" {
+                return .Err("unknown option for $cmd: --annotate")
+            }
+            if eq_val is .Some(_) { return .Err("--annotate does not take a value") }
+            opts.rpc_shot_annotate = true
+        }
+        "node" => {
+            if cmd != "shot" {
+                return .Err("unknown option for $cmd: --node")
+            }
+            let ref_id = take_value(args, mut idx, move eq_val, "--node")?
+            if !is_valid_ui_ref(ref_id) {
+                return .Err("invalid --node ref '$ref_id' (expected @eN)")
+            }
+            opts.rpc_shot_node = ref_id
+        }
+        "diff-against" => {
+            if cmd != "shot" {
+                return .Err("unknown option for $cmd: --diff-against")
+            }
+            let path = take_value(args, mut idx, move eq_val, "--diff-against")?
+            if path.is_empty() || !has_no_ascii_ctrl(path) {
+                return .Err("invalid --diff-against path")
+            }
+            opts.rpc_shot_diff_path = path
+        }
+        "diff-threshold" => {
+            if cmd != "shot" {
+                return .Err("unknown option for $cmd: --diff-threshold")
+            }
+            opts.rpc_shot_diff_threshold = parse_diff_threshold(take_value(args, mut idx, move eq_val, "--diff-threshold")?)?
+        }
+        "ref" => {
+            if cmd != "act" && cmd != "wait" {
+                return .Err("unknown option for $cmd: --ref")
+            }
+            let ref_id = take_value(args, mut idx, move eq_val, "--ref")?
+            if !is_valid_ui_ref(ref_id) {
+                return .Err("invalid --ref '$ref_id' (expected @eN)")
+            }
+            opts.rpc_sel_ref = ref_id
+        }
+        "snapshot-id" => {
+            if cmd != "act" && cmd != "wait" && cmd != "shot" {
+                return .Err("unknown option for $cmd: --snapshot-id")
+            }
+            let sid = take_value(args, mut idx, move eq_val, "--snapshot-id")?
+            if sid.is_empty() || !has_no_ascii_ctrl(sid) {
+                return .Err("invalid --snapshot-id")
+            }
+            opts.rpc_sel_snapshot_id = sid
+        }
+        "text" => {
+            if cmd != "act" && cmd != "wait" {
+                return .Err("unknown option for $cmd: --text")
+            }
+            let val = take_value(args, mut idx, move eq_val, "--text")?
+            if val.is_empty() || !has_no_ascii_ctrl(val) {
+                return .Err("invalid --text value")
+            }
+            opts.rpc_sel_text_set = true
+            opts.rpc_sel_text = val
+        }
+        "text-contains" => {
+            if cmd != "act" && cmd != "wait" {
+                return .Err("unknown option for $cmd: --text-contains")
+            }
+            let val = take_value(args, mut idx, move eq_val, "--text-contains")?
+            if val.is_empty() || !has_no_ascii_ctrl(val) {
+                return .Err("invalid --text-contains value")
+            }
+            opts.rpc_sel_text_contains_set = true
+            opts.rpc_sel_text_contains = val
+        }
+        "id" => {
+            if cmd != "act" && cmd != "wait" {
+                return .Err("unknown option for $cmd: --id")
+            }
+            let val = take_value(args, mut idx, move eq_val, "--id")?
+            if val.is_empty() || !has_no_ascii_ctrl(val) {
+                return .Err("invalid --id value")
+            }
+            opts.rpc_sel_id = val
+        }
+        "desc" => {
+            if cmd != "act" && cmd != "wait" {
+                return .Err("unknown option for $cmd: --desc")
+            }
+            let val = take_value(args, mut idx, move eq_val, "--desc")?
+            if val.is_empty() || !has_no_ascii_ctrl(val) {
+                return .Err("invalid --desc value")
+            }
+            opts.rpc_sel_desc = val
+        }
+        "class" => {
+            if cmd != "act" && cmd != "wait" {
+                return .Err("unknown option for $cmd: --class")
+            }
+            let val = take_value(args, mut idx, move eq_val, "--class")?
+            if val.is_empty() || !has_no_ascii_ctrl(val) {
+                return .Err("invalid --class value")
+            }
+            opts.rpc_sel_class = val
+        }
+        "index" => {
+            if cmd != "act" && cmd != "wait" {
+                return .Err("unknown option for $cmd: --index")
+            }
+            opts.rpc_sel_index = parse_non_neg_i32(take_value(args, mut idx, move eq_val, "--index")?, "index")?
+            opts.rpc_sel_index_set = true
+        }
+        "clickable" => {
+            if cmd != "act" && cmd != "wait" {
+                return .Err("unknown option for $cmd: --clickable")
+            }
+            if eq_val is .Some(_) { return .Err("--clickable does not take a value") }
+            opts.rpc_sel_clickable_set = true
+            opts.rpc_sel_clickable = true
+        }
+        "enabled" => {
+            if cmd == "act" {
+                if eq_val is .Some(_) { return .Err("--enabled does not take a value") }
+                opts.rpc_sel_enabled_set = true
+                opts.rpc_sel_enabled = true
+            } else if cmd == "wait" {
+                if eq_val is .Some(_) { return .Err("--enabled does not take a value") }
+                if !opts.rpc_wait_condition.is_empty() && opts.rpc_wait_condition != "enabled" {
+                    return .Err("conflicting wait condition flags (--present/--gone/--enabled/--focused)")
+                }
+                opts.rpc_wait_condition = "enabled"
+            } else {
+                return .Err("unknown option for $cmd: --enabled")
+            }
+        }
+        "present" => {
+            if cmd != "wait" {
+                return .Err("unknown option for $cmd: --present")
+            }
+            if eq_val is .Some(_) { return .Err("--present does not take a value") }
+            if !opts.rpc_wait_condition.is_empty() && opts.rpc_wait_condition != "present" {
+                return .Err("conflicting wait condition flags (--present/--gone/--enabled/--focused)")
+            }
+            opts.rpc_wait_condition = "present"
+        }
+        "gone" => {
+            if cmd != "wait" {
+                return .Err("unknown option for $cmd: --gone")
+            }
+            if eq_val is .Some(_) { return .Err("--gone does not take a value") }
+            if !opts.rpc_wait_condition.is_empty() && opts.rpc_wait_condition != "gone" {
+                return .Err("conflicting wait condition flags (--present/--gone/--enabled/--focused)")
+            }
+            opts.rpc_wait_condition = "gone"
+        }
+        "focused" => {
+            if cmd != "wait" {
+                return .Err("unknown option for $cmd: --focused")
+            }
+            if eq_val is .Some(_) { return .Err("--focused does not take a value") }
+            if !opts.rpc_wait_condition.is_empty() && opts.rpc_wait_condition != "focused" {
+                return .Err("conflicting wait condition flags (--present/--gone/--enabled/--focused)")
+            }
+            opts.rpc_wait_condition = "focused"
+        }
+        "value" => {
+            if cmd != "act" {
+                return .Err("unknown option for $cmd: --value")
+            }
+            let val = take_value(args, mut idx, move eq_val, "--value")?
+            opts.rpc_act_value_set = true
+            opts.rpc_act_value = val
+        }
+        "no-clear" => {
+            if cmd != "act" {
+                return .Err("unknown option for $cmd: --no-clear")
+            }
+            if eq_val is .Some(_) { return .Err("--no-clear does not take a value") }
+            opts.rpc_act_clear = false
+        }
+        "max-scrolls" => {
+            if cmd != "act" {
+                return .Err("unknown option for $cmd: --max-scrolls")
+            }
+            opts.rpc_act_max_scrolls = parse_integer_arg(
+                take_value(args, mut idx, move eq_val, "--max-scrolls")?,
+                false,
+                1,
+                20,
+                "max-scrolls",
+            )?.to_u32()
+        }
+        "direction" => {
+            if cmd != "act" {
+                return .Err("unknown option for $cmd: --direction")
+            }
+            let dir = ascii_lower_owned(take_value(args, mut idx, move eq_val, "--direction")?)
+            if dir != "down" && dir != "up" && dir != "left" && dir != "right" {
+                return .Err("invalid --direction '$dir' (expected down, up, left, or right)")
+            }
+            opts.rpc_act_direction = dir
+        }
+        "duration-ms" => {
+            if cmd != "act" {
+                return .Err("unknown option for $cmd: --duration-ms")
+            }
+            opts.rpc_act_duration_ms = parse_integer_arg(
+                take_value(args, mut idx, move eq_val, "--duration-ms")?,
+                false,
+                100,
+                5_000,
+                "duration-ms",
+            )?.to_u32()
+        }
+        "timeout-ms" => {
+            if cmd == "wait" {
+                opts.rpc_wait_timeout_ms = parse_integer_arg(
+                    take_value(args, mut idx, move eq_val, "--timeout-ms")?,
+                    false,
+                    1,
+                    30_000,
+                    "timeout-ms",
+                )?.to_u32()
+            } else if cmd == "batch" {
+                opts.rpc_batch_timeout_ms = parse_integer_arg(
+                    take_value(args, mut idx, move eq_val, "--timeout-ms")?,
+                    false,
+                    1,
+                    60_000,
+                    "timeout-ms",
+                )?.to_u32()
+            } else {
+                return .Err("unknown option for $cmd: --timeout-ms")
+            }
+        }
+        "quiet-ms" => {
+            if cmd != "wait" {
+                return .Err("unknown option for $cmd: --quiet-ms")
+            }
+            opts.rpc_wait_quiet_ms = parse_integer_arg(
+                take_value(args, mut idx, move eq_val, "--quiet-ms")?,
+                false,
+                10,
+                10_000,
+                "quiet-ms",
+            )?.to_u32()
+        }
+        "activity" => {
+            if cmd != "wait" {
+                return .Err("unknown option for $cmd: --activity")
+            }
+            let act = take_value(args, mut idx, move eq_val, "--activity")?
+            if act.is_empty() || !has_no_ascii_ctrl(act) {
+                return .Err("invalid --activity value")
+            }
+            opts.rpc_wait_activity = act
+        }
+        "file" => {
+            if cmd != "batch" {
+                return .Err("unknown option for $cmd: --file")
+            }
+            let path = take_value(args, mut idx, move eq_val, "--file")?
+            if path.is_empty() || !has_no_ascii_ctrl(path) {
+                return .Err("invalid --file path")
+            }
+            opts.rpc_batch_file = path
+        }
+        "steps" => {
+            if cmd != "batch" {
+                return .Err("unknown option for $cmd: --steps")
+            }
+            let raw = take_value(args, mut idx, move eq_val, "--steps")?
+            if raw.is_empty() {
+                return .Err("invalid --steps JSON (empty)")
+            }
+            opts.rpc_batch_steps = raw
+        }
+        "capture-on-error" => {
+            if cmd != "batch" {
+                return .Err("unknown option for $cmd: --capture-on-error")
+            }
+            if eq_val is .Some(_) { return .Err("--capture-on-error does not take a value") }
+            opts.rpc_batch_capture_on_error = true
+        }
         "force-stop" => {
             if cmd != "launch" {
                 return .Err("unknown option for $cmd: --force-stop")
@@ -1687,10 +2010,76 @@ priv fn parse_subcommand_args(
     }
 
     match cmd {
-        "version" | "sessions" | "doctor" | "serve" | "shot" | "ui" | "device-info" => {
+        "version" | "sessions" | "doctor" | "serve" | "shot" | "ui" | "device-info" | "batch" => {
             if !positionals.is_empty() {
                 return .Err("unexpected argument for $cmd: ${positionals[0]}")
             }
+            if cmd == "shot" {
+                if opts.rpc_crop_set && !opts.rpc_shot_node.is_empty() {
+                    return .Err("--node and --crop are mutually exclusive")
+                }
+                if !opts.rpc_sel_snapshot_id.is_empty() && opts.rpc_shot_node.is_empty() {
+                    return .Err("--snapshot-id requires --node on shot")
+                }
+                if opts.rpc_format == "webp" && (opts.rpc_shot_annotate || !opts.rpc_shot_diff_path.is_empty()) {
+                    return .Err("host-processed --annotate and --diff-against shots support --format png or --format jpeg (not webp)")
+                }
+            }
+            if cmd == "batch" {
+                let has_file = !opts.rpc_batch_file.is_empty()
+                let has_steps = !opts.rpc_batch_steps.is_empty()
+                if has_file == has_steps {
+                    return .Err("usage: hydraulics batch (--file <PATH> | --steps <JSON>)")
+                }
+            }
+        }
+        "act" => {
+            if positionals.len() != 1 {
+                return .Err("usage: hydraulics act <tap|long-press|fill|scroll-to> [SELECTOR] ...")
+            }
+            let action = positionals[0]
+            if action != "tap" && action != "long-press" && action != "fill" && action != "scroll-to" {
+                return .Err("unknown act action '$action' (expected tap, long-press, fill, or scroll-to)")
+            }
+            if !has_selector_predicate(opts) {
+                return .Err("hydraulics act requires at least one selector flag (--ref, --text, --text-contains, --id, --desc, --class, --clickable, --enabled)")
+            }
+            if !opts.rpc_sel_snapshot_id.is_empty() && opts.rpc_sel_ref.is_empty() {
+                return .Err("--snapshot-id requires --ref")
+            }
+            if !opts.rpc_sel_ref.is_empty() && opts.rpc_sel_index_set && opts.rpc_sel_index > 0 {
+                return .Err("--ref cannot be combined with --index > 0")
+            }
+            if action == "fill" && !opts.rpc_act_value_set {
+                return .Err("hydraulics act fill requires --value <TEXT>")
+            }
+            opts.rpc_act_kind = action.clone()
+        }
+        "wait" => {
+            if positionals.len() != 1 {
+                return .Err("usage: hydraulics wait <for|idle|change> [OPTIONS]")
+            }
+            let mode = positionals[0]
+            if mode != "for" && mode != "idle" && mode != "change" {
+                return .Err("unknown wait mode '$mode' (expected for, idle, or change)")
+            }
+            if mode == "for" {
+                if !has_selector_predicate(opts) && opts.rpc_wait_activity.is_empty() {
+                    return .Err("hydraulics wait for requires at least one selector flag or --activity")
+                }
+                if !opts.rpc_sel_snapshot_id.is_empty() && opts.rpc_sel_ref.is_empty() {
+                    return .Err("--snapshot-id requires --ref")
+                }
+                if !opts.rpc_sel_ref.is_empty() && opts.rpc_sel_index_set && opts.rpc_sel_index > 0 {
+                    return .Err("--ref cannot be combined with --index > 0")
+                }
+                if opts.rpc_wait_condition.is_empty() {
+                    opts.rpc_wait_condition = "present"
+                }
+            } else if !opts.rpc_wait_condition.is_empty() {
+                return .Err("--present/--gone/--enabled/--focused are only valid with 'wait for'")
+            }
+            opts.rpc_wait_mode = mode.clone()
         }
         "mux" => {
             if positionals.len() != 1 {

@@ -124,6 +124,9 @@ pub const HYD1_RPC_INPUT: u16 = 12
 pub const HYD1_RPC_OPEN_URL: u16 = 13
 pub const HYD1_RPC_LAUNCH_APP: u16 = 14
 pub const HYD1_RPC_DEVICE_INFO: u16 = 15
+pub const HYD1_RPC_WAIT: u16 = 16
+pub const HYD1_RPC_SEMANTIC_ACTION: u16 = 17
+pub const HYD1_RPC_BATCH: u16 = 18
 
 // ---------------------------------------------------------------------------
 // TLV tags (u16 tag BE + u16 len BE + value)

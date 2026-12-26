@@ -871,3 +871,121 @@ test "cli wave 4 serve, mux, and --no-mux options" {
     assert expect_err(parse_argv(["device-info", "--no-mux=true"]))
     assert expect_err(parse_argv(["doctor", "--mux-socket="]))
 }
+
+test "cli wave 2 ui compact/diff, act, wait, batch, and shot flags" {
+    let ui = expect_ok(parse_argv(["ui", "--compact", "--diff", "/tmp/prev.json", "--json"]))?
+    assert ui.rpc_cmd == "ui"
+    assert ui.rpc_ui_compact
+    assert ui.rpc_ui_diff_path == "/tmp/prev.json"
+    assert ui.json_output
+
+    let act_fill = expect_ok(parse_argv([
+        "act", "fill", "--ref", "@e4", "--snapshot-id", "snap-7",
+        "--value", "hello", "--no-clear", "--clickable", "--enabled", "--json",
+    ]))?
+    assert act_fill.rpc_cmd == "act"
+    assert act_fill.rpc_act_kind == "fill"
+    assert act_fill.rpc_sel_ref == "@e4"
+    assert act_fill.rpc_sel_snapshot_id == "snap-7"
+    assert act_fill.rpc_act_value_set && act_fill.rpc_act_value == "hello"
+    assert !act_fill.rpc_act_clear
+    assert act_fill.rpc_sel_clickable_set && act_fill.rpc_sel_enabled_set
+
+    let act_scroll = expect_ok(parse_argv([
+        "act", "scroll-to", "--text-contains", "Terms", "--max-scrolls", "12", "--direction", "UP",
+    ]))?
+    assert act_scroll.rpc_act_kind == "scroll-to"
+    assert act_scroll.rpc_act_max_scrolls == 12
+    assert act_scroll.rpc_act_direction == "up"
+
+    let act_lp = expect_ok(parse_argv([
+        "act", "long-press", "--id", "com.app:id/btn", "--duration-ms", "1200", "--no-control", "--json",
+    ]))?
+    assert act_lp.rpc_act_kind == "long-press"
+    assert act_lp.rpc_act_duration_ms == 1200
+    assert act_lp.no_control
+
+    assert expect_err(parse_argv(["act"]))
+    assert expect_err(parse_argv(["act", "bogus", "--ref", "@e1"]))
+    assert expect_err(parse_argv(["act", "tap"]))
+    assert expect_err(parse_argv(["act", "tap", "--ref", "e1"]))
+    assert expect_err(parse_argv(["act", "fill", "--ref", "@e1"]))
+    assert expect_err(parse_argv(["act", "scroll-to", "--ref", "@e1", "--max-scrolls", "21"]))
+    assert expect_err(parse_argv(["act", "scroll-to", "--ref", "@e1", "--direction", "diag"]))
+    assert expect_err(parse_argv(["act", "long-press", "--ref", "@e1", "--duration-ms", "99"]))
+
+    let w_for = expect_ok(parse_argv([
+        "wait", "for", "--text", "Home", "--enabled", "--timeout-ms", "8000", "--json",
+    ]))?
+    assert w_for.rpc_cmd == "wait"
+    assert w_for.rpc_wait_mode == "for"
+    assert w_for.rpc_wait_condition == "enabled"
+    assert w_for.rpc_wait_timeout_ms == 8000
+
+    let w_act = expect_ok(parse_argv(["wait", "for", "--activity", ".MainActivity"]))?
+    assert w_act.rpc_wait_condition == "present"
+    assert w_act.rpc_wait_activity == ".MainActivity"
+
+    let w_idle = expect_ok(parse_argv(["wait", "idle", "--quiet-ms", "250"]))?
+    assert w_idle.rpc_wait_mode == "idle"
+    assert w_idle.rpc_wait_quiet_ms == 250
+
+    let w_chg = expect_ok(parse_argv(["wait", "change", "--timeout-ms", "3000"]))?
+    assert w_chg.rpc_wait_mode == "change"
+
+    assert expect_err(parse_argv(["wait"]))
+    assert expect_err(parse_argv(["wait", "for"]))
+    assert expect_err(parse_argv(["wait", "for", "--text", "A", "--present", "--gone"]))
+    assert expect_err(parse_argv(["wait", "idle", "--gone"]))
+    assert expect_err(parse_argv(["wait", "idle", "--quiet-ms", "5"]))
+    assert expect_err(parse_argv(["wait", "change", "--timeout-ms", "30001"]))
+
+    let b_file = expect_ok(parse_argv([
+        "batch", "--file", "/tmp/steps.json", "--capture-on-error", "--timeout-ms", "45000", "-n", "--json",
+    ]))?
+    assert b_file.rpc_cmd == "batch"
+    assert b_file.rpc_batch_file == "/tmp/steps.json"
+    assert b_file.rpc_batch_capture_on_error
+    assert b_file.rpc_batch_timeout_ms == 45_000
+    assert b_file.no_control
+
+    let b_steps = expect_ok(parse_argv(["batch", "--steps", "[{\"op\":\"ui\"}]"]))?
+    assert b_steps.rpc_batch_steps == "[{\"op\":\"ui\"}]"
+
+    assert expect_err(parse_argv(["batch"]))
+    assert expect_err(parse_argv(["batch", "--file", "a.json", "--steps", "[]"]))
+    assert expect_err(parse_argv(["batch", "--steps", "[]", "--timeout-ms", "60001"]))
+
+    let shot_ann = expect_ok(parse_argv([
+        "shot", "--annotate", "--node", "@e3", "--snapshot-id", "s1",
+        "--diff-against", "/tmp/prev.png", "--diff-threshold", "0.025", "--format", "jpeg",
+    ]))?
+    assert shot_ann.rpc_shot_annotate
+    assert shot_ann.rpc_shot_node == "@e3"
+    assert shot_ann.rpc_sel_snapshot_id == "s1"
+    assert shot_ann.rpc_shot_diff_path == "/tmp/prev.png"
+    assert shot_ann.rpc_shot_diff_threshold == 0.025
+
+    assert expect_err(parse_argv(["shot", "--annotate", "--format", "webp"]))
+    assert expect_err(parse_argv(["shot", "--diff-against", "/tmp/prev.png", "--format", "webp"]))
+    assert expect_err(parse_argv(["shot", "--annotate", "--diff-against", "/tmp/prev.png", "--format", "webp"]))
+    let shot_diff_jpg = expect_ok(parse_argv(["shot", "--diff-against", "/tmp/prev.png", "--format", "jpeg"]))?
+    assert shot_diff_jpg.rpc_format == "jpeg"
+    assert shot_diff_jpg.rpc_shot_diff_path == "/tmp/prev.png"
+    let shot_webp_scaled = expect_ok(parse_argv(["shot", "--format", "webp", "--max-size", "720", "--crop", "10,20,300,400"]))?
+    assert shot_webp_scaled.rpc_format == "webp"
+    assert shot_webp_scaled.max_size == 720
+    assert shot_webp_scaled.rpc_crop_set
+    assert expect_err(parse_argv(["shot", "--node", "@e1", "--crop", "0,0,10,10"]))
+    assert expect_err(parse_argv(["shot", "--snapshot-id", "s1"]))
+    assert expect_err(parse_argv(["shot", "--node", "bad"]))
+    assert expect_err(parse_argv(["shot", "--diff-threshold", "1.5"]))
+    assert expect_err(parse_argv(["shot", "--diff-threshold", "-0.1"]))
+    // Selector parity with ShimLogic: index alone is not a predicate; snapshot-id requires ref; ref cannot combine with index > 0.
+    assert expect_err(parse_argv(["act", "tap", "--index", "0"]))
+    assert expect_err(parse_argv(["act", "tap", "--text", "OK", "--snapshot-id", "s1"]))
+    assert expect_err(parse_argv(["act", "tap", "--ref", "@e1", "--index", "1"]))
+    assert expect_err(parse_argv(["wait", "for", "--index", "0"]))
+    assert expect_err(parse_argv(["wait", "for", "--text", "OK", "--snapshot-id", "s1"]))
+    assert expect_err(parse_argv(["wait", "for", "--ref", "@e1", "--index", "2"]))
+}

@@ -708,6 +708,52 @@ int32_t hyd_hyd1_conn_get_fd(uint64_t conn_handle) {
     return c ? c->fd : -1;
 }
 
+int32_t hyd_hyd1_peer_disconnected(uint64_t conn_handle) {
+    Hyd1Conn *c = (Hyd1Conn *)(uintptr_t)conn_handle;
+    if (!c || c->fd < 0) {
+        return 1;
+    }
+    if (atomic_load_explicit(&c->closed, memory_order_acquire) != 0) {
+        return 1;
+    }
+    short events = POLLHUP | POLLERR;
+#ifdef POLLRDHUP
+    events |= POLLRDHUP;
+#endif
+    struct pollfd pfd;
+    pfd.fd = c->fd;
+    pfd.events = events;
+    pfd.revents = 0;
+    int pr = poll(&pfd, 1u, 0);
+    if (pr < 0) {
+        if (errno == EINTR) {
+            return 0;
+        }
+        return 1;
+    }
+    if (pr > 0) {
+        short mask = POLLHUP | POLLERR | POLLNVAL;
+#ifdef POLLRDHUP
+        mask |= POLLRDHUP;
+#endif
+        if ((pfd.revents & mask) != 0) {
+            return 1;
+        }
+    }
+    uint8_t tmp = 0u;
+    ssize_t rn = recv(c->fd, &tmp, 1u, MSG_PEEK | MSG_DONTWAIT);
+    if (rn == 0) {
+        return 1;
+    }
+    if (rn < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+            return 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
 void hyd_hyd1_conn_shutdown(uint64_t conn_handle) {
     Hyd1Conn *c = (Hyd1Conn *)(uintptr_t)conn_handle;
     if (!c) {

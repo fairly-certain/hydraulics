@@ -3,7 +3,9 @@ namespace hydraulics
 pub const TOK_IPC: u64 = 6
 pub const TOK_IPC_CLIENT: u64 = 7
 const IPC_BACKLOG: i32 = 8
-const IPC_MAX_CMD_BYTES: u64 = 8_192
+const IPC_MAX_CMD_BYTES: u64 = 65_536
+const IPC_MAX_SOM_BOXES: u64 = 256
+const IPC_MAX_SOM_LABEL_BYTES: u64 = 32
 pub const IPC_MAX_SUBSCRIBERS: u64 = 4
 pub const IPC_CLIENT_IDLE_TIMEOUT_NS: u64 = 500_000_000
 pub const IPC_CLIENT_TOTAL_TIMEOUT_NS: u64 = 2_000_000_000
@@ -336,6 +338,133 @@ pub struct IpcStats {
     pub audio: bool
 }
 
+/// Set-of-Mark box and label pill passed over local session IPC for fast overlay rendering.
+@derive(Eq, Show)
+pub struct IpcSomBox {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+    pub lx: i32
+    pub ly: i32
+    pub lw: i32
+    pub lh: i32
+    pub color: u32
+    pub label: str
+}
+
+/// Optional crop rectangle (`[x, y, w, h]`) for local session IPC snapshots.
+@derive(Copy, Eq, Show)
+pub struct IpcCropRect {
+    pub x: u32
+    pub y: u32
+    pub w: u32
+    pub h: u32
+}
+
+/// Converts pure `SomAnnotation` items into `IpcSomBox` descriptors.
+pub fn som_annotations_to_ipc_boxes(anns: [hydraulics.core.SomAnnotation]) -> Vec<IpcSomBox> {
+    let out: Vec<IpcSomBox> = Vec.with_capacity(anns.len())
+    for a in anns {
+        out.push(IpcSomBox {
+            x: a.box_x
+            y: a.box_y
+            w: a.box_w
+            h: a.box_h
+            lx: a.label_x
+            ly: a.label_y
+            lw: a.label_w
+            lh: a.label_h
+            color: a.color_rgba
+            label: a.label.clone()
+        })
+    }
+    out
+}
+
+/// Draws `boxes` directly onto tightly packed RGBA8 pixels using the zero-dependency C11 renderer.
+pub fn apply_som_boxes_to_rgba(
+    mut rgba: [u8],
+    w: u32,
+    h: u32,
+    boxes: [IpcSomBox],
+) -> Result<(), str> needs { hydraulics.media.native.IoSinkSys } {
+    if boxes.is_empty() {
+        return .Ok(())
+    }
+    if boxes.len() > IPC_MAX_SOM_BOXES {
+        return .Err("too many SoM boxes (${boxes.len()}, max $IPC_MAX_SOM_BOXES)")
+    }
+    let rects: Vec<i32> = Vec.with_capacity(boxes.len() * 8)
+    let colors: Vec<u32> = Vec.with_capacity(boxes.len())
+    let labels_buf: Vec<u8> = Vec.with_capacity(boxes.len() * 4)
+    let label_offsets: Vec<u32> = Vec.with_capacity(boxes.len())
+    let label_lens: Vec<u32> = Vec.with_capacity(boxes.len())
+    for b in boxes {
+        rects.push(b.x)
+        rects.push(b.y)
+        rects.push(b.w)
+        rects.push(b.h)
+        rects.push(b.lx)
+        rects.push(b.ly)
+        rects.push(b.lw)
+        rects.push(b.lh)
+        colors.push(b.color)
+        let off = labels_buf.len()
+        let lbytes = std.bytes.of_str(b.label)
+        if lbytes.len() > IPC_MAX_SOM_LABEL_BYTES {
+            return .Err("SoM label exceeds $IPC_MAX_SOM_LABEL_BYTES bytes")
+        }
+        for j in 0..lbytes.len() {
+            labels_buf.push(lbytes[j])
+        }
+        label_offsets.push(off.to_u32())
+        label_lens.push(lbytes.len().to_u32())
+    }
+    hydraulics.media.native.som_draw_rgba(
+        mut rgba,
+        w,
+        h,
+        rects.view_of(),
+        colors.view_of(),
+        labels_buf.view_of(),
+        label_offsets.view_of(),
+        label_lens.view_of(),
+    ) catch {
+        e => return .Err("SoM overlay draw failed: ${e}"),
+    }
+    .Ok(())
+}
+
+/// Crops a tightly packed RGBA8 buffer (`w x h`) to `crop`, validating exact bounds.
+pub fn crop_rgba_buffer(
+    src: [u8],
+    w: u32,
+    h: u32,
+    crop: IpcCropRect,
+) -> Result<Vec<u8>, str> {
+    if crop.w == 0 || crop.h == 0 {
+        return .Err("crop width and height must be positive")
+    }
+    if crop.x.to_u64() + crop.w.to_u64() > w.to_u64()
+        || crop.y.to_u64() + crop.h.to_u64() > h.to_u64()
+    {
+        return .Err("crop rectangle (${crop.x},${crop.y}+${crop.w}x${crop.h}) exceeds frame ${w}x${h}")
+    }
+    let expected = w.to_u64() * h.to_u64() * 4
+    if src.len() < expected {
+        return .Err("source RGBA buffer truncated")
+    }
+    let src_stride = w.to_u64() * 4
+    let dst_row = crop.w.to_u64() * 4
+    let out = std.bytes.Bytes.with_capacity(dst_row * crop.h.to_u64())
+    for row in 0..crop.h.to_u64() {
+        let start = (crop.y.to_u64() + row) * src_stride + crop.x.to_u64() * 4
+        out.push_bytes(src[start..(start + dst_row)])
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
 /// Parsed command received over the local session IPC socket (v1 plain-text + v2 JSON-lines).
 @derive(Eq, Show)
 pub enum IpcCommand {
@@ -343,7 +472,7 @@ pub enum IpcCommand {
     Ping { json_reply: bool }
     Quit
     Stats
-    Snapshot { path: str, format: str }
+    Snapshot { path: str, format: str, crop: Option<IpcCropRect>, boxes: Vec<IpcSomBox> }
     OpenUrl { url: str }
     InputKey { keycode: i32 }
     InputTap { x: i32, y: i32 }
@@ -355,6 +484,178 @@ pub enum IpcCommand {
     RecordStop
     Subscribe
     Invalid { json_reply: bool, reason: str }
+}
+
+priv fn parse_ipc_crop_array(mut c: std.json.Cursor) -> Result<IpcCropRect, str> {
+    let k = c.kind() catch {
+        std.json.Bad { .. } => return .Err("crop must be a JSON array"),
+    }
+    if !(k is .Array) {
+        return .Err("crop must be a JSON array")
+    }
+    let vals: Vec<u32> = []
+    loop {
+        let eo = c.next_elem() catch {
+            std.json.Bad { .. } => return .Err("malformed crop array"),
+        }
+        let .Some(ec) = eo else { break }
+        if vals.len() >= 4 {
+            return .Err("crop array must have 4 integers")
+        }
+        let v = ec.as_u64() catch {
+            std.json.Bad { .. } => return .Err("crop entries must be non-negative integers"),
+        }
+        if v > 0x7FFF_FFFFu64 {
+            return .Err("crop coordinate out of range")
+        }
+        vals.push(v.to_u32())
+    }
+    if vals.len() != 4 {
+        return .Err("crop array must have 4 integers")
+    }
+    let x = vals[0]
+    let y = vals[1]
+    let w = vals[2]
+    let h = vals[3]
+    if w == 0 || h == 0 {
+        return .Err("crop width and height must be positive")
+    }
+    if x.to_u64() + w.to_u64() > 0x7FFF_FFFFu64 || y.to_u64() + h.to_u64() > 0x7FFF_FFFFu64 {
+        return .Err("crop bounds overflow 32-bit int")
+    }
+    .Ok(IpcCropRect { x, y, w, h })
+}
+
+priv fn check_ipc_i32(v: i64, name: str) -> Result<i32, str> {
+    if v < -2_147_483_648 || v > 2_147_483_647 {
+        return .Err("box field $name out of range")
+    }
+    .Ok(v.to_i32())
+}
+
+priv fn parse_ipc_som_boxes(mut c: std.json.Cursor) -> Result<Vec<IpcSomBox>, str> {
+    let k = c.kind() catch {
+        std.json.Bad { .. } => return .Err("boxes must be a JSON array"),
+    }
+    if !(k is .Array) {
+        return .Err("boxes must be a JSON array")
+    }
+    let out: Vec<IpcSomBox> = []
+    loop {
+        let eo = c.next_elem() catch {
+            std.json.Bad { .. } => return .Err("malformed boxes array"),
+        }
+        let .Some(bc) = eo else { break }
+        if out.len() >= IPC_MAX_SOM_BOXES {
+            return .Err("too many SoM boxes (max $IPC_MAX_SOM_BOXES)")
+        }
+        let bk = bc.kind() catch {
+            std.json.Bad { .. } => return .Err("box entry must be a JSON object"),
+        }
+        if !(bk is .Object) {
+            return .Err("box entry must be a JSON object")
+        }
+        let bseen: Vec<str> = []
+        let bx: i32 = 0
+        let by: i32 = 0
+        let bw: i32 = 0
+        let bh: i32 = 0
+        let lx: i32 = 0
+        let ly: i32 = 0
+        let lw: i32 = 0
+        let lh: i32 = 0
+        let col: u32 = 0
+        let lbl = ""
+        let got_x = false
+        let got_y = false
+        let got_w = false
+        let got_h = false
+        let got_lx = false
+        let got_ly = false
+        let got_lw = false
+        let got_lh = false
+        let got_col = false
+        let got_lbl = false
+        loop {
+            let bfo = bc.next_field() catch {
+                std.json.Bad { .. } => return .Err("malformed box object"),
+            }
+            let .Some(bf) = bfo else { break }
+            let bkey = bf.key_str() catch {
+                std.json.Bad { .. } => return .Err("malformed box key"),
+            }
+            for ex in bseen {
+                if ex == bkey {
+                    return .Err("duplicate key in box object")
+                }
+            }
+            if bseen.len() >= 16 {
+                return .Err("too many keys in box object")
+            }
+            bseen.push(bkey.clone())
+            match bkey {
+                "x" => {
+                    bx = check_ipc_i32(bf.value.as_i64() catch { std.json.Bad { .. } => return .Err("box.x must be integer") }, "x")?
+                    got_x = true
+                }
+                "y" => {
+                    by = check_ipc_i32(bf.value.as_i64() catch { std.json.Bad { .. } => return .Err("box.y must be integer") }, "y")?
+                    got_y = true
+                }
+                "w" => {
+                    bw = check_ipc_i32(bf.value.as_i64() catch { std.json.Bad { .. } => return .Err("box.w must be integer") }, "w")?
+                    got_w = true
+                }
+                "h" => {
+                    bh = check_ipc_i32(bf.value.as_i64() catch { std.json.Bad { .. } => return .Err("box.h must be integer") }, "h")?
+                    got_h = true
+                }
+                "lx" => {
+                    lx = check_ipc_i32(bf.value.as_i64() catch { std.json.Bad { .. } => return .Err("box.lx must be integer") }, "lx")?
+                    got_lx = true
+                }
+                "ly" => {
+                    ly = check_ipc_i32(bf.value.as_i64() catch { std.json.Bad { .. } => return .Err("box.ly must be integer") }, "ly")?
+                    got_ly = true
+                }
+                "lw" => {
+                    lw = check_ipc_i32(bf.value.as_i64() catch { std.json.Bad { .. } => return .Err("box.lw must be integer") }, "lw")?
+                    got_lw = true
+                }
+                "lh" => {
+                    lh = check_ipc_i32(bf.value.as_i64() catch { std.json.Bad { .. } => return .Err("box.lh must be integer") }, "lh")?
+                    got_lh = true
+                }
+                "color" => {
+                    let cv = bf.value.as_u64() catch { std.json.Bad { .. } => return .Err("box.color must be u32") }
+                    if cv > 0xFFFF_FFFFu64 {
+                        return .Err("box.color out of range")
+                    }
+                    col = cv.to_u32()
+                    got_col = true
+                }
+                "label" => {
+                    let s = bf.value.as_str() catch { std.json.Bad { .. } => return .Err("box.label must be string") }
+                    if s.len() > IPC_MAX_SOM_LABEL_BYTES || !has_no_ctrl_chars(s) {
+                        return .Err("invalid box.label")
+                    }
+                    lbl = s
+                    got_lbl = true
+                }
+                _ => return .Err("unknown box field '$bkey'"),
+            }
+        }
+        if !got_x || !got_y || !got_w || !got_h || !got_lx || !got_ly || !got_lw || !got_lh || !got_col || !got_lbl {
+            return .Err("box object missing required fields")
+        }
+        out.push(IpcSomBox {
+            x: bx, y: by, w: bw, h: bh,
+            lx, ly, lw, lh,
+            color: col,
+            label: lbl,
+        })
+    }
+    .Ok(move out)
 }
 
 priv fn parse_ipc_json_command(cmd: str) -> IpcCommand {
@@ -382,6 +683,8 @@ priv fn parse_ipc_json_command(cmd: str) -> IpcCommand {
     let has_text = false
     let bitrate_u64: u64 = 0
     let has_bitrate = false
+    let crop_opt: Option<IpcCropRect> = .None
+    let boxes_opt: Option<Vec<IpcSomBox>> = .None
 
     let obj_kind = c.kind() catch {
         std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "malformed json" }
@@ -462,6 +765,18 @@ priv fn parse_ipc_json_command(cmd: str) -> IpcCommand {
                 std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "bitrate_bps must be a positive integer" }
             }
             has_bitrate = true
+        } else if key == "crop" {
+            let parsed_crop = match parse_ipc_crop_array(mut f.value) {
+                .Ok(cr) => cr
+                .Err(reason) => return .Invalid { json_reply: true, reason },
+            }
+            crop_opt = .Some(parsed_crop)
+        } else if key == "boxes" {
+            let parsed_boxes = match parse_ipc_som_boxes(mut f.value) {
+                .Ok(bs) => move bs
+                .Err(reason) => return .Invalid { json_reply: true, reason },
+            }
+            boxes_opt = .Some(move parsed_boxes)
         } else {
             f.value.skip_value() catch {
                 std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "malformed json" }
@@ -497,7 +812,11 @@ priv fn parse_ipc_json_command(cmd: str) -> IpcCommand {
                 .Ok(f) => f
                 .Err(reason) => return .Invalid { json_reply: true, reason }
             }
-            .Snapshot { path, format: norm_fmt }
+            let boxes = match move boxes_opt {
+                .Some(bs) => move bs
+                .None => []
+            }
+            .Snapshot { path, format: norm_fmt, crop: crop_opt, boxes }
         }
         "open_url" => {
             if !has_url || !is_valid_ipc_url(url) {
@@ -715,14 +1034,22 @@ pub fn format_ipc_event_closing_json(serial: str, peer: str, pid: u32) -> str {
     w.finish()
 }
 
+/// Flags acknowledging which post-processing steps the mirror applied to a snapshot.
+@derive(Copy, Eq, Show)
+pub struct IpcSnapshotFlags {
+    pub cropped: bool
+    pub annotated: bool
+}
+
 pub fn format_ipc_snapshot_json(
     path: str,
     width: u32,
     height: u32,
     bytes: u64,
     elapsed_ms: u64,
+    flags: IpcSnapshotFlags,
 ) -> str {
-    let w = std.json.Writer.with_capacity(192)
+    let w = std.json.Writer.with_capacity(224)
     w.begin_object()
     w.field_bool("ok", true)
     w.field_str("path", path)
@@ -730,6 +1057,8 @@ pub fn format_ipc_snapshot_json(
     w.field_u64("height", height.to_u64())
     w.field_u64("bytes", bytes)
     w.field_u64("elapsed_ms", elapsed_ms)
+    w.field_bool("cropped", flags.cropped)
+    w.field_bool("annotated", flags.annotated)
     w.end_object()
     w.newline()
     w.finish()

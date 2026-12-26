@@ -1,0 +1,257 @@
+namespace hydraulics.core
+
+/// Maximum number of Set-of-Mark annotations planned per screenshot.
+pub const SOM_MAX_ANNOTATIONS: u64 = 256
+
+/// Input target descriptor in image space for Set-of-Mark planning.
+@derive(Eq, Show)
+pub struct SomTarget {
+    pub ref_id: str
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+    pub color_idx: u8
+}
+
+/// Planned Set-of-Mark bounding box and non-overlapping label pill in image pixel space.
+@derive(Eq, Show)
+pub struct SomAnnotation {
+    pub label: str
+    pub box_x: i32
+    pub box_y: i32
+    pub box_w: i32
+    pub box_h: i32
+    pub label_x: i32
+    pub label_y: i32
+    pub label_w: i32
+    pub label_h: i32
+    pub color_rgba: u32
+}
+
+/// Evaluated RGBA visual diff summary returned by `shot --diff-against`.
+@derive(Copy, Eq, Show)
+pub struct VisualDiffSummary {
+    pub changed: bool
+    pub diff_ratio: f64
+    pub threshold: f64
+    pub changed_pixels: u64
+    pub total_pixels: u64
+    pub bbox_x: u32
+    pub bbox_y: u32
+    pub bbox_w: u32
+    pub bbox_h: u32
+}
+
+/// Returns a deterministic color-blind-friendly high-contrast RGBA8 (`0xRRGGBBAA`) color.
+pub fn som_palette_color(index: u64) -> u32 {
+    match index % 8 {
+        0 => 0xE69F_00FFu32 // orange
+        1 => 0x0072_B2FFu32 // blue
+        2 => 0x009E_73FFu32 // bluish green
+        3 => 0xD55E_00FFu32 // vermillion
+        4 => 0xCC79_A7FFu32 // reddish purple
+        5 => 0x56B4_E9FFu32 // sky blue
+        6 => 0xF0E4_42FFu32 // yellow
+        _ => 0xB218_2BFFu32 // deep crimson
+    }
+}
+
+priv fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn rects_overlap(
+    ax: i32,
+    ay: i32,
+    aw: i32,
+    ah: i32,
+    bx: i32,
+    by: i32,
+    bw: i32,
+    bh: i32,
+) -> bool {
+    let ax2 = ax.to_i64() + aw.to_i64()
+    let ay2 = ay.to_i64() + ah.to_i64()
+    let bx2 = bx.to_i64() + bw.to_i64()
+    let by2 = by.to_i64() + bh.to_i64()
+    ax.to_i64() < bx2 && ax2 > bx.to_i64() && ay.to_i64() < by2 && ay2 > by.to_i64()
+}
+
+priv fn overlaps_any_pill(placed: [SomAnnotation], x: i32, y: i32, w: i32, h: i32) -> bool {
+    for p in placed {
+        if rects_overlap(x, y, w, h, p.label_x, p.label_y, p.label_w, p.label_h) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pick_label_pos(
+    placed: [SomAnnotation],
+    bx: i64,
+    by: i64,
+    bw: i64,
+    bh: i64,
+    lw: i64,
+    lh: i64,
+    img_w: i64,
+    img_h: i64,
+) -> (i32, i32) {
+    let max_x = if img_w > lw { img_w - lw } else { 0 }
+    let max_y = if img_h > lh { img_h - lh } else { 0 }
+    let step_x = lw + 1
+    let step_y = lh + 1
+
+    let cand_x: [i64; 10] = [
+        bx,
+        bx,
+        bx + bw - lw,
+        bx + bw - lw,
+        bx,
+        bx + step_x,
+        bx,
+        bx,
+        bx + bw - lw,
+        bx + step_x,
+    ]
+    let cand_y: [i64; 10] = [
+        by - lh,
+        by,
+        by,
+        by - lh,
+        by + bh,
+        by,
+        by + step_y,
+        by + step_y * 2,
+        by + step_y,
+        by - lh,
+    ]
+
+    for i in 0..10 {
+        let cx = clamp_i64(cand_x[i], 0, max_x).to_i32()
+        let cy = clamp_i64(cand_y[i], 0, max_y).to_i32()
+        if !overlaps_any_pill(placed, cx, cy, lw.to_i32(), lh.to_i32()) {
+            return (cx, cy)
+        }
+    }
+
+    // Fallback: nudge down/right in a bounded grid, else top-left inside box.
+    for row in 0..4 {
+        for col in 0..4 {
+            let cx = clamp_i64(bx + col.to_i64() * step_x, 0, max_x).to_i32()
+            let cy = clamp_i64(by + row.to_i64() * step_y, 0, max_y).to_i32()
+            if !overlaps_any_pill(placed, cx, cy, lw.to_i32(), lh.to_i32()) {
+                return (cx, cy)
+            }
+        }
+    }
+    (clamp_i64(bx, 0, max_x).to_i32(), clamp_i64(by, 0, max_y).to_i32())
+}
+
+/// Scales element bounds from display space (`src_w x src_h`) to image space (`img_w x img_h`)
+/// using overflow-safe `i64` arithmetic, clamps to image edges, skips degenerate boxes,
+/// caps at `SOM_MAX_ANNOTATIONS`, and nudges label pills to minimise overlaps.
+pub fn plan_som_layout(
+    elements: [UiElement],
+    src_w: u32,
+    src_h: u32,
+    img_w: u32,
+    img_h: u32,
+) -> Vec<SomAnnotation> {
+    let out: Vec<SomAnnotation> = []
+    if src_w == 0 || src_h == 0 || img_w == 0 || img_h == 0 {
+        return out
+    }
+    let sw = src_w.to_i64()
+    let sh = src_h.to_i64()
+    let iw = img_w.to_i64()
+    let ih = img_h.to_i64()
+
+    for i in 0..elements.len() {
+        if out.len() >= SOM_MAX_ANNOTATIONS {
+            break
+        }
+        let el = elements[i]
+        let raw_x0 = (el.left.to_i64() * iw) / sw
+        let raw_y0 = (el.top.to_i64() * ih) / sh
+        let raw_x1 = (el.right.to_i64() * iw) / sw
+        let raw_y1 = (el.bottom.to_i64() * ih) / sh
+        let x0 = clamp_i64(raw_x0, 0, iw)
+        let y0 = clamp_i64(raw_y0, 0, ih)
+        let x1 = clamp_i64(raw_x1, 0, iw)
+        let y1 = clamp_i64(raw_y1, 0, ih)
+        let bw = x1 - x0
+        let bh = y1 - y0
+        if bw <= 0 || bh <= 0 {
+            continue
+        }
+        let label = if el.ref_id.is_empty() {
+            "@e${i + 1}"
+        } else {
+            el.ref_id.clone()
+        }
+        let want_lw = label.len().to_i64() * 6 + 6
+        let want_lh: i64 = 11
+        let lw = clamp_i64(want_lw, 1, iw)
+        let lh = clamp_i64(want_lh, 1, ih)
+        let (lx, ly) = pick_label_pos(out.view_of(), x0, y0, bw, bh, lw, lh, iw, ih)
+        out.push(SomAnnotation {
+            label
+            box_x: x0.to_i32()
+            box_y: y0.to_i32()
+            box_w: bw.to_i32()
+            box_h: bh.to_i32()
+            label_x: lx
+            label_y: ly
+            label_w: lw.to_i32()
+            label_h: lh.to_i32()
+            color_rgba: som_palette_color(out.len())
+        })
+    }
+    out
+}
+
+/// Evaluates raw changed pixel metrics against `threshold` (`0.0..=1.0`).
+pub fn evaluate_visual_diff(
+    changed_pixels: u64,
+    total_pixels: u64,
+    bbox_x: u32,
+    bbox_y: u32,
+    bbox_w: u32,
+    bbox_h: u32,
+    threshold: f64,
+) -> VisualDiffSummary {
+    if total_pixels == 0 {
+        return VisualDiffSummary {
+            changed: false
+            diff_ratio: 0.0
+            threshold
+            changed_pixels: 0
+            total_pixels: 0
+            bbox_x: 0
+            bbox_y: 0
+            bbox_w: 0
+            bbox_h: 0
+        }
+    }
+    let ratio = changed_pixels.to_f64() / total_pixels.to_f64()
+    let changed = if changed_pixels == 0 {
+        false
+    } else if threshold <= 0.0 {
+        true
+    } else {
+        ratio >= threshold
+    }
+    VisualDiffSummary {
+        changed
+        diff_ratio: ratio
+        threshold
+        changed_pixels
+        total_pixels
+        bbox_x
+        bbox_y
+        bbox_w
+        bbox_h
+    }
+}

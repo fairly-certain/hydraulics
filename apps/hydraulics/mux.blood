@@ -17,8 +17,25 @@ const MUX_RX_CHUNK: u64 = 65_536
 const MUX_MAX_ABI_CACHE: u64 = 16
 const MUX_MAX_JAR_CACHE: u64 = 8
 const MUX_MAX_DEVICE_CONNS: u64 = 32
-const MUX_CONNECT_SLACK_MS: u64 = 5_000
+/// Default warm RPC timeout (ms) when a mux client passes `0`. Matches `DAEMON_AGENT_RPC_TIMEOUT_NS`.
+const MUX_DEFAULT_WARM_TIMEOUT_MS: u64 = 5_000
+/// Default cold RPC timeout (ms) when a mux client passes `0`. Matches `DAEMON_AGENT_COLD_RPC_TIMEOUT_NS`.
+const MUX_DEFAULT_COLD_TIMEOUT_MS: u64 = 10_000
+/// Hard upper cap (ms) on any single mux RPC wait so `batch` (max 70s cold) fits with margin.
+const MUX_MAX_RPC_TIMEOUT_MS: u64 = 75_000
+/// Local IPC framing/connect slack (ms) added above `max(warm, cold)` so outer callers (e.g. Cradle)
+/// can size their process deadline strictly above `min(max(warm, cold), 75_000) + 3_000`.
+const MUX_CONNECT_SLACK_MS: u64 = 3_000
 const MUX_SHUTDOWN_GRACE_MS: u64 = 1_500
+
+/// Computes the bounded client-side wait (ms) for a mux RPC roundtrip.
+/// Clamps to `MUX_MAX_RPC_TIMEOUT_MS` to match `dispatch_mux_rpc`, then adds `MUX_CONNECT_SLACK_MS`.
+pub fn compute_mux_wait_ms(warm_timeout_ms: u64, cold_timeout_ms: u64) -> u64 {
+    let eff_warm = if warm_timeout_ms > 0 { warm_timeout_ms } else { MUX_DEFAULT_WARM_TIMEOUT_MS }
+    let eff_cold = if cold_timeout_ms > 0 { cold_timeout_ms } else { MUX_DEFAULT_COLD_TIMEOUT_MS }
+    let capped = std.num.min(std.num.max(eff_warm, eff_cold), MUX_MAX_RPC_TIMEOUT_MS)
+    capped.saturating_add(MUX_CONNECT_SLACK_MS)
+}
 
 /// Result of calling `try_run_rpc_via_mux` from a CLI RPC subcommand.
 @derive(Eq, Show)
@@ -1198,6 +1215,69 @@ priv fn connect_with_backend(
     }
 }
 
+priv struct MuxDispatchResult {
+    reply: str
+    client_disconnected: bool
+}
+
+priv fn is_cancel_fd_disconnected(
+    cancel_fd: Option<std.os.Fd>,
+    mut poller_opt: Option<std.sys.Poller>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    if cancel_fd is .Some(cfd) {
+        let taken = std.mem.replace(mut poller_opt, .None)
+        let (p, owned) = match move taken {
+            .Some(existing) => (existing, false)
+            .None => match try std.sys.Poll.open() {
+                .Ok(opened) => (opened, true)
+                .Err(_) => return false
+            }
+        }
+        let disconnected = if (try std.sys.Poll.register_fd(
+            mut p,
+            cfd.borrow(),
+            std.sys.Token { raw: TOK_MUX_PROBE },
+            std.sys.Interest.of(.Readable),
+        )) is .Err(e) {
+            e.kind is .Other { code } && code == std.os.EBADF
+        } else {
+            let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(2)
+            let wait_res = try std.sys.Poll.wait(mut p, mut evs, .Some(0))
+            if (try std.sys.Poll.deregister_fd(mut p, cfd.borrow())) is .Err(e) {
+                std.sys.Stdio.eprintln("[hydraulics-mux] warn: cancel probe deregister failed: ${e}")
+            }
+            match wait_res {
+                .Ok(0) => false
+                .Ok(_) => for ev in evs {
+                    if ev.token.raw != TOK_MUX_PROBE {
+                        continue
+                    }
+                    if ev.hangup || ev.error || (ev.readable && is_hyd1_cancel_fd_eof(cfd)) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                .Err(_) => false
+            }
+        }
+        if owned {
+            if (try std.sys.Poll.close(mut p)) is .Err(e) {
+                std.sys.Stdio.eprintln("[hydraulics-mux] warn: cancel probe poller close failed: ${e}")
+            }
+        } else {
+            if move std.mem.replace(mut poller_opt, .Some(p)) is .Some(old_p) {
+                if (try std.sys.Poll.close(mut old_p)) is .Err(e) {
+                    std.sys.Stdio.eprintln("[hydraulics-mux] warn: previous probe poller close failed: ${e}")
+                }
+            }
+        }
+        disconnected
+    } else {
+        false
+    }
+}
+
 priv fn dispatch_mux_rpc(
     backend: MuxBackend,
     mut pool: MuxPool,
@@ -1211,7 +1291,8 @@ priv fn dispatch_mux_rpc(
     daemon_idle_ms: u32,
     server_jar: str,
     t0_ns: u64,
-) -> str needs {
+    cancel_fd: Option<std.os.Fd>,
+) -> MuxDispatchResult needs {
     std.sys.Net,
     std.sys.Poll,
     std.sys.Env,
@@ -1226,8 +1307,10 @@ priv fn dispatch_mux_rpc(
     let peer = target_req.peer
     let req_adb_endpoint = target_req.adb_endpoint
     let req_bytes = std.bytes.of_str(body_json)
-    let warm_ns = (if timeout_ms > 0 { timeout_ms } else { 5_000 }).saturating_mul(1_000_000)
-    let cold_ns = (if cold_timeout_ms > 0 { cold_timeout_ms } else { 10_000 }).saturating_mul(1_000_000)
+    let raw_warm_ms = if timeout_ms > 0 { timeout_ms } else { MUX_DEFAULT_WARM_TIMEOUT_MS }
+    let raw_cold_ms = if cold_timeout_ms > 0 { cold_timeout_ms } else { MUX_DEFAULT_COLD_TIMEOUT_MS }
+    let warm_ns = std.num.min(raw_warm_ms, MUX_MAX_RPC_TIMEOUT_MS).saturating_mul(1_000_000)
+    let cold_ns = std.num.min(raw_cold_ms, MUX_MAX_RPC_TIMEOUT_MS).saturating_mul(1_000_000)
     let idle_ttl_ns = pool.idle_ttl_ms.saturating_mul(1_000_000)
     let reconnected = false
 
@@ -1235,11 +1318,14 @@ priv fn dispatch_mux_rpc(
         .Ok(pair) => pair
         .Err(msg) => {
             let elapsed_ms = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
-            return hydraulics.client.encode_mux_err(
-                "invalid_config",
-                hydraulics.client.MuxResponseMeta { elapsed_ms },
-                msg,
-            )
+            return MuxDispatchResult {
+                reply: hydraulics.client.encode_mux_err(
+                    "invalid_config",
+                    hydraulics.client.MuxResponseMeta { elapsed_ms },
+                    msg,
+                )
+                client_disconnected: false
+            }
         }
     }
 
@@ -1260,11 +1346,14 @@ priv fn dispatch_mux_rpc(
                 .Ok(s) => s
                 .Err(msg) => {
                     let elapsed_ms = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
-                    return hydraulics.client.encode_mux_err(
-                        "daemon_unavailable",
-                        hydraulics.client.MuxResponseMeta { elapsed_ms },
-                        msg,
-                    )
+                    return MuxDispatchResult {
+                        reply: hydraulics.client.encode_mux_err(
+                            "daemon_unavailable",
+                            hydraulics.client.MuxResponseMeta { elapsed_ms },
+                            msg,
+                        )
+                        client_disconnected: false
+                    }
                 }
             }
             .TcpLoopback { .. } => "emu-mux"
@@ -1277,11 +1366,14 @@ priv fn dispatch_mux_rpc(
             .Ok((_, _, sha)) => .Some(sha)
             .Err(msg) => {
                 let elapsed_ms = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
-                return hydraulics.client.encode_mux_err(
-                    "daemon_unavailable",
-                    hydraulics.client.MuxResponseMeta { elapsed_ms },
-                    msg,
-                )
+                return MuxDispatchResult {
+                    reply: hydraulics.client.encode_mux_err(
+                        "daemon_unavailable",
+                        hydraulics.client.MuxResponseMeta { elapsed_ms },
+                        msg,
+                    )
+                    client_disconnected: false
+                }
             }
         }
     } else if !server_jar.is_empty() {
@@ -1289,11 +1381,14 @@ priv fn dispatch_mux_rpc(
             .Ok((_, _, sha)) => .Some(sha)
             .Err(msg) => {
                 let elapsed_ms = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
-                return hydraulics.client.encode_mux_err(
-                    "daemon_unavailable",
-                    hydraulics.client.MuxResponseMeta { elapsed_ms },
-                    msg,
-                )
+                return MuxDispatchResult {
+                    reply: hydraulics.client.encode_mux_err(
+                        "daemon_unavailable",
+                        hydraulics.client.MuxResponseMeta { elapsed_ms },
+                        msg,
+                    )
+                    client_disconnected: false
+                }
             }
         }
     } else {
@@ -1348,11 +1443,14 @@ priv fn dispatch_mux_rpc(
                         }
                         .Err { code, message } => {
                             let elapsed_ms = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
-                            return hydraulics.client.encode_mux_err(
-                                code,
-                                hydraulics.client.MuxResponseMeta { elapsed_ms },
-                                message,
-                            )
+                            return MuxDispatchResult {
+                                reply: hydraulics.client.encode_mux_err(
+                                    code,
+                                    hydraulics.client.MuxResponseMeta { elapsed_ms },
+                                    message,
+                                )
+                                client_disconnected: false
+                            }
                         }
                     }
                 } else {
@@ -1391,18 +1489,28 @@ priv fn dispatch_mux_rpc(
                     }
                     .Err { code, message } => {
                         let elapsed_ms = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
-                        return hydraulics.client.encode_mux_err(
-                            code,
-                            hydraulics.client.MuxResponseMeta { elapsed_ms },
-                            message,
-                        )
+                        return MuxDispatchResult {
+                            reply: hydraulics.client.encode_mux_err(
+                                code,
+                                hydraulics.client.MuxResponseMeta { elapsed_ms },
+                                message,
+                            )
+                            client_disconnected: false
+                        }
                     }
                 }
             }
         }
 
+        // B6: abort pre-dispatch if the mux client already disconnected, keeping the pooled
+        // HYD1 connection intact for subsequent clients.
+        if is_cancel_fd_disconnected(cancel_fd, mut pool.probe_poller) {
+            put_device_conn(mut pool, move entry)
+            return MuxDispatchResult { reply: "", client_disconnected: true }
+        }
+
         let rpc_dl = std.sys.Clock.now().saturating_add(if warm_conn { warm_ns } else { cold_ns })
-        let outcome = hyd1_rpc_call_bytes_outcome(entry.fd, opcode, req_bytes.view_of(), rpc_dl)
+        let outcome = hyd1_rpc_call_bytes_outcome_cancellable(entry.fd, opcode, req_bytes.view_of(), rpc_dl, cancel_fd)
         let after_ns = std.sys.Clock.now()
         let elapsed_ms = after_ns.saturating_sub(t0_ns) / 1_000_000
 
@@ -1422,10 +1530,13 @@ priv fn dispatch_mux_rpc(
                     },
                 )
                 touch_peer_tunnel(mut pool, ep, after_ns)
-                return hydraulics.client.encode_mux_ok_bytes(
-                    body.view_of(),
-                    hydraulics.client.MuxResponseMeta { warm: warm_conn, mux_hit, elapsed_ms },
-                )
+                return MuxDispatchResult {
+                    reply: hydraulics.client.encode_mux_ok_bytes(
+                        body.view_of(),
+                        hydraulics.client.MuxResponseMeta { warm: warm_conn, mux_hit, elapsed_ms },
+                    )
+                    client_disconnected: false
+                }
             }
             .Ok { status, body } => {
                 // Stream remains synchronized on non-zero RPC status; keep pooled connection alive.
@@ -1445,11 +1556,14 @@ priv fn dispatch_mux_rpc(
                 touch_peer_tunnel(mut pool, ep, after_ns)
                 let code = hyd1_err_code_to_json_code(status.to_u32())
                 let msg = format_rpc_status_err(opcode, status, body.view_of())
-                return hydraulics.client.encode_mux_err(
-                    code,
-                    hydraulics.client.MuxResponseMeta { dispatched: true, warm: warm_conn, mux_hit, elapsed_ms },
-                    msg,
-                )
+                return MuxDispatchResult {
+                    reply: hydraulics.client.encode_mux_err(
+                        code,
+                        hydraulics.client.MuxResponseMeta { dispatched: true, warm: warm_conn, mux_hit, elapsed_ms },
+                        msg,
+                    )
+                    client_disconnected: false
+                }
             }
             .PreDispatchErr { code, message } => {
                 close_device_entry_quiet(move entry)
@@ -1457,20 +1571,32 @@ priv fn dispatch_mux_rpc(
                     reconnected = true
                     continue
                 }
-                return hydraulics.client.encode_mux_err(
-                    code,
-                    hydraulics.client.MuxResponseMeta { warm: warm_conn, mux_hit, elapsed_ms },
-                    message,
-                )
+                return MuxDispatchResult {
+                    reply: hydraulics.client.encode_mux_err(
+                        code,
+                        hydraulics.client.MuxResponseMeta { warm: warm_conn, mux_hit, elapsed_ms },
+                        message,
+                    )
+                    client_disconnected: false
+                }
             }
             .PostDispatchErr { code, message } => {
                 // Fail-closed B2/B3 invariant: evict broken conn, NEVER reconnect/replay, NEVER kill daemon.
                 close_device_entry_quiet(move entry)
-                return hydraulics.client.encode_mux_err(
-                    code,
-                    hydraulics.client.MuxResponseMeta { dispatched: true, warm: warm_conn, mux_hit, elapsed_ms },
-                    message,
-                )
+                return MuxDispatchResult {
+                    reply: hydraulics.client.encode_mux_err(
+                        code,
+                        hydraulics.client.MuxResponseMeta { dispatched: true, warm: warm_conn, mux_hit, elapsed_ms },
+                        message,
+                    )
+                    client_disconnected: false
+                }
+            }
+            .ClientDisconnected => {
+                // B6: immediately close & evict the pooled HYD1 socket so Android observes EOF
+                // via hyd_hyd1_peer_disconnected, tears down listeners, and stops remaining steps.
+                close_device_entry_quiet(move entry)
+                return MuxDispatchResult { reply: "", client_disconnected: true }
             }
         }
     }
@@ -1988,7 +2114,7 @@ pub fn try_run_rpc_via_mux(
         daemon_idle_ms: options.daemon_idle_ms
         server_jar
     })
-    let wait_ms = std.num.max(warm_timeout_ms, cold_timeout_ms).saturating_add(MUX_CONNECT_SLACK_MS)
+    let wait_ms = compute_mux_wait_ms(warm_timeout_ms, cold_timeout_ms)
     let wait_ns = wait_ms.saturating_mul(1_000_000)
     match mux_raw_exchange(sock_path, req_line, hydraulics.client.MUX_MAX_RESP_BYTES, wait_ns, is_default_sock) {
         .NotRunning => .NotRunning
@@ -2432,26 +2558,15 @@ pub fn run_mux_serve_with_backend(
                     mut poller,
                 )
             } else if done_reading {
+                let req_client = std.mem.replace(mut client_opt, .None)
                 let t0_ns = std.sys.Clock.now()
-                let reply_str = match hydraulics.client.decode_mux_request_bytes(client_buf.view_of()) {
-                    .Err(msg) => hydraulics.client.encode_mux_err("invalid_request", hydraulics.client.MuxResponseMeta {}, msg)
-                    .Ok(.Ping) => hydraulics.client.encode_mux_response(hydraulics.client.MuxResponse {
-                        ok: true
-                        code: ""
-                        dispatched: false
-                        warm: false
-                        mux_hit: false
-                        elapsed_ms: 0
-                        payload_b64: ""
-                        error: ""
-                    })
-                    .Ok(.Status) => {
-                        let st = pool.status_info(pid, sock_path, start_ns, t0_ns)
-                        hydraulics.client.encode_mux_status(st)
+                let dispatch_res = match hydraulics.client.decode_mux_request_bytes(client_buf.view_of()) {
+                    .Err(msg) => MuxDispatchResult {
+                        reply: hydraulics.client.encode_mux_err("invalid_request", hydraulics.client.MuxResponseMeta {}, msg)
+                        client_disconnected: false
                     }
-                    .Ok(.Shutdown) => {
-                        stop_loop = true
-                        hydraulics.client.encode_mux_response(hydraulics.client.MuxResponse {
+                    .Ok(.Ping) => MuxDispatchResult {
+                        reply: hydraulics.client.encode_mux_response(hydraulics.client.MuxResponse {
                             ok: true
                             code: ""
                             dispatched: false
@@ -2461,6 +2576,30 @@ pub fn run_mux_serve_with_backend(
                             payload_b64: ""
                             error: ""
                         })
+                        client_disconnected: false
+                    }
+                    .Ok(.Status) => {
+                        let st = pool.status_info(pid, sock_path, start_ns, t0_ns)
+                        MuxDispatchResult {
+                            reply: hydraulics.client.encode_mux_status(st)
+                            client_disconnected: false
+                        }
+                    }
+                    .Ok(.Shutdown) => {
+                        stop_loop = true
+                        MuxDispatchResult {
+                            reply: hydraulics.client.encode_mux_response(hydraulics.client.MuxResponse {
+                                ok: true
+                                code: ""
+                                dispatched: false
+                                warm: false
+                                mux_hit: false
+                                elapsed_ms: 0
+                                payload_b64: ""
+                                error: ""
+                            })
+                            client_disconnected: false
+                        }
                     }
                     .Ok(.Rpc {
                         opcode,
@@ -2488,11 +2627,20 @@ pub fn run_mux_serve_with_backend(
                             daemon_idle_ms,
                             server_jar,
                             t0_ns,
+                            req_client,
                         )
                     }
                 }
-                let send_dl = std.sys.Clock.now().saturating_add(5_000_000_000)
-                let _ = send_all_unix_deadline(cfd, std.bytes.of_str(reply_str).view_of(), send_dl)
+                if move req_client is .Some(rcfd) {
+                    if !dispatch_res.client_disconnected {
+                        let send_dl = std.sys.Clock.now().saturating_add(5_000_000_000)
+                        let _ = send_all_unix_deadline(rcfd, std.bytes.of_str(dispatch_res.reply).view_of(), send_dl)
+                    }
+                    if move std.mem.replace(mut client_opt, .Some(move rcfd)) is .Some(old_c) {
+                        deregister_quiet(mut poller, old_c)
+                        std.sys.Net.close_quiet(move old_c)
+                    }
+                }
                 close_mux_client(
                     mut client_opt,
                     mut client_buf,
