@@ -19,10 +19,13 @@ test "server_cache full_sha256_hex and content_addressed_server_path match known
 
     let tmp_a = unique_sibling_tmp_path("ba7816bf8f01cfea414140de5dae2223", 1234, 99)
     let tmp_b = unique_sibling_tmp_path("ba7816bf8f01cfea414140de5dae2223", 1234, 100)
+    let tmp_upstream = unique_sibling_tmp_path("upstream", 53608, 2469885002)
     assert tmp_a == "/data/local/tmp/.hydraulics-server-ba7816bf8f01cfea414140de5dae2223.1234.99.tmp"
     assert tmp_a != tmp_b
     assert is_valid_safe_tmp_path(tmp_a)
+    assert is_valid_safe_tmp_path(tmp_upstream)
     assert !is_valid_safe_tmp_path("/data/local/tmp/.hydraulics-server-bad'quote.tmp")
+    assert !is_valid_safe_tmp_path("/data/local/tmp/.hydraulics-server-a..b.tmp")
 }
 
 test "server_cache parse_sha256sum_output validates exact 64-hex token and delimiter" {
