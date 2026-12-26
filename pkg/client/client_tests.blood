@@ -779,6 +779,7 @@ test "session_ipc register, list, find_by_serial, stale filter, prune, unregiste
             transport: "usb"
             started_at_ms: 1000
             backend: "vulkan"
+            peer: ""
         }
         let r2 = SessionRecord {
             serial: "emulator-5554"
@@ -787,6 +788,7 @@ test "session_ipc register, list, find_by_serial, stale filter, prune, unregiste
             transport: "usb"
             started_at_ms: 2000
             backend: "vulkan"
+            peer: ""
         }
         let r3 = SessionRecord {
             serial: "192.168.1.10:5555"
@@ -795,6 +797,7 @@ test "session_ipc register, list, find_by_serial, stale filter, prune, unregiste
             transport: "tcpip"
             started_at_ms: 1500
             backend: "sdl3"
+            peer: "mac"
         }
 
         let p1 = register_session(dir, r1)?
@@ -804,12 +807,33 @@ test "session_ipc register, list, find_by_serial, stale filter, prune, unregiste
         assert p2 == "/run/hydraulics/session-emulator-5554-202.json"
         assert p3 == "/run/hydraulics/session-192.168.1.10%3A5555-303.json"
 
-        // Verify JSON contract round-trip for cradle.
+        // Verify JSON contract round-trip for cradle (including `peer` and legacy fallback).
         let encoded_json = encode_session_record(r1)
         assert encoded_json.contains("\"serial\":\"emulator-5554\"")
         assert encoded_json.contains("\"pid\":101")
         assert encoded_json.contains("\"backend\":\"vulkan\"")
+        assert encoded_json.contains("\"peer\":\"\"")
         assert decode_session_record(encoded_json)? == r1
+
+        let encoded_peer = encode_session_record(r3)
+        assert encoded_peer.contains("\"peer\":\"mac\"")
+        assert decode_session_record(encoded_peer)? == r3
+
+        let legacy_json = "{\"serial\":\"legacy-dev\",\"pid\":606,\"window_title\":\"Legacy\",\"transport\":\"usb\",\"started_at_ms\":500,\"backend\":\"sdl3\"}"
+        let expected_legacy = SessionRecord {
+            serial: "legacy-dev"
+            pid: 606
+            window_title: "Legacy"
+            transport: "usb"
+            started_at_ms: 500
+            backend: "sdl3"
+            peer: ""
+        }
+        assert decode_session_record(legacy_json)? == expected_legacy
+        let legacy_list_json = "[${legacy_json}]"
+        let decoded_legacy_list = decode_session_list(legacy_list_json)?
+        assert decoded_legacy_list.len() == 1
+        assert decoded_legacy_list[0] == expected_legacy
 
         let all = list_sessions(dir)?
         assert all.len() == 3
@@ -841,6 +865,7 @@ test "session_ipc register, list, find_by_serial, stale filter, prune, unregiste
             transport: "mdns"
             started_at_ms: 3000
             backend: "headless"
+            peer: ""
         }
         let p_mdns = register_session(dir, mdns)?
         assert p_mdns == "/run/hydraulics/session-adb-0123%20%282%29._adb-tls-connect._tcp-404.json"
@@ -872,6 +897,7 @@ test "session_ipc register, list, find_by_serial, stale filter, prune, unregiste
             transport: "usb"
             started_at_ms: 4000
             backend: "headless"
+            peer: ""
         }
         let victim_path = session_record_path(dir, victim.serial, 777)?
         std.sys.Fs.write_atomic(victim_path, encode_session_record(victim))?
@@ -882,6 +908,7 @@ test "session_ipc register, list, find_by_serial, stale filter, prune, unregiste
             transport: "usb"
             started_at_ms: 5000
             backend: "headless"
+            peer: ""
         }
         let decoy_path = std.path.join(dir, "session-decoy-777.json")
         std.sys.Fs.write_atomic(decoy_path, encode_session_record(decoy))?

@@ -101,9 +101,9 @@ timestamp	phase	subject	version_or_commit	metric	value	unit	baseline_ref	delta_p
 2026-12-26T13:33:11Z	w5r3	hydraulics-w5r3-cold	d9cb22e+w5r3	renderer_ready_ms	240.81	ms	-	0.0	emulator-5554,1w+3r,no-audio,native-csd,zipalign-mmap
 2026-12-26T13:33:11Z	w5r3	hydraulics-w5r3-cold	d9cb22e+w5r3	first_texture_ms	384.41	ms	w3-java-server:first_texture_ms	-14.1	emulator-5554,1w+3r,no-audio,native-csd,zipalign-mmap
 2026-12-26T13:33:11Z	w5r3	hydraulics-w5r3-cold	d9cb22e+w5r3	cpu_ms	50.00	ms	w3-java-server:cpu_ms	-84.1	emulator-5554,1w+3r,no-audio,native-csd,zipalign-mmap
-2026-12-26T13:33:11Z	w5r3	hydraulics-w5r3-cold	d9cb22e+w5r3	peak_rss_mib	93.73	MiB	w2-libdecor:client_rss_mib	-25.3	emulator-5554,1w+3r,no-audio,native-csd,zipalign-mmap
+2026-12-26T13:33:11Z	w5r3	hydraulics-w5r3-cold	d9cb22e+w5r3	peak_rss_mib	93.73	MiB	hydraulics-w2-vk-wl:windowed_peak_rss_mib	-24.2	emulator-5554,1w+3r,no-audio,native-csd,zipalign-mmap
 2026-12-26T13:33:11Z	w5r3	hydraulics-w5r3-warm	d9cb22e+w5r3	device_ready_ms	182.93	ms	w3-java-server:device_ready_ms	-26.5	emulator-5554,1w+3r,no-audio,native-csd,zipalign-mmap
 2026-12-26T13:33:11Z	w5r3	hydraulics-w5r3-warm	d9cb22e+w5r3	renderer_ready_ms	242.46	ms	-	0.0	emulator-5554,1w+3r,no-audio,native-csd,zipalign-mmap
 2026-12-26T13:33:11Z	w5r3	hydraulics-w5r3-warm	d9cb22e+w5r3	first_texture_ms	384.72	ms	w3-java-server:first_texture_ms	-14.1	emulator-5554,1w+3r,no-audio,native-csd,zipalign-mmap
 2026-12-26T13:33:11Z	w5r3	hydraulics-w5r3-warm	d9cb22e+w5r3	cpu_ms	50.00	ms	w3-java-server:cpu_ms	-84.1	emulator-5554,1w+3r,no-audio,native-csd,zipalign-mmap
-2026-12-26T13:33:11Z	w5r3	hydraulics-w5r3-warm	d9cb22e+w5r3	peak_rss_mib	93.68	MiB	w2-libdecor:client_rss_mib	-25.3	emulator-5554,1w+3r,no-audio,native-csd,zipalign-mmap
+2026-12-26T13:33:11Z	w5r3	hydraulics-w5r3-warm	d9cb22e+w5r3	peak_rss_mib	93.68	MiB	hydraulics-w2-vk-wl:windowed_peak_rss_mib	-24.3	emulator-5554,1w+3r,no-audio,native-csd,zipalign-mmap

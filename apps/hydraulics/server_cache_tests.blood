@@ -1,0 +1,52 @@
+namespace hydraulics
+
+test "server_cache full_sha256_hex and content_addressed_server_path match known vectors" {
+    let empty_hex = full_sha256_hex(b"")
+    assert empty_hex == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+    let abc_hex = full_sha256_hex(b"abc")
+    assert abc_hex == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+    let path = content_addressed_server_path(b"abc")
+    assert path == "/data/local/tmp/hydraulics-server-ba7816bf8f01cfea414140de5dae2223.jar"
+    assert is_valid_safe_server_path(path)
+    assert is_safe_remote_target(path)
+    assert is_safe_remote_target(REMOTE_SERVER_PATH)
+
+    assert !is_valid_safe_server_path("/data/local/tmp/hydraulics-server-BA7816BF8F01CFEA414140DE5DAE2223.jar")
+    assert !is_valid_safe_server_path("/data/local/tmp/hydraulics-server-ba7816bf.jar")
+    assert !is_safe_remote_target("/data/local/tmp/hydraulics-server-';rm -rf /;.jar")
+
+    let tmp_a = unique_sibling_tmp_path("ba7816bf8f01cfea414140de5dae2223", 1234, 99)
+    let tmp_b = unique_sibling_tmp_path("ba7816bf8f01cfea414140de5dae2223", 1234, 100)
+    assert tmp_a == "/data/local/tmp/.hydraulics-server-ba7816bf8f01cfea414140de5dae2223.1234.99.tmp"
+    assert tmp_a != tmp_b
+    assert is_valid_safe_tmp_path(tmp_a)
+    assert !is_valid_safe_tmp_path("/data/local/tmp/.hydraulics-server-bad'quote.tmp")
+}
+
+test "server_cache parse_sha256sum_output validates exact 64-hex token and delimiter" {
+    let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let upper = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
+    let mismatch = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ae"
+
+    assert parse_sha256sum_output("${expected}  /data/local/tmp/hydraulics-server-ba7816bf8f01cfea414140de5dae2223.jar\n") == .Some(expected.clone())
+    assert parse_sha256sum_output("  ${upper}\t/data/local/tmp/foo.jar  \r\n") == .Some(expected.clone())
+    assert parse_sha256sum_output("${expected} /data/local/tmp/foo.jar") == .Some(expected.clone())
+
+    assert sha256sum_matches_jar("${expected}  /data/local/tmp/foo.jar\n", expected)
+    assert sha256sum_matches_jar("${upper}\t/data/local/tmp/foo.jar", expected)
+    assert !sha256sum_matches_jar("${mismatch}  /data/local/tmp/foo.jar", expected)
+    assert !sha256sum_matches_jar("${expected}  /data/local/tmp/foo.jar", "short")
+
+    // Reject missing delimiter, truncated/overlong digests, non-hex chars, errors, escaped paths, multiline output.
+    assert parse_sha256sum_output(expected) is .None
+    assert parse_sha256sum_output("${expected}  ") is .None
+    assert parse_sha256sum_output("ba7816bf  /data/local/tmp/foo.jar") is .None
+    assert parse_sha256sum_output("${expected}a  /data/local/tmp/foo.jar") is .None
+    assert parse_sha256sum_output("zz7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  /data/local/tmp/foo.jar") is .None
+    assert parse_sha256sum_output("sha256sum: /data/local/tmp/foo.jar: Permission denied") is .None
+    assert parse_sha256sum_output("\\${expected}  /data/local/tmp/foo.jar") is .None
+    assert parse_sha256sum_output("${expected}  /data/local/tmp/foo.jar\nextra") is .None
+    assert parse_sha256sum_output("") is .None
+}

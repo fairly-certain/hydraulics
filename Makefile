@@ -2,7 +2,29 @@ BLOOD ?= $(HOME)/.blood/bin/blood
 PREFIX ?= $(HOME)/.local/bin
 SHARE_DIR ?= $(HOME)/.local/share/hydraulics
 
-.PHONY: check typecheck lint test build install clean
+.PHONY: check check-contracts test-c test-java typecheck lint test build install clean
+
+check-contracts:
+	python3 scripts/check-contracts.py
+
+test-c:
+	mkdir -p build
+	@if [ "$$(uname -s)" = "Linux" ]; then \
+		gcc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -fsanitize=address,undefined -Ipkg/media_native/c pkg/media_native/c/tests/test_wl_csd.c pkg/media_native/c/hydraulics_wl_csd.c -o build/test_wl_csd; \
+	else \
+		cc -std=c11 -Wall -Wextra -Werror -Ipkg/media_native/c pkg/media_native/c/tests/test_wl_csd.c pkg/media_native/c/hydraulics_wl_csd.c -o build/test_wl_csd; \
+	fi
+	./build/test_wl_csd
+
+test-java:
+	@if command -v javac >/dev/null 2>&1 && command -v java >/dev/null 2>&1; then \
+		tmp_dir="$$(mktemp -d)"; \
+		trap 'rm -rf "$$tmp_dir"' EXIT; \
+		javac -Xlint:all -Werror -d "$$tmp_dir" android/java-shim/tests/ShimUnitTests.java && \
+		java -cp "$$tmp_dir" ShimUnitTests; \
+	else \
+		echo "[test-java] skipping: javac/java not available"; \
+	fi
 
 typecheck:
 	"$(BLOOD)" check --all-errors
@@ -13,7 +35,7 @@ lint:
 test:
 	"$(BLOOD)" test
 
-check: typecheck lint test
+check: check-contracts test-c test-java typecheck lint test
 
 build:
 	mkdir -p build
@@ -43,4 +65,4 @@ install: build
 	fi
 
 clean:
-	rm -f build/hydraulics
+	rm -f build/hydraulics build/test_wl_csd

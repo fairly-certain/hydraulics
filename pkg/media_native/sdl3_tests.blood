@@ -80,5 +80,57 @@ test "sdl3 wrapper rejects bad arguments cleanly" {
             Sdl3Error.Failed { code: _ } => false
         }
         assert nul_open_rejected
+
+        let b0: Vec<u32> = [PRESENT_SDL3]
+        assert Sdl3Sys.open_ex(c"hydraulics", 0, 64, 0, mut b0) == 0
+        assert b0[0] == PRESENT_NONE
+        let b1: Vec<u32> = [PRESENT_SDL3]
+        assert Sdl3Sys.open_ex(c"hydraulics", 64, 0, 1, mut b1) == 0
+        assert b1[0] == PRESENT_NONE
+        let b2: Vec<u32> = [PRESENT_SDL3]
+        assert Sdl3Sys.open_ex(c"hydraulics", 16_385, 64, 1, mut b2) == 0
+        assert b2[0] == PRESENT_NONE
+        let b3: Vec<u32> = [PRESENT_SDL3]
+        assert Sdl3Sys.open_ex(c"hydraulics", 64, 16_385, 0, mut b3) == 0
+        assert b3[0] == PRESENT_NONE
+
+        let borderless_zero_rejected = try {
+            let w = Sdl3Window.open_with_borderless("test", 0, 100, true)?
+            Sdl3Window.close(move w)
+            false
+        } catch {
+            Sdl3Error.InvalidArg => true
+            Sdl3Error.Unavailable => false
+            Sdl3Error.InvalidHandle => false
+            Sdl3Error.InteriorNul => false
+            Sdl3Error.Failed { code: _ } => false
+        }
+        assert borderless_zero_rejected
+
+        let borderless_dim_rejected = try {
+            let w = Sdl3Window.open_with_borderless("test", 64, 16_385, true)?
+            Sdl3Window.close(move w)
+            false
+        } catch {
+            Sdl3Error.InvalidArg => true
+            Sdl3Error.Unavailable => false
+            Sdl3Error.InvalidHandle => false
+            Sdl3Error.InteriorNul => false
+            Sdl3Error.Failed { code: _ } => false
+        }
+        assert borderless_dim_rejected
+
+        let borderless_nul_rejected = try {
+            let w = Sdl3Window.open_with_borderless("bad\0title", 64, 64, true)?
+            Sdl3Window.close(move w)
+            false
+        } catch {
+            Sdl3Error.InteriorNul => true
+            Sdl3Error.Unavailable => false
+            Sdl3Error.InvalidArg => false
+            Sdl3Error.InvalidHandle => false
+            Sdl3Error.Failed { code: _ } => false
+        }
+        assert borderless_nul_rejected
     }
 }

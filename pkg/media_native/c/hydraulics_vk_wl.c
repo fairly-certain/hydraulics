@@ -8,6 +8,7 @@
 #endif
 
 #include "hydraulics_vk_wl.h"
+#include "hydraulics_wl_csd.h"
 #if defined(__linux__)
 #  include "hydraulics_ycbcr_spv.h"
 #endif
@@ -70,7 +71,6 @@
 #  include "pointer-constraints-unstable-v1-client-protocol.h"
 #  include "relative-pointer-unstable-v1-client-protocol.h"
 #  include "viewporter-client-protocol.h"
-#  include "wayland-protocols/xdg-decoration-unstable-v1-enum.h"
 #  include "xdg-activation-v1-client-protocol.h"
 #  include "xdg-shell-client-protocol.h"
 #endif
@@ -94,7 +94,7 @@
 #define HYD_EV_QUEUE_CAP 256u
 #define HYD_VK_MAX_FRAMES 2u
 #define HYD_VK_MAX_SWAPCHAIN_IMAGES 8u
-#define HYD_MAX_TOUCH_POINTS 16u
+#define HYD_MAX_TOUCH_POINTS HYD_TOUCH_SLOT_CAP
 #define HYD_MAX_PENDING_OFFERS 4u
 #define HYD_CLIPBOARD_TIMEOUT_MS 200
 #define HYD_DND_TIMEOUT_MS 250
@@ -3027,6 +3027,8 @@ struct zxdg_toplevel_decoration_v1_listener {
 #define HYD_ZXDG_DECOR_MGR_GET_TOPLEVEL_DECORATION 1u
 #define HYD_ZXDG_TOPLEVEL_DECOR_DESTROY 0u
 #define HYD_ZXDG_TOPLEVEL_DECOR_SET_MODE 1u
+#define HYD_ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE 1u
+#define HYD_ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE 2u
 
 static const struct wl_message g_zxdg_toplevel_decor_requests[] = {
     { "destroy", "", NULL },
@@ -3119,654 +3121,17 @@ static inline int hyd_zxdg_toplevel_decor_add_listener(
 /* Native Wayland CSD: Geometry, Bitmap Font, Hit-Testing & Rasterizer        */
 /* -------------------------------------------------------------------------- */
 
-/* HYD_CSD_CORE_BEGIN */
-#define HYD_CSD_TITLE_H        30
-#define HYD_CSD_BORDER         5
-#define HYD_CSD_MIN_CONTENT_W  160
-#define HYD_CSD_MIN_CONTENT_H  120
-#define HYD_CSD_CFG_MIN_DIM    64u
-#define HYD_CSD_MAX_BUF_W      8192u
-#define HYD_CSD_BTN_W          32
-#define HYD_CSD_BTN_H          30
-#define HYD_CSD_BTN_GAP        2
-#define HYD_CSD_BTN_PAD_R      4
-#define HYD_CSD_TITLE_PAD_L    12
-#define HYD_CSD_TOP_RESIZE_H   5
-#define HYD_CSD_CORNER_W       12
-#define HYD_CSD_DBLCLICK_US    400000ull
-#define HYD_CSD_TITLE_MAX      256u
-
-#define HYD_CSD_COL_BG_ACTIVE     0xFF1E2025u
-#define HYD_CSD_COL_BG_INACTIVE   0xFF282A30u
-#define HYD_CSD_COL_HAIRLINE      0xFF32363Eu
-#define HYD_CSD_COL_BTN_HOVER     0xFF343842u
-#define HYD_CSD_COL_BTN_PRESSED   0xFF3E434Fu
-#define HYD_CSD_COL_CLOSE_HOVER   0xFFC93B3Bu
-#define HYD_CSD_COL_CLOSE_PRESSED 0xFFA82E2Eu
-#define HYD_CSD_COL_FG_ACTIVE     0xFFE2E5ECu
-#define HYD_CSD_COL_FG_INACTIVE   0xFF8C92A0u
-#define HYD_CSD_COL_FG_WHITE      0xFFFFFFFFu
-
-enum HydCsdPartId {
-    HYD_CSD_TOP = 0,
-    HYD_CSD_LEFT = 1,
-    HYD_CSD_RIGHT = 2,
-    HYD_CSD_BOTTOM = 3,
-    HYD_CSD_PART_COUNT = 4,
-};
-
-enum HydCsdBtn {
-    HYD_CSD_BTN_NONE = 0,
-    HYD_CSD_BTN_MIN = 1,
-    HYD_CSD_BTN_MAX = 2,
-    HYD_CSD_BTN_CLOSE = 3,
-};
-
-enum HydCsdHitKind {
-    HYD_CSD_HIT_NONE = 0,
-    HYD_CSD_HIT_DRAG = 1,
-    HYD_CSD_HIT_RESIZE = 2,
-    HYD_CSD_HIT_MIN = 3,
-    HYD_CSD_HIT_MAX = 4,
-    HYD_CSD_HIT_CLOSE = 5,
-};
-
-typedef struct HydCsdRect {
-    int32_t x0;
-    int32_t y0;
-    int32_t x1;
-    int32_t y1;
-} HydCsdRect;
-
-/* Compact 5x7 column-major ASCII font (0x20..0x7E, 475 bytes, bit 0 = top row). */
-static const uint8_t g_hyd_csd_font_5x7[95][5] = {
-    {0x00, 0x00, 0x00, 0x00, 0x00}, /* 0x20 ' ' */
-    {0x00, 0x00, 0x5F, 0x00, 0x00}, /* 0x21 '!' */
-    {0x00, 0x07, 0x00, 0x07, 0x00}, /* 0x22 '"' */
-    {0x14, 0x7F, 0x14, 0x7F, 0x14}, /* 0x23 '#' */
-    {0x24, 0x2A, 0x7F, 0x2A, 0x12}, /* 0x24 '$' */
-    {0x23, 0x13, 0x08, 0x64, 0x62}, /* 0x25 '%' */
-    {0x36, 0x49, 0x55, 0x22, 0x50}, /* 0x26 '&' */
-    {0x00, 0x05, 0x03, 0x00, 0x00}, /* 0x27 '\'' */
-    {0x00, 0x1C, 0x22, 0x41, 0x00}, /* 0x28 '(' */
-    {0x00, 0x41, 0x22, 0x1C, 0x00}, /* 0x29 ')' */
-    {0x08, 0x2A, 0x1C, 0x2A, 0x08}, /* 0x2A '*' */
-    {0x08, 0x08, 0x3E, 0x08, 0x08}, /* 0x2B '+' */
-    {0x00, 0x50, 0x30, 0x00, 0x00}, /* 0x2C ',' */
-    {0x08, 0x08, 0x08, 0x08, 0x08}, /* 0x2D '-' */
-    {0x00, 0x60, 0x60, 0x00, 0x00}, /* 0x2E '.' */
-    {0x20, 0x10, 0x08, 0x04, 0x02}, /* 0x2F '/' */
-    {0x3E, 0x51, 0x49, 0x45, 0x3E}, /* 0x30 '0' */
-    {0x00, 0x42, 0x7F, 0x40, 0x00}, /* 0x31 '1' */
-    {0x42, 0x61, 0x51, 0x49, 0x46}, /* 0x32 '2' */
-    {0x21, 0x41, 0x45, 0x4B, 0x31}, /* 0x33 '3' */
-    {0x18, 0x14, 0x12, 0x7F, 0x10}, /* 0x34 '4' */
-    {0x27, 0x45, 0x45, 0x45, 0x39}, /* 0x35 '5' */
-    {0x3C, 0x4A, 0x49, 0x49, 0x30}, /* 0x36 '6' */
-    {0x01, 0x71, 0x09, 0x05, 0x03}, /* 0x37 '7' */
-    {0x36, 0x49, 0x49, 0x49, 0x36}, /* 0x38 '8' */
-    {0x06, 0x49, 0x49, 0x29, 0x1E}, /* 0x39 '9' */
-    {0x00, 0x36, 0x36, 0x00, 0x00}, /* 0x3A ':' */
-    {0x00, 0x56, 0x36, 0x00, 0x00}, /* 0x3B ';' */
-    {0x00, 0x08, 0x14, 0x22, 0x41}, /* 0x3C '<' */
-    {0x14, 0x14, 0x14, 0x14, 0x14}, /* 0x3D '=' */
-    {0x41, 0x22, 0x14, 0x08, 0x00}, /* 0x3E '>' */
-    {0x02, 0x01, 0x51, 0x09, 0x06}, /* 0x3F '?' */
-    {0x32, 0x49, 0x79, 0x41, 0x3E}, /* 0x40 '@' */
-    {0x7E, 0x11, 0x11, 0x11, 0x7E}, /* 0x41 'A' */
-    {0x7F, 0x49, 0x49, 0x49, 0x36}, /* 0x42 'B' */
-    {0x3E, 0x41, 0x41, 0x41, 0x22}, /* 0x43 'C' */
-    {0x7F, 0x41, 0x41, 0x22, 0x1C}, /* 0x44 'D' */
-    {0x7F, 0x49, 0x49, 0x49, 0x41}, /* 0x45 'E' */
-    {0x7F, 0x09, 0x09, 0x01, 0x01}, /* 0x46 'F' */
-    {0x3E, 0x41, 0x41, 0x51, 0x32}, /* 0x47 'G' */
-    {0x7F, 0x08, 0x08, 0x08, 0x7F}, /* 0x48 'H' */
-    {0x00, 0x41, 0x7F, 0x41, 0x00}, /* 0x49 'I' */
-    {0x20, 0x40, 0x41, 0x3F, 0x01}, /* 0x4A 'J' */
-    {0x7F, 0x08, 0x14, 0x22, 0x41}, /* 0x4B 'K' */
-    {0x7F, 0x40, 0x40, 0x40, 0x40}, /* 0x4C 'L' */
-    {0x7F, 0x02, 0x04, 0x02, 0x7F}, /* 0x4D 'M' */
-    {0x7F, 0x04, 0x08, 0x10, 0x7F}, /* 0x4E 'N' */
-    {0x3E, 0x41, 0x41, 0x41, 0x3E}, /* 0x4F 'O' */
-    {0x7F, 0x09, 0x09, 0x09, 0x06}, /* 0x50 'P' */
-    {0x3E, 0x41, 0x51, 0x21, 0x5E}, /* 0x51 'Q' */
-    {0x7F, 0x09, 0x19, 0x29, 0x46}, /* 0x52 'R' */
-    {0x46, 0x49, 0x49, 0x49, 0x31}, /* 0x53 'S' */
-    {0x01, 0x01, 0x7F, 0x01, 0x01}, /* 0x54 'T' */
-    {0x3F, 0x40, 0x40, 0x40, 0x3F}, /* 0x55 'U' */
-    {0x1F, 0x20, 0x40, 0x20, 0x1F}, /* 0x56 'V' */
-    {0x7F, 0x20, 0x18, 0x20, 0x7F}, /* 0x57 'W' */
-    {0x63, 0x14, 0x08, 0x14, 0x63}, /* 0x58 'X' */
-    {0x03, 0x04, 0x78, 0x04, 0x03}, /* 0x59 'Y' */
-    {0x61, 0x51, 0x49, 0x45, 0x43}, /* 0x5A 'Z' */
-    {0x00, 0x00, 0x7F, 0x41, 0x41}, /* 0x5B '[' */
-    {0x02, 0x04, 0x08, 0x10, 0x20}, /* 0x5C '\\' */
-    {0x41, 0x41, 0x7F, 0x00, 0x00}, /* 0x5D ']' */
-    {0x04, 0x02, 0x01, 0x02, 0x04}, /* 0x5E '^' */
-    {0x40, 0x40, 0x40, 0x40, 0x40}, /* 0x5F '_' */
-    {0x00, 0x01, 0x02, 0x04, 0x00}, /* 0x60 '`' */
-    {0x20, 0x54, 0x54, 0x54, 0x78}, /* 0x61 'a' */
-    {0x7F, 0x48, 0x44, 0x44, 0x38}, /* 0x62 'b' */
-    {0x38, 0x44, 0x44, 0x44, 0x20}, /* 0x63 'c' */
-    {0x38, 0x44, 0x44, 0x48, 0x7F}, /* 0x64 'd' */
-    {0x38, 0x54, 0x54, 0x54, 0x18}, /* 0x65 'e' */
-    {0x08, 0x7E, 0x09, 0x01, 0x02}, /* 0x66 'f' */
-    {0x08, 0x54, 0x54, 0x54, 0x3C}, /* 0x67 'g' */
-    {0x7F, 0x08, 0x04, 0x04, 0x78}, /* 0x68 'h' */
-    {0x00, 0x44, 0x7D, 0x40, 0x00}, /* 0x69 'i' */
-    {0x20, 0x40, 0x44, 0x3D, 0x00}, /* 0x6A 'j' */
-    {0x00, 0x7F, 0x10, 0x28, 0x44}, /* 0x6B 'k' */
-    {0x00, 0x41, 0x7F, 0x40, 0x00}, /* 0x6C 'l' */
-    {0x7C, 0x04, 0x18, 0x04, 0x78}, /* 0x6D 'm' */
-    {0x7C, 0x08, 0x04, 0x04, 0x78}, /* 0x6E 'n' */
-    {0x38, 0x44, 0x44, 0x44, 0x38}, /* 0x6F 'o' */
-    {0x7C, 0x14, 0x14, 0x14, 0x08}, /* 0x70 'p' */
-    {0x08, 0x14, 0x14, 0x18, 0x7C}, /* 0x71 'q' */
-    {0x7C, 0x08, 0x04, 0x04, 0x08}, /* 0x72 'r' */
-    {0x48, 0x54, 0x54, 0x54, 0x20}, /* 0x73 's' */
-    {0x04, 0x3F, 0x44, 0x40, 0x20}, /* 0x74 't' */
-    {0x3C, 0x40, 0x40, 0x20, 0x7C}, /* 0x75 'u' */
-    {0x1C, 0x20, 0x40, 0x20, 0x1C}, /* 0x76 'v' */
-    {0x3C, 0x40, 0x30, 0x40, 0x3C}, /* 0x77 'w' */
-    {0x44, 0x28, 0x10, 0x28, 0x44}, /* 0x78 'x' */
-    {0x0C, 0x50, 0x50, 0x50, 0x3C}, /* 0x79 'y' */
-    {0x44, 0x64, 0x54, 0x4C, 0x44}, /* 0x7A 'z' */
-    {0x00, 0x08, 0x36, 0x41, 0x00}, /* 0x7B '{' */
-    {0x00, 0x00, 0x7F, 0x00, 0x00}, /* 0x7C '|' */
-    {0x00, 0x41, 0x36, 0x08, 0x00}, /* 0x7D '}' */
-    {0x08, 0x08, 0x2A, 0x1C, 0x08}, /* 0x7E '~' */
-};
-
-static int32_t hyd_csd_compute_scale(int has_frac, uint32_t scale_120, int32_t output_scale) {
-    int32_t s = 1;
-    if (has_frac && scale_120 > 0u) {
-        s = (int32_t)((scale_120 + 119u) / 120u);
-    } else if (output_scale > 0) {
-        s = output_scale;
-    }
-    if (s < 1) s = 1;
-    if (s > 3) s = 3;
-    return s;
-}
-
-static int32_t hyd_csd_effective_scale(
-    uint32_t logical_w,
-    uint32_t logical_h,
-    int32_t wanted_scale,
-    int32_t max_surface_scale) {
-    int32_t s = wanted_scale;
-    if (s > max_surface_scale) s = max_surface_scale;
-    if (s < 1) s = 1;
-    while (s > 1 &&
-           ((uint64_t)logical_w * (uint64_t)s > HYD_CSD_MAX_BUF_W ||
-            (uint64_t)logical_h * (uint64_t)s > HYD_CSD_MAX_BUF_W)) {
-        s--;
-    }
-    return s;
-}
-
-static void hyd_csd_configure_content_size(
-    uint32_t cfg_w,
-    uint32_t cfg_h,
-    int csd_active,
-    int fullscreen,
-    uint32_t *out_w,
-    uint32_t *out_h) {
-    uint32_t cw = cfg_w;
-    uint32_t ch = cfg_h;
-    if (csd_active && !fullscreen) {
-        if (cw < HYD_CSD_CFG_MIN_DIM) cw = HYD_CSD_CFG_MIN_DIM;
-        if (ch > (uint32_t)HYD_CSD_TITLE_H) {
-            ch -= (uint32_t)HYD_CSD_TITLE_H;
-        } else {
-            ch = HYD_CSD_CFG_MIN_DIM;
-        }
-        if (ch < HYD_CSD_CFG_MIN_DIM) ch = HYD_CSD_CFG_MIN_DIM;
-    } else if (csd_active) {
-        if (cw < HYD_CSD_CFG_MIN_DIM) cw = HYD_CSD_CFG_MIN_DIM;
-        if (ch < HYD_CSD_CFG_MIN_DIM) ch = HYD_CSD_CFG_MIN_DIM;
-    }
-    if (cw > HYD_MAX_DIM) cw = HYD_MAX_DIM;
-    if (ch > HYD_MAX_DIM) ch = HYD_MAX_DIM;
-    *out_w = cw;
-    *out_h = ch;
-}
-
-static int hyd_csd_button_rect(int32_t title_w, int btn, HydCsdRect *out) {
-    int slot = -1;
-    if (btn == HYD_CSD_BTN_CLOSE) slot = 0;
-    else if (btn == HYD_CSD_BTN_MAX) slot = 1;
-    else if (btn == HYD_CSD_BTN_MIN) slot = 2;
-    if (slot < 0 || title_w <= 0) {
-        out->x0 = 0;
-        out->y0 = 0;
-        out->x1 = 0;
-        out->y1 = 0;
-        return 0;
-    }
-    int32_t x1 = title_w - HYD_CSD_BTN_PAD_R - slot * (HYD_CSD_BTN_W + HYD_CSD_BTN_GAP);
-    int32_t x0 = x1 - HYD_CSD_BTN_W;
-    if (x0 < 0 || x1 > title_w || x0 >= x1) {
-        out->x0 = 0;
-        out->y0 = 0;
-        out->x1 = 0;
-        out->y1 = 0;
-        return 0;
-    }
-    out->x0 = x0;
-    out->y0 = 0;
-    out->x1 = x1;
-    out->y1 = HYD_CSD_BTN_H;
-    return 1;
-}
-
-static int hyd_csd_hit_titlebar(
-    int32_t title_w,
-    int32_t x,
-    int32_t y,
-    int maximized,
-    uint32_t *out_edge) {
-    if (out_edge != NULL) *out_edge = XDG_TOPLEVEL_RESIZE_EDGE_NONE;
-    if (title_w <= 0 || x < 0 || x >= title_w || y < 0 || y >= HYD_CSD_TITLE_H) {
-        return HYD_CSD_HIT_NONE;
-    }
-    if (!maximized && y < HYD_CSD_TOP_RESIZE_H) {
-        uint32_t edge = XDG_TOPLEVEL_RESIZE_EDGE_TOP;
-        if (x < HYD_CSD_CORNER_W) {
-            edge = XDG_TOPLEVEL_RESIZE_EDGE_TOP_LEFT;
-        } else if (x >= title_w - HYD_CSD_CORNER_W) {
-            edge = XDG_TOPLEVEL_RESIZE_EDGE_TOP_RIGHT;
-        }
-        if (out_edge != NULL) *out_edge = edge;
-        return HYD_CSD_HIT_RESIZE;
-    }
-    static const int k_btns[3] = { HYD_CSD_BTN_CLOSE, HYD_CSD_BTN_MAX, HYD_CSD_BTN_MIN };
-    static const int k_hits[3] = { HYD_CSD_HIT_CLOSE, HYD_CSD_HIT_MAX, HYD_CSD_HIT_MIN };
-    for (int i = 0; i < 3; i++) {
-        HydCsdRect r;
-        if (hyd_csd_button_rect(title_w, k_btns[i], &r) &&
-            x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1) {
-            return k_hits[i];
-        }
-    }
-    return HYD_CSD_HIT_DRAG;
-}
-
-static uint32_t hyd_csd_hit_border(
-    int part,
-    uint32_t content_w,
-    uint32_t content_h,
-    int32_t x,
-    int32_t y,
-    int maximized) {
-    if (maximized || x < 0 || y < 0) {
-        return XDG_TOPLEVEL_RESIZE_EDGE_NONE;
-    }
-    int32_t strip_h = (int32_t)HYD_CSD_TITLE_H + (int32_t)content_h + HYD_CSD_BORDER;
-    if (part == HYD_CSD_LEFT) {
-        if (x >= HYD_CSD_BORDER || y >= strip_h) return XDG_TOPLEVEL_RESIZE_EDGE_NONE;
-        if (y < HYD_CSD_CORNER_W) return XDG_TOPLEVEL_RESIZE_EDGE_TOP_LEFT;
-        if (y >= strip_h - HYD_CSD_CORNER_W) return XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_LEFT;
-        return XDG_TOPLEVEL_RESIZE_EDGE_LEFT;
-    }
-    if (part == HYD_CSD_RIGHT) {
-        if (x >= HYD_CSD_BORDER || y >= strip_h) return XDG_TOPLEVEL_RESIZE_EDGE_NONE;
-        if (y < HYD_CSD_CORNER_W) return XDG_TOPLEVEL_RESIZE_EDGE_TOP_RIGHT;
-        if (y >= strip_h - HYD_CSD_CORNER_W) return XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_RIGHT;
-        return XDG_TOPLEVEL_RESIZE_EDGE_RIGHT;
-    }
-    if (part == HYD_CSD_BOTTOM) {
-        if ((uint32_t)x >= content_w || y >= HYD_CSD_BORDER) return XDG_TOPLEVEL_RESIZE_EDGE_NONE;
-        if (x < HYD_CSD_CORNER_W) return XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_LEFT;
-        if ((int64_t)x >= (int64_t)content_w - HYD_CSD_CORNER_W) {
-            return XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_RIGHT;
-        }
-        return XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM;
-    }
-    return XDG_TOPLEVEL_RESIZE_EDGE_NONE;
-}
-
-static inline uint32_t hyd_csd_blend_px(uint32_t dst, uint32_t src, uint32_t alpha) {
-    if (alpha == 0u) return dst;
-    if (alpha >= 255u) return src;
-    uint32_t inv = 255u - alpha;
-    uint32_t sr = (src >> 16) & 0xFFu;
-    uint32_t sg = (src >> 8) & 0xFFu;
-    uint32_t sb = src & 0xFFu;
-    uint32_t dr = (dst >> 16) & 0xFFu;
-    uint32_t dg = (dst >> 8) & 0xFFu;
-    uint32_t db = dst & 0xFFu;
-    uint32_t r = (sr * alpha + dr * inv + 127u) / 255u;
-    uint32_t g = (sg * alpha + dg * inv + 127u) / 255u;
-    uint32_t b = (sb * alpha + db * inv + 127u) / 255u;
-    return 0xFF000000u | (r << 16) | (g << 8) | b;
-}
-
-static void hyd_csd_fill_rect(
-    uint32_t *px,
-    int32_t buf_w,
-    int32_t buf_h,
-    int32_t stride_px,
-    int32_t x0,
-    int32_t y0,
-    int32_t x1,
-    int32_t y1,
-    uint32_t color) {
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > buf_w) x1 = buf_w;
-    if (y1 > buf_h) y1 = buf_h;
-    for (int32_t y = y0; y < y1; y++) {
-        uint32_t *row = px + (size_t)y * (size_t)stride_px;
-        for (int32_t x = x0; x < x1; x++) {
-            row[x] = color;
-        }
-    }
-}
-
-static uint32_t hyd_csd_isqrt_u32(uint32_t v) {
-    uint32_t res = 0u;
-    uint32_t bit = 1u << 30;
-    while (bit > v) bit >>= 2;
-    while (bit != 0u) {
-        if (v >= res + bit) {
-            v -= res + bit;
-            res = (res >> 1) + bit;
-        } else {
-            res >>= 1;
-        }
-        bit >>= 2;
-    }
-    return res;
-}
-
-static void hyd_csd_fill_round_rect(
-    uint32_t *px,
-    int32_t buf_w,
-    int32_t buf_h,
-    int32_t stride_px,
-    int32_t x0,
-    int32_t y0,
-    int32_t x1,
-    int32_t y1,
-    int32_t radius,
-    uint32_t color) {
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > buf_w) x1 = buf_w;
-    if (y1 > buf_h) y1 = buf_h;
-    if (x0 >= x1 || y0 >= y1) return;
-    int32_t rw = x1 - x0;
-    int32_t rh = y1 - y0;
-    if (radius > rw / 2) radius = rw / 2;
-    if (radius > rh / 2) radius = rh / 2;
-    if (radius <= 0) {
-        hyd_csd_fill_rect(px, buf_w, buf_h, stride_px, x0, y0, x1, y1, color);
-        return;
-    }
-    for (int32_t y = y0; y < y1; y++) {
-        uint32_t *row = px + (size_t)y * (size_t)stride_px;
-        int32_t dy = 0;
-        if (y < y0 + radius) dy = (y0 + radius) - y;
-        else if (y >= y1 - radius) dy = y - (y1 - radius - 1);
-        for (int32_t x = x0; x < x1; x++) {
-            int32_t dx = 0;
-            if (x < x0 + radius) dx = (x0 + radius) - x;
-            else if (x >= x1 - radius) dx = x - (x1 - radius - 1);
-            if (dx == 0 || dy == 0) {
-                row[x] = color;
-            } else {
-                uint32_t dist_q8 = hyd_csd_isqrt_u32(
-                    (uint32_t)(dx * dx + dy * dy) * 65536u);
-                int32_t rad_q8 = radius * 256;
-                int32_t cov = rad_q8 + 128 - (int32_t)dist_q8;
-                if (cov > 0) {
-                    if (cov > 255) cov = 255;
-                    row[x] = hyd_csd_blend_px(row[x], color, (uint32_t)cov);
-                }
-            }
-        }
-    }
-}
-
-static uint32_t hyd_csd_title_to_ascii(const char *title, char *out, uint32_t out_cap) {
-    if (out_cap == 0u) return 0u;
-    if (title == NULL) {
-        out[0] = '\0';
-        return 0u;
-    }
-    uint32_t n = 0u;
-    const uint8_t *p = (const uint8_t *)title;
-    while (*p != '\0' && n + 1u < out_cap) {
-        uint8_t c = *p++;
-        if (c < 0x80u) {
-            out[n++] = (c >= 0x20u && c <= 0x7Eu) ? (char)c : ' ';
-        } else {
-            while ((*p & 0xC0u) == 0x80u) p++;
-            out[n++] = '?';
-        }
-    }
-    out[n] = '\0';
-    return n;
-}
-
-static void hyd_csd_draw_glyph(
-    uint32_t *px,
-    int32_t buf_w,
-    int32_t buf_h,
-    int32_t stride_px,
-    int32_t gx,
-    int32_t gy,
-    int32_t scale,
-    char ch,
-    uint32_t color) {
-    if (ch < 0x20 || ch > 0x7E) return;
-    const uint8_t *cols = g_hyd_csd_font_5x7[(int)ch - 0x20];
-    for (int32_t c = 0; c < 5; c++) {
-        uint8_t bits = cols[c];
-        if (bits == 0u) continue;
-        for (int32_t r = 0; r < 7; r++) {
-            if ((bits & (1u << r)) != 0u) {
-                int32_t x0 = gx + c * scale;
-                int32_t y0 = gy + r * scale;
-                hyd_csd_fill_rect(px, buf_w, buf_h, stride_px,
-                                  x0, y0, x0 + scale, y0 + scale, color);
-            }
-        }
-    }
-}
-
-static void hyd_csd_render_titlebar(
-    uint8_t *buf,
-    uint32_t buf_w_u,
-    uint32_t buf_h_u,
-    uint32_t stride_bytes,
-    int32_t logical_w,
-    int32_t scale,
-    int activated,
-    int maximized,
-    int hovered_btn,
-    int pressed_btn,
-    const char *title) {
-    if (buf == NULL || buf_w_u == 0u || buf_h_u == 0u || scale < 1) return;
-    int32_t bw = (int32_t)buf_w_u;
-    int32_t bh = (int32_t)buf_h_u;
-    int32_t spx = (int32_t)(stride_bytes / 4u);
-    uint32_t *px = (uint32_t *)(void *)buf;
-
-    uint32_t bg = activated ? HYD_CSD_COL_BG_ACTIVE : HYD_CSD_COL_BG_INACTIVE;
-    uint32_t fg = activated ? HYD_CSD_COL_FG_ACTIVE : HYD_CSD_COL_FG_INACTIVE;
-    hyd_csd_fill_rect(px, bw, bh, spx, 0, 0, bw, bh, bg);
-
-    /* 1px top hairline when not maximized, and 1px bottom hairline separating video. */
-    if (!maximized) {
-        hyd_csd_fill_rect(px, bw, bh, spx, 0, 0, bw, 1, HYD_CSD_COL_HAIRLINE);
-    }
-    if (bh > 0) {
-        hyd_csd_fill_rect(px, bw, bh, spx, 0, bh - 1, bw, bh, HYD_CSD_COL_HAIRLINE);
-    }
-
-    /* Buttons: Minimize, Maximize/Restore, Close. */
-    int32_t leftmost_btn_x = logical_w;
-    static const int k_btns[3] = { HYD_CSD_BTN_MIN, HYD_CSD_BTN_MAX, HYD_CSD_BTN_CLOSE };
-    for (int i = 0; i < 3; i++) {
-        int btn = k_btns[i];
-        HydCsdRect r;
-        if (!hyd_csd_button_rect(logical_w, btn, &r)) {
-            continue;
-        }
-        if (r.x0 < leftmost_btn_x) leftmost_btn_x = r.x0;
-
-        int is_hover = (hovered_btn == btn);
-        int is_press = (pressed_btn == btn && is_hover);
-        uint32_t gcol = fg;
-        if (is_hover) {
-            uint32_t pill = (btn == HYD_CSD_BTN_CLOSE)
-                ? (is_press ? HYD_CSD_COL_CLOSE_PRESSED : HYD_CSD_COL_CLOSE_HOVER)
-                : (is_press ? HYD_CSD_COL_BTN_PRESSED : HYD_CSD_COL_BTN_HOVER);
-            if (btn == HYD_CSD_BTN_CLOSE) gcol = HYD_CSD_COL_FG_WHITE;
-            hyd_csd_fill_round_rect(
-                px, bw, bh, spx,
-                (r.x0 + 2) * scale,
-                4 * scale,
-                (r.x1 - 2) * scale,
-                (HYD_CSD_BTN_H - 4) * scale,
-                4 * scale,
-                pill);
-        }
-
-        int32_t cx = ((r.x0 + r.x1) * scale) / 2;
-        int32_t cy = (HYD_CSD_BTN_H * scale) / 2;
-        int32_t stroke = scale;
-
-        if (btn == HYD_CSD_BTN_MIN) {
-            int32_t half = 5 * scale;
-            hyd_csd_fill_rect(px, bw, bh, spx,
-                              cx - half, cy, cx + half, cy + stroke, gcol);
-        } else if (btn == HYD_CSD_BTN_MAX) {
-            if (!maximized) {
-                int32_t sz = 9 * scale;
-                int32_t x0 = cx - sz / 2;
-                int32_t y0 = cy - sz / 2;
-                int32_t x1 = x0 + sz;
-                int32_t y1 = y0 + sz;
-                hyd_csd_fill_rect(px, bw, bh, spx, x0, y0, x1, y0 + stroke, gcol);
-                hyd_csd_fill_rect(px, bw, bh, spx, x0, y1 - stroke, x1, y1, gcol);
-                hyd_csd_fill_rect(px, bw, bh, spx, x0, y0, x0 + stroke, y1, gcol);
-                hyd_csd_fill_rect(px, bw, bh, spx, x1 - stroke, y0, x1, y1, gcol);
-            } else {
-                /* Restore double-square icon. */
-                int32_t sz = 7 * scale;
-                int32_t fx0 = cx - (sz / 2) - scale;
-                int32_t fy0 = cy - (sz / 2) + scale;
-                int32_t fx1 = fx0 + sz;
-                int32_t fy1 = fy0 + sz;
-                hyd_csd_fill_rect(px, bw, bh, spx, fx0, fy0, fx1, fy0 + stroke, gcol);
-                hyd_csd_fill_rect(px, bw, bh, spx, fx0, fy1 - stroke, fx1, fy1, gcol);
-                hyd_csd_fill_rect(px, bw, bh, spx, fx0, fy0, fx0 + stroke, fy1, gcol);
-                hyd_csd_fill_rect(px, bw, bh, spx, fx1 - stroke, fy0, fx1, fy1, gcol);
-                int32_t bx0 = fx0 + 2 * scale;
-                int32_t by0 = fy0 - 2 * scale;
-                int32_t bx1 = bx0 + sz;
-                int32_t by1 = by0 + sz;
-                hyd_csd_fill_rect(px, bw, bh, spx, bx0, by0, bx1, by0 + stroke, gcol);
-                hyd_csd_fill_rect(px, bw, bh, spx, bx1 - stroke, by0, bx1, by1, gcol);
-                hyd_csd_fill_rect(px, bw, bh, spx, bx0, by0, bx0 + stroke, fy0, gcol);
-                hyd_csd_fill_rect(px, bw, bh, spx, fx1, by1 - stroke, bx1, by1, gcol);
-            }
-        } else if (btn == HYD_CSD_BTN_CLOSE) {
-            /* Crisp anti-aliased 10x10 cross (Q8 fixed-point, zero libm). */
-            int32_t half = 5 * scale;
-            int32_t x0 = cx - half;
-            int32_t y0 = cy - half;
-            int32_t x1 = cx + half;
-            int32_t y1 = cy + half;
-            if (x0 < 0) x0 = 0;
-            if (y0 < 0) y0 = 0;
-            if (x1 > bw) x1 = bw;
-            if (y1 > bh) y1 = bh;
-            /* Half stroke width in Q8 = 0.65 * scale (keeps 1px crisp diagonal at 1x, 1.3px at 2x). */
-            int32_t hw_q8 = (166 * scale);
-            for (int32_t y = y0; y < y1; y++) {
-                uint32_t *row = px + (size_t)y * (size_t)spx;
-                int32_t dy = y - cy;
-                for (int32_t x = x0; x < x1; x++) {
-                    int32_t dx = x - cx;
-                    int32_t a = dx - dy;
-                    int32_t b = dx + dy;
-                    if (a < 0) a = -a;
-                    if (b < 0) b = -b;
-                    int32_t m = a < b ? a : b;
-                    /* m * (1/sqrt(2)) in Q8 ≈ m * 181 */
-                    int32_t dist_q8 = m * 181;
-                    int32_t cov = hw_q8 + 128 - dist_q8;
-                    if (cov > 0) {
-                        if (cov > 255) cov = 255;
-                        row[x] = hyd_csd_blend_px(row[x], gcol, (uint32_t)cov);
-                    }
-                }
-            }
-        }
-    }
-
-    /* Left-aligned title with '...' ellipsis clipping before buttons. */
-    int32_t avail_w = leftmost_btn_x - HYD_CSD_TITLE_PAD_L - 8;
-    if (avail_w >= 6) {
-        char ascii[HYD_CSD_TITLE_MAX];
-        uint32_t tlen = hyd_csd_title_to_ascii(title, ascii, HYD_CSD_TITLE_MAX);
-        int32_t max_chars = avail_w / 6;
-        int32_t gy = (HYD_CSD_TITLE_H * scale - 7 * scale) / 2;
-        int32_t gx = HYD_CSD_TITLE_PAD_L * scale;
-        if ((int32_t)tlen <= max_chars) {
-            for (uint32_t i = 0; i < tlen; i++) {
-                hyd_csd_draw_glyph(px, bw, bh, spx, gx, gy, scale, ascii[i], fg);
-                gx += 6 * scale;
-            }
-        } else if (max_chars >= 3) {
-            int32_t prefix = max_chars - 3;
-            for (int32_t i = 0; i < prefix; i++) {
-                hyd_csd_draw_glyph(px, bw, bh, spx, gx, gy, scale, ascii[i], fg);
-                gx += 6 * scale;
-            }
-            for (int32_t i = 0; i < 3; i++) {
-                hyd_csd_draw_glyph(px, bw, bh, spx, gx, gy, scale, '.', fg);
-                gx += 6 * scale;
-            }
-        }
-    }
-}
-
-static void hyd_csd_render_border(
-    int part,
-    uint8_t *buf,
-    uint32_t buf_w_u,
-    uint32_t buf_h_u,
-    uint32_t stride_bytes,
-    int32_t scale) {
-    if (buf == NULL || buf_w_u == 0u || buf_h_u == 0u) return;
-    if (scale < 1) scale = 1;
-    int32_t bw = (int32_t)buf_w_u;
-    int32_t bh = (int32_t)buf_h_u;
-    int32_t spx = (int32_t)(stride_bytes / 4u);
-    uint32_t *px = (uint32_t *)(void *)buf;
-    memset(buf, 0, (size_t)stride_bytes * (size_t)buf_h_u);
-
-    /* Subtle 1px inner frame hairline touching the window perimeter; outer strip stays transparent. */
-    if (part == HYD_CSD_LEFT) {
-        int32_t grab_px = HYD_CSD_BORDER * scale;
-        int32_t y_end = (bh > grab_px) ? (bh - grab_px + 1) : bh;
-        if (y_end > bh) y_end = bh;
-        hyd_csd_fill_rect(px, bw, bh, spx, bw - 1, 0, bw, y_end, HYD_CSD_COL_HAIRLINE);
-    } else if (part == HYD_CSD_RIGHT) {
-        int32_t grab_px = HYD_CSD_BORDER * scale;
-        int32_t y_end = (bh > grab_px) ? (bh - grab_px + 1) : bh;
-        if (y_end > bh) y_end = bh;
-        hyd_csd_fill_rect(px, bw, bh, spx, 0, 0, 1, y_end, HYD_CSD_COL_HAIRLINE);
-    } else if (part == HYD_CSD_BOTTOM) {
-        hyd_csd_fill_rect(px, bw, bh, spx, 0, 0, bw, 1, HYD_CSD_COL_HAIRLINE);
-    }
-}
-/* HYD_CSD_CORE_END */
+/* Pure CSD core lives in hydraulics_wl_csd.{h,c}; verify wire enum parity. */
+_Static_assert(HYD_CSD_MAX_DIM == HYD_MAX_DIM, "CSD max dim drift");
+_Static_assert((uint32_t)HYD_CSD_EDGE_NONE == (uint32_t)XDG_TOPLEVEL_RESIZE_EDGE_NONE, "edge drift");
+_Static_assert((uint32_t)HYD_CSD_EDGE_TOP == (uint32_t)XDG_TOPLEVEL_RESIZE_EDGE_TOP, "edge drift");
+_Static_assert((uint32_t)HYD_CSD_EDGE_BOTTOM == (uint32_t)XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM, "edge drift");
+_Static_assert((uint32_t)HYD_CSD_EDGE_LEFT == (uint32_t)XDG_TOPLEVEL_RESIZE_EDGE_LEFT, "edge drift");
+_Static_assert((uint32_t)HYD_CSD_EDGE_TOP_LEFT == (uint32_t)XDG_TOPLEVEL_RESIZE_EDGE_TOP_LEFT, "edge drift");
+_Static_assert((uint32_t)HYD_CSD_EDGE_BOTTOM_LEFT == (uint32_t)XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_LEFT, "edge drift");
+_Static_assert((uint32_t)HYD_CSD_EDGE_RIGHT == (uint32_t)XDG_TOPLEVEL_RESIZE_EDGE_RIGHT, "edge drift");
+_Static_assert((uint32_t)HYD_CSD_EDGE_TOP_RIGHT == (uint32_t)XDG_TOPLEVEL_RESIZE_EDGE_TOP_RIGHT, "edge drift");
+_Static_assert((uint32_t)HYD_CSD_EDGE_BOTTOM_RIGHT == (uint32_t)XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_RIGHT, "edge drift");
 
 enum HydDecorMode {
     HYD_DECOR_NONE = 0,
@@ -3818,13 +3183,6 @@ typedef struct HydOutputEntry {
     int32_t scale;
 } HydOutputEntry;
 
-typedef struct HydTouchSlot {
-    int active;
-    int32_t id;
-    int32_t x;
-    int32_t y;
-} HydTouchSlot;
-
 typedef struct HydPendingOffer {
     struct wl_data_offer *offer;
     int has_utf8;
@@ -3871,7 +3229,16 @@ typedef struct HydWaylandWin {
     int decor_configured;
     int xdg_configured;
     int xdg_decor_configured;
+    int xdg_decor_mode_valid;
     int ssd_server_mode;
+    int pending_decor_mode;
+    int pending_decor_changed;
+    int last_cfg_has_size;
+    int geom_valid;
+    int32_t geom_x;
+    int32_t geom_y;
+    int32_t geom_w;
+    int32_t geom_h;
     struct xdg_surface *xdg_surface;
     struct xdg_toplevel *xdg_toplevel;
     struct zxdg_toplevel_decoration_v1 *xdg_decor;
@@ -3894,6 +3261,7 @@ typedef struct HydWaylandWin {
     int current_offer_mime_seen;
     struct wl_data_offer *dnd_offer;
     int dnd_offer_has_uri_list;
+    bool dnd_on_content;
     uint32_t dnd_serial;
     HydPendingOffer pending_offers[HYD_MAX_PENDING_OFFERS];
     struct wl_data_source *clipboard_source;
@@ -4223,8 +3591,10 @@ static const struct xdg_wm_base_listener g_wm_base_listener = {
 
 /* Forward declarations for CSD helpers used by Wayland listeners. */
 static int hyd_csd_part_for_surface(const HydWaylandWin *w, const struct wl_surface *surface);
-static void hyd_csd_update_geometry(HydWaylandWin *w);
+static int hyd_csd_update_geometry(HydWaylandWin *w);
+static int hyd_csd_sync_ex(HydWaylandWin *w, int commit_parent);
 static void hyd_csd_sync(HydWaylandWin *w);
+static int hyd_wl_apply_decor_mode(HydWaylandWin *w);
 static void hyd_csd_recompute_output_scale(HydWaylandWin *w);
 static void hyd_csd_set_title_buf(HydWaylandWin *w, const char *title);
 static void hyd_csd_update_hover(HydWaylandWin *w);
@@ -4240,6 +3610,8 @@ static void on_xdg_surface_configure(void *data, struct xdg_surface *xs, uint32_
     xdg_surface_ack_configure(xs, serial);
     w->configured = 1;
     w->xdg_configured = 1;
+
+    int decor_changed = hyd_wl_apply_decor_mode(w);
 
     int state_changed = 0;
     int fs_changed = 0;
@@ -4265,6 +3637,7 @@ static void on_xdg_surface_configure(void *data, struct xdg_surface *xs, uint32_
         uint32_t next_w = w->pending_w;
         uint32_t next_h = w->pending_h;
         w->pending_has_size = 0;
+        w->last_cfg_has_size = 1;
         int csd_active = (w->decor_mode == HYD_DECOR_CSD_NATIVE);
         if (csd_active) {
             hyd_csd_configure_content_size(
@@ -4285,12 +3658,18 @@ static void on_xdg_surface_configure(void *data, struct xdg_surface *xs, uint32_
                 hyd_ev_push(w, &ev);
             }
         }
+    } else if (!w->mapped) {
+        w->last_cfg_has_size = 0;
     }
 
-    if (w->mapped && w->decor_mode == HYD_DECOR_CSD_NATIVE && (resized || state_changed)) {
-        hyd_csd_sync(w);
-        hyd_csd_update_geometry(w);
-        if (fs_changed && !resized && w->surface != NULL) {
+    if (w->mapped && (decor_changed || resized || state_changed)) {
+        int pos_changed = 0;
+        if (w->decor_mode == HYD_DECOR_CSD_NATIVE) {
+            pos_changed = hyd_csd_sync_ex(w, 0);
+        }
+        int geom_changed = hyd_csd_update_geometry(w);
+        if ((pos_changed || geom_changed || decor_changed || fs_changed) &&
+            w->surface != NULL) {
             wl_surface_commit(w->surface);
         }
         if (w->display != NULL) {
@@ -4340,7 +3719,12 @@ static void on_xdg_decor_configure(
     (void)decor;
     HydWaylandWin *w = (HydWaylandWin *)data;
     w->xdg_decor_configured = 1;
-    w->ssd_server_mode = (mode == ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE) ? 1 : 0;
+    int next_ssd = (mode == HYD_ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE) ? 1 : 0;
+    if (!w->xdg_decor_mode_valid || w->ssd_server_mode != next_ssd || w->pending_decor_changed) {
+        w->pending_decor_mode = next_ssd;
+        w->pending_decor_changed = 1;
+    }
+    w->xdg_decor_mode_valid = 1;
 }
 
 static const struct zxdg_toplevel_decoration_v1_listener g_xdg_decor_listener = {
@@ -5064,42 +4448,6 @@ static const struct wl_pointer_listener g_ptr_listener = {
 };
 
 /* Touch */
-static void hyd_touch_upsert(HydWaylandWin *w, int32_t id, int32_t x, int32_t y) {
-    int free_idx = -1;
-    for (uint32_t i = 0; i < HYD_MAX_TOUCH_POINTS; i++) {
-        if (w->touch_slots[i].active && w->touch_slots[i].id == id) {
-            w->touch_slots[i].x = x;
-            w->touch_slots[i].y = y;
-            return;
-        }
-        if (!w->touch_slots[i].active && free_idx < 0) {
-            free_idx = (int)i;
-        }
-    }
-    if (free_idx >= 0) {
-        w->touch_slots[free_idx].active = 1;
-        w->touch_slots[free_idx].id = id;
-        w->touch_slots[free_idx].x = x;
-        w->touch_slots[free_idx].y = y;
-    }
-}
-
-static void hyd_touch_take(HydWaylandWin *w, int32_t id, int32_t *out_x, int32_t *out_y) {
-    *out_x = 0;
-    *out_y = 0;
-    for (uint32_t i = 0; i < HYD_MAX_TOUCH_POINTS; i++) {
-        if (w->touch_slots[i].active && w->touch_slots[i].id == id) {
-            *out_x = w->touch_slots[i].x;
-            *out_y = w->touch_slots[i].y;
-            w->touch_slots[i].active = 0;
-            w->touch_slots[i].id = 0;
-            w->touch_slots[i].x = 0;
-            w->touch_slots[i].y = 0;
-            return;
-        }
-    }
-}
-
 static void on_touch_down(
     void *data,
     struct wl_touch *t,
@@ -5111,13 +4459,13 @@ static void on_touch_down(
     wl_fixed_t y) {
     (void)t; (void)time;
     HydWaylandWin *w = (HydWaylandWin *)data;
-    if (hyd_csd_part_for_surface(w, surface) >= 0) {
+    int is_content = (w->surface != NULL && surface == w->surface);
+    int32_t tx = wl_fixed_to_int(x);
+    int32_t ty = wl_fixed_to_int(y);
+    if (!hyd_touch_slot_down(w->touch_slots, is_content, id, tx, ty)) {
         return;
     }
     w->last_input_serial = serial;
-    int32_t tx = wl_fixed_to_int(x);
-    int32_t ty = wl_fixed_to_int(y);
-    hyd_touch_upsert(w, id, tx, ty);
     HydInputEvent ev = {0};
     ev.kind = HYD_EV_TOUCH_DOWN;
     ev.pointer_id = (uint64_t)(uint32_t)id;
@@ -5137,7 +4485,9 @@ static void on_touch_up(
     HydWaylandWin *w = (HydWaylandWin *)data;
     int32_t tx = 0;
     int32_t ty = 0;
-    hyd_touch_take(w, id, &tx, &ty);
+    if (!hyd_touch_slot_up(w->touch_slots, id, &tx, &ty)) {
+        return;
+    }
     HydInputEvent ev = {0};
     ev.kind = HYD_EV_TOUCH_UP;
     ev.pointer_id = (uint64_t)(uint32_t)id;
@@ -5158,7 +4508,9 @@ static void on_touch_motion(
     HydWaylandWin *w = (HydWaylandWin *)data;
     int32_t tx = wl_fixed_to_int(x);
     int32_t ty = wl_fixed_to_int(y);
-    hyd_touch_upsert(w, id, tx, ty);
+    if (!hyd_touch_slot_motion(w->touch_slots, id, tx, ty)) {
+        return;
+    }
     HydInputEvent ev = {0};
     ev.kind = HYD_EV_TOUCH_MOVE;
     ev.pointer_id = (uint64_t)(uint32_t)id;
@@ -5172,20 +4524,16 @@ static void on_touch_frame(void *data, struct wl_touch *t) { (void)data; (void)t
 static void on_touch_cancel(void *data, struct wl_touch *t) {
     (void)t;
     HydWaylandWin *w = (HydWaylandWin *)data;
-    for (uint32_t i = 0; i < HYD_MAX_TOUCH_POINTS; i++) {
-        if (w->touch_slots[i].active) {
-            HydInputEvent ev = {0};
-            ev.kind = HYD_EV_TOUCH_UP;
-            ev.pointer_id = (uint64_t)(uint32_t)w->touch_slots[i].id;
-            ev.x = w->touch_slots[i].x;
-            ev.y = w->touch_slots[i].y;
-            ev.pressure = 0.0f;
-            hyd_ev_push(w, &ev);
-            w->touch_slots[i].active = 0;
-            w->touch_slots[i].id = 0;
-            w->touch_slots[i].x = 0;
-            w->touch_slots[i].y = 0;
-        }
+    HydTouchSlot cancelled[HYD_TOUCH_SLOT_CAP];
+    uint32_t n = hyd_touch_slot_cancel_all(w->touch_slots, cancelled, HYD_TOUCH_SLOT_CAP);
+    for (uint32_t i = 0; i < n && i < HYD_TOUCH_SLOT_CAP; i++) {
+        HydInputEvent ev = {0};
+        ev.kind = HYD_EV_TOUCH_UP;
+        ev.pointer_id = (uint64_t)(uint32_t)cancelled[i].id;
+        ev.x = cancelled[i].x;
+        ev.y = cancelled[i].y;
+        ev.pressure = 0.0f;
+        hyd_ev_push(w, &ev);
     }
 }
 static void on_touch_shape(void *data, struct wl_touch *t, int32_t id, wl_fixed_t maj, wl_fixed_t min) { (void)data; (void)t; (void)id; (void)maj; (void)min; }
@@ -5294,7 +4642,7 @@ static void on_data_enter(
     wl_fixed_t x,
     wl_fixed_t y,
     struct wl_data_offer *offer) {
-    (void)dd; (void)surface; (void)x; (void)y;
+    (void)dd; (void)x; (void)y;
     HydWaylandWin *w = (HydWaylandWin *)data;
     int has_uri_list = 0;
     if (offer != NULL) {
@@ -5303,9 +4651,27 @@ static void on_data_enter(
     if (w->dnd_offer != NULL && w->dnd_offer != offer && w->dnd_offer != w->current_offer) {
         wl_data_offer_destroy(w->dnd_offer);
     }
+    w->dnd_on_content = (w->surface != NULL && surface == w->surface);
+    w->dnd_serial = serial;
+    if (!w->dnd_on_content) {
+        if (offer != NULL) {
+            wl_data_offer_accept(offer, serial, NULL);
+            if (wl_proxy_get_version((struct wl_proxy *)offer) >= 3u) {
+                wl_data_offer_set_actions(
+                    offer,
+                    WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE,
+                    WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE);
+            }
+            if (offer != w->current_offer) {
+                wl_data_offer_destroy(offer);
+            }
+        }
+        w->dnd_offer = NULL;
+        w->dnd_offer_has_uri_list = 0;
+        return;
+    }
     w->dnd_offer = (offer != w->current_offer) ? offer : NULL;
     w->dnd_offer_has_uri_list = has_uri_list;
-    w->dnd_serial = serial;
     if (w->dnd_offer != NULL) {
         if (w->dnd_offer_has_uri_list) {
             wl_data_offer_accept(w->dnd_offer, serial, "text/uri-list");
@@ -5329,11 +4695,24 @@ static void on_data_leave(void *data, struct wl_data_device *dd) {
     }
     w->dnd_offer = NULL;
     w->dnd_offer_has_uri_list = 0;
+    w->dnd_on_content = false;
 }
 
 static void on_data_motion(void *data, struct wl_data_device *dd, uint32_t time, wl_fixed_t x, wl_fixed_t y) {
     (void)dd; (void)time; (void)x; (void)y;
     HydWaylandWin *w = (HydWaylandWin *)data;
+    if (!w->dnd_on_content) {
+        if (w->dnd_offer != NULL) {
+            wl_data_offer_accept(w->dnd_offer, w->dnd_serial, NULL);
+            if (wl_proxy_get_version((struct wl_proxy *)w->dnd_offer) >= 3u) {
+                wl_data_offer_set_actions(
+                    w->dnd_offer,
+                    WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE,
+                    WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE);
+            }
+        }
+        return;
+    }
     if (w->dnd_offer == NULL) {
         return;
     }
@@ -5353,10 +4732,19 @@ static void on_data_motion(void *data, struct wl_data_device *dd, uint32_t time,
 static void on_data_drop(void *data, struct wl_data_device *dd) {
     (void)dd;
     HydWaylandWin *w = (HydWaylandWin *)data;
+    if (!w->dnd_on_content) {
+        if (w->dnd_offer != NULL && w->dnd_offer != w->current_offer) {
+            wl_data_offer_destroy(w->dnd_offer);
+        }
+        w->dnd_offer = NULL;
+        w->dnd_offer_has_uri_list = 0;
+        return;
+    }
     struct wl_data_offer *offer = w->dnd_offer;
     int has_uri = w->dnd_offer_has_uri_list;
     w->dnd_offer = NULL;
     w->dnd_offer_has_uri_list = 0;
+    w->dnd_on_content = false;
     if (offer == NULL) {
         return;
     }
@@ -5877,19 +5265,36 @@ static void hyd_csd_recompute_output_scale(HydWaylandWin *w) {
     }
 }
 
-static void hyd_csd_update_geometry(HydWaylandWin *w) {
-    if (w->xdg_surface == NULL || w->decor_mode != HYD_DECOR_CSD_NATIVE ||
-        w->width == 0u || w->height == 0u) {
-        return;
+static int hyd_csd_update_geometry(HydWaylandWin *w) {
+    if (w->xdg_surface == NULL || w->width == 0u || w->height == 0u) {
+        return 0;
     }
     int32_t cw = (int32_t)((w->width > HYD_MAX_DIM) ? HYD_MAX_DIM : w->width);
     int32_t ch = (int32_t)((w->height > HYD_MAX_DIM) ? HYD_MAX_DIM : w->height);
-    if (w->csd.fullscreen) {
-        xdg_surface_set_window_geometry(w->xdg_surface, 0, 0, cw, ch);
-    } else {
-        xdg_surface_set_window_geometry(
-            w->xdg_surface, 0, -HYD_CSD_TITLE_H, cw, ch + HYD_CSD_TITLE_H);
+    int32_t gx = 0;
+    int32_t gy = 0;
+    int32_t gw = cw;
+    int32_t gh = ch;
+    if (w->decor_mode == HYD_DECOR_CSD_NATIVE) {
+        if (!w->csd.fullscreen) {
+            gy = -HYD_CSD_TITLE_H;
+            gh = ch + HYD_CSD_TITLE_H;
+        }
+    } else if (!w->geom_valid) {
+        return 0;
     }
+    if (w->geom_valid &&
+        w->geom_x == gx && w->geom_y == gy &&
+        w->geom_w == gw && w->geom_h == gh) {
+        return 0;
+    }
+    xdg_surface_set_window_geometry(w->xdg_surface, gx, gy, gw, gh);
+    w->geom_valid = 1;
+    w->geom_x = gx;
+    w->geom_y = gy;
+    w->geom_w = gw;
+    w->geom_h = gh;
+    return 1;
 }
 
 static void hyd_csd_destroy_subsurfaces(HydWaylandWin *w) {
@@ -5952,7 +5357,55 @@ static int hyd_csd_create_subsurfaces(HydWaylandWin *w) {
     return 1;
 }
 
-static int hyd_csd_hide_part(HydCsdPart *p) {
+static int hyd_wl_apply_decor_mode(HydWaylandWin *w) {
+    if (!w->pending_decor_changed) {
+        return 0;
+    }
+    int next_ssd = w->pending_decor_mode;
+    w->pending_decor_changed = 0;
+    w->ssd_server_mode = next_ssd;
+
+    if (w->borderless || w->decor_mode == HYD_DECOR_LIBDECOR) {
+        return 0;
+    }
+
+    int target_mode = HYD_DECOR_NONE;
+    if (next_ssd) {
+        target_mode = HYD_DECOR_SSD;
+    } else if (w->subcompositor != NULL && w->shm != NULL) {
+        target_mode = HYD_DECOR_CSD_NATIVE;
+    }
+
+    if (w->decor_mode == target_mode) {
+        return 0;
+    }
+
+    if (w->decor_mode == HYD_DECOR_CSD_NATIVE) {
+        hyd_csd_destroy_subsurfaces(w);
+    }
+
+    w->decor_mode = target_mode;
+    if (w->decor_mode == HYD_DECOR_CSD_NATIVE) {
+        if (w->mapped && !hyd_csd_create_subsurfaces(w)) {
+            w->decor_mode = HYD_DECOR_NONE;
+            if (w->xdg_toplevel != NULL) {
+                xdg_toplevel_set_min_size(w->xdg_toplevel, 0, 0);
+            }
+            return 1;
+        }
+        if (w->xdg_toplevel != NULL) {
+            xdg_toplevel_set_min_size(
+                w->xdg_toplevel,
+                HYD_CSD_MIN_CONTENT_W,
+                HYD_CSD_MIN_CONTENT_H + HYD_CSD_TITLE_H);
+        }
+    } else if (w->xdg_toplevel != NULL) {
+        xdg_toplevel_set_min_size(w->xdg_toplevel, 0, 0);
+    }
+    return 1;
+}
+
+static int hyd_csd_hide_part(HydCsdPart *p, int *out_pos_changed) {
     if (!p->visible) {
         return 0;
     }
@@ -5960,6 +5413,9 @@ static int hyd_csd_hide_part(HydCsdPart *p) {
     wl_surface_commit(p->surface);
     p->visible = 0;
     p->dirty = 0;
+    if (out_pos_changed != NULL) {
+        *out_pos_changed = 1;
+    }
     return 1;
 }
 
@@ -5971,7 +5427,8 @@ static int hyd_csd_commit_part(
     uint32_t logical_w,
     uint32_t logical_h,
     int32_t eff_scale,
-    int need_redraw) {
+    int need_redraw,
+    int *out_pos_changed) {
     HydCsdPart *p = &w->csd.parts[part_id];
     int moved = 0;
     if (!p->visible || p->pos_x != pos_x || p->pos_y != pos_y) {
@@ -5979,6 +5436,9 @@ static int hyd_csd_commit_part(
         p->pos_x = pos_x;
         p->pos_y = pos_y;
         moved = 1;
+        if (out_pos_changed != NULL) {
+            *out_pos_changed = 1;
+        }
     }
     if (!need_redraw) {
         return moved;
@@ -6058,26 +5518,30 @@ static int hyd_csd_commit_part(
     return 1;
 }
 
-static void hyd_csd_sync(HydWaylandWin *w) {
+static int hyd_csd_sync_ex(HydWaylandWin *w, int commit_parent) {
     if (w->decor_mode != HYD_DECOR_CSD_NATIVE || !w->csd.created || w->display == NULL) {
-        return;
+        return 0;
     }
     int did_work = 0;
+    int pos_changed = 0;
     if (w->csd.fullscreen) {
         for (int i = 0; i < HYD_CSD_PART_COUNT; i++) {
-            did_work |= hyd_csd_hide_part(&w->csd.parts[i]);
+            did_work |= hyd_csd_hide_part(&w->csd.parts[i], &pos_changed);
         }
         w->csd.any_dirty = 0;
+        if (commit_parent && pos_changed && w->mapped && w->surface != NULL) {
+            wl_surface_commit(w->surface);
+        }
         if (did_work) {
             wl_display_flush(w->display);
         }
-        return;
+        return pos_changed;
     }
 
-    uint32_t cw = (w->width > HYD_CSD_MAX_BUF_W) ? HYD_CSD_MAX_BUF_W : w->width;
-    uint32_t ch = (w->height > HYD_CSD_MAX_BUF_W) ? HYD_CSD_MAX_BUF_W : w->height;
+    uint32_t cw = (w->width > HYD_CSD_MAX_DIM) ? HYD_CSD_MAX_DIM : w->width;
+    uint32_t ch = (w->height > HYD_CSD_MAX_DIM) ? HYD_CSD_MAX_DIM : w->height;
     if (cw == 0u || ch == 0u) {
-        return;
+        return 0;
     }
 
     int32_t base_scale = hyd_csd_compute_scale(
@@ -6100,7 +5564,7 @@ static void hyd_csd_sync(HydWaylandWin *w) {
             strcmp(w->csd.title, w->csd.tb_last_title) != 0);
         int rc = hyd_csd_commit_part(
             w, HYD_CSD_TOP, 0, -HYD_CSD_TITLE_H,
-            cw, (uint32_t)HYD_CSD_TITLE_H, ts, tb_dirty);
+            cw, (uint32_t)HYD_CSD_TITLE_H, ts, tb_dirty, &pos_changed);
         did_work |= rc;
         if (tb_dirty && !tp->dirty) {
             w->csd.tb_last_w = cw;
@@ -6117,9 +5581,9 @@ static void hyd_csd_sync(HydWaylandWin *w) {
 
     /* Left / Right / Bottom thin resize strips (hidden when maximized). */
     if (w->csd.maximized) {
-        did_work |= hyd_csd_hide_part(&w->csd.parts[HYD_CSD_LEFT]);
-        did_work |= hyd_csd_hide_part(&w->csd.parts[HYD_CSD_RIGHT]);
-        did_work |= hyd_csd_hide_part(&w->csd.parts[HYD_CSD_BOTTOM]);
+        did_work |= hyd_csd_hide_part(&w->csd.parts[HYD_CSD_LEFT], &pos_changed);
+        did_work |= hyd_csd_hide_part(&w->csd.parts[HYD_CSD_RIGHT], &pos_changed);
+        did_work |= hyd_csd_hide_part(&w->csd.parts[HYD_CSD_BOTTOM], &pos_changed);
     } else {
         uint32_t strip_h = (uint32_t)HYD_CSD_TITLE_H + ch + (uint32_t)HYD_CSD_BORDER;
         if (strip_h > HYD_CSD_MAX_BUF_W) strip_h = HYD_CSD_MAX_BUF_W;
@@ -6145,7 +5609,7 @@ static void hyd_csd_sync(HydWaylandWin *w) {
                          bp->last_scale != bs);
             did_work |= hyd_csd_commit_part(
                 w, specs[i].id, specs[i].px, specs[i].py,
-                specs[i].lw, specs[i].lh, bs, dirty);
+                specs[i].lw, specs[i].lh, bs, dirty, &pos_changed);
         }
     }
 
@@ -6156,9 +5620,17 @@ static void hyd_csd_sync(HydWaylandWin *w) {
             break;
         }
     }
+    if (commit_parent && pos_changed && w->mapped && w->surface != NULL) {
+        wl_surface_commit(w->surface);
+    }
     if (did_work) {
         wl_display_flush(w->display);
     }
+    return pos_changed;
+}
+
+static void hyd_csd_sync(HydWaylandWin *w) {
+    (void)hyd_csd_sync_ex(w, 1);
 }
 
 static int hyd_csd_btn_from_hit(int hit) {
@@ -8871,7 +8343,7 @@ uint64_t hyd_wl_prepare_ex(
                         hyd_zxdg_toplevel_decor_add_listener(
                             w->xdg_decor, &g_xdg_decor_listener, w);
                         hyd_zxdg_toplevel_decor_set_mode(
-                            w->xdg_decor, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+                            w->xdg_decor, HYD_ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
                     } else {
                         w->decor_mode = (w->subcompositor != NULL && w->shm != NULL)
                             ? HYD_DECOR_CSD_NATIVE : HYD_DECOR_NONE;
@@ -8981,7 +8453,7 @@ int32_t hyd_wl_map(
     uint32_t req_w = width > 0u ? width : 640u;
     uint32_t req_h = height > 0u ? height : 360u;
     if (!(w->decor_mode == HYD_DECOR_CSD_NATIVE && w->xdg_configured &&
-          w->width > 0u && w->height > 0u)) {
+          w->last_cfg_has_size && w->width > 0u && w->height > 0u)) {
         w->width = req_w;
         w->height = req_h;
     }
@@ -9052,7 +8524,7 @@ int32_t hyd_wl_map(
                     hyd_zxdg_toplevel_decor_add_listener(
                         w->xdg_decor, &g_xdg_decor_listener, w);
                     hyd_zxdg_toplevel_decor_set_mode(
-                        w->xdg_decor, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+                        w->xdg_decor, HYD_ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
                 } else {
                     w->decor_mode = (w->subcompositor != NULL && w->shm != NULL)
                         ? HYD_DECOR_CSD_NATIVE : HYD_DECOR_NONE;
@@ -9073,27 +8545,24 @@ int32_t hyd_wl_map(
                 return -1;
             }
         }
-        if (w->decor_mode == HYD_DECOR_SSD && w->xdg_decor_configured && !w->ssd_server_mode) {
-            w->decor_mode = (w->subcompositor != NULL && w->shm != NULL)
-                ? HYD_DECOR_CSD_NATIVE : HYD_DECOR_NONE;
-            if (w->decor_mode == HYD_DECOR_CSD_NATIVE) {
-                if (w->width != req_w || w->height != req_h) {
-                    hyd_csd_configure_content_size(
-                        w->width, w->height, 1, w->csd.fullscreen, &w->width, &w->height);
-                    hyd_wl_update_viewport(w);
-                }
-                xdg_toplevel_set_min_size(
-                    w->xdg_toplevel,
-                    HYD_CSD_MIN_CONTENT_W,
-                    HYD_CSD_MIN_CONTENT_H + HYD_CSD_TITLE_H);
-            }
+        int prev_decor_mode = w->decor_mode;
+        if (hyd_wl_apply_decor_mode(w) &&
+            prev_decor_mode == HYD_DECOR_SSD &&
+            w->decor_mode == HYD_DECOR_CSD_NATIVE &&
+            w->last_cfg_has_size) {
+            hyd_csd_configure_content_size(
+                w->width, w->height, 1, w->csd.fullscreen, &w->width, &w->height);
+            hyd_wl_update_viewport(w);
         }
         if (w->decor_mode == HYD_DECOR_CSD_NATIVE) {
             if (hyd_csd_create_subsurfaces(w)) {
-                hyd_csd_sync(w);
-                hyd_csd_update_geometry(w);
+                (void)hyd_csd_sync_ex(w, 0);
+                (void)hyd_csd_update_geometry(w);
             } else {
                 w->decor_mode = HYD_DECOR_NONE;
+                if (w->xdg_toplevel != NULL) {
+                    xdg_toplevel_set_min_size(w->xdg_toplevel, 0, 0);
+                }
             }
         }
         wl_display_flush(w->display);
@@ -9116,6 +8585,13 @@ int32_t hyd_wl_map(
     }
 
     w->mapped = 1;
+    if (w->width != req_w || w->height != req_h) {
+        HydInputEvent ev = {0};
+        ev.kind = HYD_EV_RESIZE;
+        ev.x = (int32_t)w->width;
+        ev.y = (int32_t)w->height;
+        hyd_ev_push(w, &ev);
+    }
     if (out_present_backend != NULL) {
         *out_present_backend = w->present_backend;
     }
@@ -9678,6 +9154,8 @@ void hyd_wl_close(uint64_t handle) {
         wl_data_offer_destroy(w->dnd_offer);
     }
     w->dnd_offer = NULL;
+    w->dnd_offer_has_uri_list = 0;
+    w->dnd_on_content = false;
     if (w->current_offer != NULL) wl_data_offer_destroy(w->current_offer);
     if (w->clipboard_source != NULL) wl_data_source_destroy(w->clipboard_source);
     free(w->clipboard_text);

@@ -822,8 +822,8 @@ static uint64_t open_ctx_locked(const char *title, uint32_t width, uint32_t heig
     return id;
 }
 
-uint64_t hyd_sdl3_open(const char *title, uint32_t width, uint32_t height,
-                       uint32_t *out_present_backend) {
+uint64_t hyd_sdl3_open_ex(const char *title, uint32_t width, uint32_t height,
+                          uint32_t borderless, uint32_t *out_present_backend) {
     if (out_present_backend != NULL) {
         *out_present_backend = HYD_PRESENT_NONE;
     }
@@ -832,10 +832,16 @@ uint64_t hyd_sdl3_open(const char *title, uint32_t width, uint32_t height,
         return 0u;
     }
 
+    SDL_WindowFlags extra_flags = (borderless != 0u) ? SDL_WINDOW_BORDERLESS : 0u;
     pthread_mutex_lock(&g_sdl_mu);
-    uint64_t id = open_ctx_locked(title, width, height, 0u, true, out_present_backend);
+    uint64_t id = open_ctx_locked(title, width, height, extra_flags, true, out_present_backend);
     pthread_mutex_unlock(&g_sdl_mu);
     return id;
+}
+
+uint64_t hyd_sdl3_open(const char *title, uint32_t width, uint32_t height,
+                       uint32_t *out_present_backend) {
+    return hyd_sdl3_open_ex(title, width, height, 0u, out_present_backend);
 }
 
 uint64_t hyd_sdl3_prepare(uint32_t borderless, uint32_t *out_present_backend) {

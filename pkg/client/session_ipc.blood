@@ -12,6 +12,30 @@ pub struct SessionRecord {
     pub transport: str
     pub started_at_ms: u64
     pub backend: str
+    pub peer: str
+}
+
+/// Legacy v1 session record without `peer`, kept for backwards-compatible JSON decoding.
+@derive(std.Json)
+priv struct LegacySessionRecord {
+    serial: str
+    pid: u32
+    window_title: str
+    transport: str
+    started_at_ms: u64
+    backend: str
+}
+
+priv fn legacy_to_session(move leg: LegacySessionRecord) -> SessionRecord {
+    SessionRecord {
+        serial: leg.serial
+        pid: leg.pid
+        window_title: leg.window_title
+        transport: leg.transport
+        started_at_ms: leg.started_at_ms
+        backend: leg.backend
+        peer: ""
+    }
 }
 
 /// Errors produced when validating, encoding, decoding, or accessing session registry files.
@@ -139,10 +163,15 @@ pub fn encode_session_record(rec: SessionRecord) -> str {
     std.json.encode(rec)
 }
 
-/// Decodes one `SessionRecord` from JSON text.
+/// Decodes one `SessionRecord` from JSON text, accepting legacy payloads that omit `peer`.
 pub fn decode_session_record(raw: str) -> SessionRecord fails { SessionIpcError } {
     std.json.decode<SessionRecord>(raw) catch {
-        e => fail .BadJson("${e}"),
+        e1 => {
+            let leg = std.json.decode<LegacySessionRecord>(raw) catch {
+                _ => fail .BadJson("${e1}"),
+            }
+            legacy_to_session(move leg)
+        }
     }
 }
 
@@ -151,10 +180,19 @@ pub fn encode_session_list(records: Vec<SessionRecord>) -> str {
     std.json.encode(records)
 }
 
-/// Decodes a JSON array of `SessionRecord` values.
+/// Decodes a JSON array of `SessionRecord` values, accepting legacy arrays that omit `peer`.
 pub fn decode_session_list(raw: str) -> Vec<SessionRecord> fails { SessionIpcError } {
     std.json.decode<Vec<SessionRecord>>(raw) catch {
-        e => fail .BadJson("${e}"),
+        e1 => {
+            let legacy = std.json.decode<Vec<LegacySessionRecord>>(raw) catch {
+                _ => fail .BadJson("${e1}"),
+            }
+            let out: Vec<SessionRecord> = []
+            for leg in move legacy {
+                out.push(legacy_to_session(move leg))
+            }
+            out
+        }
     }
 }
 

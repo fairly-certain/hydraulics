@@ -51,6 +51,25 @@ pub fn parse_ipc_command(cmd: str) -> IpcCommand {
     .Invalid
 }
 
+/// Reads optional `HYDRAULICS_SESSION_PEER` (trimmed). Returns `""` when unset,
+/// empty, or containing any ASCII control character (`< 0x20` or `0x7f`).
+pub fn resolve_session_peer() -> str needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var_non_empty("HYDRAULICS_SESSION_PEER") else {
+        return ""
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 0x20 || b == 0x7f {
+            return ""
+        }
+    }
+    trimmed
+}
+
 priv fn resolve_focus_request() -> str needs { std.sys.Env } {
     if std.sys.Env.var_non_empty("XDG_ACTIVATION_TOKEN") is .Some(tok) {
         if is_valid_activation_token(tok) {
@@ -362,8 +381,13 @@ pub fn SessionIpcServer.close(
 }
 
 /// CLI handler for `--focus-serial <serial>`: locates the live session, connects to its
-/// local Unix socket, sends `"focus\n"`, and verifies an `"ok\n"` acknowledgement using
-/// non-blocking I/O and a strict 1.5 s total deadline.
+/// local Unix socket, sends `"focus\n"`, and verifies the reply using non-blocking I/O
+/// and a strict 1.5 s total deadline.
+/// Exit codes:
+/// - `0`: focus activated (`"ok"`)
+/// - `1`: no live session, connect failure, timeout, or I/O error
+/// - `3`: live session exists, but compositor did not activate focus (`"ok_fallback"`)
+/// - `4`: live session exists, but focus activation failed or was rejected (`"err"`)
 pub fn focus_serial_cmd(serial: str) -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
@@ -520,8 +544,12 @@ pub fn focus_serial_cmd(serial: str) -> u8 needs {
     }
     if text == "ok_fallback" {
         std.sys.Stdio.eprintln("[hydraulics] warn: session for '$serial' is running, but compositor did not activate focus")
-        return 0
+        return 3
+    }
+    if text == "err" {
+        std.sys.Stdio.eprintln("[hydraulics] error: live session for '$serial' failed or rejected focus activation")
+        return 4
     }
     std.sys.Stdio.eprintln("[hydraulics] error: focus request rejected for '$serial': '$text'")
-    1
+    4
 }

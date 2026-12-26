@@ -328,6 +328,7 @@ def bench_focus_single_instance(
         times_ms: list[float] = []
         sample_msg = ""
         ok_count = 0
+        activated_count = 0
         if ready:
             time.sleep(0.3)
             focus_cmd = [str(cradle_bin), "mirror", target_query, "--json"]
@@ -346,12 +347,15 @@ def bench_focus_single_instance(
                         if j.get("ok") and ("focused" in sample_msg or "already running" in sample_msg):
                             if i >= warmup:
                                 ok_count += 1
+                                if "focused existing window" in sample_msg:
+                                    activated_count += 1
                     except Exception:
                         pass
 
         return {
             "ready": ready,
             "ok_count": ok_count,
+            "activated_count": activated_count,
             "runs": runs,
             "median_ms": statistics.median(times_ms) if times_ms else None,
             "min_ms": min(times_ms) if times_ms else None,
@@ -628,12 +632,15 @@ def main() -> int:
     # in both upstream scrcpy and hydraulics).
     cfg_peer = write_temp_config(["mac"], True, ["--no-control", "--no-audio", "--max-size=1280"], use_hyd_key)
 
+    hyd_commit = subprocess.check_output(
+        ["git", "-C", str(HYD_DIR), "rev-parse", "--short", "HEAD"], text=True
+    ).strip()
     tsv_rows: list[tuple[str, str, str, str, str, str, str]] = []
     def add_row(bench: str, metric: str, val: str, notes: str) -> None:
-        tsv_rows.append((ts, args.variant, cradle_commit, bench, metric, val, notes))
+        tsv_rows.append((ts, args.variant, f"{cradle_commit}+hyd@{hyd_commit}", bench, metric, val, notes))
 
     try:
-        print(f"=== Benchmarking {args.variant} (cradle@{cradle_commit}, tool={args.tool}, query_mode={qmode}) ===")
+        print(f"=== Benchmarking {args.variant} (cradle@{cradle_commit}, hyd@{hyd_commit}, tool={args.tool}, query_mode={qmode}) ===")
 
         # 1a. Local mirror launch-to-first-frame (clean local config)
         local_clean = []
@@ -648,8 +655,8 @@ def main() -> int:
         print(f"1a. local_clean (1w+{args.runs}r): first_frame={statistics.median(lc_ff):.1f}ms cradle={statistics.median(lc_cradle):.1f}ms cpu={statistics.median(lc_cpu):.1f}ms rss={statistics.median(lc_rss):.1f}MiB")
         add_row("mirror_local_clean", "first_frame_ms", f"{statistics.median(lc_ff):.2f}", f"1w+{args.runs}r,no-audio,emulator-5554")
         add_row("mirror_local_clean", "cradle_dispatch_ms", f"{statistics.median(lc_cradle):.2f}", f"1w+{args.runs}r")
-        add_row("mirror_local_clean", "client_cpu_3s_ms", f"{statistics.median(lc_cpu):.2f}", f"1w+{args.runs}r,3s-steady")
-        add_row("mirror_local_clean", "client_rss_mib", f"{statistics.median(lc_rss):.2f}", f"1w+{args.runs}r,3s-steady")
+        add_row("mirror_local_clean", "client_cpu_3s_ms", f"{statistics.median(lc_cpu):.2f}", f"1w+{args.runs}r,startup+3s-total")
+        add_row("mirror_local_clean", "client_rss_mib", f"{statistics.median(lc_rss):.2f}", f"1w+{args.runs}r,startup+3s-total")
 
         # 1b. Local mirror launch-to-first-frame (real multi-peer config: peers=['mac'], enable_sw=true)
         local_full = []
@@ -666,9 +673,9 @@ def main() -> int:
         # 2. Single-instance focus latency (clean config & full config)
         foc_clean = bench_focus_single_instance(cradle_bin, "emulator-5554", tool_name, real_bin, srv, cfg_clean, warmup=1, runs=5)
         foc_full = bench_focus_single_instance(cradle_bin, "emulator-5554", tool_name, real_bin, srv, cfg_full, warmup=1, runs=5)
-        print(f"2. focus_single_instance: clean={foc_clean['median_ms']:.1f}ms ({foc_clean['ok_count']}/{foc_clean['runs']}), fullcfg={foc_full['median_ms']:.1f}ms msg={foc_clean['sample_msg']!r}")
-        add_row("focus_single_instance", "clean_median_ms", f"{foc_clean['median_ms']:.2f}", f"1w+5r,ok={foc_clean['ok_count']}/{foc_clean['runs']}")
-        add_row("focus_single_instance", "fullcfg_median_ms", f"{foc_full['median_ms']:.2f}", f"1w+5r,peers=[mac]+sw")
+        print(f"2. focus_single_instance: clean={foc_clean['median_ms']:.1f}ms (ok={foc_clean['ok_count']}/{foc_clean['runs']},act={foc_clean['activated_count']}/{foc_clean['runs']}), fullcfg={foc_full['median_ms']:.1f}ms msg={foc_clean['sample_msg']!r}")
+        add_row("focus_single_instance", "clean_median_ms", f"{foc_clean['median_ms']:.2f}", f"1w+5r,ok={foc_clean['ok_count']}/{foc_clean['runs']},act={foc_clean['activated_count']}/{foc_clean['runs']}")
+        add_row("focus_single_instance", "fullcfg_median_ms", f"{foc_full['median_ms']:.2f}", f"1w+5r,peers=[mac]+sw,act={foc_full['activated_count']}/{foc_full['runs']}")
 
         # 3. SSH-peer tunnelled mirror startup (mac USB phone, --no-control --no-audio --max-size=1280)
         if mac_target_name:

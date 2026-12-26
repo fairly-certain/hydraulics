@@ -22,6 +22,7 @@ Package {
                 "c/protocols/fractional-scale-v1-protocol.c",
                 "c/protocols/relative-pointer-unstable-v1-protocol.c",
                 "c/protocols/pointer-constraints-unstable-v1-protocol.c",
+                "c/hydraulics_wl_csd.c",
                 "c/hydraulics_vk_wl.c",
                 "c/hydraulics_sdl3.c",
                 "c/hydraulics_audio.c",
@@ -33,6 +34,7 @@ Package {
         }
         macos: Link {
             c_sources: [
+                "c/hydraulics_wl_csd.c",
                 "c/hydraulics_vk_wl.c",
                 "c/hydraulics_sdl3.c",
                 "c/hydraulics_audio.c",

@@ -35,7 +35,15 @@ for arg in "$@"; do
 done
 
 TMP_DIR=""
+JAR_TMP=""
+ALIGNED_TMP=""
 cleanup() {
+    if [ -n "${JAR_TMP}" ] && [ -f "${JAR_TMP}" ]; then
+        rm -f "${JAR_TMP}"
+    fi
+    if [ -n "${ALIGNED_TMP}" ] && [ -f "${ALIGNED_TMP}" ]; then
+        rm -f "${ALIGNED_TMP}"
+    fi
     if [ -n "${TMP_DIR}" ] && [ -d "${TMP_DIR}" ]; then
         rm -rf "${TMP_DIR}"
     fi
@@ -212,6 +220,11 @@ find_zipalign() {
 ANDROID_JAR="$(find_android_jar)"
 D8="$(find_d8)"
 ZIPALIGN="$(find_zipalign)"
+ZIPALIGN_USAGE="$("${ZIPALIGN}" 2>&1 || true)"
+if ! printf '%s\n' "${ZIPALIGN_USAGE}" | grep -Eq -- '-P[[:space:]]+<pagesize_kb>'; then
+    echo "zipalign at ${ZIPALIGN} does not support -P 16 (requires Android SDK build-tools 35.0.0 or newer)" >&2
+    exit 1
+fi
 JAVAC="$(command -v javac || true)"
 ZIP="$(command -v zip || true)"
 [ -n "${JAVAC}" ] || { echo "javac not found in PATH" >&2; exit 1; }
@@ -318,7 +331,7 @@ else
     echo "[build-android-server] Skipping native build (--skip-native)"
 fi
 
-rm -rf "${CLASSES_DIR}" "${STUBS_DIR}" "${DEX_DIR}" "${JAR_OUT}"
+rm -rf "${CLASSES_DIR}" "${STUBS_DIR}" "${DEX_DIR}"
 mkdir -p "${CLASSES_DIR}" "${STUBS_DIR}" "${DEX_DIR}"
 
 STUB_SOURCES=()
@@ -375,8 +388,9 @@ normalize_mtime() {
     fi
 }
 
-JAR_TMP="${OUT_DIR}/hydraulics-server-unaligned.jar"
-rm -f "${JAR_TMP}"
+JAR_TMP="${OUT_DIR}/.hydraulics-server-unaligned.$$.jar"
+ALIGNED_TMP="${OUT_DIR}/.hydraulics-server-aligned.$$.jar"
+rm -f "${JAR_TMP}" "${ALIGNED_TMP}"
 echo "[build-android-server] Packaging ${JAR_OUT}..."
 normalize_mtime "${DEX_DIR}/classes.dex"
 (
@@ -402,13 +416,18 @@ if [ "${SKIP_NATIVE}" -eq 0 ]; then
         TZ=UTC "${ZIP}" -q -X -0 "${JAR_TMP}" "${SO_ENTRIES[@]}"
     )
     rm -rf "${STAGE_DIR}"
-    "${ZIPALIGN}" -P 16 -f 4 "${JAR_TMP}" "${JAR_OUT}"
-    rm -f "${JAR_TMP}"
-    "${ZIPALIGN}" -c -P 16 4 "${JAR_OUT}"
+fi
+
+"${ZIPALIGN}" -P 16 -f 4 "${JAR_TMP}" "${ALIGNED_TMP}"
+rm -f "${JAR_TMP}"
+if ! "${ZIPALIGN}" -c -P 16 4 "${ALIGNED_TMP}"; then
+    rm -f "${ALIGNED_TMP}"
+    echo "zipalign verification failed (-c -P 16 4); leaving ${JAR_OUT} untouched" >&2
+    exit 1
+fi
+mv -f "${ALIGNED_TMP}" "${JAR_OUT}"
+if [ "${SKIP_NATIVE}" -eq 0 ]; then
     echo "[build-android-server] Packaged & 16 KB zipaligned classes.dex + uncompressed ${SO_ENTRIES[*]} -> ${JAR_OUT}"
 else
-    "${ZIPALIGN}" -P 16 -f 4 "${JAR_TMP}" "${JAR_OUT}"
-    rm -f "${JAR_TMP}"
-    "${ZIPALIGN}" -c -P 16 4 "${JAR_OUT}"
-    echo "[build-android-server] Packaged & zipaligned classes.dex (--skip-native; native .so omitted) -> ${JAR_OUT}"
+    echo "[build-android-server] Packaged & 16 KB zipaligned classes.dex (--skip-native; native .so omitted) -> ${JAR_OUT}"
 fi

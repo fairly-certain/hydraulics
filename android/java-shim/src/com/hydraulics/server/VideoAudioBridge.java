@@ -1211,21 +1211,25 @@ final class VideoAudioBridge {
                 return cached;
             }
             int minAlign = Math.max(1, cfg.minSizeAlignment);
-            int effAlign;
             if (cfg.ignoreVideoEncoderConstraints) {
-                effAlign = minAlign;
-            } else {
-                int effCodec = cfg.codecId == 0 ? NativeBridge.CODEC_ID_H264 : cfg.codecId;
-                int codecAlign = queryCodecAlignment(videoMime(effCodec), cfg.encoderName);
-                effAlign = Math.max(codecAlign, minAlign);
-                Log.d("Video codec size alignment: codec=" + codecAlign + "px, effective=" + effAlign + "px");
+                cfg.cachedVideoAlignment = minAlign;
+                return minAlign;
             }
+            int effCodec = cfg.codecId == 0 ? NativeBridge.CODEC_ID_H264 : cfg.codecId;
+            Integer codecAlign = queryCodecAlignment(videoMime(effCodec), cfg.encoderName);
+            if (codecAlign == null) {
+                int fallback = Math.max(DEFAULT_CODEC_ALIGNMENT_FALLBACK, minAlign);
+                Log.d("Video codec alignment lookup failed; using uncached fallback=" + fallback + "px");
+                return fallback;
+            }
+            int effAlign = Math.max(codecAlign, minAlign);
+            Log.d("Video codec size alignment: codec=" + codecAlign + "px, effective=" + effAlign + "px");
             cfg.cachedVideoAlignment = effAlign;
             return effAlign;
         }
     }
 
-    private static int queryCodecAlignment(String mime, String encoderName) {
+    private static Integer queryCodecAlignment(String mime, String encoderName) {
         try {
             boolean hasExplicit = encoderName != null && !encoderName.isEmpty();
             MediaCodecInfo[] infos = new MediaCodecList(
@@ -1249,10 +1253,11 @@ final class VideoAudioBridge {
                 }
                 break;
             }
-        } catch (RuntimeException e) {
-            Log.d("Could not query video encoder alignment for " + mime + ": " + e.getMessage());
+            return DEFAULT_CODEC_ALIGNMENT_FALLBACK;
+        } catch (Throwable t) {
+            Log.d("Could not query video encoder alignment for " + mime + ": " + t.getMessage());
+            return null;
         }
-        return DEFAULT_CODEC_ALIGNMENT_FALLBACK;
     }
 
     static int alignDown(int value, int alignment) {

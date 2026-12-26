@@ -17,6 +17,7 @@ pub enum Sdl3Error {
 pub extern service Sdl3Sys {
     fn probe_version() -> i32 = "hyd_sdl3_probe_version"
     fn open(title: std.ffi.CStr, width: u32, height: u32, @ptr mut out_present_backend: [u32]) -> u64 = "hyd_sdl3_open"
+    fn open_ex(title: std.ffi.CStr, width: u32, height: u32, borderless: u32, @ptr mut out_present_backend: [u32]) -> u64 = "hyd_sdl3_open_ex"
     fn prepare(borderless: u32, @ptr mut out_present_backend: [u32]) -> u64 = "hyd_sdl3_prepare"
     fn map(handle: u64, title: std.ffi.CStr, width: u32, height: u32) -> i32 = "hyd_sdl3_map"
     fn present_bgra(handle: u64, @ptr bgra: [u8], width: u32, height: u32, stride: u32, mut out_metrics: FrameMetrics) -> i32 = "hyd_sdl3_present_bgra"
@@ -95,17 +96,18 @@ pub linear struct Sdl3Window {
     priv present_backend: u32
 }
 
-/// Opens a resizable HiDPI SDL3 window and renderer.
-pub fn Sdl3Window.open(title: str, width: u32, height: u32) -> Sdl3Window needs { Sdl3Sys } fails { Sdl3Error } {
+/// Opens a resizable HiDPI SDL3 window and renderer, creating it borderless when `borderless` is true.
+pub fn Sdl3Window.open_with_borderless(title: str, width: u32, height: u32, borderless: bool) -> Sdl3Window needs { Sdl3Sys } fails { Sdl3Error } {
     if !valid_dim(width, height) {
         fail .InvalidArg
     }
     let backend: Vec<u32> = [PRESENT_NONE]
+    let flag: u32 = if borderless { 1 } else { 0 }
     let handle = provide { std.mem.Arena } {
         let c_title = std.ffi.CStr.from_str(title) catch {
             std.Malformed { .. } => fail .InteriorNul
         }
-        Sdl3Sys.open(c_title, width, height, mut backend)
+        Sdl3Sys.open_ex(c_title, width, height, flag, mut backend)
     }
     if handle == 0 {
         fail .Unavailable
@@ -114,6 +116,11 @@ pub fn Sdl3Window.open(title: str, width: u32, height: u32) -> Sdl3Window needs 
         handle: handle
         present_backend: backend[0]
     }
+}
+
+/// Opens a resizable HiDPI SDL3 window and renderer.
+pub fn Sdl3Window.open(title: str, width: u32, height: u32) -> Sdl3Window needs { Sdl3Sys } fails { Sdl3Error } {
+    Sdl3Window.open_with_borderless(title, width, height, false)?
 }
 
 /// Initializes SDL3, creates a hidden resizable HiDPI placeholder window
