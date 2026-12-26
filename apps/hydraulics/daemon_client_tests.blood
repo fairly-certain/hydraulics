@@ -799,7 +799,7 @@ priv fn client_jar_hash_retry(
         e => return .Err("connect1: ${e}"),
     }
     let tlvs1: Vec<hydraulics.proto.Hyd1TlvEntry> = []
-    let r1 = hyd1_connect_session(
+    let r1 = hyd1_connect_session_typed(
         move c1,
         tok_hex,
         hydraulics.proto.HYD1_CAP_VIDEO,
@@ -813,9 +813,9 @@ priv fn client_jar_hash_retry(
             std.sys.Net.close_quiet(move fd)
             return .Err("expected jar_hash mismatch rejection")
         }
-        .Err(msg) => {
-            if !should_retry_daemon_connect(false, msg) {
-                return .Err("expected mismatch to allow replacement retry: $msg")
+        .Err(err) => {
+            if !should_retry_daemon_connect(err) {
+                return .Err("expected mismatch to allow replacement retry: ${err.message()}")
             }
         }
     }
@@ -834,7 +834,9 @@ priv fn client_jar_hash_retry(
     )?
     std.sys.Net.close_quiet(move conn2)
     assert hello2.jar_hash == good_sha
-    assert !should_retry_daemon_connect(false, "authentication failed")
+    assert !should_retry_daemon_connect(.LocalConfig("bad crop option"))
+    assert !should_retry_daemon_connect(.Other("transport failed"))
+    assert should_retry_daemon_connect(.StaleOrMismatch("daemon jar_hash mismatch"))
     .Ok(())
 }
 
@@ -2256,6 +2258,163 @@ test "R2 warm mirror with stale rejected cached token falls back cleanly to ensu
                 sess.close()
             }
             .Fallback(_) | .Error(_) => assert false,
+        }
+    }
+}
+
+test "B2 invalid local TLV option fails immediately without contacting or killing daemon" {
+    provide { std.sys.Host } {
+        let sha = make_test_hash64('d')
+        let tok_hex = make_test_tok32('e')
+        let cached = DaemonState {
+            version: hydraulics.proto.HYD1_PROTO_VERSION.to_u32()
+            pid: 9001
+            jar_sha256: sha.clone()
+            token_hex: tok_hex
+            socket: "hydraulicsd"
+        }
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { reuse_addr: true, backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let port = std.sys.Net.local_port(listener)?
+        let ep = hydraulics.adb.Endpoint { host: "127.0.0.1", port }
+
+        let oversized_crop = std.bytes.Bytes.with_capacity(4_097)
+        for _ in 0..4_097 {
+            oversized_crop.push_byte('1')
+        }
+        let opts = hydraulics.core.Options.default()
+        opts.crop = .Some(oversized_crop.into_str_lossy())
+        let empty_jar: Vec<u8> = []
+
+        let outcome = hyd1_connect_mirror_with_jar(
+            ep,
+            "emu-5554",
+            opts,
+            empty_jar,
+            sha,
+            .Some(cached),
+        )
+        match move outcome {
+            .Error(msg) => assert msg.contains("4096"),
+            .Connected(sess) => {
+                sess.close()
+                assert false
+            }
+            .Fallback(_) => assert false,
+        }
+        // Zero ADB connections should have been opened (no probe, no shutdown, no kill).
+        let accepted = try std.sys.Net.accept(listener)
+        match move accepted {
+            .Ok(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                assert false
+            }
+            .Err(std.sys.IoError { kind, .. }) => assert kind is .WouldBlock,
+        }
+        assert !should_retry_daemon_connect(.LocalConfig("invalid config"))
+        assert !should_retry_daemon_connect(.Other("network error"))
+        assert should_retry_daemon_connect(.StaleOrMismatch("auth rejected"))
+    }
+}
+
+priv fn fake_adb_daemon_malformed_state(
+    listener: std.os.Fd,
+    sha: str,
+    malformed_body: str,
+) -> Result<(), str> needs { std.sys.Net } {
+    for step in 0..3 {
+        let fd = std.sys.Net.accept(listener) catch {
+            e => return .Err("accept $step: ${e}"),
+        }
+        let _tr = match mock_adb_read_cmd(fd) {
+            .Ok(s) => s
+            .Err(e) => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err("read transport $step: $e")
+            }
+        }
+        send_raw_bytes(fd, b"OKAY") catch {
+            e => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err("send OKAY1 $step: ${e}")
+            }
+        }
+        let _svc = match mock_adb_read_cmd(fd) {
+            .Ok(s) => s
+            .Err(e) => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err("read svc $step: $e")
+            }
+        }
+        send_raw_bytes(fd, b"OKAY") catch {
+            e => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err("send OKAY2 $step: ${e}")
+            }
+        }
+        if step == 2 {
+            send_raw_bytes(fd, std.bytes.of_str(malformed_body).view_of()) catch {
+                e => {
+                    std.sys.Net.close_quiet(move fd)
+                    return .Err("send malformed state: ${e}")
+                }
+            }
+        } else if step == 1 {
+            // prepare_server_jar_on_device sha256sum check hits cached fast path.
+            let line = "$sha  /data/local/tmp/hydraulics-server-$sha.jar\n"
+            send_raw_bytes(fd, std.bytes.of_str(line).view_of()) catch {
+                e => {
+                    std.sys.Net.close_quiet(move fd)
+                    return .Err("send prep ok: ${e}")
+                }
+            }
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+    .Ok(())
+}
+
+test "B4 malformed daemon state error never leaks raw state or auth token" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let entries: Vec<(str, [u8])> = [
+            (SERVER_JAR_V2_MARKER, b"v2"),
+            ("lib/arm64-v8a/libhydraulics_server.so", b"elf"),
+        ]
+        let fake_jar = build_test_zip(entries)
+        let sha = full_sha256_hex(fake_jar)
+        let leaked_token = "deadbeefcafebabe0123456789abcdef"
+        let malformed_state = "version=1\npid=notanumber\njar_sha256=$sha\ntoken=$leaked_token\nsocket=hydraulicsd\n"
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { reuse_addr: true, backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let ep = hydraulics.adb.Endpoint { host: "127.0.0.1", port }
+
+        let (res, sres): (Result<(DaemonState, bool), str>, Result<(), str>) = scope {
+            let srv = fork {
+                fake_adb_daemon_malformed_state(listener, sha, malformed_state)
+            }
+            let out = ensure_daemon_running(ep, "emu-5554", fake_jar, sha, 60_000)
+            let sr = std.tasks.Task.join_ok(move srv)
+            (out, sr)
+        }
+        assert sres is .Ok(())
+        match res {
+            .Ok(_) => assert false
+            .Err(msg) => {
+                assert msg == "invalid daemon state returned by hydraulicsd (redacted)"
+                assert !msg.contains(leaked_token)
+                assert !msg.contains("token=")
+                let json_err = format_rpc_error_json("daemon_unavailable", false, msg)
+                assert !json_err.contains(leaked_token)
+                assert !json_err.contains("token=")
+            }
         }
     }
 }

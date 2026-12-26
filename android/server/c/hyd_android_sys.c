@@ -2362,8 +2362,35 @@ uint64_t hyd_srv_png_encode_bound(uint32_t width, uint32_t height) {
     return (uint64_t)HYD_SRV_PNG_FIXED_OVERHEAD + (uint64_t)bound;
 }
 
-int32_t hyd_srv_png_encode_rgba(const uint8_t *rgba, uint32_t width, uint32_t height,
-                                uint8_t *out_buf, uint32_t out_cap) {
+static inline void hyd_srv_unpremul_rgba(const uint8_t *src, uint8_t out[4]) {
+    uint32_t a = src[3];
+    if (a == 0u) {
+        out[0] = 0u;
+        out[1] = 0u;
+        out[2] = 0u;
+        out[3] = 0u;
+    } else if (a == 255u) {
+        out[0] = src[0];
+        out[1] = src[1];
+        out[2] = src[2];
+        out[3] = 255u;
+    } else {
+        uint32_t half = a >> 1;
+        for (int c = 0; c < 3; c++) {
+            uint32_t v = src[c];
+            if (v >= a) {
+                out[c] = 255u;
+            } else {
+                uint32_t u = (v * 255u + half) / a;
+                out[c] = (uint8_t)(u > 255u ? 255u : u);
+            }
+        }
+        out[3] = (uint8_t)a;
+    }
+}
+
+int32_t hyd_srv_png_encode_rgba_ex(const uint8_t *rgba, uint32_t width, uint32_t height,
+                                   int32_t premultiplied, uint8_t *out_buf, uint32_t out_cap) {
     if (!rgba || !out_buf) {
         return -EINVAL;
     }
@@ -2391,7 +2418,8 @@ int32_t hyd_srv_png_encode_rgba(const uint8_t *rgba, uint32_t width, uint32_t he
     }
 
     /* Emit 3-byte RGB (color type 2) when every pixel is opaque; cuts scanline
-     * volume by 25% while decoding to identical RGBA8 (A=255). */
+     * volume by 25% while decoding to identical RGBA8 (A=255) and avoids any
+     * unpremultiplication work when premultiplied != 0. */
     int is_opaque = 1;
     uint64_t pixel_count = (uint64_t)width * (uint64_t)height;
     for (uint64_t i = 0u; i < pixel_count; i++) {
@@ -2424,6 +2452,25 @@ int32_t hyd_srv_png_encode_rgba(const uint8_t *rgba, uint32_t width, uint32_t he
                 out_px[0] = (uint8_t)(cur[0] - prev[0]);
                 out_px[1] = (uint8_t)(cur[1] - prev[1]);
                 out_px[2] = (uint8_t)(cur[2] - prev[2]);
+            }
+            dst_row += 1u + dst_row_bytes;
+            src_row += row_bytes;
+        }
+    } else if (premultiplied != 0) {
+        for (uint32_t y = 0u; y < height; y++) {
+            uint8_t prev[4];
+            uint8_t cur[4];
+            dst_row[0] = 1u;
+            hyd_srv_unpremul_rgba(src_row, prev);
+            memcpy(dst_row + 1u, prev, 4u);
+            for (uint32_t x = 1u; x < width; x++) {
+                hyd_srv_unpremul_rgba(src_row + (uint64_t)x * 4u, cur);
+                uint8_t *out_px = dst_row + 1u + (uint64_t)x * 4u;
+                out_px[0] = (uint8_t)(cur[0] - prev[0]);
+                out_px[1] = (uint8_t)(cur[1] - prev[1]);
+                out_px[2] = (uint8_t)(cur[2] - prev[2]);
+                out_px[3] = (uint8_t)(cur[3] - prev[3]);
+                memcpy(prev, cur, 4u);
             }
             dst_row += 1u + dst_row_bytes;
             src_row += row_bytes;
@@ -2483,4 +2530,9 @@ int32_t hyd_srv_png_encode_rgba(const uint8_t *rgba, uint32_t width, uint32_t he
     hyd_put_u32_be(out_buf + iend_off + 8u, hyd_srv_png_chunk_crc(k_iend, NULL, 0u));
 
     return (int32_t)(iend_off + 12u);
+}
+
+int32_t hyd_srv_png_encode_rgba(const uint8_t *rgba, uint32_t width, uint32_t height,
+                                uint8_t *out_buf, uint32_t out_cap) {
+    return hyd_srv_png_encode_rgba_ex(rgba, width, height, 0, out_buf, out_cap);
 }

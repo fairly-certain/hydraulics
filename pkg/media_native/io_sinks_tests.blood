@@ -416,3 +416,13 @@ test "classify_usb_open_error maps all HYD_USB_ERR codes to actionable diagnosti
     assert IoSinkError.UsbOpen { code: USB_ERR_ACCESS }.message() == classify_usb_open_error(USB_ERR_ACCESS)
     assert IoSinkError.InteriorNul.message() == "interior NUL byte in path or serial"
 }
+
+test "B1 probe_ffmpeg_license returns valid UTF-8 string without panicking" {
+    provide { IoSinkSys } {
+        let lic = probe_ffmpeg_license()
+        assert lic.len() < 256
+        if !lic.is_empty() {
+            assert !lic.contains("\0")
+        }
+    }
+}

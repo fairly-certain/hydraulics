@@ -711,6 +711,8 @@ priv linear struct DropWorkItem {
 
 priv fn close_drop_item_with_err(
     move item: DropWorkItem,
+    code: str,
+    dispatched: bool,
     reason: str,
 ) needs {
     std.sys.Net,
@@ -720,7 +722,7 @@ priv fn close_drop_item_with_err(
 } {
     let DropWorkItem { local_path: _, kind: _, remote_path: _, open_url: _, reply_fd } = item
     if move reply_fd is .Some(fd) {
-        send_async_ipc_reply_and_close(move fd, format_ipc_err_json(reason))
+        send_async_ipc_reply_and_close(move fd, format_ipc_err_code_json(code, dispatched, reason))
     }
 }
 
@@ -759,10 +761,10 @@ priv fn enqueue_drop_payload(
                 match move err {
                     .Full { item: dropped } => {
                         std.sys.Stdio.eprintln("[hydraulics] warn: drop transfer queue full, skipping '${dropped.local_path}'")
-                        close_drop_item_with_err(move dropped, "worker queue full")
+                        close_drop_item_with_err(move dropped, "worker_queue_full", false, "worker queue full")
                     }
                     .Closed { item: dropped } => {
-                        close_drop_item_with_err(move dropped, "worker queue closed")
+                        close_drop_item_with_err(move dropped, "session_closing", false, "worker queue closed")
                         break
                     }
                 }
@@ -780,10 +782,10 @@ priv fn enqueue_drop_payload(
             match move err {
                 .Full { item: dropped } => {
                     std.sys.Stdio.eprintln("[hydraulics] warn: drop transfer queue full, skipping '${dropped.local_path}'")
-                    close_drop_item_with_err(move dropped, "worker queue full")
+                    close_drop_item_with_err(move dropped, "worker_queue_full", false, "worker queue full")
                 }
                 .Closed { item: dropped } => {
-                    close_drop_item_with_err(move dropped, "worker queue closed")
+                    close_drop_item_with_err(move dropped, "session_closing", false, "worker queue closed")
                 }
             }
         }
@@ -826,7 +828,7 @@ priv fn drop_worker_loop(
             std.sync.ChannelClosed {} => break
         }
         if cancel.load(.Acquire) {
-            close_drop_item_with_err(move item, "session closing")
+            close_drop_item_with_err(move item, "rpc_failed", true, "session closing")
             break
         }
         let DropWorkItem { local_path, kind, remote_path, open_url, reply_fd } = item
@@ -847,13 +849,13 @@ priv fn drop_worker_loop(
                     }
                     .Err(reason) => {
                         std.sys.Stdio.eprintln("[hydraulics] warn: failed opening URL '$safe_url': $reason")
-                        format_ipc_err_json(reason)
+                        format_ipc_err_code_json("rpc_failed", true, reason)
                     }
                 }
                 .Err(e) => {
                     let msg = "failed opening URL: ${e}"
                     std.sys.Stdio.eprintln("[hydraulics] warn: failed opening URL '$safe_url': ${e}")
-                    format_ipc_err_json(msg)
+                    format_ipc_err_code_json("rpc_failed", true, msg)
                 }
             }
             if move reply_fd is .Some(fd) {
@@ -862,7 +864,7 @@ priv fn drop_worker_loop(
             continue
         }
         if move reply_fd is .Some(fd) {
-            send_async_ipc_reply_and_close(move fd, format_ipc_err_json("unsupported drop work item"))
+            send_async_ipc_reply_and_close(move fd, format_ipc_err_code_json("unsupported_op", false, "unsupported drop work item"))
         }
         match kind {
             .Apk => {
@@ -1169,7 +1171,7 @@ priv fn dispatch_ipc_v2_command(
         }
         .OpenUrl { url } => {
             if !control_open {
-                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json("control disabled (--no-control)"))
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("control_disabled", false, "control disabled (--no-control)"))
             } else {
                 let cfd_opt = ipc_server.take_client_for_async(mut poller)
                 let work = DropWorkItem {
@@ -1182,10 +1184,10 @@ priv fn dispatch_ipc_v2_command(
                 match drop_ch.try_send(move work) {
                     .Ok(()) => ()
                     .Err(.Full { item }) => {
-                        close_drop_item_with_err(move item, "worker queue full")
+                        close_drop_item_with_err(move item, "worker_queue_full", false, "worker queue full")
                     }
                     .Err(.Closed { item }) => {
-                        close_drop_item_with_err(move item, "worker queue closed")
+                        close_drop_item_with_err(move item, "session_closing", false, "worker queue closed")
                     }
                 }
                 return false
@@ -1193,7 +1195,7 @@ priv fn dispatch_ipc_v2_command(
         }
         .InputKey { keycode } => {
             if !control_open {
-                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json("control disabled (--no-control)"))
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("control_disabled", false, "control disabled (--no-control)"))
             } else if control_fd_opt is .Some(cfd) {
                 let down_msg = hydraulics.proto.ControlMessage.InjectKeycode {
                     action: hydraulics.core.AKEY_EVENT_ACTION_DOWN.to_u8()
@@ -1211,19 +1213,19 @@ priv fn dispatch_ipc_v2_command(
                 match r1 {
                     .Ok(()) => match send_ctrl_msg_mode(mut sender, mut ctrl_payload_buf, mut tx_frame_buf, cfd, up_msg, hyd1_mode) {
                         .Ok(()) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_ok_json())
-                        .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json(msg))
+                        .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("rpc_failed", true, msg))
                     }
-                    .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json(msg))
+                    .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("rpc_failed", true, msg))
                 }
             } else {
-                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json("control socket closed"))
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("control_disabled", false, "control socket closed"))
             }
         }
         .InputTap { x, y } => {
             if !control_open {
-                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json("control disabled (--no-control)"))
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("control_disabled", false, "control disabled (--no-control)"))
             } else if session_w == 0 || session_h == 0 {
-                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json("no active video session"))
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("control_disabled", false, "no active video session"))
             } else if control_fd_opt is .Some(cfd) {
                 let cx = std.num.clamp(x, 0, (session_w - 1).to_i32())
                 let cy = std.num.clamp(y, 0, (session_h - 1).to_i32())
@@ -1254,43 +1256,43 @@ priv fn dispatch_ipc_v2_command(
                 match r1 {
                     .Ok(()) => match send_ctrl_msg_mode(mut sender, mut ctrl_payload_buf, mut tx_frame_buf, cfd, up_msg, hyd1_mode) {
                         .Ok(()) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_ok_json())
-                        .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json(msg))
+                        .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("rpc_failed", true, msg))
                     }
-                    .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json(msg))
+                    .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("rpc_failed", true, msg))
                 }
             } else {
-                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json("control socket closed"))
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("control_disabled", false, "control socket closed"))
             }
         }
         .InputText { text } => {
             if !control_open {
-                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json("control disabled (--no-control)"))
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("control_disabled", false, "control disabled (--no-control)"))
             } else if control_fd_opt is .Some(cfd) {
                 match send_ctrl_msg_mode(mut sender, mut ctrl_payload_buf, mut tx_frame_buf, cfd, .InjectText { text }, hyd1_mode) {
                     .Ok(()) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_ok_json())
-                    .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json(msg))
+                    .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("rpc_failed", true, msg))
                 }
             } else {
-                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json("control socket closed"))
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("control_disabled", false, "control socket closed"))
             }
         }
         .Rotate => {
             if !control_open {
-                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json("control disabled (--no-control)"))
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("control_disabled", false, "control disabled (--no-control)"))
             } else if control_fd_opt is .Some(cfd) {
                 match send_ctrl_msg_mode(mut sender, mut ctrl_payload_buf, mut tx_frame_buf, cfd, .RotateDevice, hyd1_mode) {
                     .Ok(()) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_ok_json())
-                    .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json(msg))
+                    .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("rpc_failed", true, msg))
                 }
             } else {
-                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json("control socket closed"))
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("control_disabled", false, "control socket closed"))
             }
         }
         .SetBitrate { bitrate_bps } => {
             if !control_open {
-                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json("control disabled (--no-control)"))
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("control_disabled", false, "control disabled (--no-control)"))
             } else if !hyd1_mode {
-                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json("dynamic bitrate requires HYD1 daemon mode"))
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("unsupported_op", false, "dynamic bitrate requires HYD1 daemon mode"))
             } else if control_fd_opt is .Some(cfd) {
                 let dl = std.sys.Clock.now().saturating_add(DAEMON_RPC_TIMEOUT_NS)
                 match hyd1_send_stream_ctrl_buffered(
@@ -1306,10 +1308,10 @@ priv fn dispatch_ipc_v2_command(
                         current_bitrate_bps = bitrate_bps
                         ipc_reply_str(mut ipc_server, mut poller, format_ipc_ok_json())
                     }
-                    .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json(msg))
+                    .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("rpc_failed", true, msg))
                 }
             } else {
-                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json("control socket closed"))
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json("control_disabled", false, "control socket closed"))
             }
         }
         .ToggleAudio => {
@@ -1412,7 +1414,8 @@ priv fn dispatch_ipc_v2_command(
         }
         .Invalid { json_reply, reason } => {
             if json_reply {
-                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json(reason))
+                let code = classify_ipc_invalid_code(reason)
+                ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_code_json(code, false, reason))
             } else {
                 ipc_server.reply_and_close(mut poller, b"err\n")
             }
@@ -1546,6 +1549,10 @@ priv fn apply_input_actions(
             .ResizeToFit | .ResizeToPixelPerfect => ()
         }
     }
+}
+
+priv fn video_batch_budget_exhausted(frames_in_batch: u32, elapsed_ns: u64) -> bool {
+    frames_in_batch >= 4 || elapsed_ns >= 8_000_000
 }
 
 priv fn sdl_poll_interval_ns(no_control: bool, suspended: bool, recent_input: bool) -> u64 {
@@ -3698,7 +3705,7 @@ priv fn run_mirror_on(
     }
     let drop_ch = std.sync.Channel.new<DropWorkItem>(DROP_QUEUE_CAP)
     defer std.sync.Channel.close_drain(move drop_ch, { move item =>
-        close_drop_item_with_err(move item, "session closing")
+        close_drop_item_with_err(move item, "rpc_failed", true, "session closing")
     })
     let drop_cancel = std.sync.Atomic.new<bool>(!control_open)
     if !control_open {
@@ -3762,6 +3769,7 @@ priv fn run_mirror_on(
         std.sync.Channel.close(drop_ch)
         std.tasks.Task.cancel(move drop_worker)
     }
+    let video_backlog_pending = false
     if poll_pending_signal(sig_watcher_opt) is .Some(sig) {
         terminated_by_sig = .Some(sig)
         stop_loop = true
@@ -3850,6 +3858,9 @@ priv fn run_mirror_on(
             }
         }
 
+        if video_backlog_pending {
+            timeout_opt = .Some(0)
+        }
         events.clear()
         let _ready_count = std.sys.Poll.wait(mut poller, mut events, timeout_opt) catch {
             e => {
@@ -3884,6 +3895,10 @@ priv fn run_mirror_on(
                 _ => ()
             }
         }
+        if video_backlog_pending {
+            video_ready = true
+            video_backlog_pending = false
+        }
         if signal_ready {
             if poll_pending_signal(sig_watcher_opt) is .Some(sig) {
                 terminated_by_sig = .Some(sig)
@@ -3917,6 +3932,9 @@ priv fn run_mirror_on(
         let window_opened_this_iter = false
         let got_video_this_iter = false
         if video_ready && video_stream.open {
+            let batch_start_ns = std.sys.Clock.now()
+            let batch_video_frames: u32 = 0
+            let batch_budget_hit = false
             loop {
                 if has_limit && std.sys.Clock.now() >= limit_deadline_ns {
                     stop_loop = true
@@ -4114,6 +4132,9 @@ priv fn run_mirror_on(
                                 }
                                 continue
                             }
+                            if !config {
+                                batch_video_frames = batch_video_frames.saturating_add(1)
+                            }
                             if recorder.is_enabled() {
                                 if recorder.write_video_packet(video_stream.payload.view_of(), pts_us, key_frame) is .Err(msg) {
                                     if handle_recorder_error(mut recorder, mut recorder_is_ipc, mut exit_code, mut stop_loop, msg) {
@@ -4169,6 +4190,11 @@ priv fn run_mirror_on(
                                     std.sys.Stdio.eprintln("[hydraulics] warn: $msg")
                                 }
                             }
+                            if video_batch_budget_exhausted(batch_video_frames, std.sys.Clock.now().saturating_sub(batch_start_ns)) {
+                                batch_budget_hit = true
+                                video_backlog_pending = true
+                                break
+                            }
                         }
                     }
                 }
@@ -4184,7 +4210,15 @@ priv fn run_mirror_on(
                     stop_loop = true
                     break
                 }
+                if batch_budget_hit {
+                    video_backlog_pending = true
+                    break
+                }
                 if !got_bytes {
+                    break
+                }
+                if video_batch_budget_exhausted(batch_video_frames, std.sys.Clock.now().saturating_sub(batch_start_ns)) {
+                    video_backlog_pending = true
                     break
                 }
             }
@@ -4193,9 +4227,10 @@ priv fn run_mirror_on(
         let sdl_pumped_this_iter = false
         if !stop_loop && !(window is .None) {
             let should_pump_window = if window is .Wayland(_) {
-                wayland_ready || window_opened_this_iter
+                wayland_ready || window_opened_this_iter || video_backlog_pending
             } else if window is .Sdl3(_) {
                 window_opened_this_iter
+                    || video_backlog_pending
                     || (!options.no_control && !sdl_suspended && got_video_this_iter)
                     || std.sys.Clock.now() >= next_sdl_poll_ns
             } else {
@@ -4820,7 +4855,7 @@ priv fn run_mirror_hyd1(
     }
     let drop_ch = std.sync.Channel.new<DropWorkItem>(DROP_QUEUE_CAP)
     defer std.sync.Channel.close_drain(move drop_ch, { move item =>
-        close_drop_item_with_err(move item, "session closing")
+        close_drop_item_with_err(move item, "rpc_failed", true, "session closing")
     })
     let drop_cancel = std.sync.Atomic.new<bool>(!control_open)
     if !control_open {
@@ -4990,6 +5025,7 @@ priv fn run_mirror_hyd1(
         std.sync.Channel.close(drop_ch)
         std.tasks.Task.cancel(move drop_worker)
     }
+    let video_backlog_pending = false
     if poll_pending_signal(sig_watcher_opt) is .Some(sig) {
         terminated_by_sig = .Some(sig)
         stop_loop = true
@@ -5095,6 +5131,9 @@ priv fn run_mirror_hyd1(
             }
         }
 
+        if video_backlog_pending {
+            timeout_opt = .Some(0)
+        }
         events.clear()
         let _ready_count = std.sys.Poll.wait(mut poller, mut events, timeout_opt) catch {
             e => {
@@ -5123,6 +5162,10 @@ priv fn run_mirror_hyd1(
                 _ => ()
             }
         }
+        if video_backlog_pending {
+            hyd_ready = true
+            video_backlog_pending = false
+        }
         if signal_ready {
             if poll_pending_signal(sig_watcher_opt) is .Some(sig) {
                 terminated_by_sig = .Some(sig)
@@ -5135,6 +5178,9 @@ priv fn run_mirror_hyd1(
         let got_video_this_iter = false
         if hyd_ready && control_fd_opt is .Some(hyd_fd) {
             let burst_video_frames: u32 = 0
+            let batch_start_ns = std.sys.Clock.now()
+            let batch_video_frames: u32 = 0
+            let batch_budget_hit = false
             loop {
                 if has_limit && std.sys.Clock.now() >= limit_deadline_ns {
                     stop_loop = true
@@ -5341,6 +5387,7 @@ priv fn run_mirror_hyd1(
                         let is_key = (fflags & hydraulics.proto.HYD1_FLAG_KEY_FRAME) != 0
                         if !is_cfg {
                             burst_video_frames = burst_video_frames.saturating_add(1)
+                            batch_video_frames = batch_video_frames.saturating_add(1)
                             if burst_video_frames > peak_burst_frames {
                                 peak_burst_frames = burst_video_frames
                             }
@@ -5421,6 +5468,11 @@ priv fn run_mirror_hyd1(
                             }
                             .Ok(.None) => ()
                             .Err(msg) => std.sys.Stdio.eprintln("[hydraulics] warn: $msg")
+                        }
+                        if video_batch_budget_exhausted(batch_video_frames, std.sys.Clock.now().saturating_sub(batch_start_ns)) {
+                            batch_budget_hit = true
+                            video_backlog_pending = true
+                            break
                         }
                     } else if ftype == hydraulics.proto.HYD1_FRAME_AUDIO {
                         if !audio_enabled {
@@ -5563,7 +5615,15 @@ priv fn run_mirror_hyd1(
                     stop_loop = true
                     break
                 }
+                if batch_budget_hit {
+                    video_backlog_pending = true
+                    break
+                }
                 if !got_bytes {
+                    break
+                }
+                if video_batch_budget_exhausted(batch_video_frames, std.sys.Clock.now().saturating_sub(batch_start_ns)) {
+                    video_backlog_pending = true
                     break
                 }
             }
@@ -5572,9 +5632,10 @@ priv fn run_mirror_hyd1(
         let sdl_pumped_this_iter = false
         if !stop_loop && !(window is .None) {
             let should_pump_window = if window is .Wayland(_) {
-                wayland_ready || window_opened_this_iter
+                wayland_ready || window_opened_this_iter || video_backlog_pending
             } else if window is .Sdl3(_) {
                 window_opened_this_iter
+                    || video_backlog_pending
                     || (!options.no_control && !sdl_suspended && got_video_this_iter)
                     || std.sys.Clock.now() >= next_sdl_poll_ns
             } else {

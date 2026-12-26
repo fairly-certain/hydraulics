@@ -1185,21 +1185,21 @@ static int hyd_av_load(void) {
 
 #if defined(__APPLE__)
     static const char *const k_avutil_candidates[] = {
+        "libavutil." AV_STRINGIFY(LIBAVUTIL_VERSION_MAJOR) ".dylib",
         "/opt/homebrew/lib/libavutil." AV_STRINGIFY(LIBAVUTIL_VERSION_MAJOR) ".dylib",
         "/usr/local/lib/libavutil." AV_STRINGIFY(LIBAVUTIL_VERSION_MAJOR) ".dylib",
-        "libavutil." AV_STRINGIFY(LIBAVUTIL_VERSION_MAJOR) ".dylib",
+        "libavutil.dylib",
         "/opt/homebrew/lib/libavutil.dylib",
         "/usr/local/lib/libavutil.dylib",
-        "libavutil.dylib",
         NULL,
     };
     static const char *const k_avcodec_candidates[] = {
+        "libavcodec." AV_STRINGIFY(LIBAVCODEC_VERSION_MAJOR) ".dylib",
         "/opt/homebrew/lib/libavcodec." AV_STRINGIFY(LIBAVCODEC_VERSION_MAJOR) ".dylib",
         "/usr/local/lib/libavcodec." AV_STRINGIFY(LIBAVCODEC_VERSION_MAJOR) ".dylib",
-        "libavcodec." AV_STRINGIFY(LIBAVCODEC_VERSION_MAJOR) ".dylib",
+        "libavcodec.dylib",
         "/opt/homebrew/lib/libavcodec.dylib",
         "/usr/local/lib/libavcodec.dylib",
-        "libavcodec.dylib",
         NULL,
     };
     void *lu = hyd_dlopen_av_checked(

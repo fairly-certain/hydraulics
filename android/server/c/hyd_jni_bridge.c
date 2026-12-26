@@ -521,7 +521,10 @@ static jlong jni_venc_open(
     }
     ANativeWindow *win = (ANativeWindow *)hyd_srv_venc_get_native_window(h);
     jobject surf = win ? g_win_jni.to_surface(env, win) : NULL;
-    if (!surf || hyd_jni_clear_exc(env, "ANativeWindow_toSurface")) {
+    if (hyd_jni_clear_exc(env, "ANativeWindow_toSurface") || !surf) {
+        if (surf) {
+            (*env)->DeleteLocalRef(env, surf);
+        }
         hyd_srv_venc_close(h);
         return 0;
     }
@@ -1717,7 +1720,8 @@ static jbyteArray jni_encode_png_rgba(
     jclass cls,
     jbyteArray rgba,
     jint width,
-    jint height) {
+    jint height,
+    jboolean premultiplied) {
     (void)cls;
     if (!rgba || width <= 0 || height <= 0) {
         return NULL;
@@ -1750,14 +1754,15 @@ static jbyteArray jni_encode_png_rgba(
         free(out_buf);
         return NULL;
     }
-    int32_t n = hyd_srv_png_encode_rgba((const uint8_t *)elems, w, h, out_buf, (uint32_t)bound);
+    int32_t n = hyd_srv_png_encode_rgba_ex(
+        (const uint8_t *)elems, w, h, premultiplied == JNI_TRUE ? 1 : 0, out_buf, (uint32_t)bound);
     (*env)->ReleaseByteArrayElements(env, rgba, elems, JNI_ABORT);
     if (n <= 0) {
         free(out_buf);
         return NULL;
     }
     jbyteArray ret = (*env)->NewByteArray(env, (jsize)n);
-    if (!ret || hyd_jni_clear_exc(env, "nativeEncodePngRgba NewByteArray")) {
+    if (hyd_jni_clear_exc(env, "nativeEncodePngRgba NewByteArray") || !ret) {
         if (ret) (*env)->DeleteLocalRef(env, ret);
         free(out_buf);
         return NULL;
@@ -1825,7 +1830,7 @@ static const JNINativeMethod k_native_methods[] = {
     { "nativeHyd1CreateControlCtx",      "(JLjava/lang/Object;)J",                                    (void *)jni_hyd1_create_control_ctx },
     { "nativeHyd1DispatchControl",       "(J[BII)I",                                                  (void *)jni_hyd1_dispatch_control },
     { "nativeHyd1CloseControlCtx",       "(J)V",                                                      (void *)jni_hyd1_close_control_ctx },
-    { "nativeEncodePngRgba",             "([BII)[B",                                                  (void *)jni_encode_png_rgba },
+    { "nativeEncodePngRgba",             "([BIIZ)[B",                                                 (void *)jni_encode_png_rgba },
 };
 
 __attribute__((visibility("default")))

@@ -44,3 +44,18 @@ test "next_sdl_poll_deadline extends active window for 250ms on input and falls 
     let d5 = next_sdl_poll_deadline(t0, false, true, true, mut passive_until)
     assert d5 == t0 + SDL_POLL_PASSIVE_NS
 }
+
+test "M3 video_batch_budget_exhausted bounds frames and elapsed time per poll iteration" {
+    // Below both frame cap (4) and elapsed cap (8 ms).
+    assert !video_batch_budget_exhausted(0, 0)
+    assert !video_batch_budget_exhausted(3, 7_999_999)
+
+    // Reaching frame cap (4) stops the batch even at 0 ns elapsed.
+    assert video_batch_budget_exhausted(4, 0)
+    assert video_batch_budget_exhausted(5, 1_000_000)
+
+    // Reaching elapsed time cap (8 ms) stops the batch even after 0 or 1 frame.
+    assert video_batch_budget_exhausted(0, 8_000_000)
+    assert video_batch_budget_exhausted(1, 8_000_001)
+    assert video_batch_budget_exhausted(4, 8_000_000)
+}

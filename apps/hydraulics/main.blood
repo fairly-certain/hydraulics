@@ -268,6 +268,7 @@ priv fn doctor_cmd(explicit_server_jar: Option<str>, json_output: bool) -> u8 ne
         }
     }
 
+    let ffmpeg_license = hydraulics.media.native.probe_ffmpeg_license()
     let sessions_dir = resolve_sessions_dir()
     let ok = jar_found
     if json_output {
@@ -278,6 +279,8 @@ priv fn doctor_cmd(explicit_server_jar: Option<str>, json_output: bool) -> u8 ne
         push_json_quoted(mut out, ver)
         out.push_str(",\"platform\":")
         push_json_quoted(mut out, plat)
+        out.push_str(",\"ffmpeg_license\":")
+        push_json_quoted(mut out, ffmpeg_license)
         out.push_str(",\"server_jar\":{\"found\":")
         out.push_str(if jar_found { "true" } else { "false" })
         out.push_str(",\"path\":")
@@ -329,6 +332,9 @@ priv fn doctor_cmd(explicit_server_jar: Option<str>, json_output: bool) -> u8 ne
         wrote_ok = wrote_ok && write_out_line("direct_usb: ok (libusb ready, $usb_devices ADB device(s))")
     } else {
         wrote_ok = wrote_ok && write_out_line("direct_usb: unavailable ($usb_error)")
+    }
+    if !ffmpeg_license.is_empty() {
+        wrote_ok = wrote_ok && write_out_line("ffmpeg_license: $ffmpeg_license")
     }
     wrote_ok = wrote_ok && write_out_line("sessions_dir: $sessions_dir")
     if ok && wrote_ok { 0 } else { 1 }

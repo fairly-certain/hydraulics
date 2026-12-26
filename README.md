@@ -152,3 +152,5 @@ See [hydraulics-plan.md](hydraulics-plan.md) for the architecture decisions, pha
 ## Licence
 
 Licensed under the [Apache License, Version 2.0](LICENSE).
+
+Hydraulics itself is 100% Apache-2.0 clean-room and links or vendors zero GPL libraries (`ldd` on Linux resolves only `libm`, `libwayland-client`, `libxkbcommon`, `libpipewire-0.3`, `libc`, and `libffi`). At runtime, Hydraulics dynamically loads (`dlopen`) the user's host FFmpeg libraries (`libavcodec`, `libavformat`, `libavutil`) via standard public LGPL APIs. Default distro and Homebrew FFmpeg packages are commonly built with `--enable-gpl`; deployments requiring strict LGPL-only runtime loading should provide an LGPL-only FFmpeg build via `LD_LIBRARY_PATH` (Linux) or `DYLD_LIBRARY_PATH` (macOS). Run `hydraulics doctor --json` to inspect the active runtime `ffmpeg_license`. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

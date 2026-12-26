@@ -437,13 +437,17 @@ final class AgentRpcBridge {
             int w = bmp.getWidth();
             int h = bmp.getHeight();
             long byteCount = (long) w * (long) h * 4L;
-            if (byteCount > 0L
+            ColorSpace cs = Build.VERSION.SDK_INT >= 26 ? bmp.getColorSpace() : null;
+            boolean isSrgb = cs == null || cs.isSrgb();
+            if (isSrgb
+                    && byteCount > 0L
                     && byteCount <= Integer.MAX_VALUE
                     && bmp.getConfig() == Bitmap.Config.ARGB_8888
                     && bmp.getRowBytes() == w * 4) {
                 ByteBuffer bb = ByteBuffer.allocate((int) byteCount);
                 bmp.copyPixelsToBuffer(bb);
-                byte[] fastPng = NativeBridge.nativeEncodePngRgba(bb.array(), w, h);
+                boolean premultiplied = bmp.hasAlpha() && bmp.isPremultiplied();
+                byte[] fastPng = NativeBridge.nativeEncodePngRgba(bb.array(), w, h, premultiplied);
                 if (fastPng != null && fastPng.length > 0) {
                     return ShimLogic.encodeSnapshotResponse(w, h, ShimLogic.HYD1_SNAP_FMT_PNG, fastPng);
                 }

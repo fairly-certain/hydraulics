@@ -4,29 +4,38 @@ SHARE_DIR ?= $(HOME)/.local/share/hydraulics
 SERVER_JAR ?= build/android/hydraulics-server.jar
 
 .DEFAULT_GOAL := typecheck
-.PHONY: check check-contracts test-c test-hyd1 test-java test-bench typecheck lint test build install clean
+.PHONY: check check-contracts test-c test-wl-csd test-png-encode test-hyd1 test-java test-bench typecheck lint test build install clean
 
 check-contracts:
 	python3 scripts/check-contracts.py
 
-test-c:
+test-wl-csd:
 	mkdir -p build
 	@if [ "$$(uname -s)" = "Linux" ]; then \
 		gcc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -fsanitize=address,undefined -Ipkg/media_native/c pkg/media_native/c/tests/test_wl_csd.c pkg/media_native/c/hydraulics_wl_csd.c -o build/test_wl_csd; \
+	else \
+		cc -std=c11 -Wall -Wextra -Werror -Ipkg/media_native/c pkg/media_native/c/tests/test_wl_csd.c pkg/media_native/c/hydraulics_wl_csd.c -o build/test_wl_csd; \
+	fi
+	./build/test_wl_csd
+
+test-png-encode:
+	mkdir -p build
+	@set -e; \
+	if [ "$$(uname -s)" = "Linux" ]; then \
 		extra_inc=""; \
 		if [ ! -f /usr/include/libavcodec/avcodec.h ] && [ -d pkg/media_native/c/sysroot_inc ]; then \
 			extra_inc="-Ipkg/media_native/c/sysroot_inc"; \
 		fi; \
 		gcc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -fsanitize=address,undefined -pthread -Ipkg/media_native/c $$extra_inc pkg/media_native/c/tests/test_png_encode.c pkg/media_native/c/hydraulics_io.c -ldl -o build/test_png_encode; \
 	else \
-		cc -std=c11 -Wall -Wextra -Werror -Ipkg/media_native/c pkg/media_native/c/tests/test_wl_csd.c pkg/media_native/c/hydraulics_wl_csd.c -o build/test_wl_csd; \
 		extra_inc=""; \
-		[ -d /opt/homebrew/include ] && extra_inc="$$extra_inc -I/opt/homebrew/include"; \
-		[ -d /usr/local/include ] && extra_inc="$$extra_inc -I/usr/local/include"; \
+		if [ -d /opt/homebrew/include ]; then extra_inc="$$extra_inc -I/opt/homebrew/include"; fi; \
+		if [ -d /usr/local/include ]; then extra_inc="$$extra_inc -I/usr/local/include"; fi; \
 		cc -std=c11 -Wall -Wextra -Werror -pthread -Ipkg/media_native/c $$extra_inc pkg/media_native/c/tests/test_png_encode.c pkg/media_native/c/hydraulics_io.c -o build/test_png_encode; \
 	fi
-	./build/test_wl_csd
 	./build/test_png_encode
+
+test-c: test-wl-csd test-png-encode
 
 test-hyd1:
 	mkdir -p build

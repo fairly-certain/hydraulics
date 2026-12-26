@@ -203,21 +203,21 @@ static HydFfmpegApi g_ff;
 static void hyd_ffmpeg_init_once(void) {
 #if defined(__APPLE__)
     static const char *const k_avutil_candidates[] = {
+        "libavutil." HYD_STR(LIBAVUTIL_VERSION_MAJOR) ".dylib",
         "/opt/homebrew/lib/libavutil." HYD_STR(LIBAVUTIL_VERSION_MAJOR) ".dylib",
         "/usr/local/lib/libavutil." HYD_STR(LIBAVUTIL_VERSION_MAJOR) ".dylib",
-        "libavutil." HYD_STR(LIBAVUTIL_VERSION_MAJOR) ".dylib",
+        "libavutil.dylib",
         "/opt/homebrew/lib/libavutil.dylib",
         "/usr/local/lib/libavutil.dylib",
-        "libavutil.dylib",
         NULL,
     };
     static const char *const k_avcodec_candidates[] = {
+        "libavcodec." HYD_STR(LIBAVCODEC_VERSION_MAJOR) ".dylib",
         "/opt/homebrew/lib/libavcodec." HYD_STR(LIBAVCODEC_VERSION_MAJOR) ".dylib",
         "/usr/local/lib/libavcodec." HYD_STR(LIBAVCODEC_VERSION_MAJOR) ".dylib",
-        "libavcodec." HYD_STR(LIBAVCODEC_VERSION_MAJOR) ".dylib",
+        "libavcodec.dylib",
         "/opt/homebrew/lib/libavcodec.dylib",
         "/usr/local/lib/libavcodec.dylib",
-        "libavcodec.dylib",
         NULL,
     };
     void *avutil_lib = hyd_dlopen_av_checked(

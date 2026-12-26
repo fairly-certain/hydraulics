@@ -457,8 +457,18 @@ if [ "${HAS_MARKER}" -ne 1 ]; then
     exit 1
 fi
 mv -f "${ALIGNED_TMP}" "${JAR_OUT}"
-if [ "${SKIP_NATIVE}" -eq 0 ]; then
-    echo "[build-android-server] Packaged & 16 KB zipaligned classes.dex + ${MARKER_REL} + uncompressed ${SO_ENTRIES[*]} -> ${JAR_OUT}"
+if command -v sha256sum >/dev/null 2>&1; then
+    JAR_SHA256="$(sha256sum "${JAR_OUT}" | awk '{print $1}')"
+elif command -v shasum >/dev/null 2>&1; then
+    JAR_SHA256="$(shasum -a 256 "${JAR_OUT}" | awk '{print $1}')"
+elif command -v python3 >/dev/null 2>&1; then
+    JAR_SHA256="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "${JAR_OUT}")"
 else
-    echo "[build-android-server] Packaged & 16 KB zipaligned classes.dex + ${MARKER_REL} (--skip-native; native .so omitted) -> ${JAR_OUT}"
+    echo "No SHA-256 tool found (sha256sum, shasum, or python3)" >&2
+    exit 1
+fi
+if [ "${SKIP_NATIVE}" -eq 0 ]; then
+    echo "[build-android-server] Packaged & 16 KB zipaligned classes.dex + ${MARKER_REL} + uncompressed ${SO_ENTRIES[*]} -> ${JAR_OUT} (SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} sha256=${JAR_SHA256})"
+else
+    echo "[build-android-server] Packaged & 16 KB zipaligned classes.dex + ${MARKER_REL} (--skip-native; native .so omitted) -> ${JAR_OUT} (SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} sha256=${JAR_SHA256})"
 fi

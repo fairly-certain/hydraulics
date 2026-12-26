@@ -69,6 +69,11 @@ int32_t hyd_rec_write_packet(uint64_t handle, int32_t is_audio,
  * output file, and frees all FFmpeg resources. Returns 0 or HYD_IO_ERR_*. */
 int32_t hyd_rec_close(uint64_t handle);
 
+/* Probes the runtime FFmpeg libavcodec license string via dlopen and copies the
+ * NUL-terminated string into `out_buf`. Returns byte length excluding NUL
+ * (> 0) when available, or 0 if unavailable or `out_cap` is too small. */
+int32_t hyd_probe_ffmpeg_license(char *out_buf, uint32_t out_cap);
+
 /* --- Linux V4L2 Loopback Sink (direct <linux/videodev2.h> ioctl/write) --- */
 
 /* Opens a V4L2 output device (e.g. /dev/videoN), verifies

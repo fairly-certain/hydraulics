@@ -173,30 +173,30 @@ static int hyd_av_mux_load(void) {
 
 #if defined(__APPLE__)
     static const char *const k_avutil_candidates[] = {
+        "libavutil." AV_STRINGIFY(LIBAVUTIL_VERSION_MAJOR) ".dylib",
         "/opt/homebrew/lib/libavutil." AV_STRINGIFY(LIBAVUTIL_VERSION_MAJOR) ".dylib",
         "/usr/local/lib/libavutil." AV_STRINGIFY(LIBAVUTIL_VERSION_MAJOR) ".dylib",
-        "libavutil." AV_STRINGIFY(LIBAVUTIL_VERSION_MAJOR) ".dylib",
+        "libavutil.dylib",
         "/opt/homebrew/lib/libavutil.dylib",
         "/usr/local/lib/libavutil.dylib",
-        "libavutil.dylib",
         NULL,
     };
     static const char *const k_avcodec_candidates[] = {
+        "libavcodec." AV_STRINGIFY(LIBAVCODEC_VERSION_MAJOR) ".dylib",
         "/opt/homebrew/lib/libavcodec." AV_STRINGIFY(LIBAVCODEC_VERSION_MAJOR) ".dylib",
         "/usr/local/lib/libavcodec." AV_STRINGIFY(LIBAVCODEC_VERSION_MAJOR) ".dylib",
-        "libavcodec." AV_STRINGIFY(LIBAVCODEC_VERSION_MAJOR) ".dylib",
+        "libavcodec.dylib",
         "/opt/homebrew/lib/libavcodec.dylib",
         "/usr/local/lib/libavcodec.dylib",
-        "libavcodec.dylib",
         NULL,
     };
     static const char *const k_avformat_candidates[] = {
+        "libavformat." AV_STRINGIFY(LIBAVFORMAT_VERSION_MAJOR) ".dylib",
         "/opt/homebrew/lib/libavformat." AV_STRINGIFY(LIBAVFORMAT_VERSION_MAJOR) ".dylib",
         "/usr/local/lib/libavformat." AV_STRINGIFY(LIBAVFORMAT_VERSION_MAJOR) ".dylib",
-        "libavformat." AV_STRINGIFY(LIBAVFORMAT_VERSION_MAJOR) ".dylib",
+        "libavformat.dylib",
         "/opt/homebrew/lib/libavformat.dylib",
         "/usr/local/lib/libavformat.dylib",
-        "libavformat.dylib",
         NULL,
     };
     void *lu = hyd_dlopen_av_checked(
@@ -284,6 +284,66 @@ fail:
     g_av.lib_util = NULL;
     pthread_mutex_unlock(&g_av.mu);
     return 0;
+}
+
+int32_t hyd_probe_ffmpeg_license(char *out_buf, uint32_t out_cap) {
+    if (!out_buf || out_cap < 2u) {
+        return 0;
+    }
+    out_buf[0] = '\0';
+
+    void *lib = NULL;
+    int owns_lib = 0;
+    pthread_mutex_lock(&g_av.mu);
+    lib = g_av.lib_codec;
+    pthread_mutex_unlock(&g_av.mu);
+
+    if (!lib) {
+#if defined(__APPLE__)
+        static const char *const k_candidates[] = {
+            "libavcodec." AV_STRINGIFY(LIBAVCODEC_VERSION_MAJOR) ".dylib",
+            "/opt/homebrew/lib/libavcodec." AV_STRINGIFY(LIBAVCODEC_VERSION_MAJOR) ".dylib",
+            "/usr/local/lib/libavcodec." AV_STRINGIFY(LIBAVCODEC_VERSION_MAJOR) ".dylib",
+            "libavcodec.dylib",
+            "/opt/homebrew/lib/libavcodec.dylib",
+            "/usr/local/lib/libavcodec.dylib",
+            NULL,
+        };
+        lib = hyd_dlopen_av_checked(
+            k_candidates, "avcodec_version", LIBAVCODEC_VERSION_MAJOR);
+        if (lib != NULL) {
+            owns_lib = 1;
+        }
+#else
+        lib = dlopen("libavcodec.so." AV_STRINGIFY(LIBAVCODEC_VERSION_MAJOR), RTLD_LAZY | RTLD_LOCAL);
+        if (lib != NULL) {
+            owns_lib = 1;
+        }
+#endif
+    }
+    if (!lib) {
+        return 0;
+    }
+
+    int32_t result = 0;
+    void *sym = dlsym(lib, "avcodec_license");
+    if (sym != NULL) {
+        const char *(*lic_fn)(void) = NULL;
+        memcpy(&lic_fn, &sym, sizeof(sym));
+        const char *lic = lic_fn();
+        if (lic != NULL) {
+            size_t len = strlen(lic);
+            if (len > 0u && len < (size_t)out_cap && len <= (size_t)INT32_MAX) {
+                memcpy(out_buf, lic, len + 1u);
+                result = (int32_t)len;
+            }
+        }
+    }
+
+    if (owns_lib) {
+        dlclose(lib);
+    }
+    return result;
 }
 
 typedef struct HydRec {

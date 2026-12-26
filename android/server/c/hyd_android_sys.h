@@ -214,6 +214,8 @@ void hyd_srv_venc_close(uint64_t handle);
 
 /* Fast PNG RGBA8 encoder (dlopen("libz.so") on Android, zero link-time -lz). */
 uint64_t hyd_srv_png_encode_bound(uint32_t width, uint32_t height);
+int32_t hyd_srv_png_encode_rgba_ex(const uint8_t *rgba, uint32_t width, uint32_t height,
+                                   int32_t premultiplied, uint8_t *out_buf, uint32_t out_cap);
 int32_t hyd_srv_png_encode_rgba(const uint8_t *rgba, uint32_t width, uint32_t height,
                                 uint8_t *out_buf, uint32_t out_cap);
 

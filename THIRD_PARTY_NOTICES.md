@@ -2,6 +2,20 @@
 
 Hydraulics is licensed under the Apache License, Version 2.0 (see [LICENSE](LICENSE)).
 
+Hydraulics itself is 100% Apache-2.0 clean-room and links or vendors zero GPL
+libraries (`ldd` on Linux resolves only `libm`, `libwayland-client`,
+`libxkbcommon`, `libpipewire-0.3`, `libc`, and `libffi`).
+
+## Runtime-Loaded Host Libraries (`dlopen`)
+
+At runtime, Hydraulics dynamically loads (`dlopen`) the user's host FFmpeg
+libraries (`libavcodec`, `libavformat`, and `libavutil`) through standard public
+LGPL APIs. Default distribution and Homebrew FFmpeg packages are commonly built
+with `--enable-gpl`. Deployments requiring strict LGPL-only runtime loading
+should provide an LGPL-only FFmpeg build via `LD_LIBRARY_PATH` (Linux) or
+`DYLD_LIBRARY_PATH` (macOS). Run `hydraulics doctor --json` to inspect the
+active runtime `ffmpeg_license`.
+
 The generated Wayland protocol sources under `pkg/media_native/c/protocols/`
 incorporate the following upstream Wayland protocol specifications, each
 licensed under the MIT/Expat terms reproduced below.

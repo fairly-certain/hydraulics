@@ -117,6 +117,7 @@ pub extern service IoSinkSys {
         is_keyframe: i32
     ) -> i32 = "hyd_rec_write_packet"
     fn rec_close(handle: u64) -> i32 = "hyd_rec_close"
+    fn probe_ffmpeg_license(@ptr mut out_buf: [u8], out_cap: u32) -> i32 = "hyd_probe_ffmpeg_license"
 
     fn v4l2_open(dev_path: std.ffi.CStr, width: u32, height: u32) -> u64 = "hyd_v4l2_open"
     fn v4l2_write_frame(handle: u64, @ptr data: [u8], len: u64) -> i32 = "hyd_v4l2_write_frame"
@@ -639,6 +640,19 @@ pub fn current_exe_dir() -> Option<str> needs { IoSinkSys } {
     match try std.text.from_utf8_slice(buf[0..n.to_u64()]) {
         .Ok(s) => .Some(s)
         .Err(_) => .None
+    }
+}
+
+/// Probes runtime `libavcodec` license text via `dlopen`, returning `""` when unavailable.
+pub fn probe_ffmpeg_license() -> str needs { IoSinkSys } {
+    let buf: [u8; 256] = [0; 256]
+    let n = IoSinkSys.probe_ffmpeg_license(mut buf, 256u32)
+    if n <= 0 || n.to_u64() >= 256 {
+        return ""
+    }
+    match try std.text.from_utf8_slice(buf[0..n.to_u64()]) {
+        .Ok(s) => s
+        .Err(_) => ""
     }
 }
 

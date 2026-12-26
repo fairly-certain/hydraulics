@@ -593,6 +593,30 @@ pub fn format_ipc_err_json(reason: str) -> str {
     w.finish()
 }
 
+/// Formats a structured newline-terminated JSON error reply for mutating IPC operations
+/// (`open_url`, `input`, etc.), always emitting explicit `code`, `dispatched`, and redacted `error`.
+pub fn format_ipc_err_code_json(code: str, dispatched: bool, reason: str) -> str {
+    let safe_reason = redact_url_for_log(reason)
+    let w = std.json.Writer.with_capacity(128 + safe_reason.len())
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_str("code", code)
+    w.field_bool("dispatched", dispatched)
+    w.field_str("error", safe_reason)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+/// Maps an `IpcCommand.Invalid` reason string to its stable machine error code.
+pub fn classify_ipc_invalid_code(reason: str) -> str {
+    if reason == "unknown command" {
+        "unsupported_op"
+    } else {
+        "invalid_request"
+    }
+}
+
 pub fn format_ipc_audio_json(audio: bool) -> str {
     let w = std.json.Writer.with_capacity(48)
     w.begin_object()
@@ -788,6 +812,7 @@ pub linear struct SessionIpcServer {
     peer: str
     pid: u32
     listener: Option<std.os.Fd>
+    listener_registered: bool
     client: Option<std.os.Fd>
     subscribers: Vec<std.os.Fd>
     client_deadline_ns: u64
@@ -802,6 +827,7 @@ pub fn SessionIpcServer.none() -> SessionIpcServer {
         peer: ""
         pid: 0
         listener: .None
+        listener_registered: false
         client: .None
         subscribers: Vec.new_linear()
         client_deadline_ns: 0
@@ -854,12 +880,36 @@ pub fn SessionIpcServer.bind_with_peer(
         peer: peer.clone()
         pid
         listener: .Some(move fd)
+        listener_registered: true
         client: .None
         subscribers: Vec.new_linear()
         client_deadline_ns: 0
         client_total_deadline_ns: 0
         cmd_buf: std.bytes.Bytes.with_capacity(IPC_MAX_CMD_BYTES)
     })
+}
+
+priv fn sync_listener_registration(
+    mut s: SessionIpcServer,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Poll, std.sys.Stdio } {
+    let want = !(s.client is .Some(_))
+    if s.listener_registered == want {
+        return
+    }
+    if s.listener is .Some(lfd) {
+        if want {
+            let interest = std.sys.Interest.of(.Readable)
+            if (try std.sys.Poll.register_fd(mut poller, lfd.borrow(), std.sys.Token { raw: TOK_IPC }, interest)) is .Err(e) {
+                std.sys.Stdio.eprintln("[hydraulics] warn: failed re-registering IPC listener: ${e}")
+            } else {
+                s.listener_registered = true
+            }
+        } else {
+            deregister_quiet(mut poller, lfd)
+            s.listener_registered = false
+        }
+    }
 }
 
 pub fn SessionIpcServer.subscriber_count(s: SessionIpcServer) -> u64 {
@@ -946,9 +996,10 @@ pub fn SessionIpcServer.broadcast_event(
     })
 }
 
-pub fn SessionIpcServer.close_client(
+priv fn close_client_inner(
     mut s: SessionIpcServer,
     mut poller: std.sys.Poller,
+    rearm_listener: bool,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
     if move std.mem.replace(mut s.client, .None) is .Some(cfd) {
         deregister_quiet(mut poller, cfd)
@@ -957,6 +1008,16 @@ pub fn SessionIpcServer.close_client(
     s.client_deadline_ns = 0
     s.client_total_deadline_ns = 0
     s.cmd_buf.clear()
+    if rearm_listener {
+        sync_listener_registration(mut s, mut poller)
+    }
+}
+
+pub fn SessionIpcServer.close_client(
+    mut s: SessionIpcServer,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    close_client_inner(mut s, mut poller, true)
 }
 
 priv fn effective_client_deadline_ns(s: SessionIpcServer) -> u64 {
@@ -986,7 +1047,7 @@ pub fn SessionIpcServer.evict_stale_client(
     if !(s.client is .Some(_)) || now_ns < effective_client_deadline_ns(s) {
         return false
     }
-    s.close_client(mut poller)
+    close_client_inner(mut s, mut poller, false)
     s.accept_ready(mut poller)
     true
 }
@@ -1001,9 +1062,10 @@ pub fn SessionIpcServer.accept_ready(
     // slowloris clients once either deadline elapses.
     if s.client is .Some(_) {
         if std.sys.Clock.now() < effective_client_deadline_ns(s) {
+            sync_listener_registration(mut s, mut poller)
             return
         }
-        s.close_client(mut poller)
+        close_client_inner(mut s, mut poller, false)
     }
     let listener_opt = std.mem.replace(mut s.listener, .None)
     match move listener_opt {
@@ -1049,6 +1111,7 @@ pub fn SessionIpcServer.accept_ready(
             if move std.mem.replace(mut s.listener, .Some(move listener)) is .Some(old_l) {
                 std.sys.Net.close_quiet(move old_l)
             }
+            sync_listener_registration(mut s, mut poller)
         }
     }
 }
@@ -1087,6 +1150,7 @@ pub fn SessionIpcServer.poll_client_command(
         s.client_deadline_ns = 0
         s.client_total_deadline_ns = 0
         s.cmd_buf.clear()
+        sync_listener_registration(mut s, mut poller)
         return .None
     }
     let step: Result<u64, std.sys.IoError> = try {
@@ -1166,6 +1230,7 @@ pub fn SessionIpcServer.poll_client_command(
         s.client_deadline_ns = 0
         s.client_total_deadline_ns = 0
         s.cmd_buf.clear()
+        sync_listener_registration(mut s, mut poller)
     }
     out
 }
@@ -1281,7 +1346,7 @@ pub fn SessionIpcServer.close(
     move s: SessionIpcServer,
     mut poller: std.sys.Poller,
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
-    let SessionIpcServer { path, serial, peer, pid, listener, client, subscribers, cmd_buf: _, client_deadline_ns: _, client_total_deadline_ns: _ } = s
+    let SessionIpcServer { path, serial, peer, pid, listener, listener_registered, client, subscribers, cmd_buf: _, client_deadline_ns: _, client_total_deadline_ns: _ } = s
     if !subscribers.is_empty() {
         let closing_tx = std.bytes.Bytes.from_vec(std.bytes.of_str(format_ipc_event_closing_json(serial, peer, pid)))
         subscribers.drain_with({ move sfd =>
@@ -1298,7 +1363,9 @@ pub fn SessionIpcServer.close(
         std.sys.Net.close_quiet(move cfd)
     }
     if move listener is .Some(lfd) {
-        deregister_quiet(mut poller, lfd)
+        if listener_registered {
+            deregister_quiet(mut poller, lfd)
+        }
         std.sys.Net.close_quiet(move lfd)
     }
     remove_file_quiet(path)

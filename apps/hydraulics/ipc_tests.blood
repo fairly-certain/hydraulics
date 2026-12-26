@@ -735,3 +735,126 @@ test "ipc take_client_for_async unblocks queued clients and delivers async reply
         assert n_eof == 0
     }
 }
+
+test "B3 format_ipc_err_code_json emits explicit code, dispatched bool, and redacted error" {
+    let pre_cases: Vec<(str, str)> = [
+        ("session_closing", "worker queue closed"),
+        ("worker_queue_full", "worker queue full"),
+        ("control_disabled", "control disabled (--no-control)"),
+        ("unsupported_op", "unknown command"),
+        ("invalid_request", "invalid or missing url"),
+    ]
+    for (code, msg) in pre_cases {
+        let raw = format_ipc_err_code_json(code, false, msg)
+        assert raw.ends_with("\n")
+        let cur = std.json.Cursor.new(std.bytes.of_str(raw.trim()))
+        assert !cur.bool_or("ok", true)?
+        assert cur.str_or("code", "")? == code
+        assert !cur.bool_or("dispatched", true)?
+        assert cur.str_or("error", "")? == msg
+    }
+
+    let post_raw = format_ipc_err_code_json(
+        "rpc_failed",
+        true,
+        "failed opening https://example.com/path?token=TOPSECRET#frag",
+    )
+    assert post_raw.ends_with("\n")
+    let cp = std.json.Cursor.new(std.bytes.of_str(post_raw.trim()))
+    assert !cp.bool_or("ok", true)?
+    assert cp.str_or("code", "")? == "rpc_failed"
+    assert cp.bool_or("dispatched", false)?
+    let post_err = cp.str_or("error", "")?
+    assert post_err.contains("https://example.com/path?<redacted>")
+    assert !post_err.contains("TOPSECRET")
+    assert !post_err.contains("frag")
+
+    assert classify_ipc_invalid_code("unknown command") == "unsupported_op"
+    assert classify_ipc_invalid_code("malformed json") == "invalid_request"
+}
+
+test "M4 SessionIpcServer suspends listener poll registration while request slot is occupied" {
+    provide { std.sys.Host, hydraulics.media.native.IoSinkSys } {
+        let pid = std.os.current_pid()
+        let nonce = std.sys.Clock.now() & 0xffff_ffff
+        let dir = "/tmp/hyd-ipc-m4-${pid}-${nonce}"
+        defer {
+            let _ = try std.sys.Fs.remove(dir)
+        }
+        let poller = std.sys.Poll.open() catch { _ => { assert false; return } }
+        defer {
+            let _ = try std.sys.Poll.close(mut poller)
+        }
+        let server = match SessionIpcServer.bind_with_peer(dir, "ser-m4", "", pid, mut poller) {
+            .Ok(s) => move s
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        defer server.close(mut poller)
+
+        assert server.listener_registered
+        let sock_path = server.path.clone()
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+
+        let c1 = std.sys.Unix.connect(sock_path) catch { _ => { assert false; return } }
+        defer std.sys.Net.close_quiet(move c1)
+        let c2 = std.sys.Unix.connect(sock_path) catch { _ => { assert false; return } }
+        defer std.sys.Net.close_quiet(move c2)
+        let _ = try std.sys.Net.set_nonblocking(c1, true)
+        let _ = try std.sys.Net.set_nonblocking(c2, true)
+
+        // Accepting c1 suspends listener registration so queued c2 cannot spin poll().
+        server.accept_ready(mut poller)
+        assert server.client is .Some(_)
+        assert !server.listener_registered
+
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(20_000_000)) catch { _ => { assert false; return } }
+        for ev in events {
+            assert ev.token.raw != TOK_IPC
+        }
+
+        // Finishing c1 re-registers the listener and poll() immediately wakes for queued c2.
+        server.reply_and_close(mut poller, b"{\"ok\":true,\"status\":\"first\"}\n")
+        assert server.client is .None
+        assert server.listener_registered
+
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(200_000_000)) catch { _ => { assert false; return } }
+        let saw_listener = false
+        for ev in events {
+            if ev.token.raw == TOK_IPC && (ev.readable || ev.hangup || ev.error) {
+                saw_listener = true
+            }
+        }
+        assert saw_listener
+
+        // Accepting c2 suspends listener again; completing c2 re-enables listener cleanly.
+        server.accept_ready(mut poller)
+        assert server.client is .Some(_)
+        assert !server.listener_registered
+        server.reply_and_close(mut poller, b"{\"ok\":true,\"status\":\"second\"}\n")
+        assert server.client is .None
+        assert server.listener_registered
+
+        let r1 = std.bytes.Bytes.with_capacity(64)
+        let r2 = std.bytes.Bytes.with_capacity(64)
+        let _ = std.sys.Net.recv_upto(c1, mut r1, 64) catch { _ => { assert false; return } }
+        let _ = std.sys.Net.recv_upto(c2, mut r2, 64) catch { _ => { assert false; return } }
+        assert r1.into_str_lossy() == "{\"ok\":true,\"status\":\"first\"}\n"
+        assert r2.into_str_lossy() == "{\"ok\":true,\"status\":\"second\"}\n"
+
+        // Evicting a stale client with no queued peer also restores listener registration.
+        let c3 = std.sys.Unix.connect(sock_path) catch { _ => { assert false; return } }
+        defer std.sys.Net.close_quiet(move c3)
+        let _ = try std.sys.Net.set_nonblocking(c3, true)
+        server.accept_ready(mut poller)
+        assert !server.listener_registered
+        let evicted = server.evict_stale_client(mut poller, server.client_total_deadline_ns)
+        assert evicted
+        assert server.client is .None
+        assert server.listener_registered
+    }
+}
