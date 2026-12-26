@@ -1103,6 +1103,31 @@ test "drain_clients_io_and_proto visits all 3 simultaneous clients without skipp
         hydraulics.adb.send_all(cli_b, b"BBBB") catch { _ => assert false }
         hydraulics.adb.send_all(cli_c, b"CCCC") catch { _ => assert false }
 
+        // Wait until all 3 loopback TCP peer packets are kernel-readable simultaneously
+        // (macOS loopback delivery can lag by a few microseconds across separate sockets)
+        // before verifying a single drain pass visits all 3 clients without skipping.
+        let ready_a = false
+        let ready_b = false
+        let ready_c = false
+        let wait_dl = std.sys.Clock.now().saturating_add(1_000_000_000)
+        let wait_evs: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+        while !(ready_a && ready_b && ready_c) {
+            let now_ns = std.sys.Clock.now()
+            if now_ns >= wait_dl {
+                break
+            }
+            wait_evs.clear()
+            let _ = std.sys.Poll.wait(mut poller, mut wait_evs, .Some(wait_dl - now_ns))?
+            for ev in wait_evs {
+                if ev.readable {
+                    if ev.token.raw == 10 { ready_a = true }
+                    if ev.token.raw == 20 { ready_b = true }
+                    if ev.token.raw == 30 { ready_c = true }
+                }
+            }
+        }
+        assert ready_a && ready_b && ready_c
+
         let drain_res = drain_clients_io_and_proto(
             mut clients,
             mut poller,

@@ -1712,6 +1712,65 @@ static void jni_hyd1_close_control_ctx(JNIEnv *env, jclass cls, jlong ctx_handle
     free(ctx);
 }
 
+static jbyteArray jni_encode_png_rgba(
+    JNIEnv *env,
+    jclass cls,
+    jbyteArray rgba,
+    jint width,
+    jint height) {
+    (void)cls;
+    if (!rgba || width <= 0 || height <= 0) {
+        return NULL;
+    }
+    uint32_t w = (uint32_t)width;
+    uint32_t h = (uint32_t)height;
+    if (w > 16384u || h > 16384u) {
+        return NULL;
+    }
+    jsize arr_len = (*env)->GetArrayLength(env, rgba);
+    if (arr_len < 0) {
+        return NULL;
+    }
+    uint64_t expected_len = (uint64_t)w * (uint64_t)h * 4u;
+    if ((uint64_t)arr_len != expected_len) {
+        return NULL;
+    }
+    uint64_t bound = hyd_srv_png_encode_bound(w, h);
+    /* Reserve 4-byte RPC status prefix + 12-byte snapshot response header. */
+    if (bound == 0u || bound > (uint64_t)HYD1_MAX_PAYLOAD_LEN - 16u || bound > (uint64_t)INT32_MAX) {
+        return NULL;
+    }
+    uint8_t *out_buf = malloc((size_t)bound);
+    if (!out_buf) {
+        return NULL;
+    }
+    jbyte *elems = (*env)->GetByteArrayElements(env, rgba, NULL);
+    if (!elems) {
+        hyd_jni_clear_exc(env, "nativeEncodePngRgba GetByteArrayElements");
+        free(out_buf);
+        return NULL;
+    }
+    int32_t n = hyd_srv_png_encode_rgba((const uint8_t *)elems, w, h, out_buf, (uint32_t)bound);
+    (*env)->ReleaseByteArrayElements(env, rgba, elems, JNI_ABORT);
+    if (n <= 0) {
+        free(out_buf);
+        return NULL;
+    }
+    jbyteArray ret = (*env)->NewByteArray(env, (jsize)n);
+    if (!ret || hyd_jni_clear_exc(env, "nativeEncodePngRgba NewByteArray")) {
+        if (ret) (*env)->DeleteLocalRef(env, ret);
+        free(out_buf);
+        return NULL;
+    }
+    (*env)->SetByteArrayRegion(env, ret, 0, (jsize)n, (const jbyte *)out_buf);
+    free(out_buf);
+    if (hyd_jni_clear_exc(env, "nativeEncodePngRgba SetByteArrayRegion")) {
+        (*env)->DeleteLocalRef(env, ret);
+        return NULL;
+    }
+    return ret;
+}
+
 /* ==========================================================================
  * JNI_OnLoad — Register all com/hydraulics/server/NativeBridge methods
  * ========================================================================== */
@@ -1766,6 +1825,7 @@ static const JNINativeMethod k_native_methods[] = {
     { "nativeHyd1CreateControlCtx",      "(JLjava/lang/Object;)J",                                    (void *)jni_hyd1_create_control_ctx },
     { "nativeHyd1DispatchControl",       "(J[BII)I",                                                  (void *)jni_hyd1_dispatch_control },
     { "nativeHyd1CloseControlCtx",       "(J)V",                                                      (void *)jni_hyd1_close_control_ctx },
+    { "nativeEncodePngRgba",             "([BII)[B",                                                  (void *)jni_encode_png_rgba },
 };
 
 __attribute__((visibility("default")))

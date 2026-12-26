@@ -175,4 +175,5 @@ final class NativeBridge {
     static native long nativeHyd1CreateControlCtx(long transportHandle, Object callbacks);
     static native int nativeHyd1DispatchControl(long ctxHandle, byte[] data, int offset, int len);
     static native void nativeHyd1CloseControlCtx(long ctxHandle);
+    static native byte[] nativeEncodePngRgba(byte[] rgba, int width, int height);
 }

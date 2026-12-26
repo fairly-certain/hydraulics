@@ -212,6 +212,11 @@ int32_t hyd_srv_venc_set_paused(uint64_t handle, bool paused);
 void hyd_srv_venc_stop(uint64_t handle);
 void hyd_srv_venc_close(uint64_t handle);
 
+/* Fast PNG RGBA8 encoder (dlopen("libz.so") on Android, zero link-time -lz). */
+uint64_t hyd_srv_png_encode_bound(uint32_t width, uint32_t height);
+int32_t hyd_srv_png_encode_rgba(const uint8_t *rgba, uint32_t width, uint32_t height,
+                                uint8_t *out_buf, uint32_t out_cap);
+
 /* Utilities for Blood unit tests / diagnostics. */
 int32_t hyd_srv_file_exists(const uint8_t *path, size_t len);
 int32_t hyd_srv_utf8_trunc_index(const uint8_t *data, size_t len, size_t max_len);

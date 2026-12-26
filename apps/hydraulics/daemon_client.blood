@@ -3137,11 +3137,9 @@ pub fn run_rpc_shot(options: hydraulics.core.Options) -> u8 needs {
         .Ok(s) => s
         .Err(msg) => return emit_rpc_error(options.json_output, "daemon_unavailable", .PreDispatch, msg),
     }
-    let want_local_rgba = options.rpc_format == "png" && options.peer.is_empty()
-    let req_format = if want_local_rgba { "rgba" } else { options.rpc_format }
     let req = build_rpc_snapshot_json(
         options.display_id,
-        req_format,
+        options.rpc_format,
         options.rpc_quality,
         options.max_size,
     )

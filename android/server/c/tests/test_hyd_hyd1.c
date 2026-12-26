@@ -8,7 +8,9 @@
 #include "../hyd_hyd1.h"
 
 #include <assert.h>
+#include <dlfcn.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -503,11 +505,166 @@ static void test_linux_daemon_lifecycle(void) {
 }
 #endif /* __linux__ */
 
+typedef struct TestZlib {
+    void *lib;
+    unsigned long (*crc32)(unsigned long crc, const unsigned char *buf, unsigned int len);
+    int (*uncompress)(unsigned char *dest, unsigned long *destLen,
+                      const unsigned char *source, unsigned long sourceLen);
+} TestZlib;
+
+static int load_test_zlib(TestZlib *z) {
+    memset(z, 0, sizeof(*z));
+#if defined(__APPLE__)
+    z->lib = dlopen("/usr/lib/libz.1.dylib", RTLD_LAZY | RTLD_LOCAL);
+    if (!z->lib) {
+        z->lib = dlopen("libz.dylib", RTLD_LAZY | RTLD_LOCAL);
+    }
+#else
+    z->lib = dlopen("libz.so.1", RTLD_LAZY | RTLD_LOCAL);
+#endif
+    if (!z->lib) {
+        return 0;
+    }
+    void *s_crc = dlsym(z->lib, "crc32");
+    void *s_uncomp = dlsym(z->lib, "uncompress");
+    if (!s_crc || !s_uncomp) {
+        dlclose(z->lib);
+        z->lib = NULL;
+        return 0;
+    }
+    memcpy(&z->crc32, &s_crc, sizeof(s_crc));
+    memcpy(&z->uncompress, &s_uncomp, sizeof(s_uncomp));
+    return 1;
+}
+
+static void verify_srv_png_roundtrip(const TestZlib *z, uint32_t w, uint32_t h, int opaque) {
+    uint64_t row_bytes = (uint64_t)w * 4u;
+    uint64_t rgba_len = row_bytes * (uint64_t)h;
+    uint8_t *rgba = malloc((size_t)rgba_len);
+    assert(rgba != NULL);
+    for (uint32_t y = 0; y < h; y++) {
+        for (uint32_t x = 0; x < w; x++) {
+            uint64_t off = ((uint64_t)y * (uint64_t)w + (uint64_t)x) * 4u;
+            rgba[off + 0u] = (uint8_t)((x * 13u + y * 5u) & 0xFFu);
+            rgba[off + 1u] = (uint8_t)((x * 17u + y * 11u) & 0xFFu);
+            rgba[off + 2u] = (uint8_t)((x * 23u + y * 19u) & 0xFFu);
+            rgba[off + 3u] = (!opaque && ((x + y) % 3u == 0u)) ? 140u : 255u;
+        }
+    }
+
+    uint64_t bound = hyd_srv_png_encode_bound(w, h);
+    assert(bound > 57u && bound <= (uint64_t)INT32_MAX);
+    uint8_t *png = malloc((size_t)bound);
+    assert(png != NULL);
+
+    /* Reject undersized caps cleanly. */
+    assert(hyd_srv_png_encode_rgba(rgba, w, h, png, (uint32_t)(bound - 1u)) == -EINVAL);
+    assert(hyd_srv_png_encode_rgba(rgba, w, h, png, 56u) == -EINVAL);
+
+    int32_t png_len = hyd_srv_png_encode_rgba(rgba, w, h, png, (uint32_t)bound);
+    assert(png_len > 57 && (uint64_t)png_len <= bound);
+
+    /* Signature + IHDR + IDAT + IEND + CRCs. */
+    static const uint8_t k_sig[8] = {0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au};
+    assert(memcmp(png, k_sig, 8u) == 0);
+
+    uint8_t expected_ct = opaque ? 2u : 6u;
+    uint64_t bpp = opaque ? 3u : 4u;
+    uint64_t src_row_bytes = (uint64_t)w * bpp;
+    assert(get_u32_be(png + 8u) == 13u);
+    assert(memcmp(png + 12u, "IHDR", 4u) == 0);
+    assert(get_u32_be(png + 16u) == w);
+    assert(get_u32_be(png + 20u) == h);
+    assert(png[24] == 8u && png[25] == expected_ct && png[26] == 0u && png[27] == 0u && png[28] == 0u);
+    unsigned long ihdr_crc = z->crc32(0UL, NULL, 0u);
+    ihdr_crc = z->crc32(ihdr_crc, png + 12u, 4u + 13u);
+    assert(get_u32_be(png + 29u) == (uint32_t)(ihdr_crc & 0xFFFFFFFFUL));
+
+    uint32_t idat_len = get_u32_be(png + 33u);
+    assert(memcmp(png + 37u, "IDAT", 4u) == 0);
+    assert(57u + (uint64_t)idat_len == (uint64_t)png_len);
+    unsigned long idat_crc = z->crc32(0UL, NULL, 0u);
+    idat_crc = z->crc32(idat_crc, png + 37u, 4u + idat_len);
+    assert(get_u32_be(png + 41u + (uint64_t)idat_len) == (uint32_t)(idat_crc & 0xFFFFFFFFUL));
+
+    uint64_t iend_off = 45u + (uint64_t)idat_len;
+    assert(get_u32_be(png + iend_off) == 0u);
+    assert(memcmp(png + iend_off + 4u, "IEND", 4u) == 0);
+    unsigned long iend_crc = z->crc32(0UL, NULL, 0u);
+    iend_crc = z->crc32(iend_crc, png + iend_off + 4u, 4u);
+    assert(get_u32_be(png + iend_off + 8u) == (uint32_t)(iend_crc & 0xFFFFFFFFUL));
+
+    /* Inflate IDAT, reverse Sub filter, assert byte-exact RGBA8 equality. */
+    uint64_t raw_len = (1u + src_row_bytes) * (uint64_t)h;
+    uint8_t *raw = malloc((size_t)raw_len);
+    assert(raw != NULL);
+    unsigned long dest_len = (unsigned long)raw_len;
+    assert(z->uncompress(raw, &dest_len, png + 41u, (unsigned long)idat_len) == 0);
+    assert((uint64_t)dest_len == raw_len);
+
+    uint8_t *decoded = malloc((size_t)rgba_len);
+    uint8_t *unfilt = malloc((size_t)src_row_bytes);
+    assert(decoded != NULL && unfilt != NULL);
+    for (uint32_t y = 0; y < h; y++) {
+        const uint8_t *src = raw + (uint64_t)y * (1u + src_row_bytes);
+        uint8_t *dst = decoded + (uint64_t)y * row_bytes;
+        assert(src[0] == 1u);
+        memcpy(unfilt, src + 1u, (size_t)bpp);
+        for (uint64_t x = bpp; x < src_row_bytes; x++) {
+            unfilt[x] = (uint8_t)(src[1u + x] + unfilt[x - bpp]);
+        }
+        if (opaque) {
+            for (uint32_t x = 0; x < w; x++) {
+                dst[(uint64_t)x * 4u + 0u] = unfilt[(uint64_t)x * 3u + 0u];
+                dst[(uint64_t)x * 4u + 1u] = unfilt[(uint64_t)x * 3u + 1u];
+                dst[(uint64_t)x * 4u + 2u] = unfilt[(uint64_t)x * 3u + 2u];
+                dst[(uint64_t)x * 4u + 3u] = 255u;
+            }
+        } else {
+            memcpy(dst, unfilt, (size_t)row_bytes);
+        }
+    }
+    assert(memcmp(decoded, rgba, (size_t)rgba_len) == 0);
+
+    free(unfilt);
+    free(decoded);
+    free(raw);
+    free(png);
+    free(rgba);
+}
+
+static void test_png_encode(void) {
+    assert(hyd_srv_png_encode_bound(0u, 10u) == 0u);
+    assert(hyd_srv_png_encode_bound(10u, 0u) == 0u);
+    assert(hyd_srv_png_encode_bound(16385u, 1u) == 0u);
+    assert(hyd_srv_png_encode_bound(1u, 16385u) == 0u);
+
+    uint8_t dummy_in[16] = {0};
+    uint8_t dummy_out[256] = {0};
+    assert(hyd_srv_png_encode_rgba(NULL, 2u, 2u, dummy_out, 256u) == -EINVAL);
+    assert(hyd_srv_png_encode_rgba(dummy_in, 2u, 2u, NULL, 256u) == -EINVAL);
+    assert(hyd_srv_png_encode_rgba(dummy_in, 0u, 10u, dummy_out, 256u) == -EINVAL);
+    assert(hyd_srv_png_encode_rgba(dummy_in, 10u, 0u, dummy_out, 256u) == -EINVAL);
+    assert(hyd_srv_png_encode_rgba(dummy_in, 16385u, 1u, dummy_out, 256u) == -EINVAL);
+    assert(hyd_srv_png_encode_rgba(dummy_in, 1u, 16385u, dummy_out, 256u) == -EINVAL);
+    assert(hyd_srv_png_encode_rgba(dummy_in, 2u, 2u, dummy_out, 0u) == -EINVAL);
+    assert(hyd_srv_png_encode_rgba(dummy_in, 2u, 2u, dummy_out, UINT32_MAX) == -EINVAL);
+
+    TestZlib z;
+    assert(load_test_zlib(&z));
+    verify_srv_png_roundtrip(&z, 1u, 1u, 1);
+    verify_srv_png_roundtrip(&z, 1u, 1u, 0);
+    verify_srv_png_roundtrip(&z, 13u, 7u, 1);
+    verify_srv_png_roundtrip(&z, 13u, 7u, 0);
+    dlclose(z.lib);
+}
+
 int main(void) {
     test_consttime_eq();
     test_random_bytes_and_helpers();
     test_conn_roundtrip_and_bounds();
     test_conn_refcount_and_cached_read();
+    test_png_encode();
 #if defined(__linux__)
     test_linux_daemon_lifecycle();
 #endif
