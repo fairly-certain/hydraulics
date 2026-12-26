@@ -351,14 +351,17 @@ test "M3 direct mirror defers shell EOF termination until buffered 40-frame vide
         std.sys.Poll.register_fd(mut poller, sfd.borrow(), std.sys.Token { raw: TOK_SHELL }, std.sys.Interest.of(.Readable))?
 
         let (processed, shell_closed_early, batches, vsres, ssres): (u32, bool, u32, Result<(), str>, Result<(), str>) = scope {
+            // Queue the entire 40-frame video stream and close both video and shell deterministically
+            // before entering the poll loop so shell EOF can never race ahead of video queueing.
             let v_srv = fork {
                 send_all_and_close(video_listener, video_payload)
             }
+            let vr = std.tasks.Task.join_ok(move v_srv)
             let s_srv = fork {
-                // Close ADB shell immediately alongside buffered video stream.
                 let empty: Vec<u8> = []
                 send_all_and_close(shell_listener, empty)
             }
+            let sr = std.tasks.Task.join_ok(move s_srv)
 
             let stream = NbStream.new_video()
             let shell_buf = std.bytes.Bytes.with_capacity(256)
@@ -452,8 +455,6 @@ test "M3 direct mirror defers shell EOF termination until buffered 40-frame vide
                     stop_loop = true
                 }
             }
-            let vr = std.tasks.Task.join_ok(move v_srv)
-            let sr = std.tasks.Task.join_ok(move s_srv)
             (frames, shell_closed_before_done, batch_iters, vr, sr)
         }
         assert vsres is .Ok(())
