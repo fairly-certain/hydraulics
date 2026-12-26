@@ -474,6 +474,11 @@ typedef struct HydSdl3Ctx {
     bool relative_mouse;
     bool minimized;
     bool occluded;
+    bool is_metal_renderer;
+    SDL_PropertiesID vt_props;
+    uint32_t vt_props_w;
+    uint32_t vt_props_h;
+    uint32_t vt_props_cs;
     uint32_t mouse_buttons;
     uint64_t frame_index;
     HydGamepadSlot gamepads[HYD_SDL3_MAX_GAMEPADS];
@@ -719,6 +724,15 @@ static void destroy_ctx_resources(HydSdl3Ctx *ctx, bool quit_sdl) {
             ctx->gamepads[i].id = 0u;
         }
     }
+    if (ctx->vt_props != 0u) {
+        if (g_sdl.destroy_properties != NULL) {
+            g_sdl.destroy_properties(ctx->vt_props);
+        }
+        ctx->vt_props = 0u;
+        ctx->vt_props_w = 0u;
+        ctx->vt_props_h = 0u;
+        ctx->vt_props_cs = 0u;
+    }
     if (ctx->texture != NULL) {
         g_sdl.destroy_texture(ctx->texture);
         ctx->texture = NULL;
@@ -808,6 +822,10 @@ static uint64_t open_ctx_locked(const char *title, uint32_t width, uint32_t heig
         destroy_ctx_resources(ctx, quit_sdl);
         return 0u;
     }
+    const char *rname = (g_sdl.get_renderer_name != NULL)
+                            ? g_sdl.get_renderer_name(ctx->renderer)
+                            : NULL;
+    ctx->is_metal_renderer = (rname != NULL && strcmp(rname, "metal") == 0);
 
     if (map_now) {
         ctx->text_input_started = g_sdl.start_text_input(ctx->window);
@@ -1090,11 +1108,6 @@ static int32_t render_and_present_locked(HydSdl3Ctx *ctx, SDL_Texture *tex,
                                          uint64_t start_us, uint32_t dec_backend,
                                          uint64_t frame_index,
                                          HydFrameMetrics *out_metrics) {
-    if (!g_sdl.set_render_draw_color(ctx->renderer, 0u, 0u, 0u, 255u) ||
-        !g_sdl.render_clear(ctx->renderer)) {
-        return -5;
-    }
-
     uint32_t orient = ctx->orientation;
     bool is_swap = (orient & 1u) != 0u;
     uint32_t disp_w = is_swap ? height : width;
@@ -1102,6 +1115,10 @@ static int32_t render_and_present_locked(HydSdl3Ctx *ctx, SDL_Texture *tex,
 
     int out_w = 0;
     int out_h = 0;
+    uint32_t rw = 0u;
+    uint32_t rh = 0u;
+    int32_t fx = 0;
+    int32_t fy = 0;
     SDL_FRect geometry;
     SDL_FRect rot_rect;
     SDL_FRect *dst_ptr = NULL;
@@ -1109,8 +1126,6 @@ static int32_t render_and_present_locked(HydSdl3Ctx *ctx, SDL_Texture *tex,
         out_w > 0 && out_h > 0 && disp_w > 0u && disp_h > 0u) {
         uint64_t lhs = (uint64_t)(uint32_t)out_w * (uint64_t)disp_h;
         uint64_t rhs = (uint64_t)(uint32_t)out_h * (uint64_t)disp_w;
-        uint32_t rw = 0u;
-        uint32_t rh = 0u;
         if (lhs > rhs) {
             uint64_t w64 = rhs / (uint64_t)disp_h;
             rw = (w64 >= 1u) ? (uint32_t)w64 : 1u;
@@ -1120,13 +1135,24 @@ static int32_t render_and_present_locked(HydSdl3Ctx *ctx, SDL_Texture *tex,
             uint64_t h64 = lhs / (uint64_t)disp_w;
             rh = (h64 >= 1u) ? (uint32_t)h64 : 1u;
         }
-        int32_t fx = (int32_t)(((int64_t)out_w - (int64_t)rw) / 2);
-        int32_t fy = (int32_t)(((int64_t)out_h - (int64_t)rh) / 2);
+        fx = (int32_t)(((int64_t)out_w - (int64_t)rw) / 2);
+        fy = (int32_t)(((int64_t)out_h - (int64_t)rh) / 2);
         geometry.x = (float)fx;
         geometry.y = (float)fy;
         geometry.w = (float)rw;
         geometry.h = (float)rh;
         dst_ptr = &geometry;
+    }
+
+    bool fills_output = (orient == 0u) &&
+                        (dst_ptr == NULL ||
+                         (fx == 0 && fy == 0 &&
+                          rw == (uint32_t)out_w && rh == (uint32_t)out_h));
+    if (!fills_output) {
+        if (!g_sdl.set_render_draw_color(ctx->renderer, 0u, 0u, 0u, 255u) ||
+            !g_sdl.render_clear(ctx->renderer)) {
+            return -5;
+        }
     }
 
     bool ok = false;
@@ -1236,28 +1262,44 @@ int32_t hyd_sdl3_present_decoder_frame(uint64_t handle, uint64_t vdec_handle,
                  * 10-bit or other formats fall through to hyd_vdec_get_bgra below. */
                 int32_t full_range = (pb_fmt == HYD_CV_FMT_420F) ? 1 : 0;
                 SDL_Colorspace cs = yuv_to_sdl_colorspace(full_range, raw.bt709);
-                const char *rname = (g_sdl.get_renderer_name != NULL)
-                                        ? g_sdl.get_renderer_name(ctx->renderer)
-                                        : NULL;
                 uint64_t start_us = monotonic_us();
 
-                /* Zero-copy Metal IOSurface wrap: destroy texture right after SDL_RenderPresent
-                 * while pb is retained so VideoToolbox's buffer pool never starves or races. */
-                if (rname != NULL && strcmp(rname, "metal") == 0 && has_texture_props_api()) {
-                    SDL_PropertiesID props = g_sdl.create_properties();
+                /* Zero-copy Metal IOSurface wrap: reuse persistent vt_props across steady-state
+                 * frames and destroy vt_tex right after SDL_RenderPresent while pb is retained
+                 * so VideoToolbox's buffer pool never starves or races. */
+                if (ctx->is_metal_renderer && has_texture_props_api()) {
                     SDL_Texture *vt_tex = NULL;
-                    if (props != 0u) {
+                    if (ctx->vt_props == 0u) {
+                        ctx->vt_props = g_sdl.create_properties();
+                        ctx->vt_props_w = 0u;
+                        ctx->vt_props_h = 0u;
+                        ctx->vt_props_cs = 0u;
+                    }
+                    if (ctx->vt_props != 0u) {
                         bool ok = true;
-                        ok = g_sdl.set_number_property(props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER, (int64_t)SDL_PIXELFORMAT_NV12) && ok;
-                        ok = g_sdl.set_number_property(props, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER, (int64_t)SDL_TEXTUREACCESS_STATIC) && ok;
-                        ok = g_sdl.set_number_property(props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, (int64_t)raw.width) && ok;
-                        ok = g_sdl.set_number_property(props, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, (int64_t)raw.height) && ok;
-                        ok = g_sdl.set_number_property(props, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER, (int64_t)cs) && ok;
-                        ok = g_sdl.set_pointer_property(props, SDL_PROP_TEXTURE_CREATE_METAL_PIXELBUFFER_POINTER, pb) && ok;
-                        if (ok) {
-                            vt_tex = g_sdl.create_texture_with_properties(ctx->renderer, props);
+                        if (ctx->vt_props_w != raw.width || ctx->vt_props_h != raw.height ||
+                            ctx->vt_props_cs != (uint32_t)cs) {
+                            ok = g_sdl.set_number_property(ctx->vt_props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER, (int64_t)SDL_PIXELFORMAT_NV12) && ok;
+                            ok = g_sdl.set_number_property(ctx->vt_props, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER, (int64_t)SDL_TEXTUREACCESS_STATIC) && ok;
+                            ok = g_sdl.set_number_property(ctx->vt_props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, (int64_t)raw.width) && ok;
+                            ok = g_sdl.set_number_property(ctx->vt_props, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, (int64_t)raw.height) && ok;
+                            ok = g_sdl.set_number_property(ctx->vt_props, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER, (int64_t)cs) && ok;
+                            if (ok) {
+                                ctx->vt_props_w = raw.width;
+                                ctx->vt_props_h = raw.height;
+                                ctx->vt_props_cs = (uint32_t)cs;
+                            } else {
+                                ctx->vt_props_w = 0u;
+                                ctx->vt_props_h = 0u;
+                                ctx->vt_props_cs = 0u;
+                            }
                         }
-                        g_sdl.destroy_properties(props);
+                        if (ok) {
+                            ok = g_sdl.set_pointer_property(ctx->vt_props, SDL_PROP_TEXTURE_CREATE_METAL_PIXELBUFFER_POINTER, pb);
+                        }
+                        if (ok) {
+                            vt_tex = g_sdl.create_texture_with_properties(ctx->renderer, ctx->vt_props);
+                        }
                     }
                     if (vt_tex != NULL) {
                         if (g_sdl.set_texture_scale_mode != NULL) {

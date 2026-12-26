@@ -1,7 +1,10 @@
 namespace hydraulics
 
 const TOK_WAYLAND: u64 = 5
-const SDL_POLL_INTERVAL_NS: u64 = 8_000_000
+const SDL_POLL_ACTIVE_NS: u64 = 8_000_000
+const SDL_POLL_IDLE_NS: u64 = 16_000_000
+const SDL_POLL_PASSIVE_NS: u64 = 33_000_000
+const SDL_INPUT_ACTIVE_WINDOW_NS: u64 = 250_000_000
 const DEFAULT_MAX_WINDOW_EDGE: u32 = 960
 const INPUT_EVENT_BATCH: u64 = 32
 const MAX_DROP_PUSH_BYTES: u64 = 268_435_456
@@ -1545,6 +1548,34 @@ priv fn apply_input_actions(
     }
 }
 
+priv fn sdl_poll_interval_ns(no_control: bool, suspended: bool, recent_input: bool) -> u64 {
+    if no_control || suspended {
+        SDL_POLL_PASSIVE_NS
+    } else if recent_input {
+        SDL_POLL_ACTIVE_NS
+    } else {
+        SDL_POLL_IDLE_NS
+    }
+}
+
+priv fn next_sdl_poll_deadline(
+    now_ns: u64,
+    no_control: bool,
+    suspended: bool,
+    got_input: bool,
+    mut sdl_active_until_ns: u64,
+) -> u64 {
+    if got_input {
+        sdl_active_until_ns = now_ns.saturating_add(SDL_INPUT_ACTIVE_WINDOW_NS)
+    }
+    let interval = sdl_poll_interval_ns(
+        no_control,
+        suspended,
+        now_ns < sdl_active_until_ns,
+    )
+    now_ns.saturating_add(interval)
+}
+
 priv fn pump_window_events(
     mut window: ActiveWindow,
     mut decoder: ActiveDecoder,
@@ -1572,7 +1603,7 @@ priv fn pump_window_events(
     mut resizer: hydraulics.core.ResizeDebouncer,
     flex_display: bool,
     mut stop_loop: bool,
-) needs {
+) -> bool needs {
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
@@ -1582,15 +1613,16 @@ priv fn pump_window_events(
 } {
     let is_wayland = window is .Wayland(_)
     let needs_represent = false
+    let had_input = false
     loop {
         let count: u64 = match window {
-            .None => return
+            .None => return had_input
             .Wayland(win) => match try win.poll_events(mut ev_buf.items.slice_mut(0, INPUT_EVENT_BATCH)) {
                 .Ok(n) => n.to_u64()
                 .Err(e) => {
                     std.sys.Stdio.eprintln("[hydraulics] warn: wayland poll_events failed: ${e}")
                     stop_loop = true
-                    return
+                    return had_input
                 }
             }
             .Sdl3(win) => match try win.poll_events(mut ev_buf.items.slice_mut(0, INPUT_EVENT_BATCH)) {
@@ -1598,7 +1630,7 @@ priv fn pump_window_events(
                 .Err(e) => {
                     std.sys.Stdio.eprintln("[hydraulics] warn: sdl3 poll_events failed: ${e}")
                     stop_loop = true
-                    return
+                    return had_input
                 }
             }
         }
@@ -1610,9 +1642,10 @@ priv fn pump_window_events(
             let kind = ev.kind
             if kind == hydraulics.media.native.EV_QUIT {
                 stop_loop = true
-                return
+                return had_input
             }
             if kind == hydraulics.media.native.EV_DROP_FILE {
+                had_input = true
                 let ignore_drop = !control_open || !input_state.control
                 let logged_ignore = false
                 loop {
@@ -1629,6 +1662,7 @@ priv fn pump_window_events(
                 continue
             }
             if kind == hydraulics.media.native.EV_RESIZE {
+                had_input = true
                 if ev.x > 0 && ev.y > 0 {
                     win_w = ev.x.to_u32()
                     win_h = ev.y.to_u32()
@@ -1666,6 +1700,7 @@ priv fn pump_window_events(
                 continue
             }
             if kind == hydraulics.media.native.EV_KEY_DOWN || kind == hydraulics.media.native.EV_KEY_UP {
+                had_input = true
                 let prev_orientation = input_state.orientation
                 let key = host_key_from_event(ev, is_wayland)
                 let key_evt = hydraulics.core.HostKeyEvent {
@@ -1701,11 +1736,12 @@ priv fn pump_window_events(
                     mut stop_loop,
                 )
                 if stop_loop {
-                    return
+                    return had_input
                 }
                 continue
             }
             if kind == hydraulics.media.native.EV_TEXT {
+                had_input = true
                 if text_from_input_event(ev) is .Some(txt) {
                     let prev_orientation = input_state.orientation
                     let mods = hydraulics.core.HostMods.from_bits(ev.mods.to_u16())
@@ -1735,12 +1771,13 @@ priv fn pump_window_events(
                         mut stop_loop,
                     )
                     if stop_loop {
-                        return
+                        return had_input
                     }
                 }
                 continue
             }
             if kind == hydraulics.media.native.EV_MOUSE_DOWN || kind == hydraulics.media.native.EV_MOUSE_UP {
+                had_input = true
                 let prev_orientation = input_state.orientation
                 let raw_clicks = (ev.flags >> 8) & 0xFF
                 let clicks: u8 = if raw_clicks == 0 { 1 } else { raw_clicks.to_u8() }
@@ -1780,11 +1817,12 @@ priv fn pump_window_events(
                     mut stop_loop,
                 )
                 if stop_loop {
-                    return
+                    return had_input
                 }
                 continue
             }
             if kind == hydraulics.media.native.EV_MOUSE_MOVE {
+                had_input = true
                 let prev_orientation = input_state.orientation
                 let from_touch = (ev.flags & EV_FLAG_FROM_TOUCH) != 0
                 let mot_evt = hydraulics.core.HostMouseMotion {
@@ -1820,11 +1858,12 @@ priv fn pump_window_events(
                     mut stop_loop,
                 )
                 if stop_loop {
-                    return
+                    return had_input
                 }
                 continue
             }
             if kind == hydraulics.media.native.EV_MOUSE_WHEEL {
+                had_input = true
                 let prev_orientation = input_state.orientation
                 let wheel_evt = hydraulics.core.HostMouseWheel {
                     x: ev.x
@@ -1858,7 +1897,7 @@ priv fn pump_window_events(
                     mut stop_loop,
                 )
                 if stop_loop {
-                    return
+                    return had_input
                 }
                 continue
             }
@@ -1866,6 +1905,7 @@ priv fn pump_window_events(
                 || kind == hydraulics.media.native.EV_TOUCH_UP
                 || kind == hydraulics.media.native.EV_TOUCH_MOVE
             {
+                had_input = true
                 let prev_orientation = input_state.orientation
                 let t_action: hydraulics.core.HostTouchAction = if kind == hydraulics.media.native.EV_TOUCH_DOWN {
                     .Down
@@ -1907,7 +1947,7 @@ priv fn pump_window_events(
                     mut stop_loop,
                 )
                 if stop_loop {
-                    return
+                    return had_input
                 }
             }
         }
@@ -1925,6 +1965,7 @@ priv fn pump_window_events(
             .Err(msg) => std.sys.Stdio.eprintln("[hydraulics] warn: $msg")
         }
     }
+    had_input
 }
 
 priv fn open_sdl3_window_with_icon(
@@ -3680,6 +3721,8 @@ priv fn run_mirror_on(
     let active_pres_tag: u32 = hydraulics.media.native.PRESENT_NONE
     let steady_alloc_base: u64 = 0
     let steady_armed = false
+    let sdl_active_until_ns: u64 = 0
+    let next_sdl_poll_ns: u64 = 0
     let exit_code: u8 = 0
     let stop_loop = false
 
@@ -3707,6 +3750,20 @@ priv fn run_mirror_on(
             break
         }
         let is_sdl_active = window is .Sdl3(_)
+        let sdl_suspended = if is_sdl_active {
+            display_paused || window_is_suspended(window)
+        } else {
+            false
+        }
+        let sdl_interval_ns: u64 = if is_sdl_active {
+            sdl_poll_interval_ns(
+                options.no_control,
+                sdl_suspended,
+                now_ns < sdl_active_until_ns,
+            )
+        } else {
+            0
+        }
         let timeout_opt: Option<u64> = if !session_ready {
             let eff_deadline = if has_limit && limit_deadline_ns < handshake_deadline_ns {
                 limit_deadline_ns
@@ -3715,10 +3772,15 @@ priv fn run_mirror_on(
             }
             .Some(remaining_ns(eff_deadline, now_ns))
         } else if is_sdl_active {
-            if has_limit {
-                .Some(std.num.min(remaining_ns(limit_deadline_ns, now_ns), SDL_POLL_INTERVAL_NS))
+            let sdl_wait_ns = if next_sdl_poll_ns > 0 {
+                std.num.min(remaining_ns(next_sdl_poll_ns, now_ns), sdl_interval_ns)
             } else {
-                .Some(SDL_POLL_INTERVAL_NS)
+                sdl_interval_ns
+            }
+            if has_limit {
+                .Some(std.num.min(remaining_ns(limit_deadline_ns, now_ns), sdl_wait_ns))
+            } else {
+                .Some(sdl_wait_ns)
             }
         } else if has_limit {
             .Some(remaining_ns(limit_deadline_ns, now_ns))
@@ -3826,6 +3888,7 @@ priv fn run_mirror_on(
         }
 
         let window_opened_this_iter = false
+        let got_video_this_iter = false
         if video_ready && video_stream.open {
             loop {
                 if has_limit && std.sys.Clock.now() >= limit_deadline_ns {
@@ -4047,6 +4110,7 @@ priv fn run_mirror_on(
                                 mut v1_dropped_total,
                             ) {
                                 .Ok(.Some((fw, fh, dec_tag, pres_tag))) => {
+                                    got_video_this_iter = true
                                     active_dec_tag = dec_tag
                                     active_pres_tag = pres_tag
                                     presented_frames += 1
@@ -4099,37 +4163,61 @@ priv fn run_mirror_on(
             }
         }
 
-        if !stop_loop && (wayland_ready || window is .Sdl3(_) || window_opened_this_iter) && !(window is .None) {
-            pump_window_events(
-                mut window,
-                mut decoder,
-                mut ev_buf,
-                mut input_state,
-                drop_ch,
-                push_target,
-                session_w,
-                session_h,
-                mut win_w,
-                mut win_h,
-                mut sender,
-                mut std.bytes.Bytes.new(),
-                mut std.bytes.Bytes.new(),
-                control_open,
-                control_fd_opt,
-                false,
-                mut is_fullscreen,
-                mut display_paused,
-                has_decoded_frame,
-                mut active_pres_tag,
-                mut last_clipboard,
-                mut fps_enabled,
-                mut fps_counter,
-                mut resizer,
-                options.flex_display,
-                mut stop_loop,
-            )
-            if stop_loop {
-                break
+        let sdl_pumped_this_iter = false
+        if !stop_loop && !(window is .None) {
+            let should_pump_window = if window is .Wayland(_) {
+                wayland_ready || window_opened_this_iter
+            } else if window is .Sdl3(_) {
+                window_opened_this_iter
+                    || (!options.no_control && !sdl_suspended && got_video_this_iter)
+                    || std.sys.Clock.now() >= next_sdl_poll_ns
+            } else {
+                false
+            }
+            if should_pump_window {
+                let got_input = pump_window_events(
+                    mut window,
+                    mut decoder,
+                    mut ev_buf,
+                    mut input_state,
+                    drop_ch,
+                    push_target,
+                    session_w,
+                    session_h,
+                    mut win_w,
+                    mut win_h,
+                    mut sender,
+                    mut std.bytes.Bytes.new(),
+                    mut std.bytes.Bytes.new(),
+                    control_open,
+                    control_fd_opt,
+                    false,
+                    mut is_fullscreen,
+                    mut display_paused,
+                    has_decoded_frame,
+                    mut active_pres_tag,
+                    mut last_clipboard,
+                    mut fps_enabled,
+                    mut fps_counter,
+                    mut resizer,
+                    options.flex_display,
+                    mut stop_loop,
+                )
+                if window is .Sdl3(_) {
+                    sdl_pumped_this_iter = true
+                    let post_ns = std.sys.Clock.now()
+                    let post_suspended = display_paused || window_is_suspended(window)
+                    next_sdl_poll_ns = next_sdl_poll_deadline(
+                        post_ns,
+                        options.no_control,
+                        post_suspended,
+                        got_input,
+                        mut sdl_active_until_ns,
+                    )
+                }
+                if stop_loop {
+                    break
+                }
             }
         }
 
@@ -4197,8 +4285,8 @@ priv fn run_mirror_on(
                     mut next_ipc_stats_ns,
                     mut stop_loop,
                 )
-                if pump_wl {
-                    pump_window_events(
+                if pump_wl && !(window is .Sdl3(_) && sdl_pumped_this_iter) {
+                    let got_input = pump_window_events(
                         mut window,
                         mut decoder,
                         mut ev_buf,
@@ -4226,6 +4314,17 @@ priv fn run_mirror_on(
                         options.flex_display,
                         mut stop_loop,
                     )
+                    if window is .Sdl3(_) {
+                        let post_ns = std.sys.Clock.now()
+                        let post_suspended = display_paused || window_is_suspended(window)
+                        next_sdl_poll_ns = next_sdl_poll_deadline(
+                            post_ns,
+                            options.no_control,
+                            post_suspended,
+                            got_input,
+                            mut sdl_active_until_ns,
+                        )
+                    }
                 }
                 if stop_loop {
                     break
@@ -4700,6 +4799,8 @@ priv fn run_mirror_hyd1(
     let active_pres_tag: u32 = hydraulics.media.native.PRESENT_NONE
     let steady_alloc_base: u64 = 0
     let steady_armed = false
+    let sdl_active_until_ns: u64 = 0
+    let next_sdl_poll_ns: u64 = 0
     let last_encode_us: u64 = 0
     let dropped_total: u64 = 0
     let last_dropped_total: u64 = 0
@@ -4807,6 +4908,11 @@ priv fn run_mirror_hyd1(
         let vsize = hydraulics.core.Size { width: session_w, height: session_h }
         input_state.set_geometry(fit, vsize, orient)
         session_ready = true
+        if window is .Sdl3(_) {
+            next_sdl_poll_ns = start_ns.saturating_add(
+                sdl_poll_interval_ns(options.no_control, false, false),
+            )
+        }
         if control_open && control_fd_opt is .Some(cfd) {
             let dl = start_ns.saturating_add(DAEMON_RPC_TIMEOUT_NS)
             if hyd1_send_control_msg_buffered(
@@ -4871,6 +4977,16 @@ priv fn run_mirror_hyd1(
             next_ping_ns = now_ns.saturating_add(HYD1_PING_INTERVAL_NS)
         }
         let is_sdl_active = window is .Sdl3(_)
+        let sdl_suspended = was_suspended || display_paused
+        let sdl_interval_ns: u64 = if is_sdl_active {
+            sdl_poll_interval_ns(
+                options.no_control,
+                sdl_suspended,
+                now_ns < sdl_active_until_ns,
+            )
+        } else {
+            0
+        }
         let timeout_opt: Option<u64> = if !session_ready {
             let eff_dl = if has_limit && limit_deadline_ns < handshake_deadline_ns {
                 limit_deadline_ns
@@ -4879,10 +4995,15 @@ priv fn run_mirror_hyd1(
             }
             .Some(remaining_ns(eff_dl, now_ns))
         } else if is_sdl_active {
-            if has_limit {
-                .Some(std.num.min(remaining_ns(limit_deadline_ns, now_ns), SDL_POLL_INTERVAL_NS))
+            let sdl_wait_ns = if next_sdl_poll_ns > 0 {
+                std.num.min(remaining_ns(next_sdl_poll_ns, now_ns), sdl_interval_ns)
             } else {
-                .Some(SDL_POLL_INTERVAL_NS)
+                sdl_interval_ns
+            }
+            if has_limit {
+                .Some(std.num.min(remaining_ns(limit_deadline_ns, now_ns), sdl_wait_ns))
+            } else {
+                .Some(sdl_wait_ns)
             }
         } else if has_limit {
             .Some(remaining_ns(limit_deadline_ns, now_ns))
@@ -4968,6 +5089,7 @@ priv fn run_mirror_hyd1(
         }
 
         let window_opened_this_iter = false
+        let got_video_this_iter = false
         if hyd_ready && control_fd_opt is .Some(hyd_fd) {
             let burst_video_frames: u32 = 0
             loop {
@@ -5225,6 +5347,7 @@ priv fn run_mirror_hyd1(
                             mut dropped_total,
                         ) {
                             .Ok(.Some((fw, fh, dec_tag, pres_tag))) => {
+                                got_video_this_iter = true
                                 active_dec_tag = dec_tag
                                 active_pres_tag = pres_tag
                                 presented_frames += 1
@@ -5403,37 +5526,61 @@ priv fn run_mirror_hyd1(
             }
         }
 
-        if !stop_loop && (wayland_ready || window is .Sdl3(_) || window_opened_this_iter) && !(window is .None) {
-            pump_window_events(
-                mut window,
-                mut decoder,
-                mut ev_buf,
-                mut input_state,
-                drop_ch,
-                push_target,
-                session_w,
-                session_h,
-                mut win_w,
-                mut win_h,
-                mut sender,
-                mut ctrl_payload_buf,
-                mut tx_frame_buf,
-                control_open,
-                control_fd_opt,
-                true,
-                mut is_fullscreen,
-                mut display_paused,
-                has_decoded_frame,
-                mut active_pres_tag,
-                mut last_clipboard,
-                mut fps_enabled,
-                mut fps_counter,
-                mut resizer,
-                options.flex_display,
-                mut stop_loop,
-            )
-            if stop_loop {
-                break
+        let sdl_pumped_this_iter = false
+        if !stop_loop && !(window is .None) {
+            let should_pump_window = if window is .Wayland(_) {
+                wayland_ready || window_opened_this_iter
+            } else if window is .Sdl3(_) {
+                window_opened_this_iter
+                    || (!options.no_control && !sdl_suspended && got_video_this_iter)
+                    || std.sys.Clock.now() >= next_sdl_poll_ns
+            } else {
+                false
+            }
+            if should_pump_window {
+                let got_input = pump_window_events(
+                    mut window,
+                    mut decoder,
+                    mut ev_buf,
+                    mut input_state,
+                    drop_ch,
+                    push_target,
+                    session_w,
+                    session_h,
+                    mut win_w,
+                    mut win_h,
+                    mut sender,
+                    mut ctrl_payload_buf,
+                    mut tx_frame_buf,
+                    control_open,
+                    control_fd_opt,
+                    true,
+                    mut is_fullscreen,
+                    mut display_paused,
+                    has_decoded_frame,
+                    mut active_pres_tag,
+                    mut last_clipboard,
+                    mut fps_enabled,
+                    mut fps_counter,
+                    mut resizer,
+                    options.flex_display,
+                    mut stop_loop,
+                )
+                if window is .Sdl3(_) {
+                    sdl_pumped_this_iter = true
+                    let post_ns = std.sys.Clock.now()
+                    let post_suspended = display_paused || window_is_suspended(window)
+                    next_sdl_poll_ns = next_sdl_poll_deadline(
+                        post_ns,
+                        options.no_control,
+                        post_suspended,
+                        got_input,
+                        mut sdl_active_until_ns,
+                    )
+                }
+                if stop_loop {
+                    break
+                }
             }
         }
 
@@ -5555,8 +5702,8 @@ priv fn run_mirror_hyd1(
                     mut next_ipc_stats_ns,
                     mut stop_loop,
                 )
-                if pump_wl {
-                    pump_window_events(
+                if pump_wl && !(window is .Sdl3(_) && sdl_pumped_this_iter) {
+                    let got_input = pump_window_events(
                         mut window,
                         mut decoder,
                         mut ev_buf,
@@ -5584,6 +5731,17 @@ priv fn run_mirror_hyd1(
                         options.flex_display,
                         mut stop_loop,
                     )
+                    if window is .Sdl3(_) {
+                        let post_ns = std.sys.Clock.now()
+                        let post_suspended = display_paused || window_is_suspended(window)
+                        next_sdl_poll_ns = next_sdl_poll_deadline(
+                            post_ns,
+                            options.no_control,
+                            post_suspended,
+                            got_input,
+                            mut sdl_active_until_ns,
+                        )
+                    }
                 }
                 if stop_loop {
                     break

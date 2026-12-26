@@ -1514,6 +1514,7 @@ static int hyd_vdec_try_open_hw(
     ctx->get_format = hyd_get_hw_format;
     ctx->hw_device_ctx = dev_ref;
     ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    ctx->thread_count = 1;
 
     if (g_av.avcodec_open2(ctx, codec, NULL) < 0) {
         g_av.avcodec_free_context(&ctx);
