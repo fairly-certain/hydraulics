@@ -56,6 +56,7 @@ pub extern service VkWlSys {
     fn vdec_close(handle: u64) = "hyd_vdec_close"
 
     fn vdec_self_test_simd() -> i32 = "hyd_vdec_self_test_simd"
+    fn vk_self_test_pipeline_cache(tmp_dir: std.ffi.CStr) -> i32 = "hyd_vk_self_test_pipeline_cache"
 
     fn wl_open(
         title: std.ffi.CStr,
@@ -71,6 +72,19 @@ pub extern service VkWlSys {
         borderless: i32,
         mut out_present_backend: u32
     ) -> u64 = "hyd_wl_open_ex"
+
+    fn wl_prepare_ex(
+        borderless: i32,
+        mut out_present_backend: u32
+    ) -> u64 = "hyd_wl_prepare_ex"
+
+    fn wl_map(
+        handle: u64,
+        title: std.ffi.CStr,
+        width: u32,
+        height: u32,
+        mut out_present_backend: u32
+    ) -> i32 = "hyd_wl_map"
 
     fn wl_get_fd(handle: u64) -> i32 = "hyd_wl_get_fd"
 
@@ -242,6 +256,41 @@ pub fn WaylandWindow.open_with_options(
         fail .WindowFailed
     }
     WaylandWindow { handle: h, backend: active }
+}
+
+/// Connects to Wayland, loads libdecor (when `!borderless`), and pre-warms Vulkan
+/// device, surface, pipeline cache, and NV12 shader pipeline without mapping a window.
+pub fn WaylandWindow.prepare(
+    borderless: bool
+) -> WaylandWindow needs { VkWlSys } fails { VkWlError } {
+    let active: u32 = PRESENT_NONE
+    let borderless_flag: i32 = if borderless { 1 } else { 0 }
+    let h = VkWlSys.wl_prepare_ex(borderless_flag, mut active)
+    if h == 0 {
+        fail .WindowFailed
+    }
+    WaylandWindow { handle: h, backend: active }
+}
+
+/// Maps a prepared Wayland window with `title` and initial logical dimensions,
+/// creating the swapchain while reusing the pre-compiled NV12 pipeline.
+pub fn WaylandWindow.map(
+    mut w: WaylandWindow,
+    title: str,
+    width: u32,
+    height: u32
+) needs { VkWlSys } fails { VkWlError } {
+    let active: u32 = PRESENT_NONE
+    let rc: i32 = provide { std.mem.Arena } {
+        let ctitle = std.ffi.CStr.from_str(title) catch {
+            std.Malformed => fail .InvalidTitle
+        }
+        VkWlSys.wl_map(w.handle, ctitle, width, height, mut active)
+    }
+    if rc < 0 {
+        fail .WindowFailed
+    }
+    w.backend = active
 }
 
 /// Connects to Wayland, creates an xdg_toplevel surface, and initializes Vulkan swapchain.

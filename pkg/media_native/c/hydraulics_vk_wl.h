@@ -64,6 +64,9 @@ void hyd_vdec_close(uint64_t handle);
 /* Self-test verifying SIMD NV12/YUV420P->BGRA8 accuracy against scalar fallback. */
 int32_t hyd_vdec_self_test_simd(void);
 
+/* Self-test exercising Vulkan pipeline cache loading/validation/atomic saving in tmp_dir. */
+int32_t hyd_vk_self_test_pipeline_cache(const char *tmp_dir);
+
 /* Native Wayland window & input host with Vulkan swapchain (wl_shm fallback). */
 uint64_t hyd_wl_open(
     const char *title,
@@ -76,6 +79,21 @@ uint64_t hyd_wl_open_ex(
     uint32_t width,
     uint32_t height,
     int32_t borderless,
+    uint32_t *out_present_backend);
+
+/* Two-phase Wayland + Vulkan window creation for overlapped pre-warming.
+ * Call hyd_wl_prepare_ex early (e.g. during server boot) without mapping any
+ * visible window, then call hyd_wl_map once dimensions and title are known.
+ * hyd_wl_close safely releases a prepared handle even if hyd_wl_map is never called. */
+uint64_t hyd_wl_prepare_ex(
+    int32_t borderless,
+    uint32_t *out_present_backend);
+
+int32_t hyd_wl_map(
+    uint64_t handle,
+    const char *title,
+    uint32_t width,
+    uint32_t height,
     uint32_t *out_present_backend);
 
 int32_t hyd_wl_get_fd(uint64_t handle);

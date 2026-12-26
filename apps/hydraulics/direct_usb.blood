@@ -1,0 +1,2267 @@
+namespace hydraulics
+
+/// Maximum concurrent multiplexed ADB streams accepted by `DirectUsbBridge`.
+pub const MAX_USB_STREAMS: u64 = 16
+
+/// Default host banner sent in ADB `A_CNXN` (NUL-terminated per AOSP wire format).
+pub const DIRECT_USB_HOST_BANNER: str = "host::features=stat_v2,shell_v2,cmd\0"
+
+/// Fallback serial label used when no explicit serial or `ANDROID_SERIAL` is supplied.
+pub const DIRECT_USB_DEFAULT_SERIAL: str = "direct-usb"
+
+/// ADB protocol version returned for smart-socket `host:version` queries.
+pub const DIRECT_USB_ADB_VERSION_HEX: str = "0029"
+
+const USB_HANDSHAKE_TIMEOUT_MS: u32 = 2_000
+const USB_AUTH_USER_TIMEOUT_MS: u32 = 5_000
+const USB_WRITE_TIMEOUT_MS: u32 = 2_000
+const USB_READ_IDLE_TIMEOUT_MS: u32 = 5
+const USB_READ_ACTIVE_TIMEOUT_MS: u32 = 1
+const USB_SHUTDOWN_DRAIN_MS: u64 = 150
+const USB_HANDSHAKE_MAX_MS: u64 = 5_000
+const USB_AUTH_MAX_ATTEMPTS: u64 = 16
+const USB_LISTENER_BACKLOG: i32 = 16
+const LOCAL_CMD_MAX_BYTES: u64 = 65_535
+const LOCAL_TCP_READ_CHUNK: u64 = 65_536
+const SIGN_TIMEOUT_NS: u64 = 5_000_000_000
+const SIGN_MAX_BYTES: u64 = 2_048
+const PUBKEY_MAX_BYTES: u64 = 8_192
+const TOKEN_MAX_BYTES: u64 = 64
+const TOK_LISTENER: u64 = 1
+const TOK_CLIENT_BASE: u64 = 2
+const MAX_TRANSIENT_IO_RETRIES: u64 = 64
+const MAX_USB_READ_CAP: u64 = 1_048_576
+const MAX_RX_BUFFER_BYTES: u64 = 2_097_152
+
+// ---------------------------------------------------------------------------
+// Abstract USB Bulk I/O & Auth Signer Services
+// ---------------------------------------------------------------------------
+
+/// Abstract bulk USB endpoint transport shared by real `libusb` handles and mock tests.
+pub shareable service UsbBulkIo {
+    fn max_packet_size() -> u16
+    fn bulk_write(data: [u8], send_zlp: bool, timeout_ms: u32) -> u32 fails { hydraulics.media.native.IoSinkError }
+    fn bulk_read(mut out_buf: [u8], timeout_ms: u32) -> u32 fails { hydraulics.media.native.IoSinkError }
+}
+
+/// Result of attempting to sign an ADB `A_AUTH` token with one private key.
+@derive(Eq, Show)
+pub enum SignOutcome {
+    Signed(Vec<u8>)
+    Unavailable(str)
+}
+
+/// Abstract RSA signer and public-key provider for ADB `A_AUTH` challenges.
+pub service UsbAuthSigner {
+    fn key_count() -> u64
+    fn sign_token(key_index: u64, token: [u8], timeout_ns: u64) -> SignOutcome
+    fn pubkey_bytes() -> Option<Vec<u8>>
+}
+
+/// Discovered host ADB RSA private and public key paths (`$ADB_VENDOR_KEYS` and `~/.android/adbkey`).
+@derive(Eq, Show)
+pub struct AdbKeyPaths {
+    pub private_keys: Vec<str>
+    pub public_keys: Vec<str>
+}
+
+/// Parsed fields from an Android `adbd` `A_CNXN` banner string.
+@derive(Eq, Show)
+pub struct DeviceBannerInfo {
+    pub state: str
+    pub product: str
+    pub model: str
+    pub device: str
+    pub features: str
+}
+
+/// Connection metadata for an active `DirectUsbBridge`.
+@derive(Eq, Show)
+pub struct DirectUsbInfo {
+    pub endpoint: hydraulics.adb.Endpoint
+    pub serial: str
+    pub banner: str
+    pub max_payload: u32
+    pub max_packet_size: u16
+    pub device_info: DeviceBannerInfo
+}
+
+/// Shared cancellation handle used to stop a running `DirectUsbBridge.run()` task.
+pub linear struct DirectUsbStop {
+    priv flag: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+/// Signals the bridge loop to shut down cleanly.
+pub fn DirectUsbStop.signal(s: DirectUsbStop) {
+    s.flag.with { a => a.store(true, .Release) }
+}
+
+/// Signals shutdown and releases this handle's atomic reference.
+pub fn DirectUsbStop.signal_and_release(move s: DirectUsbStop) {
+    let DirectUsbStop { flag } = s
+    flag.with { a => a.store(true, .Release) }
+    std.sync.Shared.release_atomic(move flag)
+}
+
+/// Releases this handle without signalling shutdown.
+pub fn DirectUsbStop.release(move s: DirectUsbStop) {
+    let DirectUsbStop { flag } = s
+    std.sync.Shared.release_atomic(move flag)
+}
+
+/// Live direct-USB bridge owning the claimed `UsbDevice`, loopback listener, and `UsbSession`.
+pub linear struct DirectUsbBridge {
+    info: DirectUsbInfo
+    listener: std.os.Fd
+    session: hydraulics.adb.UsbSession
+    usb: hydraulics.media.native.UsbDevice
+    stop: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+/// Outcome of `DirectUsbBridge.try_start`.
+pub linear enum DirectUsbStart {
+    Active(DirectUsbBridge)
+    Fallback(str)
+}
+
+// ---------------------------------------------------------------------------
+// ADB key discovery, OpenSSL RSA signing, and public-key formatting
+// ---------------------------------------------------------------------------
+
+priv fn push_unique(mut dst: Vec<str>, candidate: str) {
+    if candidate.is_empty() {
+        return
+    }
+    for existing in dst {
+        if existing == candidate {
+            return
+        }
+    }
+    dst.push(candidate.clone())
+}
+
+priv fn file_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn add_key_candidate(
+    raw_entry: str,
+    mut priv_keys: Vec<str>,
+    mut pub_keys: Vec<str>,
+) needs { std.sys.Fs } {
+    let trimmed = raw_entry.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let key_path = if file_exists_quiet(trimmed) {
+        let dir_key = std.path.join(trimmed, "adbkey")
+        if file_exists_quiet(dir_key) {
+            dir_key
+        } else {
+            trimmed
+        }
+    } else {
+        return
+    }
+    push_unique(mut priv_keys, key_path)
+    let pub_path = "$key_path.pub"
+    if file_exists_quiet(pub_path) {
+        push_unique(mut pub_keys, pub_path)
+    }
+}
+
+/// Discovers host ADB RSA keys from `$ADB_VENDOR_KEYS` and `$HOME/.android/adbkey`.
+pub fn resolve_adb_key_paths() -> AdbKeyPaths needs { std.sys.Env, std.sys.Fs } {
+    let priv_keys: Vec<str> = []
+    let pub_keys: Vec<str> = []
+    if std.sys.Env.var_non_empty("ADB_VENDOR_KEYS") is .Some(vendor) {
+        let sep = if std.os.target() is .Windows { ";" } else { ":" }
+        for part in vendor.split(sep) {
+            add_key_candidate(part, mut priv_keys, mut pub_keys)
+        }
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        let default_key = std.path.join(home, ".android/adbkey")
+        let default_pub = std.path.join(home, ".android/adbkey.pub")
+        if file_exists_quiet(default_key) {
+            push_unique(mut priv_keys, default_key)
+        }
+        if file_exists_quiet(default_pub) {
+            push_unique(mut pub_keys, default_pub)
+        }
+    }
+    AdbKeyPaths { private_keys: priv_keys, public_keys: pub_keys }
+}
+
+priv fn drain_stdout_bounded(
+    mut child: std.sys.IoChild,
+    max_bytes: u64,
+    deadline_ns: u64,
+) -> Result<Vec<u8>, str> needs { std.sys.Clock } {
+    let out = std.bytes.Bytes.with_capacity(512)
+    loop (reads: u64 = 0) {
+        if reads >= 64 || out.len() > max_bytes {
+            break
+        }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            return .Err("openssl stdout read timed out")
+        }
+        let rem_ns = deadline_ns - now_ns
+        let chunk: Result<u64, std.sys.IoError> = try {
+            .Ok(child.read_stdout_within(mut out, rem_ns)?)
+        } catch {
+            e => .Err(e),
+        }
+        match chunk {
+            .Ok(0) => break,
+            .Ok(_) => continue(reads + 1),
+            .Err(err) => return .Err("openssl stdout read failed: ${err}"),
+        }
+    }
+    if out.len() > max_bytes {
+        return .Err("openssl signature exceeded max size ($max_bytes bytes)")
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn drain_stderr_short(
+    mut child: std.sys.IoChild,
+    deadline_ns: u64,
+) -> str needs { std.sys.Clock } {
+    let err_buf = std.bytes.Bytes.with_capacity(256)
+    loop (reads: u64 = 0) {
+        if reads >= 8 || err_buf.len() >= 1024 {
+            break
+        }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            break
+        }
+        let rem_ns = std.num.min(deadline_ns - now_ns, 20_000_000)
+        let chunk: Result<u64, std.sys.IoError> = try {
+            .Ok(child.read_stderr_within(mut err_buf, rem_ns)?)
+        } catch {
+            e => .Err(e),
+        }
+        match chunk {
+            .Ok(0) => break,
+            .Ok(_) => continue(reads + 1),
+            .Err(_) => break,
+        }
+    }
+    std.text.from_utf8_lossy(err_buf.view_of()).trim()
+}
+
+/// Signs a raw ADB `A_AUTH` token (20-byte pre-computed SHA-1 digest) using
+/// `openssl pkeyutl -sign -inkey <key_path> -pkeyopt digest:sha1` with stdin piping
+/// and a bounded timeout. Never places key contents in command-line arguments.
+pub fn sign_adb_token_openssl(
+    key_path: str,
+    token: [u8],
+    timeout_ns: u64,
+) -> SignOutcome needs { std.sys.Process, std.sys.Clock } {
+    if key_path.is_empty() {
+        return .Unavailable("empty adb private key path")
+    }
+    if token.is_empty() || token.len() > TOKEN_MAX_BYTES {
+        return .Unavailable("invalid adb auth token length: ${token.len()}")
+    }
+    let eff_timeout = if timeout_ns == 0 { SIGN_TIMEOUT_NS } else { timeout_ns }
+    let deadline_ns = std.sys.Clock.now().saturating_add(eff_timeout)
+    let cmd = std.sys.command("openssl")
+    std.sys.arg(mut cmd, "pkeyutl")
+    std.sys.arg(mut cmd, "-sign")
+    std.sys.arg(mut cmd, "-inkey")
+    std.sys.arg(mut cmd, key_path)
+    std.sys.arg(mut cmd, "-pkeyopt")
+    std.sys.arg(mut cmd, "digest:sha1")
+    cmd.timeout_ns = eff_timeout
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        e => return .Unavailable("failed to spawn openssl: ${e}"),
+    }
+    if (try child.write_all(token)) is .Err(e) {
+        child.abort()
+        return .Unavailable("failed writing token to openssl stdin: ${e}")
+    }
+    child.close_stdin()
+
+    let sig_res = drain_stdout_bounded(mut child, SIGN_MAX_BYTES, deadline_ns)
+    let stderr_text = drain_stderr_short(mut child, deadline_ns)
+    let now_wait = std.sys.Clock.now()
+    let wait_ns = if deadline_ns > now_wait { deadline_ns - now_wait } else { 0 }
+    let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = if wait_ns == 0 {
+        .Ok(.None)
+    } else {
+        try {
+            .Ok(child.wait_within(wait_ns)?)
+        } catch {
+            e => .Err(e),
+        }
+    }
+    match move waited {
+        .Ok(.Some(exit)) => {
+            let final_exit = child.wait() catch {
+                e => return .Unavailable("failed reaping openssl: ${e}"),
+            }
+            if !(exit is .Code { code: 0 }) || !(final_exit is .Code { code: 0 }) {
+                let detail = if stderr_text.is_empty() { "exit=${final_exit}" } else { stderr_text }
+                return .Unavailable("openssl pkeyutl signing failed: $detail")
+            }
+            match sig_res {
+                .Ok(sig) => {
+                    if sig.is_empty() {
+                        .Unavailable("openssl produced empty signature")
+                    } else {
+                        .Signed(move sig)
+                    }
+                }
+                .Err(msg) => .Unavailable(msg),
+            }
+        }
+        .Ok(.None) => {
+            child.abort()
+            .Unavailable("openssl pkeyutl timed out")
+        }
+        .Err(e) => {
+            child.abort()
+            .Unavailable("openssl wait failed: ${e}")
+        }
+    }
+}
+
+/// Normalizes raw `adbkey.pub` bytes by trimming trailing CR/LF/NUL, rejecting interior NULs
+/// or oversized files, and appending a single NUL terminator as required by `A_AUTH`.
+pub fn format_adb_pubkey_payload(raw: [u8]) -> Option<Vec<u8>> {
+    let end = loop (i: u64 = raw.len()) {
+        if i == 0 {
+            break 0
+        }
+        let b = raw[i - 1]
+        if b == 0 || b == '\n' || b == '\r' || b == ' ' || b == '\t' {
+            continue(i - 1)
+        }
+        break i
+    }
+    if end == 0 || end + 1 > PUBKEY_MAX_BYTES {
+        return .None
+    }
+    for i in 0..end {
+        if raw[i] == 0 {
+            return .None
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(end + 1)
+    out.push_bytes(raw[0..end])
+    out.push_byte(0)
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Reads and formats an `adbkey.pub` file into a NUL-terminated `A_AUTH` payload.
+pub fn read_adb_pubkey_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded(path, PUBKEY_MAX_BYTES) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    format_adb_pubkey_payload(raw)
+}
+
+/// Live `UsbAuthSigner` backed by `openssl pkeyutl` and host `adbkey` / `adbkey.pub` files.
+pub layer UsbAuthSigner.OpenSsl(keys: AdbKeyPaths): UsbAuthSigner needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    fn key_count() -> u64 { keys.private_keys.len() }
+
+    fn sign_token(key_index: u64, token: [u8], timeout_ns: u64) -> SignOutcome {
+        let .Some(key_path) = keys.private_keys.get_cloned(key_index) else {
+            return .Unavailable("key index out of range")
+        }
+        sign_adb_token_openssl(key_path, token, timeout_ns)
+    }
+
+    fn pubkey_bytes() -> Option<Vec<u8>> {
+        for pub_path in keys.public_keys {
+            if read_adb_pubkey_file(pub_path) is .Some(bytes) {
+                return .Some(move bytes)
+            }
+        }
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Device banner parsing & smart-socket `host:devices-l` formatting
+// ---------------------------------------------------------------------------
+
+priv fn sanitize_banner_token(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 0 {
+            break
+        }
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            out.push_byte('_')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Parses an Android `A_CNXN` banner such as
+/// `"device::ro.product.name=panther;ro.product.model=Pixel_7;features=shell_v2,cmd\0"`.
+pub fn parse_adb_device_banner(banner: str) -> DeviceBannerInfo {
+    let clean_len = loop (i: u64 = banner.len()) {
+        if i == 0 {
+            break 0
+        }
+        if banner.byte(i - 1) == 0 {
+            continue(i - 1)
+        }
+        break i
+    }
+    let clean: view str = banner[0..clean_len]
+    let state = "device"
+    let props_slice: view str = clean
+    if (try clean.find(":")) is .Ok(first_colon) {
+        let st_part: view str = clean[0..first_colon]
+        let st_clean = sanitize_banner_token(st_part.to_owned())
+        if !st_clean.is_empty() {
+            state = st_clean
+        }
+        let after_first: view str = clean[first_colon + 1..]
+        if (try after_first.find(":")) is .Ok(second_colon) {
+            props_slice = after_first[second_colon + 1..]
+        } else {
+            props_slice = after_first
+        }
+    }
+    let product = ""
+    let model = ""
+    let device = ""
+    let features = ""
+    for entry in props_slice.to_owned().split(";") {
+        let kv = entry.trim()
+        if kv.starts_with("ro.product.name=") {
+            let v: view str = kv[16..]
+            product = sanitize_banner_token(v.to_owned())
+        } else if kv.starts_with("ro.product.model=") {
+            let v: view str = kv[17..]
+            model = sanitize_banner_token(v.to_owned())
+        } else if kv.starts_with("ro.product.device=") {
+            let v: view str = kv[18..]
+            device = sanitize_banner_token(v.to_owned())
+        } else if kv.starts_with("features=") {
+            let v: view str = kv[9..]
+            features = sanitize_banner_token(v.to_owned())
+        }
+    }
+    DeviceBannerInfo { state, product, model, device, features }
+}
+
+/// Formats a single `host:devices-l` line matching `hydraulics.adb.parse_devices`.
+pub fn format_devices_l_line(serial: str, info: DeviceBannerInfo) -> str {
+    let eff_state = if info.state.is_empty() { "device" } else { info.state }
+    let line = "$serial\t$eff_state usb:direct-usb"
+    if !info.product.is_empty() {
+        line.push(" product:${info.product}")
+    }
+    if !info.model.is_empty() {
+        line.push(" model:${info.model}")
+    }
+    if !info.device.is_empty() {
+        line.push(" device:${info.device}")
+    }
+    line.push(" transport_id:1\n")
+    line
+}
+
+// ---------------------------------------------------------------------------
+// USB packet TX/RX framing helpers
+// ---------------------------------------------------------------------------
+
+priv fn usb_write_all(data: [u8], send_zlp: bool, timeout_ms: u32) -> Result<(), str> needs { UsbBulkIo } {
+    let written = UsbBulkIo.bulk_write(data, send_zlp, timeout_ms) catch {
+        e => return .Err("usb bulk write failed: ${e}"),
+    }
+    if written.to_u64() != data.len() {
+        return .Err("usb bulk short write: wrote $written of ${data.len()} bytes")
+    }
+    .Ok(())
+}
+
+priv fn usb_write_all_device(
+    usb: hydraulics.media.native.UsbDevice,
+    data: [u8],
+    send_zlp: bool,
+    timeout_ms: u32,
+) -> Result<(), str> needs { hydraulics.media.native.UsbSys } {
+    let written = usb.bulk_write(data, send_zlp, timeout_ms) catch {
+        e => return .Err("usb bulk write failed: ${e}"),
+    }
+    if written.to_u64() != data.len() {
+        return .Err("usb bulk short write: wrote $written of ${data.len()} bytes")
+    }
+    .Ok(())
+}
+
+priv struct PendingUsbWrite {
+    data: Vec<u8>
+    send_zlp: bool
+    timeout_ms: u32
+}
+
+priv fn queue_tx_frame(
+    mut tx_queue: Vec<PendingUsbWrite>,
+    move frame: hydraulics.adb.UsbTxFrame,
+    timeout_ms: u32,
+) {
+    let hbuf = std.bytes.Bytes.with_capacity(hydraulics.adb.ADB_HEADER_LEN)
+    hydraulics.adb.encode_usb_header(frame.header, mut hbuf)
+    tx_queue.push(PendingUsbWrite {
+        data: std.bytes.Bytes.into_vec(move hbuf)
+        send_zlp: frame.header_zlp
+        timeout_ms
+    })
+    if !frame.payload.is_empty() {
+        tx_queue.push(PendingUsbWrite {
+            data: frame.payload
+            send_zlp: frame.payload_zlp
+            timeout_ms
+        })
+    }
+}
+
+priv fn flush_tx_queue_io_deadline(
+    mut tx_queue: Vec<PendingUsbWrite>,
+    deadline_ns: u64,
+) -> Result<(), str> needs { std.sys.Clock, UsbBulkIo } {
+    for i in 0..tx_queue.len() {
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            tx_queue.clear()
+            return .Err("usb shutdown write deadline exceeded")
+        }
+        let rem_ms = std.num.max(1, (deadline_ns - now_ns) / 1_000_000)
+        let item = tx_queue[i]
+        let eff_timeout = std.num.min(item.timeout_ms.to_u64(), rem_ms).to_u32()
+        let res = usb_write_all(item.data.view_of(), item.send_zlp, eff_timeout)
+        if res is .Err(msg) {
+            tx_queue.clear()
+            return .Err(msg)
+        }
+    }
+    tx_queue.clear()
+    .Ok(())
+}
+
+priv fn flush_tx_queue_device_deadline(
+    usb: hydraulics.media.native.UsbDevice,
+    mut tx_queue: Vec<PendingUsbWrite>,
+    deadline_ns: u64,
+) -> Result<(), str> needs { std.sys.Clock, hydraulics.media.native.UsbSys } {
+    for i in 0..tx_queue.len() {
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            tx_queue.clear()
+            return .Err("usb shutdown write deadline exceeded")
+        }
+        let rem_ms = std.num.max(1, (deadline_ns - now_ns) / 1_000_000)
+        let item = tx_queue[i]
+        let eff_timeout = std.num.min(item.timeout_ms.to_u64(), rem_ms).to_u32()
+        let res = usb_write_all_device(usb, item.data.view_of(), item.send_zlp, eff_timeout)
+        if res is .Err(msg) {
+            tx_queue.clear()
+            return .Err(msg)
+        }
+    }
+    tx_queue.clear()
+    .Ok(())
+}
+
+priv fn flush_tx_queue_io(mut tx_queue: Vec<PendingUsbWrite>) -> Result<(), str> needs { UsbBulkIo } {
+    for i in 0..tx_queue.len() {
+        let item = tx_queue[i]
+        let res = usb_write_all(item.data.view_of(), item.send_zlp, item.timeout_ms)
+        if res is .Err(msg) {
+            tx_queue.clear()
+            return .Err(msg)
+        }
+    }
+    tx_queue.clear()
+    .Ok(())
+}
+
+priv fn flush_tx_queue_device(
+    usb: hydraulics.media.native.UsbDevice,
+    mut tx_queue: Vec<PendingUsbWrite>,
+) -> Result<(), str> needs { hydraulics.media.native.UsbSys } {
+    for i in 0..tx_queue.len() {
+        let item = tx_queue[i]
+        let res = usb_write_all_device(usb, item.data.view_of(), item.send_zlp, item.timeout_ms)
+        if res is .Err(msg) {
+            tx_queue.clear()
+            return .Err(msg)
+        }
+    }
+    tx_queue.clear()
+    .Ok(())
+}
+
+priv enum UsbRxPoll {
+    Packet { hdr: hydraulics.adb.UsbHeader, payload: Vec<u8> }
+    NeedMore
+}
+
+priv struct UsbRxReader {
+    buf: std.bytes.Bytes
+    pos: u64
+    pending_hdr: Option<hydraulics.adb.UsbHeader>
+    max_packet_size: u16
+}
+
+priv fn UsbRxReader.new(max_packet_size: u16) -> UsbRxReader {
+    let initial = if max_packet_size > 0 {
+        std.num.max(4_096, max_packet_size.to_u64())
+    } else {
+        4_096
+    }
+    UsbRxReader {
+        buf: std.bytes.Bytes.with_capacity(initial)
+        pos: 0
+        pending_hdr: .None
+        max_packet_size
+    }
+}
+
+priv fn UsbRxReader.avail(r: UsbRxReader) -> u64 {
+    r.buf.len() - r.pos
+}
+
+priv fn UsbRxReader.compact_if_needed(mut r: UsbRxReader) {
+    if r.pos == 0 {
+        return
+    }
+    if r.pos >= r.buf.len() {
+        r.buf.clear()
+        r.pos = 0
+        return
+    }
+    if r.pos >= 65_536 || r.buf.cap() - r.buf.len() < 4_096 {
+        r.buf.consume(r.pos)
+        r.pos = 0
+    }
+}
+
+priv fn UsbRxReader.read_ask(r: UsbRxReader, need: u64) -> u64 {
+    let mps = r.max_packet_size.to_u64()
+    if mps == 0 {
+        return std.num.min(std.num.max(need, 512), MAX_USB_READ_CAP)
+    }
+    let min_ask = std.num.max(need, mps)
+    let rem = min_ask % mps
+    let rounded = if rem == 0 { min_ask } else { min_ask.saturating_add(mps - rem) }
+    let capped = std.num.min(rounded, MAX_USB_READ_CAP)
+    if capped < mps { mps } else { capped }
+}
+
+priv fn UsbRxReader.needed_bytes(r: UsbRxReader) -> u64 {
+    match r.pending_hdr {
+        .None => {
+            if r.avail() >= hydraulics.adb.ADB_HEADER_LEN {
+                0
+            } else {
+                hydraulics.adb.ADB_HEADER_LEN - r.avail()
+            }
+        }
+        .Some(hdr) => {
+            let want = hdr.data_length.to_u64()
+            if r.avail() >= want { 0 } else { want - r.avail() }
+        }
+    }
+}
+
+priv fn UsbRxReader.prepare_read(mut r: UsbRxReader, need: u64) -> Result<(u64, u64), str> {
+    r.compact_if_needed()
+    if r.avail() >= MAX_RX_BUFFER_BYTES {
+        return .Err("usb rx buffer exceeded limit ($MAX_RX_BUFFER_BYTES bytes)")
+    }
+    let ask = r.read_ask(need)
+    let base = r.buf.len()
+    r.buf.resize(base + ask, 0)
+    .Ok((base, ask))
+}
+
+priv fn UsbRxReader.finish_read(
+    mut r: UsbRxReader,
+    base: u64,
+    ask: u64,
+    res: Result<u32, hydraulics.media.native.IoSinkError>,
+) -> Result<bool, str> {
+    match res {
+        .Ok(got) => {
+            let n = got.to_u64()
+            if n > ask {
+                r.buf.truncate(base)
+                return .Err("usb bulk read exceeded requested capacity ($n > $ask)")
+            }
+            r.buf.truncate(base + n)
+            .Ok(n > 0)
+        }
+        .Err(.Timeout) => {
+            r.buf.truncate(base)
+            .Ok(false)
+        }
+        .Err(e) => {
+            r.buf.truncate(base)
+            .Err("usb bulk read failed: ${e}")
+        }
+    }
+}
+
+priv fn UsbRxReader.read_more_io(mut r: UsbRxReader, need: u64, timeout_ms: u32) -> Result<bool, str> needs { UsbBulkIo } {
+    let (base, ask) = r.prepare_read(need)?
+    let step: Result<u32, hydraulics.media.native.IoSinkError> = try {
+        .Ok(UsbBulkIo.bulk_read(mut r.buf.slice_mut(base, base + ask), timeout_ms)?)
+    } catch {
+        e => .Err(e),
+    }
+    r.finish_read(base, ask, step)
+}
+
+priv fn UsbRxReader.read_more_device(
+    mut r: UsbRxReader,
+    usb: hydraulics.media.native.UsbDevice,
+    need: u64,
+    timeout_ms: u32,
+) -> Result<bool, str> needs { hydraulics.media.native.UsbSys } {
+    let (base, ask) = r.prepare_read(need)?
+    let step: Result<u32, hydraulics.media.native.IoSinkError> = try {
+        .Ok(usb.bulk_read(mut r.buf.slice_mut(base, base + ask), timeout_ms)?)
+    } catch {
+        e => .Err(e),
+    }
+    r.finish_read(base, ask, step)
+}
+
+priv fn UsbRxReader.take_payload(mut r: UsbRxReader, len: u64) -> Vec<u8> {
+    if len == 0 {
+        return []
+    }
+    let start = r.pos
+    let end = start + len
+    let out = std.bytes.Bytes.with_capacity(len)
+    out.push_bytes(r.buf.view_range(start, end))
+    r.pos = end
+    if r.pos >= r.buf.len() {
+        r.buf.clear()
+        r.pos = 0
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn UsbRxReader.try_pop_packet(mut r: UsbRxReader) -> Result<UsbRxPoll, str> {
+    loop {
+        match r.pending_hdr {
+            .None => {
+                if r.avail() < hydraulics.adb.ADB_HEADER_LEN {
+                    return .Ok(.NeedMore)
+                }
+                let raw = r.buf.view_range(r.pos, r.pos + hydraulics.adb.ADB_HEADER_LEN)
+                let hdr = hydraulics.adb.decode_usb_header(raw) catch {
+                    e => return .Err("invalid adb usb header: ${e}"),
+                }
+                r.pos += hydraulics.adb.ADB_HEADER_LEN
+                if r.pos >= r.buf.len() {
+                    r.buf.clear()
+                    r.pos = 0
+                }
+                r.pending_hdr = .Some(hdr)
+            }
+            .Some(hdr) => {
+                let want = hdr.data_length.to_u64()
+                if r.avail() < want {
+                    return .Ok(.NeedMore)
+                }
+                let payload = r.take_payload(want)
+                r.pending_hdr = .None
+                return .Ok(.Packet { hdr, payload })
+            }
+        }
+    }
+}
+
+priv fn UsbRxReader.poll_packet_io(mut r: UsbRxReader, timeout_ms: u32) -> Result<UsbRxPoll, str> needs { UsbBulkIo } {
+    loop {
+        match r.try_pop_packet()? {
+            .Packet { hdr, payload } => return .Ok(.Packet { hdr, payload })
+            .NeedMore => {
+                let need = r.needed_bytes()
+                if need == 0 {
+                    continue
+                }
+                if !r.read_more_io(need, timeout_ms)? {
+                    return .Ok(.NeedMore)
+                }
+            }
+        }
+    }
+}
+
+priv fn UsbRxReader.poll_packet_device(
+    mut r: UsbRxReader,
+    usb: hydraulics.media.native.UsbDevice,
+    timeout_ms: u32,
+) -> Result<UsbRxPoll, str> needs { hydraulics.media.native.UsbSys } {
+    loop {
+        match r.try_pop_packet()? {
+            .Packet { hdr, payload } => return .Ok(.Packet { hdr, payload })
+            .NeedMore => {
+                let need = r.needed_bytes()
+                if need == 0 {
+                    continue
+                }
+                if !r.read_more_device(usb, need, timeout_ms)? {
+                    return .Ok(.NeedMore)
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ADB-over-USB handshake (`A_CNXN` + `A_AUTH` RSA signing / pubkey fallback)
+// ---------------------------------------------------------------------------
+
+priv struct UsbHandshakeMachine {
+    deadline_ns: u64
+    key_count: u64
+    next_key: u64
+    pubkey_sent: bool
+    auth_rounds: u64
+    tx_queue: Vec<PendingUsbWrite>
+}
+
+priv fn UsbHandshakeMachine.start(
+    mut session: hydraulics.adb.UsbSession,
+    timeout_ms: u64,
+) -> Result<UsbHandshakeMachine, str> needs { UsbAuthSigner, std.sys.Clock } {
+    let tx_queue: Vec<PendingUsbWrite> = []
+    let cnxn_tx = session.start_connect(DIRECT_USB_HOST_BANNER) catch {
+        e => return .Err("failed building A_CNXN frame: ${e}"),
+    }
+    queue_tx_frame(mut tx_queue, move cnxn_tx, USB_HANDSHAKE_TIMEOUT_MS)
+    let start_ns = std.sys.Clock.now()
+    let eff_ms = if timeout_ms == 0 { USB_HANDSHAKE_MAX_MS } else { timeout_ms }
+    .Ok(UsbHandshakeMachine {
+        deadline_ns: start_ns.saturating_add(eff_ms.saturating_mul(1_000_000))
+        key_count: UsbAuthSigner.key_count()
+        next_key: 0
+        pubkey_sent: false
+        auth_rounds: 0
+        tx_queue
+    })
+}
+
+priv fn UsbHandshakeMachine.next_poll_timeout_ms(m: UsbHandshakeMachine) -> Result<u32, str> needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    if now_ns >= m.deadline_ns {
+        if m.pubkey_sent {
+            return .Err("device USB debugging authorization timed out")
+        }
+        return .Err("timed out waiting for ADB USB A_CNXN response")
+    }
+    let rem_ms = std.num.max(1, (m.deadline_ns - now_ns) / 1_000_000)
+    let cap_ms = if m.pubkey_sent {
+        USB_AUTH_USER_TIMEOUT_MS.to_u64()
+    } else {
+        USB_HANDSHAKE_TIMEOUT_MS.to_u64()
+    }
+    .Ok(std.num.min(rem_ms, cap_ms).to_u32())
+}
+
+priv fn UsbHandshakeMachine.on_packet(
+    mut m: UsbHandshakeMachine,
+    mut session: hydraulics.adb.UsbSession,
+    hdr: hydraulics.adb.UsbHeader,
+    payload: [u8],
+) -> Result<Option<(str, DeviceBannerInfo)>, str> needs { UsbAuthSigner, std.sys.Clock } {
+    let ev = session.on_packet(hdr, payload) catch {
+        e => return .Err("adb usb handshake packet rejected: ${e}"),
+    }
+    match move ev {
+        .Connected { max_payload: _, banner } => {
+            let info = parse_adb_device_banner(banner)
+            .Ok(.Some((banner, info)))
+        }
+        .AuthToken { token } => {
+            m.auth_rounds += 1
+            if m.auth_rounds > USB_AUTH_MAX_ATTEMPTS {
+                return .Err("device sent too many A_AUTH challenges")
+            }
+            if m.pubkey_sent {
+                return .Err("device rejected ADB public key authorization")
+            }
+            let signed_opt: Option<Vec<u8>> = loop {
+                if m.next_key >= m.key_count {
+                    break .None
+                }
+                let now_ns = std.sys.Clock.now()
+                if now_ns >= m.deadline_ns {
+                    return .Err("timed out signing ADB A_AUTH challenge")
+                }
+                let rem_ns = m.deadline_ns - now_ns
+                let idx = m.next_key
+                m.next_key += 1
+                match UsbAuthSigner.sign_token(idx, token, rem_ns) {
+                    .Signed(sig) => break .Some(move sig)
+                    .Unavailable(_) => continue
+                }
+            }
+            match move signed_opt {
+                .Some(sig) => {
+                    let sig_tx = session.auth_signature_frame(sig) catch {
+                        e => return .Err("failed building A_AUTH signature frame: ${e}"),
+                    }
+                    queue_tx_frame(mut m.tx_queue, move sig_tx, USB_WRITE_TIMEOUT_MS)
+                }
+                .None => {
+                    let .Some(pubkey) = UsbAuthSigner.pubkey_bytes() else {
+                        return .Err("no usable ADB RSA private key or adbkey.pub found for A_AUTH")
+                    }
+                    let pk_tx = session.auth_pubkey_frame(pubkey) catch {
+                        e => return .Err("failed building A_AUTH pubkey frame: ${e}"),
+                    }
+                    queue_tx_frame(mut m.tx_queue, move pk_tx, USB_WRITE_TIMEOUT_MS)
+                    m.pubkey_sent = true
+                    let auth_deadline = std.sys.Clock.now().saturating_add(
+                        USB_AUTH_USER_TIMEOUT_MS.to_u64().saturating_mul(1_000_000),
+                    )
+                    if auth_deadline > m.deadline_ns {
+                        m.deadline_ns = auth_deadline
+                    }
+                }
+            }
+            .Ok(.None)
+        }
+        _ => .Ok(.None)
+    }
+}
+
+/// Performs the full ADB-over-USB handshake (`A_CNXN`, optional `A_AUTH` RSA signature
+/// attempts, optional `A_AUTH` public-key prompt waiting up to 5 s) over `UsbBulkIo`.
+/// Returns `(raw_banner, parsed_banner_info)` once `session` transitions to `.Ready`.
+priv fn usb_handshake(
+    mut session: hydraulics.adb.UsbSession,
+    timeout_ms: u64,
+) -> Result<(str, DeviceBannerInfo), str> needs { UsbBulkIo, UsbAuthSigner, std.sys.Clock } {
+    let m = UsbHandshakeMachine.start(mut session, timeout_ms)?
+    let rx = UsbRxReader.new(session.max_packet_size())
+    loop {
+        flush_tx_queue_io(mut m.tx_queue)?
+        let poll_ms = m.next_poll_timeout_ms()?
+        let UsbRxPoll.Packet { hdr, payload } = rx.poll_packet_io(poll_ms)? else {
+            continue
+        }
+        if m.on_packet(mut session, hdr, payload)? is .Some(pair) {
+            return .Ok(pair)
+        }
+    }
+}
+
+priv fn usb_handshake_device(
+    usb: hydraulics.media.native.UsbDevice,
+    mut session: hydraulics.adb.UsbSession,
+    timeout_ms: u64,
+) -> Result<(str, DeviceBannerInfo), str> needs { hydraulics.media.native.UsbSys, UsbAuthSigner, std.sys.Clock } {
+    let m = UsbHandshakeMachine.start(mut session, timeout_ms)?
+    let rx = UsbRxReader.new(session.max_packet_size())
+    loop {
+        flush_tx_queue_device(usb, mut m.tx_queue)?
+        let poll_ms = m.next_poll_timeout_ms()?
+        let UsbRxPoll.Packet { hdr, payload } = rx.poll_packet_device(usb, poll_ms)? else {
+            continue
+        }
+        if m.on_packet(mut session, hdr, payload)? is .Some(pair) {
+            return .Ok(pair)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Local ephemeral loopback Smart-Socket <-> USB bulk bridge
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum ClientPhase {
+    ReadHostCmd
+    ReadTransportCmd
+    OpeningUsb { local_id: u32 }
+    Streaming { local_id: u32, remote_id: u32, peer_eof: bool, usb_closed: bool }
+    WriteReplyAndClose
+}
+
+priv linear struct ClientConn {
+    token: u64
+    fd: std.os.Fd
+    phase: ClientPhase
+    rx: std.bytes.Bytes
+    rx_pos: u64
+    tx: std.bytes.Bytes
+    tx_pos: u64
+    interest_write: bool
+    usb_ack_pending: bool
+    close_after_tx: bool
+}
+
+priv fn ClientConn.new(token: u64, move fd: std.os.Fd) -> ClientConn {
+    ClientConn {
+        token
+        fd
+        phase: .ReadHostCmd
+        rx: std.bytes.Bytes.with_capacity(1_024)
+        rx_pos: 0
+        tx: std.bytes.Bytes.with_capacity(1_024)
+        tx_pos: 0
+        interest_write: false
+        usb_ack_pending: false
+        close_after_tx: false
+    }
+}
+
+priv fn ClientConn.rx_avail(c: ClientConn) -> u64 {
+    c.rx.len() - c.rx_pos
+}
+
+priv fn ClientConn.tx_avail(c: ClientConn) -> u64 {
+    c.tx.len() - c.tx_pos
+}
+
+priv fn ClientConn.compact_rx(mut c: ClientConn) {
+    if c.rx_pos == 0 {
+        return
+    }
+    if c.rx_pos >= c.rx.len() {
+        c.rx.clear()
+        c.rx_pos = 0
+    } else if c.rx_pos >= 65_536 || c.rx.cap() - c.rx.len() < 4_096 {
+        c.rx.consume(c.rx_pos)
+        c.rx_pos = 0
+    }
+}
+
+priv fn ClientConn.compact_tx(mut c: ClientConn) {
+    if c.tx_pos == 0 {
+        return
+    }
+    if c.tx_pos >= c.tx.len() {
+        c.tx.clear()
+        c.tx_pos = 0
+    } else if c.tx_pos >= 65_536 || c.tx.cap() - c.tx.len() < 4_096 {
+        c.tx.consume(c.tx_pos)
+        c.tx_pos = 0
+    }
+}
+
+priv fn ClientConn.queue_bytes(mut c: ClientConn, data: [u8]) {
+    if !data.is_empty() {
+        c.tx.push_bytes(data)
+    }
+}
+
+priv fn push_hex4_lower(mut out: std.bytes.Bytes, n: u64) {
+    out.push_byte(std.enc.hex_digit_lower((n >> 12) & 0xf))
+    out.push_byte(std.enc.hex_digit_lower((n >> 8) & 0xf))
+    out.push_byte(std.enc.hex_digit_lower((n >> 4) & 0xf))
+    out.push_byte(std.enc.hex_digit_lower(n & 0xf))
+}
+
+priv fn ClientConn.queue_smart_ok_payload(mut c: ClientConn, body: str) {
+    c.tx.push_bytes(b"OKAY")
+    let n = std.num.min(body.len(), LOCAL_CMD_MAX_BYTES)
+    push_hex4_lower(mut c.tx, n)
+    if n > 0 {
+        c.tx.push_str_range(body, 0, n)
+    }
+}
+
+priv fn ClientConn.queue_smart_fail(mut c: ClientConn, msg: str) {
+    c.tx.push_bytes(b"FAIL")
+    let n = std.num.min(msg.len(), LOCAL_CMD_MAX_BYTES)
+    push_hex4_lower(mut c.tx, n)
+    if n > 0 {
+        c.tx.push_str_range(msg, 0, n)
+    }
+}
+
+priv fn ClientConn.close(move c: ClientConn, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let ClientConn {
+        token: _,
+        fd,
+        phase: _,
+        rx: _,
+        rx_pos: _,
+        tx: _,
+        tx_pos: _,
+        interest_write: _,
+        usb_ack_pending: _,
+        close_after_tx: _,
+    } = c
+    deregister_quiet(mut poller, fd)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn parse_smart_hex4(raw: [u8]) -> Result<u64, str> {
+    if raw.len() < 4 {
+        return .Err("truncated smart-socket length")
+    }
+    let acc: u64 = 0
+    for i in 0..4 {
+        let .Some(nib) = std.enc.hex_nibble(raw[i]) else {
+            return .Err("invalid smart-socket hex length")
+        }
+        acc = (acc << 4) | nib.to_u64()
+    }
+    .Ok(acc)
+}
+
+priv enum CmdParse {
+    Complete(str)
+    NeedMore
+    Invalid(str)
+}
+
+priv fn ClientConn.try_parse_smart_cmd(mut c: ClientConn) -> CmdParse {
+    let avail = c.rx_avail()
+    if avail < 4 {
+        return .NeedMore
+    }
+    let len = match parse_smart_hex4(c.rx.view_range(c.rx_pos, c.rx_pos + 4)) {
+        .Ok(n) => n
+        .Err(msg) => return .Invalid(msg),
+    }
+    if len == 0 || len > LOCAL_CMD_MAX_BYTES {
+        return .Invalid("invalid smart-socket command length: $len")
+    }
+    if avail < 4 + len {
+        return .NeedMore
+    }
+    let start = c.rx_pos + 4
+    let end = start + len
+    let cmd = std.text.from_utf8_slice(c.rx.view_range(start, end)) catch {
+        std.Malformed { .. } => return .Invalid("smart-socket command is not valid UTF-8"),
+    }
+    c.rx_pos = end
+    c.compact_rx()
+    .Complete(cmd)
+}
+
+priv fn find_client_by_token(clients: [ClientConn], token: u64) -> Option<u64> {
+    for i in 0..clients.len() {
+        if clients[i].token == token {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_client_by_local_id(clients: [ClientConn], local_id: u32) -> Option<u64> {
+    for i in 0..clients.len() {
+        match clients[i].phase {
+            .OpeningUsb { local_id: lid } if lid == local_id => return .Some(i)
+            .Streaming { local_id: lid, .. } if lid == local_id => return .Some(i)
+            _ => continue
+        }
+    }
+    .None
+}
+
+priv fn count_active_usb_clients(clients: [ClientConn]) -> u64 {
+    let count: u64 = 0
+    for i in 0..clients.len() {
+        match clients[i].phase {
+            .OpeningUsb { .. } => count += 1
+            .Streaming { usb_closed, .. } if !usb_closed => count += 1
+            _ => continue
+        }
+    }
+    count
+}
+
+priv fn update_client_interest(
+    mut c: ClientConn,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Poll } {
+    let want_write = c.tx_avail() > 0
+    if c.interest_write == want_write {
+        return
+    }
+    let interest = if want_write {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    if (try std.sys.Poll.modify_fd(mut poller, c.fd.borrow(), std.sys.Token { raw: c.token }, interest)) is .Ok(()) {
+        c.interest_write = want_write
+    }
+}
+
+priv fn flush_client_tx(
+    mut c: ClientConn,
+    mut session: hydraulics.adb.UsbSession,
+    mut tx_queue: Vec<PendingUsbWrite>,
+) -> Result<bool, str> needs { std.sys.Net } {
+    let keep = true
+    loop (retries: u64 = 0) {
+        let rem = c.tx_avail()
+        if rem == 0 {
+            break
+        }
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(c.fd, c.tx, c.tx_pos)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0) => {
+                keep = false
+                break
+            }
+            .Ok(sent) => {
+                c.tx_pos += sent
+                c.compact_tx()
+                continue(0)
+            }
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    break
+                }
+                if kind is .Other { code } && code == std.os.EINTR && retries < MAX_TRANSIENT_IO_RETRIES {
+                    continue(retries + 1)
+                }
+                keep = false
+                break
+            }
+        }
+    }
+    if c.tx_avail() == 0 && c.usb_ack_pending {
+        c.usb_ack_pending = false
+        match c.phase {
+            .Streaming { local_id, usb_closed: false, .. } => {
+                let ack = session.ack_stream_frame(local_id) catch {
+                    e => return .Err("failed building A_OKAY ack: ${e}"),
+                }
+                queue_tx_frame(mut tx_queue, move ack, USB_WRITE_TIMEOUT_MS)
+            }
+            _ => ()
+        }
+    }
+    if c.tx_avail() == 0 && c.close_after_tx {
+        keep = false
+    }
+    .Ok(keep)
+}
+
+priv fn read_client_rx(
+    mut c: ClientConn,
+    max_payload: u64,
+) -> bool needs { std.sys.Net } {
+    let can_read = match c.phase {
+        .ReadHostCmd | .ReadTransportCmd => c.rx_avail() < LOCAL_CMD_MAX_BYTES + 4
+        .Streaming { peer_eof: false, usb_closed: false, .. } => c.rx_avail() < max_payload
+        _ => false
+    }
+    if !can_read {
+        return true
+    }
+    c.compact_rx()
+    let cap_limit = match c.phase {
+        .ReadHostCmd | .ReadTransportCmd => LOCAL_CMD_MAX_BYTES + 4
+        _ => max_payload
+    }
+    let room = if cap_limit > c.rx_avail() { cap_limit - c.rx_avail() } else { 0 }
+    if room == 0 {
+        return true
+    }
+    let chunk = std.num.min(room, LOCAL_TCP_READ_CHUNK)
+    loop (retries: u64 = 0) {
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(c.fd, mut c.rx, chunk)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0) => {
+                match c.phase {
+                    .Streaming { local_id, remote_id, usb_closed, .. } => {
+                        c.phase = .Streaming { local_id, remote_id, peer_eof: true, usb_closed }
+                        return true
+                    }
+                    _ => return false
+                }
+            }
+            .Ok(_) => return true
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    return true
+                }
+                if kind is .Other { code } && code == std.os.EINTR && retries < MAX_TRANSIENT_IO_RETRIES {
+                    continue(retries + 1)
+                }
+                return false
+            }
+        }
+    }
+}
+
+priv fn handle_host_command(
+    mut c: ClientConn,
+    cmd: str,
+    serial: str,
+    device_info: DeviceBannerInfo,
+) {
+    if cmd == "host:version" {
+        c.queue_smart_ok_payload(DIRECT_USB_ADB_VERSION_HEX)
+        c.phase = .WriteReplyAndClose
+        c.close_after_tx = true
+        return
+    }
+    if cmd == "host:devices-l" {
+        c.queue_smart_ok_payload(format_devices_l_line(serial, device_info))
+        c.phase = .WriteReplyAndClose
+        c.close_after_tx = true
+        return
+    }
+    if cmd == "host:devices" {
+        let eff_state = if device_info.state.is_empty() { "device" } else { device_info.state }
+        c.queue_smart_ok_payload("$serial\t$eff_state\n")
+        c.phase = .WriteReplyAndClose
+        c.close_after_tx = true
+        return
+    }
+    if cmd == "host:transport-any" || cmd == "host:transport-usb" {
+        c.queue_bytes(b"OKAY")
+        c.phase = .ReadTransportCmd
+        return
+    }
+    if cmd.starts_with("host:transport:") {
+        let req_serial: view str = cmd[15..]
+        if req_serial == serial {
+            c.queue_bytes(b"OKAY")
+            c.phase = .ReadTransportCmd
+        } else {
+            c.queue_smart_fail("device '${req_serial.to_owned()}' not found")
+            c.phase = .WriteReplyAndClose
+            c.close_after_tx = true
+        }
+        return
+    }
+    c.queue_smart_fail("unsupported host command: $cmd")
+    c.phase = .WriteReplyAndClose
+    c.close_after_tx = true
+}
+
+priv fn advance_client_protocol(
+    mut c: ClientConn,
+    mut session: hydraulics.adb.UsbSession,
+    mut tx_queue: Vec<PendingUsbWrite>,
+    active_streams: u64,
+    serial: str,
+    device_info: DeviceBannerInfo,
+) -> Result<bool, str> {
+    loop {
+        match c.phase {
+            .ReadHostCmd => {
+                match c.try_parse_smart_cmd() {
+                    .Complete(cmd) => {
+                        handle_host_command(mut c, cmd, serial, device_info)
+                        continue
+                    }
+                    .NeedMore => break .Ok(true)
+                    .Invalid(msg) => {
+                        c.queue_smart_fail(msg)
+                        c.phase = .WriteReplyAndClose
+                        c.close_after_tx = true
+                        break .Ok(true)
+                    }
+                }
+            }
+            .ReadTransportCmd => {
+                match c.try_parse_smart_cmd() {
+                    .Complete(cmd) => {
+                        if active_streams >= MAX_USB_STREAMS {
+                            c.queue_smart_fail("too many concurrent usb streams ($MAX_USB_STREAMS)")
+                            c.phase = .WriteReplyAndClose
+                            c.close_after_tx = true
+                            break .Ok(true)
+                        }
+                        let (local_id, open_tx) = session.open_stream(cmd) catch {
+                            e => {
+                                c.queue_smart_fail("failed opening usb stream: ${e}")
+                                c.phase = .WriteReplyAndClose
+                                c.close_after_tx = true
+                                break .Ok(true)
+                            }
+                        }
+                        queue_tx_frame(mut tx_queue, move open_tx, USB_WRITE_TIMEOUT_MS)
+                        c.phase = .OpeningUsb { local_id }
+                        break .Ok(true)
+                    }
+                    .NeedMore => break .Ok(true)
+                    .Invalid(msg) => {
+                        c.queue_smart_fail(msg)
+                        c.phase = .WriteReplyAndClose
+                        c.close_after_tx = true
+                        break .Ok(true)
+                    }
+                }
+            }
+            .Streaming { local_id, remote_id, peer_eof, usb_closed } => {
+                if !usb_closed && c.rx_avail() > 0 {
+                    let can_send = match session.stream_view(local_id) {
+                        .Some(st) => (st.state is .Open) && !st.awaiting_okay
+                        .None => false
+                    }
+                    if can_send {
+                        let take = std.num.min(c.rx_avail(), session.max_payload().to_u64())
+                        let slice = c.rx.view_range(c.rx_pos, c.rx_pos + take)
+                        let wr_tx = session.write_stream(local_id, slice) catch {
+                            e => return .Err("failed building A_WRTE frame: ${e}"),
+                        }
+                        queue_tx_frame(mut tx_queue, move wr_tx, USB_WRITE_TIMEOUT_MS)
+                        c.rx_pos += take
+                        c.compact_rx()
+                    }
+                }
+                if !usb_closed && peer_eof && c.rx_avail() == 0 {
+                    let cl_tx = session.close_stream(local_id) catch {
+                        e => return .Err("failed building A_CLSE frame: ${e}"),
+                    }
+                    queue_tx_frame(mut tx_queue, move cl_tx, USB_WRITE_TIMEOUT_MS)
+                    c.phase = .Streaming { local_id, remote_id, peer_eof: true, usb_closed: true }
+                    if c.tx_avail() == 0 {
+                        break .Ok(false)
+                    }
+                    c.close_after_tx = true
+                }
+                break .Ok(true)
+            }
+            .OpeningUsb { .. } | .WriteReplyAndClose => break .Ok(true)
+        }
+    }
+}
+
+priv fn handle_usb_event(
+    move ev: hydraulics.adb.UsbEvent,
+    mut clients: Vec<ClientConn>,
+    mut session: hydraulics.adb.UsbSession,
+    mut tx_queue: Vec<PendingUsbWrite>,
+) -> Result<(), str> {
+    match move ev {
+        .StreamOpened { local_id, remote_id } => {
+            match find_client_by_local_id(clients, local_id) {
+                .Some(idx) => {
+                    let c = clients.swap_remove(idx) catch {
+                        NotFound {} => return .Ok(()),
+                    }
+                    c.phase = .Streaming { local_id, remote_id, peer_eof: false, usb_closed: false }
+                    c.queue_bytes(b"OKAY")
+                    clients.push(move c)
+                }
+                .None => {
+                    if (try session.close_reply_frame(local_id, remote_id)) is .Ok(cl_tx) {
+                        queue_tx_frame(mut tx_queue, move cl_tx, USB_WRITE_TIMEOUT_MS)
+                    }
+                    if (try session.close_stream(local_id)) is .Ok(_) {
+                        let _ = session.prune_closed_streams()
+                    }
+                }
+            }
+        }
+        .StreamReady { local_id: _, remote_id: _ } => ()
+        .StreamData { local_id, remote_id: _, data } => {
+            if find_client_by_local_id(clients, local_id) is .Some(idx) {
+                let c = clients.swap_remove(idx) catch {
+                    NotFound {} => return .Ok(()),
+                }
+                c.queue_bytes(data.view_of())
+                c.usb_ack_pending = true
+                clients.push(move c)
+            }
+        }
+        .StreamClosed { local_id, remote_id, needs_reply } => {
+            if needs_reply && local_id != 0 && remote_id != 0 {
+                let reply = session.close_reply_frame(local_id, remote_id) catch {
+                    e => return .Err("failed building reciprocal A_CLSE frame: ${e}"),
+                }
+                queue_tx_frame(mut tx_queue, move reply, USB_WRITE_TIMEOUT_MS)
+            }
+            if find_client_by_local_id(clients, local_id) is .Some(idx) {
+                let c = clients.swap_remove(idx) catch {
+                    NotFound {} => return .Ok(()),
+                }
+                match c.phase {
+                    .OpeningUsb { .. } => {
+                        c.queue_smart_fail("closed")
+                        c.phase = .WriteReplyAndClose
+                        c.close_after_tx = true
+                    }
+                    .Streaming { local_id: lid, remote_id: rid, peer_eof, .. } => {
+                        c.phase = .Streaming { local_id: lid, remote_id: rid, peer_eof, usb_closed: true }
+                        c.usb_ack_pending = false
+                        c.close_after_tx = true
+                    }
+                    _ => {
+                        c.close_after_tx = true
+                    }
+                }
+                clients.push(move c)
+            }
+        }
+        _ => ()
+    }
+    .Ok(())
+}
+
+priv fn accept_pending_clients(
+    listener: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut clients: Vec<ClientConn>,
+    mut next_token: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    loop {
+        let step: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            e => .Err(e),
+        }
+        match move step {
+            .Ok(cfd) => {
+                let tok = next_token
+                next_token += 1
+                let interest = std.sys.Interest.of(.Readable)
+                if (try std.sys.Poll.register_fd(mut poller, cfd.borrow(), std.sys.Token { raw: tok }, interest)) is .Err(e) {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: direct-usb failed registering local client: ${e}")
+                    std.sys.Net.close_quiet(move cfd)
+                    continue
+                }
+                clients.push(ClientConn.new(tok, move cfd))
+            }
+            .Err(std.sys.IoError { kind, .. }) => {
+                if !(kind is .WouldBlock) {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: direct-usb accept failed: ${kind.message()}")
+                }
+                break
+            }
+        }
+    }
+}
+
+priv fn drain_clients_io_and_proto(
+    mut clients: Vec<ClientConn>,
+    mut poller: std.sys.Poller,
+    mut session: hydraulics.adb.UsbSession,
+    mut tx_queue: Vec<PendingUsbWrite>,
+    serial: str,
+    device_info: DeviceBannerInfo,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let max_payload = session.max_payload().to_u64()
+    let active_count = count_active_usb_clients(clients)
+    let pending: Vec<ClientConn> = std.mem.replace(mut clients, Vec.new_linear())
+    let kept: Vec<ClientConn> = Vec.new_linear()
+    let fatal_err: Option<str> = .None
+    pending.drain_with({ move c =>
+        if fatal_err is .Some(_) {
+            kept.push(move c)
+            return
+        }
+        let was_active_usb = match c.phase {
+            .OpeningUsb { .. } => true
+            .Streaming { usb_closed, .. } => !usb_closed
+            _ => false
+        }
+        let read_ok = read_client_rx(mut c, max_payload)
+        let proto_ok = if read_ok {
+            match advance_client_protocol(mut c, mut session, mut tx_queue, active_count, serial, device_info) {
+                .Ok(keep) => keep
+                .Err(msg) => {
+                    c.close(mut poller)
+                    fatal_err = .Some(msg)
+                    return
+                }
+            }
+        } else {
+            false
+        }
+        let flush_ok = if proto_ok {
+            match flush_client_tx(mut c, mut session, mut tx_queue) {
+                .Ok(keep) => keep
+                .Err(msg) => {
+                    c.close(mut poller)
+                    fatal_err = .Some(msg)
+                    return
+                }
+            }
+        } else {
+            false
+        }
+        let is_active_usb = match c.phase {
+            .OpeningUsb { .. } => true
+            .Streaming { usb_closed, .. } => !usb_closed
+            _ => false
+        }
+        if !flush_ok {
+            if was_active_usb && active_count > 0 {
+                active_count -= 1
+            }
+            queue_client_close_frame(c, mut session, mut tx_queue)
+            c.close(mut poller)
+        } else {
+            if !was_active_usb && is_active_usb {
+                active_count += 1
+            } else if was_active_usb && !is_active_usb && active_count > 0 {
+                active_count -= 1
+            }
+            update_client_interest(mut c, mut poller)
+            kept.push(move c)
+        }
+    })
+    let leftover = std.mem.replace(mut clients, move kept)
+    leftover.drain_with({ move c => c.close(mut poller) })
+    match fatal_err {
+        .Some(msg) => .Err(msg)
+        .None => .Ok(())
+    }
+}
+
+/// Binds a non-blocking ephemeral loopback smart-socket listener on `127.0.0.1:0`.
+pub fn bind_direct_usb_listener() -> Result<(std.os.Fd, hydraulics.adb.Endpoint), str> needs { std.sys.Net } {
+    let opts = std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: false,
+        backlog: USB_LISTENER_BACKLOG,
+    }
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), opts) catch {
+        e => return .Err("failed binding direct-usb loopback listener: ${e}"),
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err("failed setting direct-usb listener non-blocking: ${e}")
+    }
+    let port = std.sys.Net.local_port(fd) catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err("failed querying direct-usb listener port: ${e}")
+        }
+    }
+    .Ok((move fd, hydraulics.adb.Endpoint { host: "127.0.0.1", port }))
+}
+
+priv fn queue_client_close_frame(
+    client: ClientConn,
+    mut session: hydraulics.adb.UsbSession,
+    mut tx_queue: Vec<PendingUsbWrite>,
+) {
+    match client.phase {
+        .Streaming { local_id, usb_closed: false, .. } => {
+            if (try session.close_stream(local_id)) is .Ok(cl_tx) {
+                queue_tx_frame(mut tx_queue, move cl_tx, USB_WRITE_TIMEOUT_MS)
+            }
+        }
+        .OpeningUsb { local_id } => {
+            if (try session.close_stream(local_id)) is .Ok(cl_tx) {
+                queue_tx_frame(mut tx_queue, move cl_tx, USB_WRITE_TIMEOUT_MS)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn cleanup_clients(
+    move clients: Vec<ClientConn>,
+    mut poller: std.sys.Poller,
+    mut session: hydraulics.adb.UsbSession,
+    mut tx_queue: Vec<PendingUsbWrite>,
+    send_clse: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    clients.drain_with({ move client =>
+        if send_clse {
+            queue_client_close_frame(client, mut session, mut tx_queue)
+        }
+        client.close(mut poller)
+    })
+}
+
+priv fn clients_need_shutdown_drain(clients: [ClientConn], session: hydraulics.adb.UsbSession) -> bool {
+    for i in 0..clients.len() {
+        match clients[i].phase {
+            .Streaming { local_id, usb_closed: false, .. } => {
+                if clients[i].rx_avail() > 0 {
+                    return true
+                }
+                if session.stream_view(local_id) is .Some(st) {
+                    if st.awaiting_okay {
+                        return true
+                    }
+                }
+            }
+            _ => continue
+        }
+    }
+    false
+}
+
+priv fn bridge_poll_step(
+    listener: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    mut clients: Vec<ClientConn>,
+    mut next_token: u64,
+    mut session: hydraulics.adb.UsbSession,
+    mut tx_queue: Vec<PendingUsbWrite>,
+    serial: str,
+    device_info: DeviceBannerInfo,
+    accept_new: bool,
+) -> Result<u32, str> needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    events.clear()
+    let _n = std.sys.Poll.wait(mut poller, mut events, .Some(0)) catch {
+        e => return .Err("direct-usb poll failed: ${e}"),
+    }
+    if accept_new {
+        let listener_ready = false
+        for ev in events {
+            if ev.token.raw == TOK_LISTENER && (ev.readable || ev.error || ev.hangup) {
+                listener_ready = true
+            }
+        }
+        if listener_ready {
+            accept_pending_clients(listener, mut poller, mut clients, mut next_token)
+        }
+    }
+    drain_clients_io_and_proto(mut clients, mut poller, mut session, mut tx_queue, serial, device_info)?
+    if session.stream_count() > MAX_USB_STREAMS * 2 {
+        let _pruned = session.prune_closed_streams()
+    }
+    let timeout = if clients.is_empty() {
+        USB_READ_IDLE_TIMEOUT_MS
+    } else {
+        USB_READ_ACTIVE_TIMEOUT_MS
+    }
+    .Ok(timeout)
+}
+
+priv fn bridge_apply_rx_packet(
+    hdr: hydraulics.adb.UsbHeader,
+    payload: Vec<u8>,
+    mut clients: Vec<ClientConn>,
+    mut poller: std.sys.Poller,
+    mut session: hydraulics.adb.UsbSession,
+    mut tx_queue: Vec<PendingUsbWrite>,
+    serial: str,
+    device_info: DeviceBannerInfo,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let ev = session.on_packet(hdr, payload) catch {
+        hydraulics.adb.AdbWireError.StreamNotFound => {
+            // Stale A_OKAY/A_WRTE crossed a local A_CLSE on the USB wire; ignore safely.
+            return .Ok(())
+        }
+        e => return .Err("invalid inbound adb usb packet: ${e}"),
+    }
+    handle_usb_event(move ev, mut clients, mut session, mut tx_queue)?
+    drain_clients_io_and_proto(mut clients, mut poller, mut session, mut tx_queue, serial, device_info)
+}
+
+priv fn drain_shutdown_io(
+    listener: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    mut clients: Vec<ClientConn>,
+    mut next_token: u64,
+    mut session: hydraulics.adb.UsbSession,
+    mut tx_queue: Vec<PendingUsbWrite>,
+    mut rx: UsbRxReader,
+    serial: str,
+    device_info: DeviceBannerInfo,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, UsbBulkIo } {
+    loop {
+        if std.sys.Clock.now() >= deadline_ns {
+            break
+        }
+        if bridge_poll_step(listener, mut poller, mut events, mut clients, mut next_token, mut session, mut tx_queue, serial, device_info, false) is .Err(_) {
+            break
+        }
+        if flush_tx_queue_io_deadline(mut tx_queue, deadline_ns) is .Err(_) {
+            break
+        }
+        if !clients_need_shutdown_drain(clients, session) {
+            break
+        }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            break
+        }
+        let rem_ms = std.num.max(1, std.num.min((deadline_ns - now_ns) / 1_000_000, USB_READ_ACTIVE_TIMEOUT_MS.to_u64())).to_u32()
+        match rx.poll_packet_io(rem_ms) {
+            .Ok(.NeedMore) => continue
+            .Ok(.Packet { hdr, payload }) => {
+                if bridge_apply_rx_packet(hdr, payload, mut clients, mut poller, mut session, mut tx_queue, serial, device_info) is .Err(_) {
+                    break
+                }
+            }
+            .Err(_) => break
+        }
+        if flush_tx_queue_io_deadline(mut tx_queue, deadline_ns) is .Err(_) {
+            break
+        }
+    }
+}
+
+priv fn drain_shutdown_device(
+    usb: hydraulics.media.native.UsbDevice,
+    listener: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    mut clients: Vec<ClientConn>,
+    mut next_token: u64,
+    mut session: hydraulics.adb.UsbSession,
+    mut tx_queue: Vec<PendingUsbWrite>,
+    mut rx: UsbRxReader,
+    serial: str,
+    device_info: DeviceBannerInfo,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, hydraulics.media.native.UsbSys } {
+    loop {
+        if std.sys.Clock.now() >= deadline_ns {
+            break
+        }
+        if bridge_poll_step(listener, mut poller, mut events, mut clients, mut next_token, mut session, mut tx_queue, serial, device_info, false) is .Err(_) {
+            break
+        }
+        if flush_tx_queue_device_deadline(usb, mut tx_queue, deadline_ns) is .Err(_) {
+            break
+        }
+        if !clients_need_shutdown_drain(clients, session) {
+            break
+        }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            break
+        }
+        let rem_ms = std.num.max(1, std.num.min((deadline_ns - now_ns) / 1_000_000, USB_READ_ACTIVE_TIMEOUT_MS.to_u64())).to_u32()
+        match rx.poll_packet_device(usb, rem_ms) {
+            .Ok(.NeedMore) => continue
+            .Ok(.Packet { hdr, payload }) => {
+                if bridge_apply_rx_packet(hdr, payload, mut clients, mut poller, mut session, mut tx_queue, serial, device_info) is .Err(_) {
+                    break
+                }
+            }
+            .Err(_) => break
+        }
+        if flush_tx_queue_device_deadline(usb, mut tx_queue, deadline_ns) is .Err(_) {
+            break
+        }
+    }
+}
+
+/// Runs the local TCP smart-socket <-> `UsbBulkIo` multiplexer loop until `stop` is set,
+/// the scope is cancelled, or the USB link fails. Always drains pending client writes within
+/// `USB_SHUTDOWN_DRAIN_MS`, closes `listener`, every client fd, the poller, and releases `stop`.
+priv fn run_direct_usb_bridge_loop(
+    mut session: hydraulics.adb.UsbSession,
+    move listener: std.os.Fd,
+    serial: str,
+    device_info: DeviceBannerInfo,
+    move stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, UsbBulkIo } {
+    defer std.sync.Shared.release_atomic(move stop)
+    let poller = std.sys.Poll.open() catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            return .Err("failed opening poller for direct-usb bridge: ${e}")
+        }
+    }
+    defer {
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    if (try std.sys.Poll.register_fd(
+        mut poller,
+        listener.borrow(),
+        std.sys.Token { raw: TOK_LISTENER },
+        std.sys.Interest.of(.Readable),
+    )) is .Err(e) {
+        std.sys.Net.close_quiet(move listener)
+        return .Err("failed registering direct-usb listener: ${e}")
+    }
+    defer {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, listener.borrow())
+        std.sys.Net.close_quiet(move listener)
+    }
+
+    let clients: Vec<ClientConn> = Vec.new_linear()
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(32)
+    let tx_queue: Vec<PendingUsbWrite> = []
+    let rx = UsbRxReader.new(session.max_packet_size())
+    let next_token = TOK_CLIENT_BASE
+    let fatal_err: Option<str> = .None
+
+    loop {
+        if stop.with({ a => a.load(.Acquire) }) || std.tasks.scope_cancelled() {
+            break
+        }
+        let read_timeout = match bridge_poll_step(
+            listener,
+            mut poller,
+            mut events,
+            mut clients,
+            mut next_token,
+            mut session,
+            mut tx_queue,
+            serial,
+            device_info,
+            true,
+        ) {
+            .Ok(t) => t
+            .Err(msg) => {
+                fatal_err = .Some(msg)
+                break
+            }
+        }
+        if flush_tx_queue_io(mut tx_queue) is .Err(msg) {
+            fatal_err = .Some(msg)
+            break
+        }
+        match rx.poll_packet_io(read_timeout) {
+            .Ok(.NeedMore) => continue
+            .Ok(.Packet { hdr, payload }) => {
+                if bridge_apply_rx_packet(hdr, payload, mut clients, mut poller, mut session, mut tx_queue, serial, device_info) is .Err(msg) {
+                    fatal_err = .Some(msg)
+                    break
+                }
+            }
+            .Err(msg) => {
+                fatal_err = .Some(msg)
+                break
+            }
+        }
+        if flush_tx_queue_io(mut tx_queue) is .Err(msg) {
+            fatal_err = .Some(msg)
+            break
+        }
+    }
+
+    let send_clse = fatal_err is .None
+    let shutdown_deadline_ns = std.sys.Clock.now().saturating_add(USB_SHUTDOWN_DRAIN_MS.saturating_mul(1_000_000))
+    if send_clse {
+        drain_shutdown_io(
+            listener,
+            mut poller,
+            mut events,
+            mut clients,
+            mut next_token,
+            mut session,
+            mut tx_queue,
+            mut rx,
+            serial,
+            device_info,
+            shutdown_deadline_ns,
+        )
+    }
+    cleanup_clients(move clients, mut poller, mut session, mut tx_queue, send_clse)
+    if send_clse {
+        let _ = flush_tx_queue_io_deadline(mut tx_queue, shutdown_deadline_ns)
+    }
+    match fatal_err {
+        .Some(msg) => .Err(msg)
+        .None => .Ok(())
+    }
+}
+
+priv fn run_direct_usb_bridge_loop_device(
+    usb: hydraulics.media.native.UsbDevice,
+    mut session: hydraulics.adb.UsbSession,
+    move listener: std.os.Fd,
+    serial: str,
+    device_info: DeviceBannerInfo,
+    move stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, hydraulics.media.native.UsbSys } {
+    defer std.sync.Shared.release_atomic(move stop)
+    let poller = std.sys.Poll.open() catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            return .Err("failed opening poller for direct-usb bridge: ${e}")
+        }
+    }
+    defer {
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    if (try std.sys.Poll.register_fd(
+        mut poller,
+        listener.borrow(),
+        std.sys.Token { raw: TOK_LISTENER },
+        std.sys.Interest.of(.Readable),
+    )) is .Err(e) {
+        std.sys.Net.close_quiet(move listener)
+        return .Err("failed registering direct-usb listener: ${e}")
+    }
+    defer {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, listener.borrow())
+        std.sys.Net.close_quiet(move listener)
+    }
+
+    let clients: Vec<ClientConn> = Vec.new_linear()
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(32)
+    let tx_queue: Vec<PendingUsbWrite> = []
+    let rx = UsbRxReader.new(session.max_packet_size())
+    let next_token = TOK_CLIENT_BASE
+    let fatal_err: Option<str> = .None
+
+    loop {
+        if stop.with({ a => a.load(.Acquire) }) || std.tasks.scope_cancelled() {
+            break
+        }
+        let read_timeout = match bridge_poll_step(
+            listener,
+            mut poller,
+            mut events,
+            mut clients,
+            mut next_token,
+            mut session,
+            mut tx_queue,
+            serial,
+            device_info,
+            true,
+        ) {
+            .Ok(t) => t
+            .Err(msg) => {
+                fatal_err = .Some(msg)
+                break
+            }
+        }
+        if flush_tx_queue_device(usb, mut tx_queue) is .Err(msg) {
+            fatal_err = .Some(msg)
+            break
+        }
+        match rx.poll_packet_device(usb, read_timeout) {
+            .Ok(.NeedMore) => continue
+            .Ok(.Packet { hdr, payload }) => {
+                if bridge_apply_rx_packet(hdr, payload, mut clients, mut poller, mut session, mut tx_queue, serial, device_info) is .Err(msg) {
+                    fatal_err = .Some(msg)
+                    break
+                }
+            }
+            .Err(msg) => {
+                fatal_err = .Some(msg)
+                break
+            }
+        }
+        if flush_tx_queue_device(usb, mut tx_queue) is .Err(msg) {
+            fatal_err = .Some(msg)
+            break
+        }
+    }
+
+    let send_clse = fatal_err is .None
+    let shutdown_deadline_ns = std.sys.Clock.now().saturating_add(USB_SHUTDOWN_DRAIN_MS.saturating_mul(1_000_000))
+    if send_clse {
+        drain_shutdown_device(
+            usb,
+            listener,
+            mut poller,
+            mut events,
+            mut clients,
+            mut next_token,
+            mut session,
+            mut tx_queue,
+            mut rx,
+            serial,
+            device_info,
+            shutdown_deadline_ns,
+        )
+    }
+    cleanup_clients(move clients, mut poller, mut session, mut tx_queue, send_clse)
+    if send_clse {
+        let _ = flush_tx_queue_device_deadline(usb, mut tx_queue, shutdown_deadline_ns)
+    }
+    match fatal_err {
+        .Some(msg) => .Err(msg)
+        .None => .Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// High-level `DirectUsbBridge` lifecycle for `mirror.blood` / `loopback.blood`
+// ---------------------------------------------------------------------------
+
+priv fn resolve_direct_usb_serial(options: hydraulics.core.Options) -> str needs { std.sys.Env } {
+    if options.serial is .Some(s) {
+        if !s.is_empty() {
+            return s.clone()
+        }
+    }
+    if std.sys.Env.var_non_empty("ANDROID_SERIAL") is .Some(s) {
+        return s
+    }
+    DIRECT_USB_DEFAULT_SERIAL
+}
+
+/// Evaluates pre-claim eligibility for direct USB transport, returning `.Some(reason)`
+/// when `DirectUsbBridge.try_start` must fall back to ADB smart-socket.
+pub fn check_direct_usb_eligibility(
+    options: hydraulics.core.Options,
+    usb_ver: i32,
+    adb_count: i32,
+) -> Option<str> {
+    if !options.direct_usb {
+        return .Some("--direct-usb not requested")
+    }
+    if options.select_tcpip {
+        return .Some("TCP/IP device selector (-e) requested")
+    }
+    if usb_ver == 0 {
+        return .Some("libusb-1.0.so.0 is unavailable")
+    }
+    if adb_count <= 0 {
+        return .Some("no USB ADB interface detected (libusb=$usb_ver)")
+    }
+    .None
+}
+
+/// Attempts to claim an attached Android ADB USB interface, complete the ADB `A_CNXN` /
+/// `A_AUTH` handshake (1 MiB `MAX_PAYLOAD` + RSA signing via `~/.android/adbkey`), and bind
+/// an ephemeral loopback smart-socket bridge. Returns `.Fallback(reason)` cleanly (releasing
+/// USB if claimed) when direct USB is unavailable, busy, or unauthorized.
+pub fn DirectUsbBridge.try_start(
+    options: hydraulics.core.Options,
+) -> DirectUsbStart needs {
+    std.sys.Net,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    hydraulics.media.native.UsbSys,
+} {
+    if !options.direct_usb {
+        return .Fallback("--direct-usb not requested")
+    }
+    if options.select_tcpip {
+        return .Fallback("TCP/IP device selector (-e) requested")
+    }
+    let usb_ver = hydraulics.media.native.probe_usb_version()
+    if usb_ver == 0 {
+        return .Fallback("libusb-1.0.so.0 is unavailable")
+    }
+    let adb_count = hydraulics.media.native.count_adb_devices() catch {
+        e => return .Fallback("USB ADB enumeration failed: ${e}"),
+    }
+    if check_direct_usb_eligibility(options, usb_ver, adb_count) is .Some(reason) {
+        return .Fallback(reason)
+    }
+    let serial_opt: Option<str> = match options.serial {
+        .Some(s) => if !s.is_empty() { .Some(s.clone()) } else { std.sys.Env.var_non_empty("ANDROID_SERIAL") }
+        .None => std.sys.Env.var_non_empty("ANDROID_SERIAL")
+    }
+    let serial = resolve_direct_usb_serial(options)
+    let usb = hydraulics.media.native.UsbDevice.open_adb(serial_opt) catch {
+        e => return .Fallback("failed to claim ADB USB interface exclusively (host adb daemon may hold it): ${e}"),
+    }
+    let mps = usb.max_packet_size()
+    let keys = resolve_adb_key_paths()
+    let session = hydraulics.adb.UsbSession.new(hydraulics.adb.ADB_MAX_PAYLOAD, mps)
+    let hs_res: Result<(str, DeviceBannerInfo), str> = provide {
+        UsbAuthSigner.OpenSsl(keys),
+    } {
+        usb_handshake_device(usb, mut session, USB_HANDSHAKE_MAX_MS)
+    }
+    let (banner, device_info) = match hs_res {
+        .Ok(pair) => pair
+        .Err(msg) => {
+            hydraulics.media.native.UsbDevice.close(move usb)
+            return .Fallback("direct USB ADB handshake failed: $msg")
+        }
+    }
+    let bound_res = bind_direct_usb_listener()
+    match move bound_res {
+        .Ok((l, endpoint)) => {
+            let info = DirectUsbInfo {
+                endpoint
+                serial
+                banner
+                max_payload: session.max_payload()
+                max_packet_size: mps
+                device_info
+            }
+            .Active(DirectUsbBridge {
+                info
+                listener: move l
+                session
+                usb
+                stop: std.sync.Shared.new_atomic<bool>(false)
+            })
+        }
+        .Err(msg) => {
+            hydraulics.media.native.UsbDevice.close(move usb)
+            .Fallback(msg)
+        }
+    }
+}
+
+/// Returns the bridge metadata (endpoint, serial, banner, negotiated `max_payload`, `wMaxPacketSize`).
+pub fn DirectUsbBridge.info(b: DirectUsbBridge) -> DirectUsbInfo {
+    b.info.clone()
+}
+
+/// Returns the ephemeral loopback TCP smart-socket endpoint (`127.0.0.1:<port>`).
+pub fn DirectUsbBridge.endpoint(b: DirectUsbBridge) -> hydraulics.adb.Endpoint {
+    b.info.endpoint.clone()
+}
+
+/// Returns a clonable stop handle that signals `DirectUsbBridge.run()` to exit cleanly.
+pub fn DirectUsbBridge.stop_handle(b: DirectUsbBridge) -> DirectUsbStop {
+    DirectUsbStop { flag: b.stop.share() }
+}
+
+/// Runs the direct-USB bridge loop until stopped via `DirectUsbStop`, scope cancellation,
+/// or USB disconnect. Always releases the loopback listener and USB interface before returning.
+pub fn DirectUsbBridge.run(
+    move b: DirectUsbBridge,
+) -> Result<(), str> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Stdio,
+    std.sys.Clock,
+    hydraulics.media.native.UsbSys,
+} {
+    let DirectUsbBridge { info, listener, session, usb, stop } = b
+    let res = run_direct_usb_bridge_loop_device(
+        usb,
+        mut session,
+        move listener,
+        info.serial,
+        info.device_info,
+        move stop,
+    )
+    hydraulics.media.native.UsbDevice.close(move usb)
+    res
+}
+
+/// Closes an unstarted `DirectUsbBridge`, releasing its listener, USB interface, and stop flag.
+pub fn DirectUsbBridge.close(
+    move b: DirectUsbBridge,
+) needs { std.sys.Net, hydraulics.media.native.UsbSys } {
+    let DirectUsbBridge { info: _, listener, session: _, usb, stop } = b
+    std.sys.Net.close_quiet(move listener)
+    hydraulics.media.native.UsbDevice.close(move usb)
+    std.sync.Shared.release_atomic(move stop)
+}

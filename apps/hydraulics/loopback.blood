@@ -46,6 +46,336 @@ priv fn probe_server_candidate(path: str) -> Result<bool, str> needs { std.sys.F
     .Ok(exists)
 }
 
+pub fn options_supported_by_native_server(options: hydraulics.core.Options) -> bool {
+    options.video_source is .Display
+        && !options.audio_dup
+        && options.min_size_alignment == 1
+        && options.crop is .None
+        && options.angle is .None
+        && options.capture_orientation.is_default()
+        && options.camera_id is .None
+        && options.camera_size is .None
+        && options.camera_facing is .Any
+        && options.camera_ar is .None
+        && options.camera_fps == 0
+        && !options.camera_high_speed
+        && !options.camera_torch
+        && options.camera_zoom is .None
+        && options.screen_off_timeout_ms == -1
+        && options.downsize_on_error
+        && !options.ignore_video_encoder_constraints
+        && options.display_ime_policy is .Undefined
+        && options.vd_destroy_content
+        && options.vd_system_decorations
+        && !options.vd_desktop_mode
+        && !options.keep_active
+        && !options.list_cameras
+        && !options.list_camera_sizes
+        && !options.list_apps
+        && !options.list_displays
+        && !options.list_encoders
+}
+
+priv fn resolve_native_server_path() -> Result<Option<str>, str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        let user_cand = std.path.join(home, ".local/share/hydraulics/hydraulics-server.jar")
+        if probe_server_candidate(user_cand)? {
+            return .Ok(.Some(user_cand))
+        }
+    }
+    let repo_cand = "build/android/hydraulics-server.jar"
+    if probe_server_candidate(repo_cand)? {
+        return .Ok(.Some(repo_cand))
+    }
+    .Ok(.None)
+}
+
+priv const ABI_CACHE_MAX_BYTES: u64 = 65_536
+priv const ABI_CACHE_MAX_ENTRIES: u64 = 256
+priv const MIN_NATIVE_SERVER_SDK: u32 = 28
+
+priv fn is_clean_cache_token(s: str) -> bool {
+    if s.is_empty() || s.len() > 256 {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 0 || b == '\t' || b == '\n' || b == '\r' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_valid_android_abi(abi: str) -> bool {
+    abi == "arm64-v8a"
+        || abi == "x86_64"
+        || abi == "armeabi-v7a"
+        || abi == "x86"
+}
+
+pub fn parse_android_sdk(raw: str) -> Option<u32> {
+    if raw.is_empty() || raw.len() > 2 {
+        return .None
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+    }
+    let val = std.num.parse_u64(raw) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    if val >= 1 && val <= 99 {
+        .Some(val.to_u32())
+    } else {
+        .None
+    }
+}
+
+pub fn native_server_abi_sdk_supported(abi: str, sdk: u32) -> bool {
+    abi == "arm64-v8a" && sdk >= MIN_NATIVE_SERVER_SDK
+}
+
+pub fn parse_abi_sdk_output(raw: str) -> Option<(str, u32)> {
+    let lines = raw.lines()
+    if lines.len() < 2 {
+        return .None
+    }
+    let abi = lines[0].trim()
+    let sdk_str = lines[1].trim()
+    if !is_valid_android_abi(abi) {
+        return .None
+    }
+    let .Some(sdk) = parse_android_sdk(sdk_str) else {
+        return .None
+    }
+    .Some((abi, sdk))
+}
+
+pub fn parse_abi_sdk_cache_line(line: str) -> Option<(str, str, u32)> {
+    let parts = line.split("\t")
+    if parts.len() != 3 {
+        return .None
+    }
+    let serial = parts[0].clone()
+    let abi = parts[1].trim()
+    let sdk_str = parts[2].trim()
+    if serial == DIRECT_USB_DEFAULT_SERIAL || !is_clean_cache_token(serial) {
+        return .None
+    }
+    if !is_valid_android_abi(abi) {
+        return .None
+    }
+    let .Some(sdk) = parse_android_sdk(sdk_str) else {
+        return .None
+    }
+    .Some((serial, abi, sdk))
+}
+
+pub fn lookup_cached_abi_sdk_in_text(text: str, serial: str) -> Option<(str, u32)> {
+    if serial == DIRECT_USB_DEFAULT_SERIAL || !is_clean_cache_token(serial) {
+        return .None
+    }
+    for line in text.lines() {
+        if parse_abi_sdk_cache_line(line) is .Some((k, abi, sdk)) {
+            if k == serial {
+                return .Some((abi, sdk))
+            }
+        }
+    }
+    .None
+}
+
+pub fn format_abi_sdk_cache_update(
+    existing_text: str,
+    serial: str,
+    abi: str,
+    sdk: u32,
+) -> Option<str> {
+    if serial == DIRECT_USB_DEFAULT_SERIAL
+        || !is_clean_cache_token(serial)
+        || !is_valid_android_abi(abi)
+        || sdk < 1
+        || sdk > 99
+    {
+        return .None
+    }
+    let out = ""
+    let count: u64 = 0
+    for line in existing_text.lines() {
+        if count + 1 >= ABI_CACHE_MAX_ENTRIES {
+            break
+        }
+        if parse_abi_sdk_cache_line(line) is .Some((k, v_abi, v_sdk)) {
+            if k != serial {
+                out.push("$k\t$v_abi\t$v_sdk\n")
+                count += 1
+            }
+        }
+    }
+    out.push("$serial\t$abi\t$sdk\n")
+    .Some(out)
+}
+
+priv fn resolve_abi_cache_path() -> Option<(str, str)> needs { std.sys.Env } {
+    let dir_opt: Option<str> = if std.sys.Env.var_non_empty("XDG_CACHE_HOME") is .Some(xdg) {
+        if xdg.starts_with("/") {
+            .Some(std.path.join(xdg, "hydraulics"))
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let dir = match dir_opt {
+        .Some(d) => d
+        .None => {
+            let .Some(home) = std.sys.Env.var_non_empty("HOME") else {
+                return .None
+            }
+            if !home.starts_with("/") {
+                return .None
+            }
+            std.path.join(home, ".cache/hydraulics")
+        }
+    }
+    let file = std.path.join(dir, "abi-cache")
+    .Some((dir, file))
+}
+
+priv fn lookup_cached_abi_sdk(serial: str) -> Option<(str, u32)> needs { std.sys.Env, std.sys.Fs } {
+    if serial == DIRECT_USB_DEFAULT_SERIAL || !is_clean_cache_token(serial) {
+        return .None
+    }
+    let .Some((_, file_path)) = resolve_abi_cache_path() else {
+        return .None
+    }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(file_path, ABI_CACHE_MAX_BYTES) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let text = std.text.from_utf8_slice(raw.view_of()) catch {
+        std.Malformed { .. } => return .None
+    }
+    lookup_cached_abi_sdk_in_text(text, serial)
+}
+
+priv fn store_cached_abi_sdk(
+    serial: str,
+    abi: str,
+    sdk: u32,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, hydraulics.media.native.IoSinkSys } {
+    if serial == DIRECT_USB_DEFAULT_SERIAL || !is_clean_cache_token(serial) || !is_valid_android_abi(abi) || sdk < 1 || sdk > 99 {
+        return
+    }
+    let .Some((dir_path, file_path)) = resolve_abi_cache_path() else {
+        return
+    }
+    if (try std.sys.Fs.make_dir_all(dir_path)) is .Err(_) {
+        return
+    }
+    if (try hydraulics.media.native.ipc_harden_dir(dir_path)) is .Err(_) {
+        return
+    }
+    let existing_text = match try std.sys.Fs.read_regular_bounded_nofollow(file_path, ABI_CACHE_MAX_BYTES) {
+        .Ok(bytes) => match try std.text.from_utf8_slice(bytes.view_of()) {
+            .Ok(s) => s
+            .Err(std.Malformed { .. }) => {
+                std.sys.Stdio.eprintln("[hydraulics] warn: resetting malformed abi-cache")
+                ""
+            }
+        }
+        .Err(_) => ""
+    }
+    let .Some(out) = format_abi_sdk_cache_update(existing_text, serial, abi, sdk) else {
+        return
+    }
+    if (try std.sys.Fs.write_atomic(file_path, std.bytes.of_str(out))) is .Ok(()) {
+        if (try hydraulics.media.native.ipc_chmod_0600(file_path)) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] warn: failed hardening abi-cache mode: ${e}")
+        }
+    }
+}
+
+pub enum NativeServerLookup {
+    Use(str)
+    Fallback
+    NeedProbe(str)
+}
+
+pub fn check_native_server_candidate(
+    endpoint: hydraulics.adb.Endpoint,
+    serial: str,
+    options: hydraulics.core.Options,
+    explicit: Option<str>,
+) -> Result<NativeServerLookup, str> needs { std.sys.Env, std.sys.Fs } {
+    let has_explicit = explicit is .Some(_) || std.sys.Env.var_non_empty("SCRCPY_SERVER_PATH") is .Some(_)
+    let is_local_emulator = endpoint.port == hydraulics.adb.DEFAULT_ADB_PORT && serial.starts_with("emulator-")
+    if !has_explicit && !is_local_emulator && options_supported_by_native_server(options) {
+        if resolve_native_server_path()? is .Some(native_path) {
+            if lookup_cached_abi_sdk(serial) is .Some((cached_abi, cached_sdk)) {
+                if native_server_abi_sdk_supported(cached_abi, cached_sdk) {
+                    return .Ok(.Use(native_path))
+                }
+                return .Ok(.Fallback)
+            }
+            return .Ok(.NeedProbe(native_path))
+        }
+    }
+    .Ok(.Fallback)
+}
+
+pub fn finish_native_server_probe(
+    serial: str,
+    native_path: str,
+    raw_info_opt: Option<str>,
+    explicit: Option<str>,
+) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, hydraulics.media.native.IoSinkSys } {
+    if raw_info_opt is .Some(raw_info) {
+        if parse_abi_sdk_output(raw_info) is .Some((abi, sdk)) {
+            store_cached_abi_sdk(serial, abi, sdk)
+            if native_server_abi_sdk_supported(abi, sdk) {
+                return .Ok(native_path.clone())
+            }
+        }
+    }
+    resolve_server_path(explicit)
+}
+
+pub fn select_server_jar_path(
+    endpoint: hydraulics.adb.Endpoint,
+    serial: str,
+    options: hydraulics.core.Options,
+    explicit: Option<str>,
+) -> Result<str, str> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+} {
+    match check_native_server_candidate(endpoint, serial, options, explicit)? {
+        .Use(p) => .Ok(p)
+        .Fallback => resolve_server_path(explicit)
+        .NeedProbe(native_path) => {
+            let raw_opt: Option<str> = match try hydraulics.adb.smart_shell_output_bounded(
+                endpoint,
+                serial,
+                "getprop ro.product.cpu.abi; getprop ro.build.version.sdk",
+                256,
+                2_000_000_000,
+            ) {
+                .Ok(raw_info) => .Some(raw_info)
+                .Err(_) => .None
+            }
+            finish_native_server_probe(serial, native_path, raw_opt, explicit)
+        }
+    }
+}
+
 pub fn resolve_server_path(explicit: Option<str>) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
     if explicit is .Some(path) {
         if path.is_empty() {
@@ -93,19 +423,10 @@ priv fn matches_device_selector(dev_type: hydraulics.adb.DeviceType, options: hy
     }
 }
 
-pub fn select_device_serial(
-    endpoint: hydraulics.adb.Endpoint,
+priv fn select_serial_from_listing(
+    listing: str,
     options: hydraulics.core.Options,
-) -> Result<str, str> needs { std.sys.Net } {
-    if options.serial is .Some(serial) {
-        if serial.is_empty() {
-            return .Err("empty device serial")
-        }
-        return .Ok(serial.clone())
-    }
-    let listing = hydraulics.adb.smart_devices_l(endpoint) catch {
-        e => return .Err("adb devices-l failed: ${e}"),
-    }
+) -> Result<str, str> {
     let formatted = if listing.starts_with("List of devices attached") || listing.contains("\nList of devices attached") {
         listing
     } else {
@@ -143,6 +464,39 @@ pub fn select_device_serial(
         return .Err("multiple matching ADB devices (${matches.len()}): $listed; pass -s <serial>")
     }
     .Ok(matches[0].clone())
+}
+
+pub fn select_device_serial(
+    endpoint: hydraulics.adb.Endpoint,
+    options: hydraulics.core.Options,
+) -> Result<str, str> needs { std.sys.Net } {
+    if options.serial is .Some(serial) {
+        if serial.is_empty() {
+            return .Err("empty device serial")
+        }
+        return .Ok(serial.clone())
+    }
+    let listing = hydraulics.adb.smart_devices_l(endpoint) catch {
+        e => return .Err("adb devices-l failed: ${e}"),
+    }
+    select_serial_from_listing(listing, options)
+}
+
+pub fn select_device_serial_deadline(
+    endpoint: hydraulics.adb.Endpoint,
+    options: hydraulics.core.Options,
+    deadline_ns: u64,
+) -> Result<str, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if options.serial is .Some(serial) {
+        if serial.is_empty() {
+            return .Err("empty device serial")
+        }
+        return .Ok(serial.clone())
+    }
+    let listing = hydraulics.adb.smart_devices_l_deadline(endpoint, deadline_ns) catch {
+        e => return .Err("adb devices-l failed: ${e}"),
+    }
+    select_serial_from_listing(listing, options)
 }
 
 pub fn format_shell_command(args: [str]) -> str {
@@ -291,10 +645,107 @@ pub fn drain_shell_output(
     }
 }
 
+priv enum DummyAttempt {
+    Ready
+    Retry(str)
+    Fatal(str)
+}
+
+priv fn wait_dummy_byte_polling_shell(
+    cand_fd: std.os.Fd,
+    shell_fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut shell_buf: std.bytes.Bytes,
+    mut shell_open: bool,
+    deadline_ns: u64,
+) -> DummyAttempt needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    loop {
+        if std.tasks.scope_cancelled() {
+            return .Fatal("video connect cancelled")
+        }
+        let step: Result<hydraulics.adb.DummyWaitEvent, hydraulics.adb.AdbSmartError> = try {
+            .Ok(hydraulics.adb.smart_wait_dummy_byte_or_shell_deadline(cand_fd, shell_fd, shell_open, deadline_ns)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(.GotDummyByte) => return .Ready
+            .Ok(.ShellReadable) => {
+                match drain_shell_output_counted(shell_fd, mut shell_buf) {
+                    .Ok((true, _)) => continue
+                    .Ok((false, _)) => {
+                        shell_open = false
+                        deregister_quiet(mut poller, shell_fd)
+                        return .Fatal("scrcpy-server exited before sending dummy byte")
+                    }
+                    .Err(msg) => return .Fatal(msg.clone())
+                }
+            }
+            .Err(hydraulics.adb.AdbSmartError.Protocol(msg)) => {
+                return .Fatal("failed to connect video socket: $msg")
+            }
+            .Err(hydraulics.adb.AdbSmartError.Io(std.sys.IoError { kind: .TimedOut, .. })) => {
+                return .Fatal("failed to connect video socket: timed out waiting for dummy byte")
+            }
+            .Err(err) => {
+                return .Retry("${err}")
+            }
+        }
+    }
+}
+
+priv fn open_video_once_deadline(
+    endpoint: hydraulics.adb.Endpoint,
+    spec: hydraulics.adb.TunnelSpec,
+    sock_name: str,
+    shell_fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut shell_buf: std.bytes.Bytes,
+    mut shell_open: bool,
+    deadline_ns: u64,
+) -> Result<std.os.Fd, DummyAttempt> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let cand_fd = hydraulics.adb.smart_open_transport_deadline(endpoint, spec.serial, deadline_ns) catch {
+        hydraulics.adb.AdbSmartError.Protocol(msg) => {
+            return .Err(.Fatal("failed to connect video socket: $msg"))
+        }
+        hydraulics.adb.AdbSmartError.Io(std.sys.IoError { kind: .TimedOut, .. }) => {
+            return .Err(.Fatal("failed to connect video socket: timed out"))
+        }
+        err => return .Err(.Retry("${err}")),
+    }
+    let abs_res = try hydraulics.adb.smart_open_localabstract_on_transport_deadline(cand_fd, sock_name, deadline_ns)
+    match abs_res {
+        .Ok(()) => ()
+        .Err(hydraulics.adb.AdbSmartError.Protocol(msg)) => {
+            std.sys.Net.close_quiet(move cand_fd)
+            return .Err(.Fatal("failed to connect video socket: $msg"))
+        }
+        .Err(hydraulics.adb.AdbSmartError.Io(std.sys.IoError { kind: .TimedOut, .. })) => {
+            std.sys.Net.close_quiet(move cand_fd)
+            return .Err(.Fatal("failed to connect video socket: timed out"))
+        }
+        .Err(err) => {
+            std.sys.Net.close_quiet(move cand_fd)
+            return .Err(.Retry("${err}"))
+        }
+    }
+    if spec.send_dummy_byte {
+        match wait_dummy_byte_polling_shell(cand_fd, shell_fd, mut poller, mut shell_buf, mut shell_open, deadline_ns) {
+            .Ready => .Ok(move cand_fd)
+            other => {
+                std.sys.Net.close_quiet(move cand_fd)
+                .Err(other)
+            }
+        }
+    } else {
+        .Ok(move cand_fd)
+    }
+}
+
 /// Connects to `localabstract:scrcpy_<scid>` with a low-latency poll cadence (2 ms for
-/// attempts 0..15, 5 ms for 16..49, 12 ms for 50..79, 25 ms for 80..99, then 40 ms) up to
-/// `CONNECT_TIMEOUT_NS`, waking immediately out of backoff whenever `shell_fd` emits server
-/// output (such as `[server] INFO: Device:` emitted right before `accept()`).
+/// attempts 0..15, 5 ms for 16..49, 12 ms for 50..79, 25 ms for 80..99, then 40 ms) under one
+/// monotonic `CONNECT_TIMEOUT_NS` deadline spanning transport open, `localabstract:`, and the
+/// dummy-byte wait, polling `shell_fd` concurrently and checking `std.tasks.scope_cancelled()`.
 pub fn connect_video_polling_shell(
     endpoint: hydraulics.adb.Endpoint,
     spec: hydraulics.adb.TunnelSpec,
@@ -305,7 +756,108 @@ pub fn connect_video_polling_shell(
     mut shell_open: bool,
 ) -> Result<std.os.Fd, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     let connect_deadline_ns = std.sys.Clock.now().saturating_add(CONNECT_TIMEOUT_NS)
+    let sock_name = hydraulics.adb.scrcpy_socket_name(spec.scid)
+    // On high-RTT non-default ADB endpoints (e.g. SSH tunnels), pre-authenticate one
+    // `host:transport:<serial>` socket during ART boot and wait for the server's first
+    // shell output before issuing `localabstract:` (1 RTT instead of repeated 2-RTT polls).
+    if shell_open && endpoint.port != hydraulics.adb.DEFAULT_ADB_PORT {
+        match try hydraulics.adb.smart_open_transport_deadline(endpoint, spec.serial, connect_deadline_ns) {
+            .Ok(pre_fd) => {
+                let pre_fd_opt: Option<std.os.Fd> = .Some(move pre_fd)
+                defer if move pre_fd_opt is .Some(f) {
+                    std.sys.Net.close_quiet(move f)
+                }
+                let wait_deadline = std.num.min(
+                    std.sys.Clock.now().saturating_add(1_500_000_000),
+                    connect_deadline_ns,
+                )
+                let saw_output = false
+                while shell_open && !saw_output {
+                    if std.tasks.scope_cancelled() {
+                        return .Err("video connect cancelled")
+                    }
+                    let now_ns = std.sys.Clock.now()
+                    if now_ns >= wait_deadline {
+                        break
+                    }
+                    events.clear()
+                    let _n = std.sys.Poll.wait(mut poller, mut events, .Some(remaining_ns(wait_deadline, now_ns))) catch {
+                        e => return .Err("poll wait failed waiting for server output: ${e}"),
+                    }
+                    if std.tasks.scope_cancelled() {
+                        return .Err("video connect cancelled")
+                    }
+                    let shell_ready = false
+                    for ev in events {
+                        if ev.token.raw == TOK_SHELL && (ev.readable || ev.hangup || ev.error) {
+                            shell_ready = true
+                        }
+                    }
+                    if shell_ready {
+                        match drain_shell_output_counted(shell_fd, mut shell_buf) {
+                            .Ok((true, got_bytes)) => {
+                                if got_bytes {
+                                    saw_output = true
+                                }
+                            }
+                            .Ok((false, _)) => {
+                                shell_open = false
+                                deregister_quiet(mut poller, shell_fd)
+                                return .Err("scrcpy-server exited before accepting video connection")
+                            }
+                            .Err(msg) => return .Err(msg.clone()),
+                        }
+                    }
+                }
+                if move std.mem.replace(mut pre_fd_opt, .None) is .Some(cand_fd) {
+                    let abs_step = try hydraulics.adb.smart_open_localabstract_on_transport_deadline(
+                        cand_fd,
+                        sock_name,
+                        connect_deadline_ns,
+                    )
+                    match abs_step {
+                        .Ok(()) => {
+                            if !spec.send_dummy_byte {
+                                return .Ok(move cand_fd)
+                            }
+                            match wait_dummy_byte_polling_shell(cand_fd, shell_fd, mut poller, mut shell_buf, mut shell_open, connect_deadline_ns) {
+                                .Ready => return .Ok(move cand_fd)
+                                .Fatal(msg) => {
+                                    std.sys.Net.close_quiet(move cand_fd)
+                                    return .Err(msg)
+                                }
+                                .Retry(_) => {
+                                    std.sys.Net.close_quiet(move cand_fd)
+                                }
+                            }
+                        }
+                        .Err(hydraulics.adb.AdbSmartError.Protocol(msg)) => {
+                            std.sys.Net.close_quiet(move cand_fd)
+                            return .Err("failed to connect video socket: $msg")
+                        }
+                        .Err(hydraulics.adb.AdbSmartError.Io(std.sys.IoError { kind: .TimedOut, .. })) => {
+                            std.sys.Net.close_quiet(move cand_fd)
+                            return .Err("failed to connect video socket: timed out")
+                        }
+                        .Err(_) => {
+                            std.sys.Net.close_quiet(move cand_fd)
+                        }
+                    }
+                }
+            }
+            .Err(hydraulics.adb.AdbSmartError.Protocol(msg)) => {
+                return .Err("failed to connect video socket: $msg")
+            }
+            .Err(hydraulics.adb.AdbSmartError.Io(std.sys.IoError { kind: .TimedOut, .. })) => {
+                return .Err("failed to connect video socket: timed out")
+            }
+            .Err(_) => ()
+        }
+    }
     loop (attempt: u64 = 0, last_err: str = "connect failed") {
+        if std.tasks.scope_cancelled() {
+            break .Err("video connect cancelled")
+        }
         let now_check_ns = std.sys.Clock.now()
         if attempt > 0 && now_check_ns >= connect_deadline_ns {
             break .Err("failed to connect video socket: $last_err")
@@ -321,17 +873,23 @@ pub fn connect_video_polling_shell(
                 .Err(msg) => return .Err(msg.clone()),
             }
         }
-        let outcome: Result<hydraulics.adb.ActiveTunnel, hydraulics.adb.AdbSmartError> = try {
-            .Ok(hydraulics.adb.open_direct_smart_abstract(endpoint, spec)?)
-        } catch {
-            e => .Err(e),
-        }
-        match move outcome {
-            .Ok(tunnel) => break extract_tunnel_fd(move tunnel),
-            .Err(err) => {
-                let err_text = "${err}"
-                if err is .Protocol(_) {
-                    break .Err("failed to connect video socket: $err_text")
+        match open_video_once_deadline(
+            endpoint,
+            spec,
+            sock_name,
+            shell_fd,
+            mut poller,
+            mut shell_buf,
+            mut shell_open,
+            connect_deadline_ns,
+        ) {
+            .Ok(fd) => break .Ok(move fd),
+            .Err(attempt_err) => match attempt_err {
+                .Ready => break .Err("unexpected video connect state"),
+                .Fatal(msg) => break .Err(msg),
+                .Retry(err_text) => {
+                if std.tasks.scope_cancelled() {
+                    break .Err("video connect cancelled")
                 }
                 let now_after_ns = std.sys.Clock.now()
                 if now_after_ns >= connect_deadline_ns {
@@ -342,7 +900,11 @@ pub fn connect_video_polling_shell(
                     now_after_ns.saturating_add(delay_ns),
                     connect_deadline_ns,
                 )
+                let woke_on_shell = false
                 while shell_open {
+                    if std.tasks.scope_cancelled() {
+                        return .Err("video connect cancelled")
+                    }
                     let now_ns = std.sys.Clock.now()
                     if now_ns >= step_deadline {
                         break
@@ -350,6 +912,9 @@ pub fn connect_video_polling_shell(
                     events.clear()
                     let _n = std.sys.Poll.wait(mut poller, mut events, .Some(remaining_ns(step_deadline, now_ns))) catch {
                         e => return .Err("poll wait failed during connect backoff: ${e}"),
+                    }
+                    if std.tasks.scope_cancelled() {
+                        return .Err("video connect cancelled")
                     }
                     let shell_ready = false
                     for ev in events {
@@ -361,6 +926,7 @@ pub fn connect_video_polling_shell(
                         match drain_shell_output_counted(shell_fd, mut shell_buf) {
                             .Ok((true, got_bytes)) => {
                                 if got_bytes {
+                                    woke_on_shell = true
                                     break
                                 }
                             }
@@ -376,7 +942,9 @@ pub fn connect_video_polling_shell(
                 if !shell_open {
                     return .Err("scrcpy-server exited before accepting video connection")
                 }
-                continue(attempt + 1, err_text)
+                let next_attempt = if woke_on_shell { 0 } else { attempt + 1 }
+                continue(next_attempt, err_text)
+                }
             }
         }
     }
@@ -827,6 +1395,81 @@ pub fn run_loopback(
     options: hydraulics.core.Options,
     server_path_arg: Option<str>,
 ) -> u8 needs {
+    std.tasks.Tasks,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.AudioSys,
+    hydraulics.media.native.IoSinkSys,
+    hydraulics.media.native.UsbSys,
+} {
+    if options.raw_stream {
+        std.sys.Stdio.eprintln("[hydraulics] error: --raw-stream is not supported in loopback mode")
+        return 2
+    }
+    if options.no_video && options.no_audio {
+        std.sys.Stdio.eprintln("[hydraulics] error: both video and audio are disabled in loopback mode")
+        return 2
+    }
+
+    if options.direct_usb {
+        match DirectUsbBridge.try_start(options) {
+            .Active(bridge) => {
+                let info = bridge.info()
+                let ep = bridge.endpoint()
+                let stop_h = bridge.stop_handle()
+                let bridge_ch: std.sync.Channel<DirectUsbBridge> = std.sync.Channel.new(1)
+                defer std.sync.Channel.close_drain(move bridge_ch, { move b => b.close() })
+                if bridge_ch.try_send(move bridge) is .Err(err) {
+                    match move err {
+                        .Full { item: b } | .Closed { item: b } => b.close()
+                    }
+                    stop_h.signal_and_release()
+                    std.sys.Stdio.eprintln("[hydraulics] warn: failed handing off Direct USB bridge; falling back to ADB smart-socket")
+                    return run_loopback_on(options, server_path_arg, resolve_adb_endpoint(), .None, "smart-abstract")
+                }
+                write_line("INFO: Direct USB active (serial=${info.serial}, endpoint=${ep.host}:${ep.port}, max_payload=${info.max_payload}, wMaxPacketSize=${info.max_packet_size})")
+                let rc: u8 = scope {
+                    let usb_task = fork {
+                        match try bridge_ch.recv() {
+                            .Ok(b) => b.run()
+                            .Err(_) => {
+                                let ok: Result<(), str> = .Ok(())
+                                ok
+                            }
+                        }
+                    }
+                    defer {
+                        stop_h.signal_and_release()
+                        let joined = std.tasks.Task.join_ok(move usb_task)
+                        if joined is .Err(msg) {
+                            std.sys.Stdio.eprintln("[hydraulics] warn: Direct USB bridge exited with error: $msg")
+                        }
+                    }
+                    run_loopback_on(options, server_path_arg, ep, .Some(info.serial), "direct-usb")
+                }
+                return rc
+            }
+            .Fallback(reason) => {
+                write_line("INFO: Direct USB unavailable ($reason); falling back to ADB smart-socket")
+            }
+        }
+    }
+    run_loopback_on(options, server_path_arg, resolve_adb_endpoint(), .None, "smart-abstract")
+}
+
+priv fn run_loopback_on(
+    options: hydraulics.core.Options,
+    server_path_arg: Option<str>,
+    endpoint: hydraulics.adb.Endpoint,
+    forced_serial: Option<str>,
+    transport_label: str,
+) -> u8 needs {
     std.sys.Net,
     std.sys.Poll,
     std.sys.Env,
@@ -838,15 +1481,6 @@ pub fn run_loopback(
     hydraulics.media.native.AudioSys,
     hydraulics.media.native.IoSinkSys,
 } {
-    if options.raw_stream {
-        std.sys.Stdio.eprintln("[hydraulics] error: --raw-stream is not supported in loopback mode")
-        return 2
-    }
-    if options.no_video && options.no_audio {
-        std.sys.Stdio.eprintln("[hydraulics] error: both video and audio are disabled in loopback mode")
-        return 2
-    }
-
     let recorder = match LiveRecorder.from_options(options) {
         .Ok(r) => move r
         .Err(msg) => {
@@ -856,20 +1490,20 @@ pub fn run_loopback(
     }
     defer recorder.close_quiet()
 
-    probe_direct_usb_fallback(options)
-
-    let endpoint = resolve_adb_endpoint()
-    let serial = match select_device_serial(endpoint, options) {
-        .Ok(s) => s
-        .Err(msg) => {
-            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-            return 1
+    let serial = match forced_serial {
+        .Some(s) => s
+        .None => match select_device_serial(endpoint, options) {
+            .Ok(s) => s
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                return 1
+            }
         }
     }
 
     let skip_push = std.sys.Env.var_non_empty("HYDRAULICS_SKIP_PUSH") == .Some("1")
     if !skip_push {
-        let server_path = match resolve_server_path(server_path_arg) {
+        let server_path = match select_server_jar_path(endpoint, serial, options, server_path_arg) {
             .Ok(p) => p
             .Err(msg) => {
                 std.sys.Stdio.eprintln("[hydraulics] error: $msg")
@@ -971,42 +1605,44 @@ pub fn run_loopback(
     defer if move audio_fd_opt is .Some(afd) {
         std.sys.Net.close_quiet(move afd)
     }
+    let control_fd_opt: Option<std.os.Fd> = .None
+    defer if move control_fd_opt is .Some(cfd) {
+        std.sys.Net.close_quiet(move cfd)
+    }
+    let want_secondary_audio = !options.no_video && !options.no_audio
+    let want_control = !options.no_control
     if !options.no_video {
         if move std.mem.replace(mut video_fd_opt, .Some(move primary_fd)) is .Some(old_v) {
             std.sys.Net.close_quiet(move old_v)
-        }
-        if !options.no_audio {
-            match try hydraulics.adb.smart_open_localabstract(endpoint, serial, socket_name) {
-                .Ok(fd) => {
-                    if move std.mem.replace(mut audio_fd_opt, .Some(move fd)) is .Some(old_a) {
-                        std.sys.Net.close_quiet(move old_a)
-                    }
-                }
-                .Err(e) => {
-                    std.sys.Stdio.eprintln("[hydraulics] error: failed to connect audio socket: ${e}")
-                    return 1
-                }
-            }
         }
     } else {
         if move std.mem.replace(mut audio_fd_opt, .Some(move primary_fd)) is .Some(old_a) {
             std.sys.Net.close_quiet(move old_a)
         }
     }
-
-    let control_fd_opt: Option<std.os.Fd> = if !options.no_control {
-        match try hydraulics.adb.smart_open_localabstract(endpoint, serial, socket_name) {
-            .Ok(fd) => .Some(move fd)
-            .Err(e) => {
-                std.sys.Stdio.eprintln("[hydraulics] error: failed to connect control socket: ${e}")
-                return 1
+    match try hydraulics.adb.smart_open_localabstract_pair(
+        endpoint,
+        serial,
+        socket_name,
+        hydraulics.adb.AbstractPairRequest { first: want_secondary_audio, second: want_control },
+        HANDSHAKE_TIMEOUT_NS,
+    ) {
+        .Ok((sec_audio, ctrl_fd)) => {
+            if move sec_audio is .Some(fd) {
+                if move std.mem.replace(mut audio_fd_opt, .Some(move fd)) is .Some(old_a) {
+                    std.sys.Net.close_quiet(move old_a)
+                }
+            }
+            if move ctrl_fd is .Some(fd) {
+                if move std.mem.replace(mut control_fd_opt, .Some(move fd)) is .Some(old_c) {
+                    std.sys.Net.close_quiet(move old_c)
+                }
             }
         }
-    } else {
-        .None
-    }
-    defer if move control_fd_opt is .Some(cfd) {
-        std.sys.Net.close_quiet(move cfd)
+        .Err(e) => {
+            std.sys.Stdio.eprintln("[hydraulics] error: failed to connect secondary sockets: ${e}")
+            return 1
+        }
     }
 
     let video_open = false
@@ -1220,7 +1856,7 @@ pub fn run_loopback(
                                     serial: serial.clone()
                                     pid
                                     window_title: device_name
-                                    transport: "smart-abstract"
+                                    transport: transport_label.clone()
                                     started_at_ms: wall_ms()
                                     backend: "headless"
                                 }
@@ -1520,7 +2156,7 @@ pub fn run_loopback(
                                     serial: serial.clone()
                                     pid
                                     window_title: device_name
-                                    transport: "smart-abstract"
+                                    transport: transport_label.clone()
                                     started_at_ms: wall_ms()
                                     backend: "headless-audio"
                                 }

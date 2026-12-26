@@ -271,3 +271,105 @@ test "wayland control rejects invalid handle orientation raise and drop path" {
         assert VkWlSys.wl_pop_drop_path(0, mut drop_buf, 0) < 0
     }
 }
+
+test "pipeline cache hardening rejects symlinks fifos perms and corrupt headers" {
+    if !(std.os.target() is .Linux) {
+        return ()
+    }
+    provide { std.sys.Host } {
+        provide { VkWlSys } {
+            let dir = std.r#test.TempDir.with_prefix("hyd_vk_cache_")?
+            let rc: i32 = provide { std.mem.Arena } {
+                let cpath = std.ffi.CStr.from_str(dir.path()) catch {
+                    std.Malformed { .. } => {
+                        std.r#test.TempDir.close_quiet(move dir)
+                        fail VkWlError.ControlFailed
+                    }
+                }
+                VkWlSys.vk_self_test_pipeline_cache(cpath)
+            }
+            std.r#test.TempDir.close(move dir)?
+            assert rc == 0
+        }
+    }
+}
+
+test "wayland map rejects invalid handle and dimensions" {
+    provide { VkWlSys } {
+        let backend: u32 = PRESENT_NONE
+        assert VkWlSys.wl_map(0, c"bad", 320, 240, mut backend) < 0
+        assert backend == PRESENT_NONE
+    }
+    if !(std.os.target() is .Linux) {
+        return ()
+    }
+    provide { std.sys.Host } {
+        if std.sys.Env.var("WAYLAND_DISPLAY").is_none() {
+            return ()
+        }
+        provide { VkWlSys } {
+            let win = WaylandWindow.prepare(true)?
+            defer win.close()
+            let backend: u32 = PRESENT_NONE
+            assert VkWlSys.wl_map(win.handle, c"too-wide", 16385, 240, mut backend) < 0
+            assert VkWlSys.wl_map(win.handle, c"too-tall", 320, 16385, mut backend) < 0
+            let title_blocked = try {
+                win.set_title("unmapped")?
+                false
+            } catch {
+                VkWlError.ControlFailed => true
+                VkWlError.ProbeFailed => false
+                VkWlError.InvalidTitle => false
+                VkWlError.OpenFailed => false
+                VkWlError.DecodeFailed => false
+                VkWlError.NoFrame => false
+                VkWlError.WindowFailed => false
+                VkWlError.PollFailed => false
+                VkWlError.PresentFailed => false
+                VkWlError.ActivationUnavailable => false
+                VkWlError.ActivationTimedOut => false
+            }
+            assert title_blocked
+        }
+    }
+}
+
+test "wayland prepare closes cleanly without map and prewarms persistent pipeline cache" {
+    if !(std.os.target() is .Linux) {
+        return ()
+    }
+    provide { std.sys.Host } {
+        if std.sys.Env.var("WAYLAND_DISPLAY").is_none() {
+            return ()
+        }
+        provide { VkWlSys } {
+            let unused = WaylandWindow.prepare(false)?
+            unused.close()
+
+            let dec = VideoDecoder.open(hydraulics.proto.VIDEO_CODEC_H264, 0)?
+            defer dec.close()
+            let pkt = sample_h264_idr_128x128()
+            let got = dec.decode_packet(pkt.view_of(), 0, false)?
+            assert got.is_some()
+
+            let win = WaylandWindow.prepare(false)?
+            defer win.close()
+            win.map("hydraulics-prewarm", 320, 240)?
+            let pb = win.present_backend()
+            assert pb == PRESENT_VULKAN_WAYLAND || pb == PRESENT_WAYLAND_SHM
+            let pm = win.present_decoder_frame(dec)?
+            assert pm.width == 128
+            assert pm.height == 128
+            assert pm.present_backend == pb
+
+            let win2 = WaylandWindow.prepare(false)?
+            defer win2.close()
+            win2.map("hydraulics-prewarm-2", 320, 240)?
+            let pb2 = win2.present_backend()
+            assert pb2 == PRESENT_VULKAN_WAYLAND || pb2 == PRESENT_WAYLAND_SHM
+            let pm2 = win2.present_decoder_frame(dec)?
+            assert pm2.width == 128
+            assert pm2.height == 128
+        }
+    }
+}

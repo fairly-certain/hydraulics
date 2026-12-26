@@ -23,7 +23,9 @@
 #include <stdlib.h>
 #include <string.h>
 #if defined(__linux__)
+#  include <stdatomic.h>
 #  include <sys/mman.h>
+#  include <sys/stat.h>
 #endif
 #include <time.h>
 #include <unistd.h>
@@ -332,6 +334,9 @@ typedef struct HydVkDevProcs {
     PFN_vkDestroyRenderPass destroy_render_pass;
     PFN_vkCreateGraphicsPipelines create_gfx_pipelines;
     PFN_vkDestroyPipeline destroy_pipeline;
+    PFN_vkCreatePipelineCache create_pipeline_cache;
+    PFN_vkGetPipelineCacheData get_pipeline_cache_data;
+    PFN_vkDestroyPipelineCache destroy_pipeline_cache;
     PFN_vkCreateImageView create_image_view;
     PFN_vkDestroyImageView destroy_image_view;
     PFN_vkCreateFramebuffer create_framebuffer;
@@ -409,6 +414,9 @@ static int hyd_vk_load_dev_procs(PFN_vkGetDeviceProcAddr gdpa, VkDevice dev, Hyd
     HYD_LOAD_OPT(destroy_render_pass, vkDestroyRenderPass)
     HYD_LOAD_OPT(create_gfx_pipelines, vkCreateGraphicsPipelines)
     HYD_LOAD_OPT(destroy_pipeline, vkDestroyPipeline)
+    HYD_LOAD_OPT(create_pipeline_cache, vkCreatePipelineCache)
+    HYD_LOAD_OPT(get_pipeline_cache_data, vkGetPipelineCacheData)
+    HYD_LOAD_OPT(destroy_pipeline_cache, vkDestroyPipelineCache)
     HYD_LOAD_OPT(create_image_view, vkCreateImageView)
     HYD_LOAD_OPT(destroy_image_view, vkDestroyImageView)
     HYD_LOAD_OPT(create_framebuffer, vkCreateFramebuffer)
@@ -3021,6 +3029,12 @@ typedef struct HydDropQueue {
     uint32_t tail;
 } HydDropQueue;
 
+typedef struct HydVkPipeCacheState {
+    int has_loaded;
+    size_t loaded_size;
+    uint64_t loaded_hash;
+} HydVkPipeCacheState;
+
 typedef struct HydWaylandWin {
     struct wl_display *display;
     struct wl_registry *registry;
@@ -3038,7 +3052,10 @@ typedef struct HydWaylandWin {
     struct wl_surface *surface;
     struct libdecor *decor;
     struct libdecor_frame *decor_frame;
+    int borderless;
+    int mapped;
     int decor_configured;
+    int xdg_configured;
     struct xdg_surface *xdg_surface;
     struct xdg_toplevel *xdg_toplevel;
     struct wp_viewport *viewport;
@@ -3134,6 +3151,8 @@ typedef struct HydWaylandWin {
     VkPipelineLayout vk_nv12_pl;
     VkDescriptorPool vk_nv12_dp;
     VkPipeline vk_nv12_pipe;
+    VkPipelineCache vk_pipe_cache;
+    HydVkPipeCacheState vk_pipe_cache_state;
 
     VkCommandPool vk_cmd_pool;
     VkCommandBuffer vk_cmd[HYD_VK_MAX_FRAMES];
@@ -3378,6 +3397,7 @@ static void on_xdg_surface_configure(void *data, struct xdg_surface *xs, uint32_
     HydWaylandWin *w = (HydWaylandWin *)data;
     xdg_surface_ack_configure(xs, serial);
     w->configured = 1;
+    w->xdg_configured = 1;
     if (w->pending_w > 0 && w->pending_h > 0 &&
         (w->pending_w != w->width || w->pending_h != w->height)) {
         w->width = w->pending_w;
@@ -3472,8 +3492,25 @@ static void on_decor_frame_configure(
     }
     int cw = 0;
     int ch = 0;
-    if (!g_ld.configuration_get_content_size(config, frame, &cw, &ch) ||
-        cw <= 0 || ch <= 0) {
+    int got_size = (g_ld.configuration_get_content_size(config, frame, &cw, &ch) &&
+                    cw > 0 && ch > 0);
+    if (!w->mapped && (w->width == 0u || w->height == 0u)) {
+        int commit_w = got_size ? cw : 160;
+        int commit_h = got_size ? ch : 160;
+        if (commit_w < 1) commit_w = 1;
+        if (commit_h < 1) commit_h = 1;
+        if ((uint32_t)commit_w > HYD_MAX_DIM) commit_w = (int)HYD_MAX_DIM;
+        if ((uint32_t)commit_h > HYD_MAX_DIM) commit_h = (int)HYD_MAX_DIM;
+        w->configured = 1;
+        w->decor_configured = 1;
+        struct libdecor_state *state = g_ld.state_new(commit_w, commit_h);
+        if (state != NULL) {
+            g_ld.frame_commit(frame, state, config);
+            g_ld.state_free(state);
+        }
+        return;
+    }
+    if (!got_size) {
         cw = (int)w->width;
         ch = (int)w->height;
     }
@@ -4800,6 +4837,603 @@ static void hyd_vk_write_nv12_desc(HydWaylandWin *w, uint32_t slot) {
     w->vk_dp.update_desc_sets(w->vk_dev, 2, writes, 0, NULL);
 }
 
+#define HYD_VK_PIPE_CACHE_MIN_BYTES 16u
+#define HYD_VK_PIPE_CACHE_MAX_BYTES (16u * 1024u * 1024u)
+#define HYD_VK_PIPE_CACHE_FILE_NAME "vk-pipeline.cache"
+
+static _Atomic uint32_t g_pipe_cache_tmp_seq = 0u;
+
+static uint32_t hyd_read_le32(const uint8_t *p) {
+    return ((uint32_t)p[0]) |
+           ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static void hyd_write_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static uint64_t hyd_fnv1a_64(const uint8_t *data, size_t len) {
+    uint64_t h = 14695981039346656037ull;
+    for (size_t i = 0u; i < len; i++) {
+        h ^= (uint64_t)data[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+static int hyd_vk_pipe_cache_header_valid(const uint8_t *data, size_t len) {
+    if (data == NULL || len < HYD_VK_PIPE_CACHE_MIN_BYTES || len > HYD_VK_PIPE_CACHE_MAX_BYTES) {
+        return 0;
+    }
+    uint32_t header_size = hyd_read_le32(data);
+    uint32_t header_version = hyd_read_le32(data + 4u);
+    if (header_size < HYD_VK_PIPE_CACHE_MIN_BYTES || (size_t)header_size > len) {
+        return 0;
+    }
+    if (header_version != (uint32_t)VK_PIPELINE_CACHE_HEADER_VERSION_ONE) {
+        return 0;
+    }
+    return 1;
+}
+
+static int hyd_vk_pipe_cache_paths(
+    char *parent_buf,
+    size_t parent_cap,
+    char *dir_buf,
+    size_t dir_cap,
+    char *file_buf,
+    size_t file_cap) {
+    const char *xdg = getenv("XDG_CACHE_HOME");
+    const char *home = getenv("HOME");
+    const char *base = NULL;
+    int append_dot_cache = 0;
+
+    if (xdg != NULL && xdg[0] == '/') {
+        base = xdg;
+    } else if (home != NULL && home[0] == '/') {
+        base = home;
+        append_dot_cache = 1;
+    } else {
+        return 0;
+    }
+
+    size_t blen = strlen(base);
+    while (blen > 1u && base[blen - 1u] == '/') {
+        blen--;
+    }
+
+    int n = 0;
+    if (append_dot_cache) {
+        if (blen == 1u) {
+            n = snprintf(parent_buf, parent_cap, "/.cache");
+        } else {
+            n = snprintf(parent_buf, parent_cap, "%.*s/.cache", (int)blen, base);
+        }
+    } else {
+        n = snprintf(parent_buf, parent_cap, "%.*s", (int)blen, base);
+    }
+    if (n <= 0 || (size_t)n >= parent_cap) {
+        return 0;
+    }
+
+    if (parent_buf[0] == '/' && parent_buf[1] == '\0') {
+        n = snprintf(dir_buf, dir_cap, "/hydraulics");
+    } else {
+        n = snprintf(dir_buf, dir_cap, "%s/hydraulics", parent_buf);
+    }
+    if (n <= 0 || (size_t)n >= dir_cap) {
+        return 0;
+    }
+
+    n = snprintf(file_buf, file_cap, "%s/vk-pipeline.cache", dir_buf);
+    if (n <= 0 || (size_t)n >= file_cap) {
+        return 0;
+    }
+    return 1;
+}
+
+static int hyd_mkdir_p_0700(const char *path) {
+    if (path == NULL || path[0] != '/') {
+        return 0;
+    }
+    char buf[PATH_MAX];
+    size_t len = strlen(path);
+    if (len == 0u || len >= sizeof(buf)) {
+        return 0;
+    }
+    memcpy(buf, path, len + 1u);
+    while (len > 1u && buf[len - 1u] == '/') {
+        buf[--len] = '\0';
+    }
+    for (size_t i = 1u; i < len; i++) {
+        if (buf[i] == '/') {
+            buf[i] = '\0';
+            if (mkdir(buf, 0700) != 0 && errno != EEXIST) {
+                return 0;
+            }
+            buf[i] = '/';
+        }
+    }
+    if (mkdir(buf, 0700) != 0 && errno != EEXIST) {
+        return 0;
+    }
+    return 1;
+}
+
+static int hyd_open_verified_cache_dir(const char *dir_path) {
+    if (dir_path == NULL || dir_path[0] != '/') {
+        return -1;
+    }
+    int dir_fd = open(dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir_fd < 0) {
+        return -1;
+    }
+    struct stat st;
+    if (fstat(dir_fd, &st) != 0 ||
+        !S_ISDIR(st.st_mode) ||
+        st.st_uid != geteuid() ||
+        (st.st_mode & 0077) != 0) {
+        close(dir_fd);
+        return -1;
+    }
+    return dir_fd;
+}
+
+static int hyd_vk_load_pipeline_cache_from_dir(
+    const char *dir_path,
+    uint8_t **out_data,
+    size_t *out_len) {
+    *out_data = NULL;
+    *out_len = 0u;
+    int dir_fd = hyd_open_verified_cache_dir(dir_path);
+    if (dir_fd < 0) {
+        return 0;
+    }
+    int fd = openat(
+        dir_fd, HYD_VK_PIPE_CACHE_FILE_NAME,
+        O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    close(dir_fd);
+    if (fd < 0) {
+        return 0;
+    }
+    struct stat fst;
+    if (fstat(fd, &fst) != 0 ||
+        !S_ISREG(fst.st_mode) ||
+        fst.st_uid != geteuid() ||
+        fst.st_size < (off_t)HYD_VK_PIPE_CACHE_MIN_BYTES ||
+        (uint64_t)fst.st_size > (uint64_t)HYD_VK_PIPE_CACHE_MAX_BYTES) {
+        close(fd);
+        return 0;
+    }
+    size_t want = (size_t)fst.st_size;
+    uint8_t *buf = (uint8_t *)malloc(want);
+    if (buf == NULL) {
+        close(fd);
+        return 0;
+    }
+    size_t got = 0u;
+    int ok = 1;
+    while (got < want) {
+        ssize_t r = read(fd, buf + got, want - got);
+        if (r > 0) {
+            got += (size_t)r;
+        } else if (r < 0 && errno == EINTR) {
+            continue;
+        } else {
+            ok = 0;
+            break;
+        }
+    }
+    close(fd);
+    if (!ok || got != want || !hyd_vk_pipe_cache_header_valid(buf, want)) {
+        free(buf);
+        return 0;
+    }
+    *out_data = buf;
+    *out_len = want;
+    return 1;
+}
+
+/* Returns 1 if written atomically, 0 if unchanged, -1 if rejected/failed. */
+static int hyd_vk_save_pipeline_cache_blob(
+    const char *parent_path,
+    const char *dir_path,
+    const uint8_t *data,
+    size_t data_len,
+    HydVkPipeCacheState *state) {
+    if (!hyd_vk_pipe_cache_header_valid(data, data_len)) {
+        return -1;
+    }
+    uint64_t hash = hyd_fnv1a_64(data, data_len);
+    if (state != NULL && state->has_loaded &&
+        data_len == state->loaded_size &&
+        hash == state->loaded_hash) {
+        return 0;
+    }
+    if (parent_path != NULL && parent_path[0] != '\0') {
+        if (!hyd_mkdir_p_0700(parent_path)) {
+            return -1;
+        }
+    }
+    if (dir_path == NULL || dir_path[0] != '/') {
+        return -1;
+    }
+    if (mkdir(dir_path, 0700) != 0 && errno != EEXIST) {
+        return -1;
+    }
+    int dir_fd = hyd_open_verified_cache_dir(dir_path);
+    if (dir_fd < 0) {
+        return -1;
+    }
+
+    int fd = -1;
+    char tmp_name[128];
+    for (uint32_t attempt = 0u; attempt < 32u; attempt++) {
+        uint32_t seq = atomic_fetch_add_explicit(&g_pipe_cache_tmp_seq, 1u, memory_order_relaxed);
+        int tn = snprintf(
+            tmp_name, sizeof(tmp_name),
+            ".vk-pipeline.cache.tmp.%lu.%llu.%u",
+            (unsigned long)getpid(),
+            (unsigned long long)hyd_now_us(),
+            (unsigned int)seq);
+        if (tn <= 0 || (size_t)tn >= sizeof(tmp_name)) {
+            close(dir_fd);
+            return -1;
+        }
+        fd = openat(
+            dir_fd, tmp_name,
+            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+            0600);
+        if (fd >= 0) {
+            break;
+        }
+        if (errno != EEXIST) {
+            close(dir_fd);
+            return -1;
+        }
+    }
+    if (fd < 0) {
+        close(dir_fd);
+        return -1;
+    }
+
+    int ok = (fchmod(fd, 0600) == 0);
+    size_t off = 0u;
+    while (ok && off < data_len) {
+        ssize_t n = write(fd, data + off, data_len - off);
+        if (n > 0) {
+            off += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            ok = 0;
+        }
+    }
+    if (close(fd) != 0) {
+        ok = 0;
+    }
+    if (!ok || renameat(dir_fd, tmp_name, dir_fd, HYD_VK_PIPE_CACHE_FILE_NAME) != 0) {
+        (void)unlinkat(dir_fd, tmp_name, 0);
+        close(dir_fd);
+        return -1;
+    }
+    close(dir_fd);
+    if (state != NULL) {
+        state->has_loaded = 1;
+        state->loaded_size = data_len;
+        state->loaded_hash = hash;
+    }
+    return 1;
+}
+
+static void hyd_vk_init_pipeline_cache(HydWaylandWin *w) {
+    if (w->vk_dev == VK_NULL_HANDLE || w->vk_dp.create_pipeline_cache == NULL) {
+        return;
+    }
+    if (w->vk_pipe_cache != VK_NULL_HANDLE) {
+        return;
+    }
+    memset(&w->vk_pipe_cache_state, 0, sizeof(w->vk_pipe_cache_state));
+
+    uint8_t *data_buf = NULL;
+    size_t data_len = 0u;
+    char parent_path[PATH_MAX];
+    char dir_path[PATH_MAX];
+    char file_path[PATH_MAX];
+    if (hyd_vk_pipe_cache_paths(
+            parent_path, sizeof(parent_path),
+            dir_path, sizeof(dir_path),
+            file_path, sizeof(file_path))) {
+        (void)hyd_vk_load_pipeline_cache_from_dir(dir_path, &data_buf, &data_len);
+    }
+
+    VkPipelineCacheCreateInfo pcci = {0};
+    pcci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+    pcci.initialDataSize = data_len;
+    pcci.pInitialData = data_buf;
+    VkResult res = w->vk_dp.create_pipeline_cache(w->vk_dev, &pcci, NULL, &w->vk_pipe_cache);
+    if (res == VK_SUCCESS) {
+        if (data_buf != NULL && data_len > 0u) {
+            w->vk_pipe_cache_state.has_loaded = 1;
+            w->vk_pipe_cache_state.loaded_size = data_len;
+            w->vk_pipe_cache_state.loaded_hash = hyd_fnv1a_64(data_buf, data_len);
+        }
+    } else if (data_len > 0u) {
+        pcci.initialDataSize = 0u;
+        pcci.pInitialData = NULL;
+        if (w->vk_dp.create_pipeline_cache(w->vk_dev, &pcci, NULL, &w->vk_pipe_cache) != VK_SUCCESS) {
+            w->vk_pipe_cache = VK_NULL_HANDLE;
+        }
+        memset(&w->vk_pipe_cache_state, 0, sizeof(w->vk_pipe_cache_state));
+    } else {
+        w->vk_pipe_cache = VK_NULL_HANDLE;
+    }
+    free(data_buf);
+}
+
+static void hyd_vk_save_pipeline_cache(HydWaylandWin *w) {
+    if (w->vk_dev == VK_NULL_HANDLE || w->vk_pipe_cache == VK_NULL_HANDLE ||
+        w->vk_dp.get_pipeline_cache_data == NULL) {
+        return;
+    }
+    size_t cache_size = 0u;
+    if (w->vk_dp.get_pipeline_cache_data(w->vk_dev, w->vk_pipe_cache, &cache_size, NULL) != VK_SUCCESS ||
+        cache_size < HYD_VK_PIPE_CACHE_MIN_BYTES || cache_size > HYD_VK_PIPE_CACHE_MAX_BYTES) {
+        return;
+    }
+
+    char parent_path[PATH_MAX];
+    char dir_path[PATH_MAX];
+    char file_path[PATH_MAX];
+    if (!hyd_vk_pipe_cache_paths(
+            parent_path, sizeof(parent_path),
+            dir_path, sizeof(dir_path),
+            file_path, sizeof(file_path))) {
+        return;
+    }
+
+    uint8_t *data = (uint8_t *)malloc(cache_size);
+    if (data == NULL) {
+        return;
+    }
+    size_t written_size = cache_size;
+    if (w->vk_dp.get_pipeline_cache_data(w->vk_dev, w->vk_pipe_cache, &written_size, data) == VK_SUCCESS &&
+        written_size >= HYD_VK_PIPE_CACHE_MIN_BYTES && written_size <= cache_size) {
+        (void)hyd_vk_save_pipeline_cache_blob(
+            parent_path, dir_path, data, written_size, &w->vk_pipe_cache_state);
+    }
+    free(data);
+}
+
+static int hyd_write_raw_file_0600(const char *path, const uint8_t *data, size_t len) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return 0;
+    }
+    int ok = (fchmod(fd, 0600) == 0);
+    size_t off = 0u;
+    while (ok && off < len) {
+        ssize_t n = write(fd, data + off, len - off);
+        if (n > 0) {
+            off += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            ok = 0;
+        }
+    }
+    if (close(fd) != 0) {
+        ok = 0;
+    }
+    return ok;
+}
+
+int32_t hyd_vk_self_test_pipeline_cache(const char *tmp_dir) {
+    if (tmp_dir == NULL || tmp_dir[0] != '/') {
+        return -1;
+    }
+    size_t tlen = strlen(tmp_dir);
+    while (tlen > 1u && tmp_dir[tlen - 1u] == '/') {
+        tlen--;
+    }
+
+    char ok_parent[PATH_MAX], ok_dir[PATH_MAX], ok_file[PATH_MAX];
+    char perm_parent[PATH_MAX], perm_dir[PATH_MAX], perm_file[PATH_MAX];
+    char sym_parent[PATH_MAX], sym_dir[PATH_MAX];
+    char fifo_parent[PATH_MAX], fifo_dir[PATH_MAX], fifo_file[PATH_MAX];
+
+    if (snprintf(ok_parent, sizeof(ok_parent), "%.*s/case_ok", (int)tlen, tmp_dir) <= 0 ||
+        snprintf(ok_dir, sizeof(ok_dir), "%s/hydraulics", ok_parent) <= 0 ||
+        snprintf(ok_file, sizeof(ok_file), "%s/%s", ok_dir, HYD_VK_PIPE_CACHE_FILE_NAME) <= 0 ||
+        snprintf(perm_parent, sizeof(perm_parent), "%.*s/case_perm", (int)tlen, tmp_dir) <= 0 ||
+        snprintf(perm_dir, sizeof(perm_dir), "%s/hydraulics", perm_parent) <= 0 ||
+        snprintf(perm_file, sizeof(perm_file), "%s/%s", perm_dir, HYD_VK_PIPE_CACHE_FILE_NAME) <= 0 ||
+        snprintf(sym_parent, sizeof(sym_parent), "%.*s/case_sym", (int)tlen, tmp_dir) <= 0 ||
+        snprintf(sym_dir, sizeof(sym_dir), "%s/hydraulics", sym_parent) <= 0 ||
+        snprintf(fifo_parent, sizeof(fifo_parent), "%.*s/case_fifo", (int)tlen, tmp_dir) <= 0 ||
+        snprintf(fifo_dir, sizeof(fifo_dir), "%s/hydraulics", fifo_parent) <= 0 ||
+        snprintf(fifo_file, sizeof(fifo_file), "%s/%s", fifo_dir, HYD_VK_PIPE_CACHE_FILE_NAME) <= 0) {
+        return -2;
+    }
+
+    int32_t rc = 0;
+    uint8_t *loaded = NULL;
+    size_t loaded_len = 0u;
+    HydVkPipeCacheState state = {0};
+
+    uint8_t blob1[48];
+    uint8_t blob2[48];
+    uint8_t corrupt[48];
+    memset(blob1, 0, sizeof(blob1));
+    hyd_write_le32(blob1, 32u);
+    hyd_write_le32(blob1 + 4u, (uint32_t)VK_PIPELINE_CACHE_HEADER_VERSION_ONE);
+    for (size_t i = 8u; i < sizeof(blob1); i++) {
+        blob1[i] = (uint8_t)(0x20u + i);
+    }
+    memcpy(blob2, blob1, sizeof(blob2));
+    blob2[40] ^= 0x5Au;
+
+    /* 1. Missing cache loads empty cleanly. */
+    if (hyd_vk_load_pipeline_cache_from_dir(ok_dir, &loaded, &loaded_len) != 0 ||
+        loaded != NULL || loaded_len != 0u) {
+        rc = -10;
+        goto cleanup;
+    }
+
+    /* 2. Save valid header + payload -> 0700 dir, 0600 file, reloads exact bytes. */
+    if (hyd_vk_save_pipeline_cache_blob(ok_parent, ok_dir, blob1, sizeof(blob1), &state) != 1) {
+        rc = -20;
+        goto cleanup;
+    }
+    struct stat st;
+    if (lstat(ok_dir, &st) != 0 || !S_ISDIR(st.st_mode) || (st.st_mode & 0777) != 0700) {
+        rc = -21;
+        goto cleanup;
+    }
+    if (lstat(ok_file, &st) != 0 || !S_ISREG(st.st_mode) || (st.st_mode & 0777) != 0600) {
+        rc = -22;
+        goto cleanup;
+    }
+    if (hyd_vk_save_pipeline_cache_blob(ok_parent, ok_dir, blob1, sizeof(blob1), &state) != 0) {
+        rc = -23;
+        goto cleanup;
+    }
+    if (hyd_vk_load_pipeline_cache_from_dir(ok_dir, &loaded, &loaded_len) != 1 ||
+        loaded == NULL || loaded_len != sizeof(blob1) ||
+        memcmp(loaded, blob1, sizeof(blob1)) != 0) {
+        rc = -24;
+        goto cleanup;
+    }
+    free(loaded);
+    loaded = NULL;
+    loaded_len = 0u;
+
+    /* 3. Equal-size content update overwrites atomically. */
+    if (hyd_vk_save_pipeline_cache_blob(ok_parent, ok_dir, blob2, sizeof(blob2), &state) != 1) {
+        rc = -30;
+        goto cleanup;
+    }
+    if (hyd_vk_load_pipeline_cache_from_dir(ok_dir, &loaded, &loaded_len) != 1 ||
+        loaded == NULL || loaded_len != sizeof(blob2) ||
+        memcmp(loaded, blob2, sizeof(blob2)) != 0) {
+        rc = -31;
+        goto cleanup;
+    }
+    free(loaded);
+    loaded = NULL;
+    loaded_len = 0u;
+
+    /* 4. Corrupt headers (bad version, small/large headerSize, short file) rejected and replaced. */
+    memcpy(corrupt, blob1, sizeof(corrupt));
+    hyd_write_le32(corrupt + 4u, 99u);
+    if (!hyd_write_raw_file_0600(ok_file, corrupt, sizeof(corrupt))) {
+        rc = -40;
+        goto cleanup;
+    }
+    memset(&state, 0, sizeof(state));
+    if (hyd_vk_load_pipeline_cache_from_dir(ok_dir, &loaded, &loaded_len) != 0 ||
+        loaded != NULL || loaded_len != 0u) {
+        rc = -41;
+        goto cleanup;
+    }
+    memcpy(corrupt, blob1, sizeof(corrupt));
+    hyd_write_le32(corrupt, 8u);
+    if (!hyd_write_raw_file_0600(ok_file, corrupt, sizeof(corrupt)) ||
+        hyd_vk_load_pipeline_cache_from_dir(ok_dir, &loaded, &loaded_len) != 0) {
+        rc = -42;
+        goto cleanup;
+    }
+    memcpy(corrupt, blob1, sizeof(corrupt));
+    hyd_write_le32(corrupt, 999u);
+    if (!hyd_write_raw_file_0600(ok_file, corrupt, sizeof(corrupt)) ||
+        hyd_vk_load_pipeline_cache_from_dir(ok_dir, &loaded, &loaded_len) != 0) {
+        rc = -43;
+        goto cleanup;
+    }
+    if (!hyd_write_raw_file_0600(ok_file, blob1, 12u) ||
+        hyd_vk_load_pipeline_cache_from_dir(ok_dir, &loaded, &loaded_len) != 0) {
+        rc = -44;
+        goto cleanup;
+    }
+    if (!hyd_write_raw_file_0600(ok_file, corrupt, sizeof(corrupt))) {
+        rc = -45;
+        goto cleanup;
+    }
+    if (hyd_vk_save_pipeline_cache_blob(ok_parent, ok_dir, blob1, sizeof(blob1), &state) != 1) {
+        rc = -46;
+        goto cleanup;
+    }
+    if (hyd_vk_load_pipeline_cache_from_dir(ok_dir, &loaded, &loaded_len) != 1 ||
+        loaded == NULL || loaded_len != sizeof(blob1) ||
+        memcmp(loaded, blob1, sizeof(blob1)) != 0) {
+        rc = -47;
+        goto cleanup;
+    }
+    free(loaded);
+    loaded = NULL;
+    loaded_len = 0u;
+
+    /* 5. Group/world-accessible directory refused cleanly. */
+    if (!hyd_mkdir_p_0700(perm_parent) ||
+        mkdir(perm_dir, 0700) != 0 ||
+        chmod(perm_dir, 0755) != 0 ||
+        !hyd_write_raw_file_0600(perm_file, blob1, sizeof(blob1))) {
+        rc = -50;
+        goto cleanup;
+    }
+    memset(&state, 0, sizeof(state));
+    if (hyd_vk_load_pipeline_cache_from_dir(perm_dir, &loaded, &loaded_len) != 0 ||
+        hyd_vk_save_pipeline_cache_blob(perm_parent, perm_dir, blob2, sizeof(blob2), &state) >= 0) {
+        rc = -51;
+        goto cleanup;
+    }
+
+    /* 6. Symlink directory refused cleanly. */
+    if (!hyd_mkdir_p_0700(sym_parent) || symlink(ok_dir, sym_dir) != 0) {
+        rc = -60;
+        goto cleanup;
+    }
+    memset(&state, 0, sizeof(state));
+    if (hyd_vk_load_pipeline_cache_from_dir(sym_dir, &loaded, &loaded_len) != 0 ||
+        hyd_vk_save_pipeline_cache_blob(sym_parent, sym_dir, blob2, sizeof(blob2), &state) >= 0) {
+        rc = -61;
+        goto cleanup;
+    }
+
+    /* 7. Named FIFO at cache path fails immediately without hanging. */
+    if (!hyd_mkdir_p_0700(fifo_parent) ||
+        mkdir(fifo_dir, 0700) != 0 ||
+        mkfifo(fifo_file, 0600) != 0) {
+        rc = -70;
+        goto cleanup;
+    }
+    if (hyd_vk_load_pipeline_cache_from_dir(fifo_dir, &loaded, &loaded_len) != 0 ||
+        loaded != NULL || loaded_len != 0u) {
+        rc = -71;
+        goto cleanup;
+    }
+
+cleanup:
+    free(loaded);
+    (void)unlink(fifo_file);
+    (void)rmdir(fifo_dir);
+    (void)rmdir(fifo_parent);
+    (void)unlink(sym_dir);
+    (void)rmdir(sym_parent);
+    (void)unlink(perm_file);
+    (void)rmdir(perm_dir);
+    (void)rmdir(perm_parent);
+    (void)unlink(ok_file);
+    (void)rmdir(ok_dir);
+    (void)rmdir(ok_parent);
+    return rc;
+}
+
 static void hyd_vk_destroy(HydWaylandWin *w) {
     if (w->vk_dev != VK_NULL_HANDLE) {
         hyd_vk_device_wait_idle(w);
@@ -4813,6 +5447,11 @@ static void hyd_vk_destroy(HydWaylandWin *w) {
         }
         hyd_vk_destroy_swapchain(w);
         hyd_vk_destroy_nv12_pipeline(w);
+        if (w->vk_pipe_cache != VK_NULL_HANDLE && w->vk_dp.destroy_pipeline_cache != NULL) {
+            w->vk_dp.destroy_pipeline_cache(w->vk_dev, w->vk_pipe_cache, NULL);
+            w->vk_pipe_cache = VK_NULL_HANDLE;
+        }
+        memset(&w->vk_pipe_cache_state, 0, sizeof(w->vk_pipe_cache_state));
         for (uint32_t i = 0; i < HYD_VK_MAX_FRAMES; i++) {
             if (w->vk_fences[i] != VK_NULL_HANDLE && w->vk_dp.destroy_fence != NULL) {
                 w->vk_dp.destroy_fence(w->vk_dev, w->vk_fences[i], NULL);
@@ -5063,7 +5702,7 @@ static int hyd_vk_ensure_nv12_pipeline(HydWaylandWin *w) {
     gpci.subpass = 0;
 
     VkResult pr = w->vk_dp.create_gfx_pipelines(
-        w->vk_dev, VK_NULL_HANDLE, 1, &gpci, NULL, &w->vk_nv12_pipe);
+        w->vk_dev, w->vk_pipe_cache, 1, &gpci, NULL, &w->vk_nv12_pipe);
     w->vk_dp.destroy_shader_module(w->vk_dev, fs_mod, NULL);
     w->vk_dp.destroy_shader_module(w->vk_dev, vs_mod, NULL);
     if (pr != VK_SUCCESS) {
@@ -5071,6 +5710,7 @@ static int hyd_vk_ensure_nv12_pipeline(HydWaylandWin *w) {
         return 0;
     }
 
+    hyd_vk_save_pipeline_cache(w);
     w->vk_nv12_ready = 1;
     for (uint32_t i = 0; i < HYD_VK_MAX_FRAMES; i++) {
         if (w->vk_nv12_y_view[i] != VK_NULL_HANDLE &&
@@ -5089,12 +5729,7 @@ static uint32_t hyd_wl_scaled_dim(const HydWaylandWin *w, uint32_t logical) {
     return scaled > 0 ? (uint32_t)scaled : 1u;
 }
 
-static int hyd_vk_create_swapchain(HydWaylandWin *w) {
-    VkSurfaceCapabilitiesKHR caps;
-    if (w->vk_ip.get_surface_caps(w->vk_phys, w->vk_surface, &caps) != VK_SUCCESS) {
-        return 0;
-    }
-
+static int hyd_vk_choose_surface_format(HydWaylandWin *w, VkSurfaceFormatKHR *out_fmt) {
     uint32_t fmt_count = 0;
     if (w->vk_ip.get_surface_formats(w->vk_phys, w->vk_surface, &fmt_count, NULL) != VK_SUCCESS ||
         fmt_count == 0) {
@@ -5115,6 +5750,20 @@ static int hyd_vk_create_swapchain(HydWaylandWin *w) {
         }
     }
     free(fmts);
+    *out_fmt = chosen;
+    return 1;
+}
+
+static int hyd_vk_create_swapchain(HydWaylandWin *w) {
+    VkSurfaceCapabilitiesKHR caps;
+    if (w->vk_ip.get_surface_caps(w->vk_phys, w->vk_surface, &caps) != VK_SUCCESS) {
+        return 0;
+    }
+
+    VkSurfaceFormatKHR chosen = {0};
+    if (!hyd_vk_choose_surface_format(w, &chosen)) {
+        return 0;
+    }
 
     uint32_t pm_count = 0;
     VkPresentModeKHR pm = VK_PRESENT_MODE_FIFO_KHR;
@@ -5304,7 +5953,7 @@ static int hyd_vk_create_swapchain(HydWaylandWin *w) {
     return 1;
 }
 
-static int hyd_vk_init_sync_and_swapchain(HydWaylandWin *w) {
+static int hyd_vk_init_sync_and_prewarm(HydWaylandWin *w) {
     VkCommandPoolCreateInfo cpci = {0};
     cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
     cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -5335,10 +5984,22 @@ static int hyd_vk_init_sync_and_swapchain(HydWaylandWin *w) {
         }
     }
 
-    return hyd_vk_create_swapchain(w);
+    hyd_vk_init_pipeline_cache(w);
+
+    VkSurfaceFormatKHR chosen = {0};
+    if (hyd_vk_choose_surface_format(w, &chosen)) {
+        w->vk_sc_format = chosen.format;
+        VkSurfaceCapabilitiesKHR caps;
+        if (w->vk_ip.get_surface_caps(w->vk_phys, w->vk_surface, &caps) != VK_SUCCESS ||
+            (caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0) {
+            w->vk_can_render = 1;
+            (void)hyd_vk_ensure_nv12_pipeline(w);
+        }
+    }
+    return 1;
 }
 
-static int hyd_vk_init_for_wayland(HydWaylandWin *w) {
+static int hyd_vk_init_for_wayland_premap(HydWaylandWin *w) {
     if (hyd_vk_shared_acquire(0, 1)) {
         w->vk_inst = g_vk_shared.inst;
         w->vk_ip = g_vk_shared.ip;
@@ -5358,7 +6019,7 @@ static int hyd_vk_init_for_wayland(HydWaylandWin *w) {
         if (w->vk_ip.create_wl_surface(w->vk_inst, &wci, NULL, &w->vk_surface) == VK_SUCCESS &&
             w->vk_ip.get_surface_support(w->vk_phys, w->vk_gfx_family, w->vk_surface, &present_ok) == VK_SUCCESS &&
             present_ok &&
-            hyd_vk_init_sync_and_swapchain(w)) {
+            hyd_vk_init_sync_and_prewarm(w)) {
             return 1;
         }
         hyd_vk_destroy(w);
@@ -5518,7 +6179,7 @@ static int hyd_vk_init_for_wayland(HydWaylandWin *w) {
     }
     w->vk_dp.get_device_queue(w->vk_dev, best_qf, 0, &w->vk_queue);
 
-    if (!hyd_vk_init_sync_and_swapchain(w)) {
+    if (!hyd_vk_init_sync_and_prewarm(w)) {
         hyd_vk_destroy(w);
         return 0;
     }
@@ -6450,17 +7111,11 @@ static int hyd_wl_present_shm(HydWaylandWin *w, HydVideoDecoder *dec) {
     return 0;
 }
 
-uint64_t hyd_wl_open_ex(
-    const char *title,
-    uint32_t width,
-    uint32_t height,
+uint64_t hyd_wl_prepare_ex(
     int32_t borderless,
     uint32_t *out_present_backend) {
     if (out_present_backend != NULL) {
         *out_present_backend = HYD_PRESENT_NONE;
-    }
-    if (width > HYD_MAX_DIM || height > HYD_MAX_DIM) {
-        return 0;
     }
     HydWaylandWin *w = (HydWaylandWin *)calloc(1, sizeof(*w));
     if (w == NULL) {
@@ -6468,9 +7123,9 @@ uint64_t hyd_wl_open_ex(
     }
     w->shm_bufs[0].fd = -1;
     w->shm_bufs[1].fd = -1;
-    w->width = width > 0 ? width : 640u;
-    w->height = height > 0 ? height : 360u;
     w->scale_120 = 120u;
+    w->borderless = borderless ? 1 : 0;
+    w->mapped = 0;
 
     w->xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
 
@@ -6506,7 +7161,6 @@ uint64_t hyd_wl_open_ex(
     }
     if (w->viewporter != NULL) {
         w->viewport = wp_viewporter_get_viewport(w->viewporter, w->surface);
-        hyd_wl_update_viewport(w);
     }
     if (w->frac_scale_mgr != NULL) {
         w->frac_scale = wp_fractional_scale_manager_v1_get_fractional_scale(
@@ -6516,54 +7170,51 @@ uint64_t hyd_wl_open_ex(
         }
     }
 
-    if (!borderless && hyd_libdecor_load()) {
+    if (!w->borderless && hyd_libdecor_load()) {
         w->decor = g_ld.new_ctx(w->display, &g_decor_iface);
         if (w->decor != NULL) {
             w->decor_frame = g_ld.decorate(w->decor, w->surface, &g_decor_frame_iface, w);
-            if (w->decor_frame == NULL) {
+            if (w->decor_frame != NULL) {
+                g_ld.frame_set_app_id(w->decor_frame, "hydraulics");
+                g_ld.frame_set_title(w->decor_frame, "hydraulics");
+                g_ld.frame_map(w->decor_frame);
+                wl_display_flush(w->display);
+                /* Drive libdecor-gtk's initial configure/theme init now so it
+                 * overlaps with Android ART boot while keeping the surface
+                 * unmapped (no buffer attached) until the first Vulkan present. */
+                uint64_t cfg_deadline = hyd_now_us() + 200000ull;
+                while (!w->decor_configured && hyd_now_us() < cfg_deadline) {
+                    int dr = g_ld.dispatch(w->decor, 10);
+                    if (dr < 0 && dr != -EINTR) {
+                        break;
+                    }
+                }
+            } else {
                 g_ld.unref(w->decor);
                 w->decor = NULL;
             }
         }
     }
 
-    if (w->decor_frame != NULL) {
-        g_ld.frame_set_app_id(w->decor_frame, "hydraulics");
-        g_ld.frame_set_title(w->decor_frame, title != NULL ? title : "hydraulics");
-        int min_w = w->width < 160u ? (int)w->width : 160;
-        int min_h = w->height < 160u ? (int)w->height : 160;
-        g_ld.frame_set_min_content_size(w->decor_frame, min_w, min_h);
-        g_ld.frame_map(w->decor_frame);
-
-        uint64_t deadline = hyd_now_us() + 200000ull;
-        while (!w->decor_configured && hyd_now_us() < deadline) {
-            int dr = g_ld.dispatch(w->decor, 10);
-            if (dr < 0 && dr != -EINTR) {
-                break;
+    if (w->decor_frame == NULL) {
+        w->xdg_surface = xdg_wm_base_get_xdg_surface(w->wm_base, w->surface);
+        if (w->xdg_surface != NULL) {
+            xdg_surface_add_listener(w->xdg_surface, &g_xdg_surface_listener, w);
+            w->xdg_toplevel = xdg_surface_get_toplevel(w->xdg_surface);
+            if (w->xdg_toplevel != NULL) {
+                xdg_toplevel_add_listener(w->xdg_toplevel, &g_toplevel_listener, w);
+                xdg_toplevel_set_app_id(w->xdg_toplevel, "hydraulics");
+                xdg_toplevel_set_title(w->xdg_toplevel, "hydraulics");
+                wl_surface_commit(w->surface);
+                wl_display_flush(w->display);
+            } else {
+                xdg_surface_destroy(w->xdg_surface);
+                w->xdg_surface = NULL;
             }
         }
-    } else {
-        w->xdg_surface = xdg_wm_base_get_xdg_surface(w->wm_base, w->surface);
-        if (w->xdg_surface == NULL) {
-            hyd_wl_close((uint64_t)(uintptr_t)w);
-            return 0;
-        }
-        xdg_surface_add_listener(w->xdg_surface, &g_xdg_surface_listener, w);
-
-        w->xdg_toplevel = xdg_surface_get_toplevel(w->xdg_surface);
-        if (w->xdg_toplevel == NULL) {
-            hyd_wl_close((uint64_t)(uintptr_t)w);
-            return 0;
-        }
-        xdg_toplevel_add_listener(w->xdg_toplevel, &g_toplevel_listener, w);
-        xdg_toplevel_set_app_id(w->xdg_toplevel, "hydraulics");
-        xdg_toplevel_set_title(w->xdg_toplevel, title != NULL ? title : "hydraulics");
-
-        wl_surface_commit(w->surface);
-        wl_display_roundtrip(w->display);
     }
 
-    if (hyd_vk_init_for_wayland(w)) {
+    if (hyd_vk_init_for_wayland_premap(w)) {
         w->present_backend = HYD_PRESENT_VULKAN_WAYLAND;
     } else if (w->shm != NULL) {
         w->present_backend = HYD_PRESENT_WAYLAND_SHM;
@@ -6576,6 +7227,199 @@ uint64_t hyd_wl_open_ex(
         *out_present_backend = w->present_backend;
     }
     return (uint64_t)(uintptr_t)w;
+}
+
+static int hyd_wl_wait_xdg_configure(HydWaylandWin *w, uint64_t timeout_us) {
+    if (w->xdg_configured) {
+        return 1;
+    }
+    uint64_t deadline = hyd_now_us() + timeout_us;
+    while (!w->xdg_configured) {
+        uint64_t now = hyd_now_us();
+        if (now >= deadline) {
+            break;
+        }
+        if (wl_display_dispatch_pending(w->display) < 0) {
+            return 0;
+        }
+        if (w->xdg_configured) {
+            return 1;
+        }
+        if (wl_display_prepare_read(w->display) != 0) {
+            continue;
+        }
+        int flush_rc = wl_display_flush(w->display);
+        if (flush_rc < 0 && errno != EAGAIN) {
+            wl_display_cancel_read(w->display);
+            return 0;
+        }
+        uint64_t rem_us = deadline - now;
+        int wait_ms = (int)((rem_us + 999ull) / 1000ull);
+        if (wait_ms > 20) {
+            wait_ms = 20;
+        }
+        short events = (short)(POLLIN | ((flush_rc < 0 && errno == EAGAIN) ? POLLOUT : 0));
+        struct pollfd pfd = {
+            .fd = wl_display_get_fd(w->display),
+            .events = events,
+            .revents = 0,
+        };
+        int pr = poll(&pfd, 1, wait_ms);
+        if (pr > 0 && (pfd.revents & POLLIN) != 0) {
+            if (wl_display_read_events(w->display) < 0) {
+                return 0;
+            }
+            if (wl_display_dispatch_pending(w->display) < 0) {
+                return 0;
+            }
+        } else {
+            wl_display_cancel_read(w->display);
+            if (pr < 0 && errno != EINTR) {
+                return 0;
+            }
+            if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                return 0;
+            }
+        }
+    }
+    return w->xdg_configured ? 1 : 0;
+}
+
+int32_t hyd_wl_map(
+    uint64_t handle,
+    const char *title,
+    uint32_t width,
+    uint32_t height,
+    uint32_t *out_present_backend) {
+    if (out_present_backend != NULL) {
+        *out_present_backend = HYD_PRESENT_NONE;
+    }
+    HydWaylandWin *w = (HydWaylandWin *)(uintptr_t)handle;
+    if (w == NULL || w->display == NULL || w->surface == NULL ||
+        w->mapped || width > HYD_MAX_DIM || height > HYD_MAX_DIM) {
+        return -1;
+    }
+
+    w->width = width > 0u ? width : 640u;
+    w->height = height > 0u ? height : 360u;
+    hyd_wl_update_viewport(w);
+
+    if (w->decor_frame == NULL && w->xdg_toplevel == NULL &&
+        !w->borderless && w->decor != NULL) {
+        w->decor_frame = g_ld.decorate(w->decor, w->surface, &g_decor_frame_iface, w);
+        if (w->decor_frame != NULL) {
+            g_ld.frame_set_app_id(w->decor_frame, "hydraulics");
+            g_ld.frame_map(w->decor_frame);
+        } else {
+            g_ld.unref(w->decor);
+            w->decor = NULL;
+        }
+    }
+
+    if (w->decor_frame != NULL) {
+        g_ld.frame_set_title(w->decor_frame, title != NULL ? title : "hydraulics");
+        int min_w = w->width < 160u ? (int)w->width : 160;
+        int min_h = w->height < 160u ? (int)w->height : 160;
+        g_ld.frame_set_min_content_size(w->decor_frame, min_w, min_h);
+        if (!w->decor_configured) {
+            uint64_t deadline = hyd_now_us() + 200000ull;
+            while (!w->decor_configured && hyd_now_us() < deadline) {
+                int dr = g_ld.dispatch(w->decor, 10);
+                if (dr < 0 && dr != -EINTR) {
+                    break;
+                }
+            }
+            if (!w->decor_configured) {
+                return -1;
+            }
+        } else {
+            struct libdecor_state *state = g_ld.state_new((int)w->width, (int)w->height);
+            if (state != NULL) {
+                g_ld.frame_commit(w->decor_frame, state, NULL);
+                g_ld.state_free(state);
+            }
+            wl_display_flush(w->display);
+        }
+    } else {
+        if (w->xdg_surface == NULL) {
+            w->xdg_surface = xdg_wm_base_get_xdg_surface(w->wm_base, w->surface);
+            if (w->xdg_surface == NULL) {
+                return -1;
+            }
+            w->xdg_configured = 0;
+            xdg_surface_add_listener(w->xdg_surface, &g_xdg_surface_listener, w);
+        }
+        if (w->xdg_toplevel == NULL) {
+            w->xdg_toplevel = xdg_surface_get_toplevel(w->xdg_surface);
+            if (w->xdg_toplevel == NULL) {
+                xdg_surface_destroy(w->xdg_surface);
+                w->xdg_surface = NULL;
+                w->xdg_configured = 0;
+                return -1;
+            }
+            xdg_toplevel_add_listener(w->xdg_toplevel, &g_toplevel_listener, w);
+            xdg_toplevel_set_app_id(w->xdg_toplevel, "hydraulics");
+            xdg_toplevel_set_title(w->xdg_toplevel, title != NULL ? title : "hydraulics");
+            wl_surface_commit(w->surface);
+        } else {
+            xdg_toplevel_set_title(w->xdg_toplevel, title != NULL ? title : "hydraulics");
+        }
+        if (!w->xdg_configured) {
+            if (!hyd_wl_wait_xdg_configure(w, 200000ull)) {
+                return -1;
+            }
+        } else {
+            wl_display_flush(w->display);
+        }
+    }
+
+    if (w->vk_dev != VK_NULL_HANDLE) {
+        if (hyd_vk_create_swapchain(w)) {
+            w->present_backend = HYD_PRESENT_VULKAN_WAYLAND;
+        } else if (w->shm != NULL) {
+            hyd_vk_destroy(w);
+            w->present_backend = HYD_PRESENT_WAYLAND_SHM;
+        } else {
+            hyd_vk_destroy(w);
+            return -1;
+        }
+    } else if (w->shm != NULL) {
+        w->present_backend = HYD_PRESENT_WAYLAND_SHM;
+    } else {
+        return -1;
+    }
+
+    w->mapped = 1;
+    if (out_present_backend != NULL) {
+        *out_present_backend = w->present_backend;
+    }
+    return 0;
+}
+
+uint64_t hyd_wl_open_ex(
+    const char *title,
+    uint32_t width,
+    uint32_t height,
+    int32_t borderless,
+    uint32_t *out_present_backend) {
+    if (out_present_backend != NULL) {
+        *out_present_backend = HYD_PRESENT_NONE;
+    }
+    if (width > HYD_MAX_DIM || height > HYD_MAX_DIM) {
+        return 0;
+    }
+    uint64_t h = hyd_wl_prepare_ex(borderless, out_present_backend);
+    if (h == 0) {
+        return 0;
+    }
+    if (hyd_wl_map(h, title, width, height, out_present_backend) < 0) {
+        hyd_wl_close(h);
+        if (out_present_backend != NULL) {
+            *out_present_backend = HYD_PRESENT_NONE;
+        }
+        return 0;
+    }
+    return h;
 }
 
 uint64_t hyd_wl_open(
@@ -6663,7 +7507,7 @@ int32_t hyd_wl_present_decoder_frame(
     HydFrameMetrics *out_metrics) {
     HydWaylandWin *w = (HydWaylandWin *)(uintptr_t)handle;
     HydVideoDecoder *dec = (HydVideoDecoder *)(uintptr_t)vdec_handle;
-    if (w == NULL || dec == NULL || !dec->has_frame || dec->latest_frame == NULL) {
+    if (w == NULL || !w->mapped || dec == NULL || !dec->has_frame || dec->latest_frame == NULL) {
         return -1;
     }
 
@@ -6694,7 +7538,7 @@ int32_t hyd_wl_present_decoder_frame(
 
 int32_t hyd_wl_set_title(uint64_t handle, const char *title) {
     HydWaylandWin *w = (HydWaylandWin *)(uintptr_t)handle;
-    if (w == NULL || title == NULL) {
+    if (w == NULL || !w->mapped || title == NULL) {
         return -1;
     }
     if (w->decor_frame != NULL) {
@@ -6712,7 +7556,7 @@ int32_t hyd_wl_set_title(uint64_t handle, const char *title) {
 
 int32_t hyd_wl_set_fullscreen(uint64_t handle, int32_t fullscreen) {
     HydWaylandWin *w = (HydWaylandWin *)(uintptr_t)handle;
-    if (w == NULL) {
+    if (w == NULL || !w->mapped) {
         return -1;
     }
     if (w->decor_frame != NULL) {
@@ -6822,7 +7666,7 @@ static const struct xdg_activation_token_v1_listener g_activation_token_listener
 
 int32_t hyd_wl_raise_window_with_token(uint64_t handle, const char *token_or_null) {
     HydWaylandWin *w = (HydWaylandWin *)(uintptr_t)handle;
-    if (w == NULL || w->display == NULL) {
+    if (w == NULL || !w->mapped || w->display == NULL) {
         return -1;
     }
     if (w->xdg_activation == NULL || w->surface == NULL) {
@@ -7150,12 +7994,43 @@ void hyd_wl_close(uint64_t handle) {
 
 #else /* !__linux__ */
 
+int32_t hyd_vk_self_test_pipeline_cache(const char *tmp_dir) {
+    (void)tmp_dir;
+    return 0;
+}
+
 int32_t hyd_vk_probe_caps(HydVkCaps *out_caps) {
     if (out_caps == NULL) {
         return -1;
     }
     memset(out_caps, 0, sizeof(*out_caps));
     return 0;
+}
+
+uint64_t hyd_wl_prepare_ex(
+    int32_t borderless,
+    uint32_t *out_present_backend) {
+    (void)borderless;
+    if (out_present_backend != NULL) {
+        *out_present_backend = HYD_PRESENT_NONE;
+    }
+    return 0;
+}
+
+int32_t hyd_wl_map(
+    uint64_t handle,
+    const char *title,
+    uint32_t width,
+    uint32_t height,
+    uint32_t *out_present_backend) {
+    (void)handle;
+    (void)title;
+    (void)width;
+    (void)height;
+    if (out_present_backend != NULL) {
+        *out_present_backend = HYD_PRESENT_NONE;
+    }
+    return -1;
 }
 
 uint64_t hyd_wl_open_ex(

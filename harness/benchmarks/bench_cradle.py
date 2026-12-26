@@ -27,7 +27,7 @@ from typing import Any
 
 CLK_TCK = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
 HYD_DIR = Path(__file__).resolve().parents[2]
-CRADLE_DIR = Path(os.environ.get("CRADLE_DIR") or (HYD_DIR.parent / "fairly-certain/cradle"))
+CRADLE_DIR = Path(os.environ.get("CRADLE_DIR") or (HYD_DIR.parent / "cradle"))
 HISTORY_TSV = HYD_DIR / "harness/benchmarks/cradle-history.tsv"
 TAP_SRC = HYD_DIR / "harness/benchmarks/bench_exec_tap.c"
 TAP_BIN = HYD_DIR / "harness/benchmarks/build/bench_exec_tap"

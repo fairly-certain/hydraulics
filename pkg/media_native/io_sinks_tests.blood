@@ -150,7 +150,7 @@ test "recorder muxes H264 and Opus into valid MKV and MP4 containers" {
 }
 
 test "libusb dynamic probe reports version >= 1.0.20 and enumerates ADB devices" {
-    provide { IoSinkSys } {
+    provide { UsbSys } {
         let ver = probe_usb_version()
         dbg(ver)
         assert ver >= 10020
@@ -161,7 +161,7 @@ test "libusb dynamic probe reports version >= 1.0.20 and enumerates ADB devices"
 }
 
 test "recorder v4l2 and usb invalid handles fail safely without crashing" {
-    provide { IoSinkSys } {
+    provide { IoSinkSys, UsbSys } {
         let payload: Vec<u8> = [0x01, 0x02, 0x03, 0x04]
         let rx_buf: Vec<u8> = Vec.filled(64, 0)
 
@@ -183,21 +183,21 @@ test "recorder v4l2 and usb invalid handles fail safely without crashing" {
         IoSinkSys.v4l2_close(0)
         IoSinkSys.v4l2_close(0xDEAD_BEEF)
 
-        assert IoSinkSys.usb_bulk_write(0, payload, 4, 0, 100) == IO_ERR_INVALID_HANDLE
-        assert IoSinkSys.usb_bulk_write(0xDEAD_BEEF, payload, 4, 1, 100) == IO_ERR_INVALID_HANDLE
-        assert IoSinkSys.usb_bulk_read(0, mut rx_buf, 64, 100) == IO_ERR_INVALID_HANDLE
-        assert IoSinkSys.usb_bulk_read(0xDEAD_BEEF, mut rx_buf, 64, 100) == IO_ERR_INVALID_HANDLE
-        assert IoSinkSys.usb_aoa_register_hid(0, 1, 4) == IO_ERR_INVALID_HANDLE
-        assert IoSinkSys.usb_aoa_set_hid_report_desc(0, 1, payload, 4) == IO_ERR_INVALID_HANDLE
-        assert IoSinkSys.usb_aoa_send_hid_event(0, 1, payload, 4) == IO_ERR_INVALID_HANDLE
-        assert IoSinkSys.usb_aoa_unregister_hid(0, 1) == IO_ERR_INVALID_HANDLE
-        IoSinkSys.usb_close(0)
-        IoSinkSys.usb_close(0xDEAD_BEEF)
+        assert UsbSys.usb_bulk_write(0, payload, 4, 0, 100) == IO_ERR_INVALID_HANDLE
+        assert UsbSys.usb_bulk_write(0xDEAD_BEEF, payload, 4, 1, 100) == IO_ERR_INVALID_HANDLE
+        assert UsbSys.usb_bulk_read(0, mut rx_buf, 64, 100) == IO_ERR_INVALID_HANDLE
+        assert UsbSys.usb_bulk_read(0xDEAD_BEEF, mut rx_buf, 64, 100) == IO_ERR_INVALID_HANDLE
+        assert UsbSys.usb_aoa_register_hid(0, 1, 4) == IO_ERR_INVALID_HANDLE
+        assert UsbSys.usb_aoa_set_hid_report_desc(0, 1, payload, 4) == IO_ERR_INVALID_HANDLE
+        assert UsbSys.usb_aoa_send_hid_event(0, 1, payload, 4) == IO_ERR_INVALID_HANDLE
+        assert UsbSys.usb_aoa_unregister_hid(0, 1) == IO_ERR_INVALID_HANDLE
+        UsbSys.usb_close(0)
+        UsbSys.usb_close(0xDEAD_BEEF)
     }
 }
 
 test "wrappers reject bad arguments cleanly" {
-    provide { IoSinkSys } {
+    provide { IoSinkSys, UsbSys } {
         let bad_rec = try {
             let r = Recorder.open(
                 "/tmp/should_not_exist.mkv",

@@ -1,0 +1,1194 @@
+namespace hydraulics
+
+priv struct RecordedUsbWrite {
+    data: Vec<u8>
+    send_zlp: bool
+    timeout_ms: u32
+}
+
+priv struct RecordedOpen {
+    local_id: u32
+    remote_id: u32
+    service: str
+}
+
+priv struct MockStream {
+    local_id: u32
+    remote_id: u32
+    service: str
+    sync_buf: std.bytes.Bytes
+    sync_done: bool
+    closed: bool
+}
+
+priv struct MockUsbState {
+    max_packet_size: u16
+    device_max_payload: u32
+    device_banner: str
+    auth_token: Option<Vec<u8>>
+    accept_sig: Option<Vec<u8>>
+    allow_pubkey: bool
+    pubkey_seen: bool
+    saw_cnxn: bool
+    negotiated_host_max_payload: u32
+    host_banner: str
+    host_writes: Vec<RecordedUsbWrite>
+    in_queue: Vec<Vec<u8>>
+    rx_buf: std.bytes.Bytes
+    rx_pending: Option<hydraulics.adb.UsbHeader>
+    opens: Vec<RecordedOpen>
+    acks_from_host: Vec<(u32, u32)>
+    closes_from_host: Vec<(u32, u32)>
+    wrte_zlp_for_512: bool
+    streams: Vec<MockStream>
+    sync_spec: str
+    sync_file: Vec<u8>
+    sync_saw_quit: bool
+    sync_data_chunks: u64
+    coalesce_next: bool
+    inject_leading_zlp: bool
+}
+
+priv fn MockUsbState.new(mps: u16, device_max_payload: u32, device_banner: str) -> MockUsbState {
+    MockUsbState {
+        max_packet_size: mps
+        device_max_payload
+        device_banner: device_banner.clone()
+        auth_token: .None
+        accept_sig: .None
+        allow_pubkey: false
+        pubkey_seen: false
+        saw_cnxn: false
+        negotiated_host_max_payload: 0
+        host_banner: ""
+        host_writes: []
+        in_queue: []
+        rx_buf: std.bytes.Bytes.new()
+        rx_pending: .None
+        opens: []
+        acks_from_host: []
+        closes_from_host: []
+        wrte_zlp_for_512: false
+        streams: []
+        sync_spec: ""
+        sync_file: []
+        sync_saw_quit: false
+        sync_data_chunks: 0
+        coalesce_next: false
+        inject_leading_zlp: false
+    }
+}
+
+priv fn mock_push_packet(
+    mut st: MockUsbState,
+    command: u32,
+    arg0: u32,
+    arg1: u32,
+    payload: [u8],
+) {
+    let hdr = hydraulics.adb.UsbHeader.from_payload(command, arg0, arg1, payload) catch {
+        err => {
+            assert false
+            let _ = err
+            return
+        }
+    }
+    if st.inject_leading_zlp {
+        st.inject_leading_zlp = false
+        st.in_queue.push([])
+    }
+    if st.coalesce_next {
+        st.coalesce_next = false
+        let combined = std.bytes.Bytes.with_capacity(hydraulics.adb.ADB_HEADER_LEN + payload.len())
+        hydraulics.adb.encode_usb_header(hdr, mut combined)
+        if !payload.is_empty() {
+            combined.push_bytes(payload)
+        }
+        st.in_queue.push(std.bytes.Bytes.into_vec(move combined))
+        return
+    }
+    let hbuf = std.bytes.Bytes.with_capacity(hydraulics.adb.ADB_HEADER_LEN)
+    hydraulics.adb.encode_usb_header(hdr, mut hbuf)
+    st.in_queue.push(std.bytes.Bytes.into_vec(move hbuf))
+    if !payload.is_empty() {
+        let pbuf = std.bytes.Bytes.with_capacity(payload.len())
+        pbuf.push_bytes(payload)
+        st.in_queue.push(std.bytes.Bytes.into_vec(move pbuf))
+    }
+}
+
+priv fn bytes_eq_slice(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn trim_nul_to_str(raw: [u8]) -> str {
+    let end = loop (i: u64 = raw.len()) {
+        if i == 0 {
+            break 0
+        }
+        if raw[i - 1] == 0 {
+            continue(i - 1)
+        }
+        break i
+    }
+    std.text.from_utf8_lossy(raw[0..end])
+}
+
+priv fn find_mock_stream(streams: [MockStream], local_id: u32) -> Option<u64> {
+    for i in 0..streams.len() {
+        if streams[i].local_id == local_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn process_mock_sync_bytes(mut st: MockUsbState, stream_idx: u64, data: [u8]) {
+    let ms = st.streams.swap_remove(stream_idx) catch {
+        NotFound {} => return,
+    }
+    if !data.is_empty() {
+        ms.sync_buf.push_bytes(data)
+    }
+    let off: u64 = 0
+    loop {
+        let raw = ms.sync_buf.view_of()
+        if raw.len() - off < 8 {
+            break
+        }
+        let id = std.bytes.load_u32_le(raw, off)
+        let len = std.bytes.load_u32_le(raw, off + 4).to_u64()
+        if id == hydraulics.adb.ADB_SYNC_ID_SEND {
+            if raw.len() - off < 8 + len {
+                break
+            }
+            st.sync_spec = std.text.from_utf8_lossy(raw[off + 8..off + 8 + len])
+            off += 8 + len
+        } else if id == hydraulics.adb.ADB_SYNC_ID_DATA {
+            if raw.len() - off < 8 + len {
+                break
+            }
+            for k in 0..len {
+                st.sync_file.push(raw[off + 8 + k])
+            }
+            st.sync_data_chunks += 1
+            off += 8 + len
+        } else if id == hydraulics.adb.ADB_SYNC_ID_DONE {
+            off += 8
+            ms.sync_done = true
+            let ok_pkt = std.bytes.Bytes.with_capacity(8)
+            ok_pkt.push_u32_le(hydraulics.adb.ADB_SYNC_ID_OKAY)
+            ok_pkt.push_u32_le(0u32)
+            mock_push_packet(mut st, hydraulics.adb.ADB_A_WRTE, ms.remote_id, ms.local_id, ok_pkt.view_of())
+        } else if id == hydraulics.adb.ADB_SYNC_ID_QUIT {
+            off += 8
+            st.sync_saw_quit = true
+            ms.closed = true
+            mock_push_packet(mut st, hydraulics.adb.ADB_A_CLSE, ms.remote_id, ms.local_id, [])
+        } else {
+            break
+        }
+    }
+    if off > 0 {
+        ms.sync_buf.consume(off)
+    }
+    st.streams.push(move ms)
+}
+
+priv fn handle_mock_host_packet(
+    mut st: MockUsbState,
+    hdr: hydraulics.adb.UsbHeader,
+    payload: [u8],
+    last_send_zlp: bool,
+) {
+    match hdr.command {
+        hydraulics.adb.ADB_A_CNXN => {
+            st.saw_cnxn = true
+            st.negotiated_host_max_payload = hdr.arg1
+            st.host_banner = trim_nul_to_str(payload)
+            match st.auth_token {
+                .Some(tok) => {
+                    mock_push_packet(mut st, hydraulics.adb.ADB_A_AUTH, hydraulics.adb.ADB_AUTH_TOKEN, 0, tok)
+                }
+                .None => {
+                    mock_push_packet(
+                        mut st,
+                        hydraulics.adb.ADB_A_CNXN,
+                        hydraulics.adb.ADB_VERSION,
+                        st.device_max_payload,
+                        st.device_banner,
+                    )
+                }
+            }
+        }
+        hydraulics.adb.ADB_A_AUTH => {
+            if hdr.arg0 == hydraulics.adb.ADB_AUTH_SIGNATURE {
+                let matched = match st.accept_sig {
+                    .Some(exp) => bytes_eq_slice(payload, exp)
+                    .None => false
+                }
+                if matched {
+                    mock_push_packet(
+                        mut st,
+                        hydraulics.adb.ADB_A_CNXN,
+                        hydraulics.adb.ADB_VERSION,
+                        st.device_max_payload,
+                        st.device_banner,
+                    )
+                } else if st.auth_token is .Some(tok) {
+                    mock_push_packet(mut st, hydraulics.adb.ADB_A_AUTH, hydraulics.adb.ADB_AUTH_TOKEN, 0, tok)
+                }
+            } else if hdr.arg0 == hydraulics.adb.ADB_AUTH_RSAPUBLICKEY {
+                if !payload.is_empty() && payload[payload.len() - 1] == 0 {
+                    st.pubkey_seen = true
+                    if st.allow_pubkey {
+                        mock_push_packet(
+                            mut st,
+                            hydraulics.adb.ADB_A_CNXN,
+                            hydraulics.adb.ADB_VERSION,
+                            st.device_max_payload,
+                            st.device_banner,
+                        )
+                    }
+                }
+            }
+        }
+        hydraulics.adb.ADB_A_OPEN => {
+            let local_id = hdr.arg0
+            let svc = trim_nul_to_str(payload)
+            let remote_id = 100 + local_id
+            st.opens.push(RecordedOpen { local_id, remote_id, service: svc.clone() })
+            if svc == "localabstract:not_ready" {
+                mock_push_packet(mut st, hydraulics.adb.ADB_A_CLSE, 0, local_id, [])
+                return
+            }
+            st.streams.push(MockStream {
+                local_id
+                remote_id
+                service: svc.clone()
+                sync_buf: std.bytes.Bytes.new()
+                sync_done: false
+                closed: false
+            })
+            mock_push_packet(mut st, hydraulics.adb.ADB_A_OKAY, remote_id, local_id, [])
+            if svc.starts_with("shell:") {
+                let cmd: view str = svc[6..]
+                let out = "shell-out:${cmd.to_owned()}\n"
+                mock_push_packet(mut st, hydraulics.adb.ADB_A_WRTE, remote_id, local_id, out)
+            } else if svc.starts_with("localabstract:") {
+                let greeting: [u8; 5] = [0x00, 0xde, 0xad, 0xbe, 0xef]
+                mock_push_packet(mut st, hydraulics.adb.ADB_A_WRTE, remote_id, local_id, greeting)
+            }
+        }
+        hydraulics.adb.ADB_A_WRTE => {
+            let local_id = hdr.arg0
+            let remote_id = hdr.arg1
+            if payload.len() == 512 && last_send_zlp {
+                st.wrte_zlp_for_512 = true
+            }
+            mock_push_packet(mut st, hydraulics.adb.ADB_A_OKAY, remote_id, local_id, [])
+            if find_mock_stream(st.streams, local_id) is .Some(idx) {
+                let svc = st.streams[idx].service.clone()
+                if svc == "sync:" {
+                    process_mock_sync_bytes(mut st, idx, payload)
+                } else if svc.starts_with("localabstract:") {
+                    mock_push_packet(mut st, hydraulics.adb.ADB_A_WRTE, remote_id, local_id, payload)
+                }
+            }
+        }
+        hydraulics.adb.ADB_A_OKAY => {
+            st.acks_from_host.push((hdr.arg0, hdr.arg1))
+        }
+        hydraulics.adb.ADB_A_CLSE => {
+            let local_id = hdr.arg0
+            let remote_id = hdr.arg1
+            st.closes_from_host.push((local_id, remote_id))
+            if find_mock_stream(st.streams, local_id) is .Some(idx) {
+                let ms = st.streams.swap_remove(idx) catch {
+                    NotFound {} => return,
+                }
+                if !ms.closed {
+                    ms.closed = true
+                    mock_push_packet(mut st, hydraulics.adb.ADB_A_CLSE, remote_id, local_id, [])
+                }
+                st.streams.push(move ms)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn feed_mock_host_write(mut st: MockUsbState, data: [u8], send_zlp: bool, timeout_ms: u32) {
+    let copied = std.bytes.Bytes.with_capacity(data.len())
+    if !data.is_empty() {
+        copied.push_bytes(data)
+    }
+    st.host_writes.push(RecordedUsbWrite {
+        data: std.bytes.Bytes.into_vec(move copied)
+        send_zlp
+        timeout_ms
+    })
+    if !data.is_empty() {
+        st.rx_buf.push_bytes(data)
+    }
+    loop {
+        match st.rx_pending {
+            .None => {
+                if st.rx_buf.len() < hydraulics.adb.ADB_HEADER_LEN {
+                    break
+                }
+                let hdr = hydraulics.adb.decode_usb_header(st.rx_buf.view_range(0, hydraulics.adb.ADB_HEADER_LEN)) catch {
+                    err => {
+                        assert false
+                        let _ = err
+                        break
+                    }
+                }
+                st.rx_buf.consume(hydraulics.adb.ADB_HEADER_LEN)
+                st.rx_pending = .Some(hdr)
+            }
+            .Some(hdr) => {
+                let want = hdr.data_length.to_u64()
+                if st.rx_buf.len() < want {
+                    break
+                }
+                let payload_buf = std.bytes.Bytes.with_capacity(want)
+                if want > 0 {
+                    payload_buf.push_bytes(st.rx_buf.view_range(0, want))
+                    st.rx_buf.consume(want)
+                }
+                st.rx_pending = .None
+                handle_mock_host_packet(mut st, hdr, payload_buf.view_of(), send_zlp)
+            }
+        }
+    }
+}
+
+priv layer UsbBulkIo.Mock(shared: std.sync.Shared<std.sync.Mutex<MockUsbState>>): UsbBulkIo needs { std.sys.Clock } {
+    fn max_packet_size() -> u16 {
+        shared.with_mutex({ mut st => st.max_packet_size })
+    }
+
+    fn bulk_write(data: [u8], send_zlp: bool, timeout_ms: u32) -> u32 fails { hydraulics.media.native.IoSinkError } {
+        shared.with_mutex({ mut st =>
+            feed_mock_host_write(mut st, data, send_zlp, timeout_ms)
+        })
+        data.len().to_u32()
+    }
+
+    fn bulk_read(mut out_buf: [u8], timeout_ms: u32) -> u32 fails { hydraulics.media.native.IoSinkError } {
+        let taken: Option<Vec<u8>> = shared.with_mutex({ mut st =>
+            if st.in_queue.is_empty() {
+                .None
+            } else {
+                let front = st.in_queue.remove(0) catch {
+                    NotFound {} => return .None,
+                }
+                if front.len() <= out_buf.len() {
+                    .Some(move front)
+                } else {
+                    let take_len = out_buf.len()
+                    let head = front.slice(0, take_len)
+                    let tail = front.slice(take_len, front.len())
+                    let new_q: Vec<Vec<u8>> = [move tail]
+                    while !st.in_queue.is_empty() {
+                        let next = st.in_queue.remove(0) catch {
+                            NotFound {} => break,
+                        }
+                        new_q.push(move next)
+                    }
+                    st.in_queue = move new_q
+                    .Some(move head)
+                }
+            }
+        })
+        match move taken {
+            .Some(chunk) => {
+                for i in 0..chunk.len() {
+                    out_buf[i] = chunk[i]
+                }
+                chunk.len().to_u32()
+            }
+            .None => {
+                if timeout_ms > 0 {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+                }
+                fail .Timeout
+            }
+        }
+    }
+}
+
+priv layer UsbAuthSigner.Fixed(sigs: Vec<Vec<u8>>, pubkey: Option<Vec<u8>>): UsbAuthSigner {
+    fn key_count() -> u64 { sigs.len() }
+
+    fn sign_token(key_index: u64, _token: [u8], _timeout_ns: u64) -> SignOutcome {
+        let .Some(s) = sigs.get_cloned(key_index) else {
+            return .Unavailable("missing mock key")
+        }
+        .Signed(move s)
+    }
+
+    fn pubkey_bytes() -> Option<Vec<u8>> {
+        pubkey.clone()
+    }
+}
+
+priv fn recv_n_bytes(fd: std.os.Fd, want: u64) -> Vec<u8> needs { std.sys.Net } fails { hydraulics.adb.AdbSmartError } {
+    let out = std.bytes.Bytes.with_capacity(want)
+    hydraulics.adb.recv_exact(fd, want, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "direct usb handshake negotiates 1 MiB max payload, signs A_AUTH token, and enforces 512-byte ZLP" {
+    provide { std.sys.Clock.Live } {
+        let sig_512 = Vec.filled<u8>(512, 0x5a)
+        let st = MockUsbState.new(
+            512,
+            hydraulics.adb.ADB_MAX_PAYLOAD,
+            "device::ro.product.name=panther;ro.product.model=Pixel_Test;ro.product.device=panther;features=shell_v2,cmd\0",
+        )
+        st.auth_token = .Some(Vec.filled<u8>(20, 0x11))
+        st.accept_sig = .Some(sig_512.clone())
+        st.coalesce_next = true
+        st.inject_leading_zlp = true
+        let mock = std.sync.Shared.new_mutex(move st)
+
+        let session = hydraulics.adb.UsbSession.new(hydraulics.adb.ADB_MAX_PAYLOAD, 512)
+        let mock_hs = mock.share()
+        let hs_res = provide {
+            UsbBulkIo.Mock(mock_hs),
+            UsbAuthSigner.Fixed([sig_512], .None),
+        } {
+            usb_handshake(mut session, 2_000)
+        }
+        std.sync.Shared.release_mutex(move mock_hs)
+        let .Ok((_banner, info)) = hs_res else {
+            std.sync.Shared.release_mutex(move mock)
+            assert false
+        }
+        assert session.state() == .Ready
+        assert session.max_payload() == hydraulics.adb.ADB_MAX_PAYLOAD
+        assert info.state == "device"
+        assert info.product == "panther"
+        assert info.model == "Pixel_Test"
+        assert info.device == "panther"
+        assert info.features == "shell_v2,cmd"
+
+        let devices_line = format_devices_l_line("direct-usb", info)
+        let parsed = hydraulics.adb.parse_devices("List of devices attached\n$devices_line")
+        let .Some(list) = parsed else {
+            std.sync.Shared.release_mutex(move mock)
+            assert false
+        }
+        assert list.len() == 1
+        assert list[0].serial == "direct-usb"
+        assert list[0].state == "device"
+        assert list[0].device_type == .Usb
+        assert list[0].model == .Some("Pixel_Test")
+
+        let (saw_cnxn, host_max, host_banner, saw_hdr_zlp, saw_sig_zlp) = mock.with_mutex({ mut m =>
+            let sig_zlp = false
+            let hdr_zlp = false
+            for w in m.host_writes {
+                if w.data.len() == 24 && w.send_zlp {
+                    hdr_zlp = true
+                }
+                if w.data.len() == 512 && w.send_zlp {
+                    sig_zlp = true
+                }
+            }
+            (m.saw_cnxn, m.negotiated_host_max_payload, m.host_banner.clone(), hdr_zlp, sig_zlp)
+        })
+        assert saw_cnxn
+        assert host_max == hydraulics.adb.ADB_MAX_PAYLOAD
+        assert host_banner == "host::features=stat_v2,shell_v2,cmd"
+        assert !saw_hdr_zlp
+        assert saw_sig_zlp
+
+        std.sync.Shared.release_mutex(move mock)
+    }
+}
+
+test "direct usb handshake falls back to pubkey auth and fails cleanly when keys are absent" {
+    provide { std.sys.Clock.Live } {
+        let bad_sig = Vec.filled<u8>(256, 0x01)
+        let expected_sig = Vec.filled<u8>(256, 0x99)
+        let pub_raw = format_adb_pubkey_payload(b"AAAAtestkey user@host\r\n")
+        let .Some(pub_bytes) = pub_raw else {
+            assert false
+        }
+        assert pub_bytes[pub_bytes.len() - 1] == 0
+        assert format_adb_pubkey_payload(b"").is_none()
+        assert format_adb_pubkey_payload(b"   \r\n").is_none()
+        assert format_adb_pubkey_payload(b"abc\0def\n").is_none()
+
+        let st = MockUsbState.new(512, 262_144, "device::ro.product.model=AuthPrompt")
+        st.auth_token = .Some(Vec.filled<u8>(20, 0x22))
+        st.accept_sig = .Some(expected_sig)
+        st.allow_pubkey = true
+        let mock = std.sync.Shared.new_mutex(move st)
+
+        let session = hydraulics.adb.UsbSession.new(hydraulics.adb.ADB_MAX_PAYLOAD, 512)
+        let mock_hs = mock.share()
+        let hs_res = provide {
+            UsbBulkIo.Mock(mock_hs),
+            UsbAuthSigner.Fixed([bad_sig], .Some(pub_bytes)),
+        } {
+            usb_handshake(mut session, 2_000)
+        }
+        std.sync.Shared.release_mutex(move mock_hs)
+        assert hs_res is .Ok((_, _))
+        assert session.state() == .Ready
+        assert session.max_payload() == 262_144
+        assert mock.with_mutex({ mut m => m.pubkey_seen })
+        std.sync.Shared.release_mutex(move mock)
+
+        // Missing keys returns clean Err without panicking.
+        let st2 = MockUsbState.new(512, 1_048_576, "device::")
+        st2.auth_token = .Some(Vec.filled<u8>(20, 0x33))
+        let mock2 = std.sync.Shared.new_mutex(move st2)
+        let mock2_hs = mock2.share()
+        let session2 = hydraulics.adb.UsbSession.new(hydraulics.adb.ADB_MAX_PAYLOAD, 512)
+        let hs_err = provide {
+            UsbBulkIo.Mock(mock2_hs),
+            UsbAuthSigner.Fixed([], .None),
+        } {
+            usb_handshake(mut session2, 1_000)
+        }
+        std.sync.Shared.release_mutex(move mock2_hs)
+        assert hs_err is .Err(_)
+        std.sync.Shared.release_mutex(move mock2)
+    }
+}
+
+test "openssl pkeyutl signs raw 20-byte ADB auth token verifiable with openssl" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("hydraulics-adbkey-")?
+        defer {
+            let _ = try tmp.close()
+        }
+
+        let key_path = std.path.join(tmp.path(), "adbkey")
+        let pub_path = std.path.join(tmp.path(), "adbkey.pub")
+        let tok_path = std.path.join(tmp.path(), "token.bin")
+        let sig_path = std.path.join(tmp.path(), "sig.bin")
+
+        let gen = std.sys.command("openssl")
+        std.sys.arg(mut gen, "genpkey")
+        std.sys.arg(mut gen, "-algorithm")
+        std.sys.arg(mut gen, "RSA")
+        std.sys.arg(mut gen, "-pkeyopt")
+        std.sys.arg(mut gen, "rsa_keygen_bits:2048")
+        std.sys.arg(mut gen, "-out")
+        std.sys.arg(mut gen, key_path)
+        let _gen_out = std.sys.Process.run(gen)?
+
+        let pub_cmd = std.sys.command("openssl")
+        std.sys.arg(mut pub_cmd, "pkey")
+        std.sys.arg(mut pub_cmd, "-in")
+        std.sys.arg(mut pub_cmd, key_path)
+        std.sys.arg(mut pub_cmd, "-pubout")
+        std.sys.arg(mut pub_cmd, "-out")
+        std.sys.arg(mut pub_cmd, pub_path)
+        let _pub_out = std.sys.Process.run(pub_cmd)?
+
+        let token = Vec.filled<u8>(20, 0x42)
+        std.sys.Fs.write(tok_path, token)?
+
+        let outcome = sign_adb_token_openssl(key_path, token, 5_000_000_000)
+        let .Signed(sig) = outcome else {
+            assert false
+        }
+        assert sig.len() == 256
+        std.sys.Fs.write(sig_path, sig)?
+
+        let ver = std.sys.command("openssl")
+        std.sys.arg(mut ver, "pkeyutl")
+        std.sys.arg(mut ver, "-verify")
+        std.sys.arg(mut ver, "-pubin")
+        std.sys.arg(mut ver, "-inkey")
+        std.sys.arg(mut ver, pub_path)
+        std.sys.arg(mut ver, "-pkeyopt")
+        std.sys.arg(mut ver, "digest:sha1")
+        std.sys.arg(mut ver, "-in")
+        std.sys.arg(mut ver, tok_path)
+        std.sys.arg(mut ver, "-sigfile")
+        std.sys.arg(mut ver, sig_path)
+        let _ver_out = std.sys.Process.run(ver)?
+
+        assert sign_adb_token_openssl(std.path.join(tmp.path(), "missing"), token, 1_000_000_000) is .Unavailable(_)
+        assert sign_adb_token_openssl(key_path, [], 1_000_000_000) is .Unavailable(_)
+    }
+}
+
+test "DirectUsbBridge loopback serves smart_devices_l, multi-chunk sync push, shell, localabstract, and 512B ZLP" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.SystemStdio,
+        std.tasks.PoolTasks,
+    } {
+        let banner = "device::ro.product.name=lynx;ro.product.model=Pixel_7a;ro.product.device=lynx;features=shell_v2,cmd\0"
+        let st = MockUsbState.new(512, hydraulics.adb.ADB_MAX_PAYLOAD, banner)
+        let mock = std.sync.Shared.new_mutex(move st)
+        defer std.sync.Shared.release_mutex(move mock)
+
+        let session = hydraulics.adb.UsbSession.new(hydraulics.adb.ADB_MAX_PAYLOAD, 512)
+        let mock_hs = mock.share()
+        let hs_res = provide {
+            UsbBulkIo.Mock(mock_hs),
+            UsbAuthSigner.Fixed([], .None),
+        } {
+            usb_handshake(mut session, 2_000)
+        }
+        std.sync.Shared.release_mutex(move mock_hs)
+        let .Ok((_, device_info)) = hs_res else {
+            assert false
+        }
+
+        let .Ok((listener, endpoint)) = bind_direct_usb_listener() else {
+            assert false
+        }
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let mock_worker = mock.share()
+        defer std.sync.Shared.release_mutex(move mock_worker)
+        let start_ch: std.sync.Channel<(hydraulics.adb.UsbSession, std.os.Fd, DeviceBannerInfo)> = std.sync.Channel.new(1)
+        defer std.sync.Channel.close_drain(move start_ch, { move item =>
+            let (_, l, _) = move item
+            std.sys.Net.close_quiet(move l)
+        })
+        if start_ch.try_send((move session, move listener, device_info)) is .Err(err) {
+            match move err {
+                .Full { item: (_, l, _) } | .Closed { item: (_, l, _) } => std.sys.Net.close_quiet(move l),
+            }
+            assert false
+        }
+
+        let payload_len: u64 = 140_000
+        let push_payload = Vec.with_capacity<u8>(payload_len)
+        for i in 0..payload_len {
+            push_payload.push(((i * 37) & 0xff).to_u8())
+        }
+
+        let bridge_res: Result<(), str> = scope {
+            let task = fork {
+                let stop_worker = stop.share()
+                match try start_ch.recv() {
+                    .Ok((s, l, dinfo)) => {
+                        provide { UsbBulkIo.Mock(mock_worker) } {
+                            run_direct_usb_bridge_loop(mut s, move l, "direct-usb", dinfo, move stop_worker)
+                        }
+                    }
+                    .Err(_) => {
+                        std.sync.Shared.release_atomic(move stop_worker)
+                        let err_out: Result<(), str> = .Err("missing bridge startup payload")
+                        err_out
+                    }
+                }
+            }
+            defer {
+                stop.with({ a => a.store(true, .Release) })
+            }
+            let client_step: Result<(), hydraulics.adb.AdbSmartError> = try {
+                // 1. host:version & host:devices-l
+                let ver = hydraulics.adb.smart_version(endpoint)?
+                assert ver == DIRECT_USB_ADB_VERSION_HEX
+
+                let dev_l = hydraulics.adb.smart_devices_l(endpoint)?
+                let parsed = hydraulics.adb.parse_devices("List of devices attached\n$dev_l")
+                let .Some(devs) = parsed else {
+                    assert false
+                }
+                assert devs.len() == 1
+                assert devs[0].serial == "direct-usb"
+                assert devs[0].state == "device"
+                assert devs[0].device_type == .Usb
+                assert devs[0].model == .Some("Pixel_7a")
+
+                // 2. Multi-chunk sync: push (> 2 * 64 KiB DATA frames)
+                hydraulics.adb.smart_push_bytes(
+                    endpoint,
+                    "direct-usb",
+                    "/data/local/tmp/test.bin",
+                    0o644,
+                    push_payload,
+                )?
+
+                // 3. shell:<cmd>
+                let shell_fd = hydraulics.adb.smart_open_shell(endpoint, "direct-usb", "echo ok")?
+                defer std.sys.Net.close_quiet(move shell_fd)
+                let shell_bytes = recv_n_bytes(shell_fd, 18)?
+                match try std.text.from_utf8_slice(shell_bytes) {
+                    .Ok(shell_text) => assert shell_text == "shell-out:echo ok\n",
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("shell utf-8 decode failed: ${e}")
+                        assert false
+                    }
+                }
+
+                // 4. localabstract:<name> with exact 512-byte payload (verifying host-to-device ZLP!)
+                let abs_fd = hydraulics.adb.smart_open_localabstract(endpoint, "direct-usb", "scrcpy_00001234")?
+                defer std.sys.Net.close_quiet(move abs_fd)
+                let greet = recv_n_bytes(abs_fd, 5)?
+                assert bytes_eq_slice(greet, [0x00, 0xde, 0xad, 0xbe, 0xef])
+                let msg_512 = Vec.filled<u8>(512, 0xab)
+                hydraulics.adb.send_all(abs_fd, msg_512)?
+                let echoed = recv_n_bytes(abs_fd, 512)?
+                assert bytes_eq_slice(echoed, msg_512)
+
+                // 5. localabstract rejected by device (A_CLSE(0, local_id)) -> ServerFail("closed")
+                let closed_res = try hydraulics.adb.smart_open_localabstract(endpoint, "direct-usb", "not_ready")
+                match move closed_res {
+                    .Err(.ServerFail(msg)) => assert msg == "closed",
+                    .Ok(extra_fd) => {
+                        std.sys.Net.close_quiet(move extra_fd)
+                        assert false
+                    }
+                    .Err(_) => assert false,
+                }
+            }
+            stop.with({ a => a.store(true, .Release) })
+            let joined = std.tasks.Task.join_ok(move task)
+            match client_step {
+                .Ok(()) => (),
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("client_step failed: ${e}")
+                    std.sys.Stdio.eprintln("joined: ${joined}")
+                    assert false
+                }
+            }
+            joined
+        }
+        assert bridge_res is .Ok(())
+
+        let (sync_spec, sync_file, sync_chunks, sync_quit, wrte_zlp_512, opens_len, acks_len, closes_len) = mock.with_mutex({ mut m =>
+            (
+                m.sync_spec.clone(),
+                m.sync_file.clone(),
+                m.sync_data_chunks,
+                m.sync_saw_quit,
+                m.wrte_zlp_for_512,
+                m.opens.len(),
+                m.acks_from_host.len(),
+                m.closes_from_host.len(),
+            )
+        })
+        assert sync_spec == "/data/local/tmp/test.bin,420"
+        assert sync_file.len() == payload_len
+        assert bytes_eq_slice(sync_file, push_payload)
+        assert sync_chunks == 3
+        assert sync_quit
+        assert wrte_zlp_512
+        assert opens_len == 4
+        assert acks_len >= 3
+        assert closes_len >= 2
+    }
+}
+
+test "DirectUsbBridge.try_start falls back cleanly when disabled, -e selected, or unavailable" {
+    let off = hydraulics.core.Options {}
+    assert check_direct_usb_eligibility(off, 1_002_700, 1) == .Some("--direct-usb not requested")
+
+    let tcp_opts = hydraulics.core.Options { direct_usb: true, select_tcpip: true }
+    assert check_direct_usb_eligibility(tcp_opts, 1_002_700, 1) == .Some("TCP/IP device selector (-e) requested")
+
+    let on_opts = hydraulics.core.Options { direct_usb: true }
+    assert check_direct_usb_eligibility(on_opts, 0, 0) == .Some("libusb-1.0.so.0 is unavailable")
+    assert check_direct_usb_eligibility(on_opts, 1_002_700, 0) is .Some(_)
+    assert check_direct_usb_eligibility(on_opts, 1_002_700, 1) is .None
+
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Env.Snapshot,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.SystemStdio,
+        std.tasks.PoolTasks,
+        hydraulics.media.native.UsbSys,
+    } {
+        let r_off = DirectUsbBridge.try_start(off)
+        match move r_off {
+            .Fallback(msg) => assert msg == "--direct-usb not requested",
+            .Active(b) => {
+                b.close()
+                assert false
+            }
+        }
+
+        let r_tcp = DirectUsbBridge.try_start(tcp_opts)
+        match move r_tcp {
+            .Fallback(msg) => assert msg == "TCP/IP device selector (-e) requested",
+            .Active(b) => {
+                b.close()
+                assert false
+            }
+        }
+
+        // On hosts with no unclaimed USB ADB device, try_start returns Fallback cleanly.
+        let r_live = DirectUsbBridge.try_start(hydraulics.core.Options {
+            direct_usb: true,
+            serial: .Some("HYDRAULICS_NONEXISTENT_USB_SERIAL"),
+        })
+        match move r_live {
+            .Fallback(msg) => assert !msg.is_empty(),
+            .Active(b) => {
+                let info = b.info()
+                let _ep = b.endpoint()
+                assert !info.serial.is_empty()
+                let stop = b.stop_handle()
+                stop.signal_and_release()
+                let _res = b.run()
+            }
+        }
+    }
+}
+
+test "DirectUsbBridge drains buffered control frame before A_CLSE on shutdown" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.SystemStdio,
+        std.tasks.PoolTasks,
+    } {
+        let st = MockUsbState.new(512, hydraulics.adb.ADB_MAX_PAYLOAD, "device::ro.product.model=DrainTest")
+        let mock = std.sync.Shared.new_mutex(move st)
+        defer std.sync.Shared.release_mutex(move mock)
+
+        let session = hydraulics.adb.UsbSession.new(hydraulics.adb.ADB_MAX_PAYLOAD, 512)
+        let mock_hs = mock.share()
+        let hs_res = provide {
+            UsbBulkIo.Mock(mock_hs),
+            UsbAuthSigner.Fixed([], .None),
+        } {
+            usb_handshake(mut session, 2_000)
+        }
+        std.sync.Shared.release_mutex(move mock_hs)
+        let .Ok((_, device_info)) = hs_res else {
+            assert false
+        }
+
+        let .Ok((listener, endpoint)) = bind_direct_usb_listener() else {
+            assert false
+        }
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let mock_worker = mock.share()
+        defer std.sync.Shared.release_mutex(move mock_worker)
+        let start_ch: std.sync.Channel<(hydraulics.adb.UsbSession, std.os.Fd, DeviceBannerInfo)> = std.sync.Channel.new(1)
+        defer std.sync.Channel.close_drain(move start_ch, { move item =>
+            let (_, l, _) = move item
+            std.sys.Net.close_quiet(move l)
+        })
+        if start_ch.try_send((move session, move listener, device_info)) is .Err(err) {
+            match move err {
+                .Full { item: (_, l, _) } | .Closed { item: (_, l, _) } => std.sys.Net.close_quiet(move l),
+            }
+            assert false
+        }
+
+        let final_frame: [u8; 4] = [0x0a, 0x00, 0xfe, 0xed]
+        let bridge_res: Result<(), str> = scope {
+            let task = fork {
+                let stop_worker = stop.share()
+                match try start_ch.recv() {
+                    .Ok((s, l, dinfo)) => {
+                        provide { UsbBulkIo.Mock(mock_worker) } {
+                            run_direct_usb_bridge_loop(mut s, move l, "direct-usb", dinfo, move stop_worker)
+                        }
+                    }
+                    .Err(_) => {
+                        std.sync.Shared.release_atomic(move stop_worker)
+                        let err_out: Result<(), str> = .Err("missing bridge startup payload")
+                        err_out
+                    }
+                }
+            }
+            defer stop.with({ a => a.store(true, .Release) })
+            let step: Result<(), hydraulics.adb.AdbSmartError> = try {
+                let ctrl_fd = hydraulics.adb.smart_open_localabstract(endpoint, "direct-usb", "scrcpy_0000cafe")?
+                defer std.sys.Net.close_quiet(move ctrl_fd)
+                let _greet = recv_n_bytes(ctrl_fd, 5)?
+                hydraulics.adb.send_all(ctrl_fd, final_frame)?
+                stop.with({ a => a.store(true, .Release) })
+            }
+            let joined = std.tasks.Task.join_ok(move task)
+            assert step is .Ok(())
+            joined
+        }
+        assert bridge_res is .Ok(())
+
+        let (wrte_idx, clse_idx, max_shutdown_timeout) = mock.with_mutex({ mut m =>
+            let w_idx: Option<u64> = .None
+            let c_idx: Option<u64> = .None
+            let max_to: u32 = 0
+            for i in 0..m.host_writes.len() {
+                let data = m.host_writes[i].data.view_of()
+                if data.len() == 4 && bytes_eq_slice(data, final_frame) && w_idx is .None {
+                    w_idx = .Some(i)
+                }
+                if data.len() == hydraulics.adb.ADB_HEADER_LEN {
+                    if (try hydraulics.adb.decode_usb_header(data)) is .Ok(hdr) {
+                        if hdr.command == hydraulics.adb.ADB_A_CLSE {
+                            if c_idx is .None {
+                                c_idx = .Some(i)
+                            }
+                            if m.host_writes[i].timeout_ms > max_to {
+                                max_to = m.host_writes[i].timeout_ms
+                            }
+                        }
+                    }
+                }
+            }
+            (w_idx, c_idx, max_to)
+        })
+        assert wrte_idx is .Some(wi) && clse_idx is .Some(ci) && wi < ci
+        assert max_shutdown_timeout > 0 && max_shutdown_timeout <= USB_SHUTDOWN_DRAIN_MS.to_u32()
+    }
+}
+
+test "flush_tx_queue_io_deadline clamps write timeouts and aborts past deadline" {
+    provide { std.sys.Clock.Live } {
+        let st = MockUsbState.new(512, hydraulics.adb.ADB_MAX_PAYLOAD, "device::")
+        let mock = std.sync.Shared.new_mutex(move st)
+        defer std.sync.Shared.release_mutex(move mock)
+
+        let mock_ref = mock.share()
+        defer std.sync.Shared.release_mutex(move mock_ref)
+
+        provide { UsbBulkIo.Mock(mock_ref) } {
+            let now = std.sys.Clock.now()
+            let tx: Vec<PendingUsbWrite> = []
+            tx.push(PendingUsbWrite { data: [1, 2, 3, 4], send_zlp: false, timeout_ms: USB_WRITE_TIMEOUT_MS })
+            let res_ok = flush_tx_queue_io_deadline(mut tx, now.saturating_add(80_000_000))
+            assert res_ok is .Ok(())
+
+            let tx_expired: Vec<PendingUsbWrite> = []
+            tx_expired.push(PendingUsbWrite { data: [5, 6, 7, 8], send_zlp: false, timeout_ms: USB_WRITE_TIMEOUT_MS })
+            let res_exp = flush_tx_queue_io_deadline(mut tx_expired, now)
+            assert res_exp is .Err(_)
+            assert tx_expired.is_empty()
+        }
+
+        let (count, to0) = mock.with_mutex({ mut m =>
+            let n = m.host_writes.len()
+            let t0 = if n > 0 { m.host_writes[0].timeout_ms } else { 0 }
+            (n, t0)
+        })
+        assert count == 1
+        assert to0 >= 1 && to0 <= 80
+    }
+}
+
+test "drain_clients_io_and_proto visits all 3 simultaneous clients without skipping" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemStdio,
+    } {
+        let .Ok((listener, ep)) = bind_direct_usb_listener() else {
+            assert false
+        }
+        defer std.sys.Net.close_quiet(move listener)
+        let poller = std.sys.Poll.open()?
+        defer {
+            let _ = try std.sys.Poll.close(mut poller)
+        }
+        let addr = ep.to_socket_addr() catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let session = hydraulics.adb.UsbSession.new(hydraulics.adb.ADB_MAX_PAYLOAD, 512)
+        let _ = session.start_connect(DIRECT_USB_HOST_BANNER)?
+        let _ = session.on_packet(
+            hydraulics.adb.UsbHeader.from_payload(hydraulics.adb.ADB_A_CNXN, hydraulics.adb.ADB_VERSION, 65_536, b"device::")?,
+            b"device::",
+        )?
+
+        let cli_a = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move cli_a)
+        let srv_a = std.sys.Net.accept(listener)?
+        errdefer std.sys.Net.close_quiet(move srv_a)
+        std.sys.Net.set_nonblocking(srv_a, true)?
+        let (lid_a, _) = session.open_stream("localabstract:a")?
+        let _ = session.on_packet(hydraulics.adb.UsbHeader.from_payload(hydraulics.adb.ADB_A_OKAY, 101, lid_a, [])?, [])?
+
+        let cli_b = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move cli_b)
+        let srv_b = std.sys.Net.accept(listener)?
+        errdefer std.sys.Net.close_quiet(move srv_b)
+        std.sys.Net.set_nonblocking(srv_b, true)?
+        let (lid_b, _) = session.open_stream("localabstract:b")?
+        let _ = session.on_packet(hydraulics.adb.UsbHeader.from_payload(hydraulics.adb.ADB_A_OKAY, 102, lid_b, [])?, [])?
+
+        let cli_c = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move cli_c)
+        let srv_c = std.sys.Net.accept(listener)?
+        errdefer std.sys.Net.close_quiet(move srv_c)
+        std.sys.Net.set_nonblocking(srv_c, true)?
+        let (lid_c, _) = session.open_stream("localabstract:c")?
+        let _ = session.on_packet(hydraulics.adb.UsbHeader.from_payload(hydraulics.adb.ADB_A_OKAY, 103, lid_c, [])?, [])?
+
+        std.sys.Poll.register_fd(mut poller, srv_a.borrow(), std.sys.Token { raw: 10 }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register_fd(mut poller, srv_b.borrow(), std.sys.Token { raw: 20 }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register_fd(mut poller, srv_c.borrow(), std.sys.Token { raw: 30 }, std.sys.Interest.of(.Readable))?
+
+        let ca = ClientConn {
+            token: 10
+            fd: move srv_a
+            phase: .Streaming { local_id: lid_a, remote_id: 101, peer_eof: false, usb_closed: false }
+            rx: std.bytes.Bytes.with_capacity(1_024)
+            rx_pos: 0
+            tx: std.bytes.Bytes.with_capacity(1_024)
+            tx_pos: 0
+            interest_write: false
+            usb_ack_pending: false
+            close_after_tx: false
+        }
+        let cb = ClientConn {
+            token: 20
+            fd: move srv_b
+            phase: .Streaming { local_id: lid_b, remote_id: 102, peer_eof: false, usb_closed: false }
+            rx: std.bytes.Bytes.with_capacity(1_024)
+            rx_pos: 0
+            tx: std.bytes.Bytes.with_capacity(1_024)
+            tx_pos: 0
+            interest_write: false
+            usb_ack_pending: false
+            close_after_tx: false
+        }
+        let cc = ClientConn {
+            token: 30
+            fd: move srv_c
+            phase: .Streaming { local_id: lid_c, remote_id: 103, peer_eof: false, usb_closed: false }
+            rx: std.bytes.Bytes.with_capacity(1_024)
+            rx_pos: 0
+            tx: std.bytes.Bytes.with_capacity(1_024)
+            tx_pos: 0
+            interest_write: false
+            usb_ack_pending: false
+            close_after_tx: false
+        }
+
+        let clients: Vec<ClientConn> = Vec.new_linear()
+        clients.push(move ca)
+        clients.push(move cb)
+        clients.push(move cc)
+        let tx_queue: Vec<PendingUsbWrite> = []
+        defer cleanup_clients(move clients, mut poller, mut session, mut tx_queue, false)
+
+        hydraulics.adb.send_all(cli_a, b"AAAA") catch { _ => assert false }
+        hydraulics.adb.send_all(cli_b, b"BBBB") catch { _ => assert false }
+        hydraulics.adb.send_all(cli_c, b"CCCC") catch { _ => assert false }
+
+        let drain_res = drain_clients_io_and_proto(
+            mut clients,
+            mut poller,
+            mut session,
+            mut tx_queue,
+            "direct-usb",
+            DeviceBannerInfo { state: "device", product: "", model: "", device: "", features: "" },
+        )
+        assert drain_res is .Ok(())
+        assert clients.len() == 3
+        assert clients[0].token == 10
+        assert clients[1].token == 20
+        assert clients[2].token == 30
+        assert tx_queue.len() == 6
+        assert bytes_eq_slice(tx_queue[1].data.view_of(), b"AAAA")
+        assert bytes_eq_slice(tx_queue[3].data.view_of(), b"BBBB")
+        assert bytes_eq_slice(tx_queue[5].data.view_of(), b"CCCC")
+    }
+}
+
+test "native server eligibility, ABI/SDK cache hardening, and APK install output validation" {
+    let base = hydraulics.core.Options {}
+    assert options_supported_by_native_server(base)
+    assert !options_supported_by_native_server(hydraulics.core.Options { screen_off_timeout_ms: 5_000 })
+    assert !options_supported_by_native_server(hydraulics.core.Options { screen_off_timeout_ms: 0 })
+    assert !options_supported_by_native_server(hydraulics.core.Options { downsize_on_error: false })
+    assert !options_supported_by_native_server(hydraulics.core.Options { min_size_alignment: 16 })
+    assert !options_supported_by_native_server(hydraulics.core.Options { ignore_video_encoder_constraints: true })
+    assert !options_supported_by_native_server(hydraulics.core.Options { display_ime_policy: .Local })
+    assert !options_supported_by_native_server(hydraulics.core.Options { vd_destroy_content: false })
+    assert !options_supported_by_native_server(hydraulics.core.Options { vd_system_decorations: false })
+    assert !options_supported_by_native_server(hydraulics.core.Options { video_source: .Camera })
+    assert !options_supported_by_native_server(hydraulics.core.Options { camera_id: .Some("0") })
+    assert !options_supported_by_native_server(hydraulics.core.Options { camera_size: .Some("1280x720") })
+    assert !options_supported_by_native_server(hydraulics.core.Options { camera_facing: .Back })
+    assert !options_supported_by_native_server(hydraulics.core.Options { camera_ar: .Some("16:9") })
+    assert !options_supported_by_native_server(hydraulics.core.Options { camera_fps: 60 })
+    assert !options_supported_by_native_server(hydraulics.core.Options { camera_high_speed: true })
+    assert !options_supported_by_native_server(hydraulics.core.Options { camera_torch: true })
+    assert !options_supported_by_native_server(hydraulics.core.Options { camera_zoom: .Some("2.0") })
+    assert !options_supported_by_native_server(hydraulics.core.Options { audio_dup: true })
+    assert !options_supported_by_native_server(hydraulics.core.Options { crop: .Some("100:100:0:0") })
+    assert !options_supported_by_native_server(hydraulics.core.Options { angle: .Some("90") })
+    assert !options_supported_by_native_server(hydraulics.core.Options { capture_orientation: hydraulics.core.CaptureOrientation.Exact { orientation: .Orient90, locked: false } })
+    assert !options_supported_by_native_server(hydraulics.core.Options { vd_desktop_mode: true })
+    assert !options_supported_by_native_server(hydraulics.core.Options { keep_active: true })
+    assert !options_supported_by_native_server(hydraulics.core.Options { list_encoders: true })
+
+    assert is_valid_android_abi("arm64-v8a")
+    assert is_valid_android_abi("x86_64")
+    assert is_valid_android_abi("armeabi-v7a")
+    assert is_valid_android_abi("x86")
+    assert !is_valid_android_abi("riscv64")
+    assert !is_valid_android_abi("arm64-v8a;rm -rf /")
+
+    assert parse_android_sdk("28") == .Some(28)
+    assert parse_android_sdk("35") == .Some(35)
+    assert parse_android_sdk("0").is_none()
+    assert parse_android_sdk("100").is_none()
+    assert parse_android_sdk("+28").is_none()
+    assert parse_android_sdk("28a").is_none()
+
+    assert native_server_abi_sdk_supported("arm64-v8a", 28)
+    assert native_server_abi_sdk_supported("arm64-v8a", 35)
+    assert !native_server_abi_sdk_supported("arm64-v8a", 27)
+    assert !native_server_abi_sdk_supported("x86_64", 35)
+
+    assert parse_abi_sdk_output("arm64-v8a\n34\n") == .Some(("arm64-v8a", 34))
+    assert parse_abi_sdk_output("x86_64\r\n28\r\n") == .Some(("x86_64", 28))
+    assert parse_abi_sdk_output("arm64-v8a\n").is_none()
+    assert parse_abi_sdk_output("riscv64\n34\n").is_none()
+    assert parse_abi_sdk_output("arm64-v8a\n0\n").is_none()
+
+    assert parse_abi_sdk_cache_line("ser1\tarm64-v8a\t34") == .Some(("ser1", "arm64-v8a", 34))
+    assert parse_abi_sdk_cache_line("ser1\tarm64-v8a").is_none()
+    assert parse_abi_sdk_cache_line("direct-usb\tarm64-v8a\t34").is_none()
+    assert parse_abi_sdk_cache_line("ser1\tbogus\t34").is_none()
+    assert parse_abi_sdk_cache_line("ser1\tarm64-v8a\t100").is_none()
+
+    let cache_text = "direct-usb\tarm64-v8a\t34\noldser\tarm64-v8a\nbad\triscv64\t35\ngoodser\tx86_64\t33\n"
+    assert lookup_cached_abi_sdk_in_text(cache_text, "direct-usb").is_none()
+    assert lookup_cached_abi_sdk_in_text(cache_text, "oldser").is_none()
+    assert lookup_cached_abi_sdk_in_text(cache_text, "bad").is_none()
+    assert lookup_cached_abi_sdk_in_text(cache_text, "goodser") == .Some(("x86_64", 33))
+
+    assert format_abi_sdk_cache_update(cache_text, "direct-usb", "arm64-v8a", 34).is_none()
+    assert format_abi_sdk_cache_update(cache_text, "s2", "bogus", 34).is_none()
+    assert format_abi_sdk_cache_update(cache_text, "s2", "arm64-v8a", 0).is_none()
+    let updated = format_abi_sdk_cache_update(cache_text, "s2", "arm64-v8a", 35)
+    assert updated == .Some("goodser\tx86_64\t33\ns2\tarm64-v8a\t35\n")
+
+    assert apk_install_output_ok("Performing Streamed Install\nSuccess\nEXIT:0\n")
+    assert !apk_install_output_ok("Success\nEXIT:1\n")
+    assert !apk_install_output_ok("Failure [NotSuccess]\nEXIT:0\n")
+    assert !apk_install_output_ok("Success\nEXIT:01\n")
+}

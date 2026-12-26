@@ -379,7 +379,8 @@ priv fn smart_host_serial_status(endpoint: Endpoint, cmd: str) needs { std.sys.N
     read_optional_second_status(fd)?
 }
 
-priv fn smart_open_transport(endpoint: Endpoint, serial: str) -> std.os.Fd needs { std.sys.Net } fails { AdbSmartError } {
+/// Opens an ADB smart-socket already switched onto `host:transport:<serial>`.
+pub fn smart_open_transport(endpoint: Endpoint, serial: str) -> std.os.Fd needs { std.sys.Net } fails { AdbSmartError } {
     validate_non_empty_no_nul(serial, "serial")?
     let fd = smart_connect(endpoint)?
     errdefer std.sys.Net.close_quiet(move fd)
@@ -454,6 +455,17 @@ pub fn smart_forward_remove(
     smart_host_serial_status(endpoint, "host-serial:$serial:killforward:$local")?
 }
 
+/// Connects an already-transport-selected ADB smart-socket (`smart_open_transport`)
+/// directly to `localabstract:<abstract_name>`, saving one full round-trip on connect.
+pub fn smart_open_localabstract_on_transport(
+    fd: std.os.Fd,
+    abstract_name: str,
+) needs { std.sys.Net } fails { AdbSmartError } {
+    validate_non_empty_no_nul(abstract_name, "abstract_name")?
+    send_smart_cmd(fd, "localabstract:$abstract_name")?
+    read_smart_status(fd)?
+}
+
 /// Opens a direct byte stream to `localabstract:<abstract_name>` on `serial` without setting up
 /// any host TCP listener or forward rule.
 pub fn smart_open_localabstract(
@@ -464,8 +476,7 @@ pub fn smart_open_localabstract(
     validate_non_empty_no_nul(abstract_name, "abstract_name")?
     let fd = smart_open_transport(endpoint, serial)?
     errdefer std.sys.Net.close_quiet(move fd)
-    send_smart_cmd(fd, "localabstract:$abstract_name")?
-    read_smart_status(fd)?
+    smart_open_localabstract_on_transport(fd, abstract_name)?
     fd
 }
 
@@ -587,7 +598,11 @@ priv fn timespec_from_ns(ns: u64) -> std.os.Timespec {
 priv fn smart_connect_deadline(
     endpoint: Endpoint,
     deadline_ns: u64,
+    check_cancel: bool,
 ) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { AdbSmartError } {
+    if check_cancel && std.tasks.scope_cancelled() {
+        fail .Protocol("adb connect cancelled")
+    }
     let now_ns = std.sys.Clock.now()
     if now_ns >= deadline_ns {
         fail .Io(std.sys.io(.TimedOut, "adb connect"))
@@ -608,6 +623,7 @@ priv fn wait_sync_fd(
     mut interest_write: bool,
     want_write: bool,
     deadline_ns: u64,
+    check_cancel: bool,
 ) needs { std.sys.Poll, std.sys.Clock } fails { AdbSmartError } {
     if interest_write != want_write {
         let interest = if want_write {
@@ -623,12 +639,12 @@ priv fn wait_sync_fd(
         interest_write = want_write
     }
     loop {
-        if std.tasks.scope_cancelled() {
-            fail .Protocol("adb sync cancelled")
+        if check_cancel && std.tasks.scope_cancelled() {
+            fail .Protocol("adb io cancelled")
         }
         let now_ns = std.sys.Clock.now()
         if now_ns >= deadline_ns {
-            fail .Io(std.sys.io(.TimedOut, "adb sync"))
+            fail .Io(std.sys.io(.TimedOut, "adb io"))
         }
         let rem_ns = remaining_deadline_ns(deadline_ns, now_ns)
         events.clear()
@@ -639,17 +655,17 @@ priv fn wait_sync_fd(
         }
         match step {
             .Ok(0) => {
-                if std.tasks.scope_cancelled() {
-                    fail .Protocol("adb sync cancelled")
+                if check_cancel && std.tasks.scope_cancelled() {
+                    fail .Protocol("adb io cancelled")
                 }
                 if std.sys.Clock.now() >= deadline_ns {
-                    fail .Io(std.sys.io(.TimedOut, "adb sync"))
+                    fail .Io(std.sys.io(.TimedOut, "adb io"))
                 }
             },
             .Ok(_) => break,
             .Err(err) => {
-                if std.tasks.scope_cancelled() {
-                    fail .Protocol("adb sync cancelled")
+                if check_cancel && std.tasks.scope_cancelled() {
+                    fail .Protocol("adb io cancelled")
                 }
                 if err.kind is .Other { code } && code == std.os.EINTR {
                     continue
@@ -667,14 +683,18 @@ priv fn send_all_bytes_deadline(
     mut events: Vec<std.sys.PollEvent>,
     mut interest_write: bool,
     deadline_ns: u64,
+    check_cancel: bool,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AdbSmartError } {
     let total = tx.len()
     loop (off: u64 = 0) {
         if off >= total {
             break
         }
+        if check_cancel && std.tasks.scope_cancelled() {
+            fail .Protocol("adb io cancelled")
+        }
         if std.sys.Clock.now() >= deadline_ns {
-            fail .Io(std.sys.io(.TimedOut, "adb sync"))
+            fail .Io(std.sys.io(.TimedOut, "adb io"))
         }
         let step: Result<u64, std.sys.IoError> = try {
             .Ok(std.sys.Net.send_from(fd, tx, off)?)
@@ -686,7 +706,7 @@ priv fn send_all_bytes_deadline(
             .Ok(sent) => continue(off + sent),
             .Err(err) => {
                 if is_retryable_io(err) {
-                    wait_sync_fd(fd, mut poller, mut events, mut interest_write, true, deadline_ns)?
+                    wait_sync_fd(fd, mut poller, mut events, mut interest_write, true, deadline_ns, check_cancel)?
                     continue(off)
                 }
                 fail .Io(err.clone())
@@ -703,6 +723,7 @@ priv fn recv_exact_deadline(
     mut events: Vec<std.sys.PollEvent>,
     mut interest_write: bool,
     deadline_ns: u64,
+    check_cancel: bool,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AdbSmartError } {
     if want == 0 {
         return
@@ -711,8 +732,11 @@ priv fn recv_exact_deadline(
         if got >= want {
             break
         }
+        if check_cancel && std.tasks.scope_cancelled() {
+            fail .Protocol("adb io cancelled")
+        }
         if std.sys.Clock.now() >= deadline_ns {
-            fail .Io(std.sys.io(.TimedOut, "adb sync"))
+            fail .Io(std.sys.io(.TimedOut, "adb io"))
         }
         let rem = want - got
         let step: Result<u64, std.sys.IoError> = try {
@@ -725,7 +749,7 @@ priv fn recv_exact_deadline(
             .Ok(n) => continue(got + n),
             .Err(err) => {
                 if is_retryable_io(err) {
-                    wait_sync_fd(fd, mut poller, mut events, mut interest_write, false, deadline_ns)?
+                    wait_sync_fd(fd, mut poller, mut events, mut interest_write, false, deadline_ns, check_cancel)?
                     continue(got)
                 }
                 fail .Io(err.clone())
@@ -741,6 +765,7 @@ priv fn send_smart_cmd_deadline(
     mut events: Vec<std.sys.PollEvent>,
     mut interest_write: bool,
     deadline_ns: u64,
+    check_cancel: bool,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AdbSmartError } {
     let tx = std.bytes.Bytes.with_capacity(4 + cmd.len())
     try {
@@ -750,7 +775,7 @@ priv fn send_smart_cmd_deadline(
         AdbWireError.PayloadTooLarge => fail .TooLarge,
         e => fail .Protocol("failed to encode smart-socket command: $e"),
     }
-    send_all_bytes_deadline(fd, tx, mut poller, mut events, mut interest_write, deadline_ns)?
+    send_all_bytes_deadline(fd, tx, mut poller, mut events, mut interest_write, deadline_ns, check_cancel)?
 }
 
 priv fn read_smart_payload_deadline(
@@ -759,9 +784,10 @@ priv fn read_smart_payload_deadline(
     mut events: Vec<std.sys.PollEvent>,
     mut interest_write: bool,
     deadline_ns: u64,
+    check_cancel: bool,
 ) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AdbSmartError } {
     let hdr = std.bytes.Bytes.with_capacity(4)
-    recv_exact_deadline(fd, 4, mut hdr, mut poller, mut events, mut interest_write, deadline_ns)?
+    recv_exact_deadline(fd, 4, mut hdr, mut poller, mut events, mut interest_write, deadline_ns, check_cancel)?
     let len = decode_hex4(hdr.view_of())?
     if len > SMART_PAYLOAD_MAX {
         fail .TooLarge
@@ -770,7 +796,7 @@ priv fn read_smart_payload_deadline(
         return ""
     }
     let body = std.bytes.Bytes.with_capacity(len)
-    recv_exact_deadline(fd, len, mut body, mut poller, mut events, mut interest_write, deadline_ns)?
+    recv_exact_deadline(fd, len, mut body, mut poller, mut events, mut interest_write, deadline_ns, check_cancel)?
     try {
         body.to_str()?
     } catch {
@@ -784,15 +810,65 @@ priv fn read_smart_status_deadline(
     mut events: Vec<std.sys.PollEvent>,
     mut interest_write: bool,
     deadline_ns: u64,
+    check_cancel: bool,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AdbSmartError } {
     let tag = std.bytes.Bytes.with_capacity(4)
-    recv_exact_deadline(fd, 4, mut tag, mut poller, mut events, mut interest_write, deadline_ns)?
+    recv_exact_deadline(fd, 4, mut tag, mut poller, mut events, mut interest_write, deadline_ns, check_cancel)?
     let view = tag.view_of()
     if bytes_eq4(view, b"OKAY") {
         return
     }
     if bytes_eq4(view, b"FAIL") {
-        let msg = read_smart_payload_deadline(fd, mut poller, mut events, mut interest_write, deadline_ns)?
+        let msg = read_smart_payload_deadline(fd, mut poller, mut events, mut interest_write, deadline_ns, check_cancel)?
+        fail .ServerFail(msg)
+    }
+    fail .Protocol("expected OKAY or FAIL status from adb server")
+}
+
+priv fn read_optional_second_status_deadline(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    mut interest_write: bool,
+    deadline_ns: u64,
+    check_cancel: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AdbSmartError } {
+    let tag = std.bytes.Bytes.with_capacity(4)
+    let first: u64 = loop {
+        if check_cancel && std.tasks.scope_cancelled() {
+            fail .Protocol("adb io cancelled")
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            fail .Io(std.sys.io(.TimedOut, "adb reverse status"))
+        }
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut tag, 4)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(n) => break n,
+            .Err(err) => {
+                if is_retryable_io(err) {
+                    wait_sync_fd(fd, mut poller, mut events, mut interest_write, false, deadline_ns, check_cancel)?
+                    continue
+                }
+                fail .Io(err.clone())
+            },
+        }
+    }
+    if first == 0 {
+        return
+    }
+    if first < 4 {
+        recv_exact_deadline(fd, 4 - first, mut tag, mut poller, mut events, mut interest_write, deadline_ns, check_cancel)?
+    }
+    let view = tag.view_of()
+    if bytes_eq4(view, b"OKAY") {
+        return
+    }
+    if bytes_eq4(view, b"FAIL") {
+        let msg = read_smart_payload_deadline(fd, mut poller, mut events, mut interest_write, deadline_ns, check_cancel)?
         fail .ServerFail(msg)
     }
     fail .Protocol("expected OKAY or FAIL status from adb server")
@@ -806,7 +882,7 @@ priv fn read_sync_response_deadline(
     deadline_ns: u64,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AdbSmartError } {
     let hdr = std.bytes.Bytes.with_capacity(8)
-    recv_exact_deadline(fd, 8, mut hdr, mut poller, mut events, mut interest_write, deadline_ns)?
+    recv_exact_deadline(fd, 8, mut hdr, mut poller, mut events, mut interest_write, deadline_ns, true)?
     let tag: [u8] = hdr.view_of()[0..4]
     let msg_len: u64 = std.bytes.load_u32_le(hdr.view_of(), 4).to_u64()
     if msg_len > SMART_PAYLOAD_MAX {
@@ -815,13 +891,13 @@ priv fn read_sync_response_deadline(
     if bytes_eq4(tag, b"OKAY") {
         if msg_len > 0 {
             let drain = std.bytes.Bytes.with_capacity(msg_len)
-            recv_exact_deadline(fd, msg_len, mut drain, mut poller, mut events, mut interest_write, deadline_ns)?
+            recv_exact_deadline(fd, msg_len, mut drain, mut poller, mut events, mut interest_write, deadline_ns, true)?
         }
         return
     }
     if bytes_eq4(tag, b"FAIL") {
         let body = std.bytes.Bytes.with_capacity(msg_len)
-        recv_exact_deadline(fd, msg_len, mut body, mut poller, mut events, mut interest_write, deadline_ns)?
+        recv_exact_deadline(fd, msg_len, mut body, mut poller, mut events, mut interest_write, deadline_ns, true)?
         let msg = try {
             body.to_str()?
         } catch {
@@ -830,6 +906,435 @@ priv fn read_sync_response_deadline(
         fail .ServerFail(msg)
     }
     fail .Protocol("unexpected sync response id")
+}
+
+/// Queries `host:devices-l` within `deadline_ns`, cancelling promptly on `std.tasks.scope_cancelled()`.
+pub fn smart_devices_l_deadline(
+    endpoint: Endpoint,
+    deadline_ns: u64,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AdbSmartError } {
+    let fd = smart_connect_deadline(endpoint, deadline_ns, true)?
+    defer std.sys.Net.close_quiet(move fd)
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch {
+        e => fail .Io(e),
+    }
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        e => fail .Io(e),
+    }
+    defer {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            fd.borrow(),
+            std.sys.Token { raw: TOK_SYNC_WAIT },
+            std.sys.Interest.of(.Writable),
+        )?
+    } catch {
+        e => fail .Io(e),
+    }
+    let interest_write = true
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    send_smart_cmd_deadline(fd, "host:devices-l", mut poller, mut events, mut interest_write, deadline_ns, true)?
+    read_smart_status_deadline(fd, mut poller, mut events, mut interest_write, deadline_ns, true)?
+    read_smart_payload_deadline(fd, mut poller, mut events, mut interest_write, deadline_ns, true)?
+}
+
+/// Opens a non-blocking shell stream (`shell:<shell_cmd>`) on `serial` bounded by `deadline_ns`,
+/// cancelling promptly on `std.tasks.scope_cancelled()`.
+pub fn smart_open_shell_deadline(
+    endpoint: Endpoint,
+    serial: str,
+    shell_cmd: str,
+    deadline_ns: u64,
+) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AdbSmartError } {
+    validate_non_empty_no_nul(serial, "serial")?
+    validate_non_empty_no_nul(shell_cmd, "shell_cmd")?
+    let fd = smart_connect_deadline(endpoint, deadline_ns, true)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch {
+        e => fail .Io(e),
+    }
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        e => fail .Io(e),
+    }
+    let res: Result<(), AdbSmartError> = try {
+        try {
+            std.sys.Poll.register_fd(
+                mut poller,
+                fd.borrow(),
+                std.sys.Token { raw: TOK_SYNC_WAIT },
+                std.sys.Interest.of(.Writable),
+            )?
+        } catch {
+            e => fail .Io(e),
+        }
+        let interest_write = true
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+        send_smart_cmd_deadline(fd, "host:transport:$serial", mut poller, mut events, mut interest_write, deadline_ns, true)?
+        read_smart_status_deadline(fd, mut poller, mut events, mut interest_write, deadline_ns, true)?
+        send_smart_cmd_deadline(fd, "shell:$shell_cmd", mut poller, mut events, mut interest_write, deadline_ns, true)?
+        read_smart_status_deadline(fd, mut poller, mut events, mut interest_write, deadline_ns, true)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    let dereg_res = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+    let close_res = try std.sys.Poll.close(mut poller)
+    if res is .Err(e) {
+        fail e
+    }
+    if dereg_res is .Err(e) && !(e.kind is .NotFound) {
+        fail .Io(e)
+    }
+    if close_res is .Err(e) {
+        fail .Io(e)
+    }
+    move fd
+}
+
+/// Opens a non-blocking ADB smart-socket already switched onto `host:transport:<serial>`,
+/// bounded by `deadline_ns` and cancelling promptly on `std.tasks.scope_cancelled()`.
+pub fn smart_open_transport_deadline(
+    endpoint: Endpoint,
+    serial: str,
+    deadline_ns: u64,
+) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AdbSmartError } {
+    validate_non_empty_no_nul(serial, "serial")?
+    let fd = smart_connect_deadline(endpoint, deadline_ns, true)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch {
+        e => fail .Io(e),
+    }
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        e => fail .Io(e),
+    }
+    let res: Result<(), AdbSmartError> = try {
+        try {
+            std.sys.Poll.register_fd(
+                mut poller,
+                fd.borrow(),
+                std.sys.Token { raw: TOK_SYNC_WAIT },
+                std.sys.Interest.of(.Writable),
+            )?
+        } catch {
+            e => fail .Io(e),
+        }
+        let interest_write = true
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+        send_smart_cmd_deadline(fd, "host:transport:$serial", mut poller, mut events, mut interest_write, deadline_ns, true)?
+        read_smart_status_deadline(fd, mut poller, mut events, mut interest_write, deadline_ns, true)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    let dereg_res = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+    let close_res = try std.sys.Poll.close(mut poller)
+    if res is .Err(e) {
+        fail e
+    }
+    if dereg_res is .Err(e) && !(e.kind is .NotFound) {
+        fail .Io(e)
+    }
+    if close_res is .Err(e) {
+        fail .Io(e)
+    }
+    move fd
+}
+
+/// Switches an already-transport-selected socket onto `localabstract:<socket_name>` within
+/// `deadline_ns`, checking `std.tasks.scope_cancelled()` on every wait wakeup.
+pub fn smart_open_localabstract_on_transport_deadline(
+    fd: std.os.Fd,
+    socket_name: str,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AdbSmartError } {
+    validate_non_empty_no_nul(socket_name, "socket_name")?
+    if std.tasks.scope_cancelled() {
+        fail .Protocol("adb localabstract cancelled")
+    }
+    if std.sys.Clock.now() >= deadline_ns {
+        fail .Io(std.sys.io(.TimedOut, "adb localabstract"))
+    }
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch {
+        e => fail .Io(e),
+    }
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        e => fail .Io(e),
+    }
+    defer {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            fd.borrow(),
+            std.sys.Token { raw: TOK_SYNC_WAIT },
+            std.sys.Interest.of(.Writable),
+        )?
+    } catch {
+        e => fail .Io(e),
+    }
+    let interest_write = true
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    send_smart_cmd_deadline(fd, "localabstract:$socket_name", mut poller, mut events, mut interest_write, deadline_ns, true)?
+    read_smart_status_deadline(fd, mut poller, mut events, mut interest_write, deadline_ns, true)?
+}
+
+/// Event returned by `smart_wait_dummy_byte_or_shell_deadline`.
+@derive(Copy, Eq, Show)
+pub enum DummyWaitEvent {
+    GotDummyByte
+    ShellReadable
+}
+
+/// Waits for the single `0x00` dummy byte on non-blocking `video_fd` while concurrently polling
+/// `shell_fd` (when `poll_shell` is true) within one monotonic `deadline_ns` and cancelling on
+/// `std.tasks.scope_cancelled()`. Returns `.ShellReadable` when `shell_fd` has bytes or EOF/HUP
+/// so the caller can drain output and abort immediately on server exit.
+pub fn smart_wait_dummy_byte_or_shell_deadline(
+    video_fd: std.os.Fd,
+    shell_fd: std.os.Fd,
+    poll_shell: bool,
+    deadline_ns: u64,
+) -> DummyWaitEvent needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AdbSmartError } {
+    if std.tasks.scope_cancelled() {
+        fail .Protocol("adb dummy byte wait cancelled")
+    }
+    if std.sys.Clock.now() >= deadline_ns {
+        fail .Io(std.sys.io(.TimedOut, "adb dummy byte"))
+    }
+    let dummy = std.bytes.Bytes.with_capacity(1)
+    let first_step: Result<u64, std.sys.IoError> = try {
+        .Ok(std.sys.Net.recv_upto(video_fd, mut dummy, 1)?)
+    } catch {
+        e => .Err(e),
+    }
+    match first_step {
+        .Ok(0) => fail .Truncated,
+        .Ok(_) => {
+            if dummy.view_of()[0] != 0 {
+                fail .Protocol("expected 0x00 dummy byte from scrcpy-server")
+            }
+            return .GotDummyByte
+        },
+        .Err(err) => {
+            if !is_retryable_io(err) {
+                fail .Io(err.clone())
+            }
+        },
+    }
+
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        e => fail .Io(e),
+    }
+    defer {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, video_fd.borrow())
+        if poll_shell {
+            let _ = try std.sys.Poll.deregister_fd(mut poller, shell_fd.borrow())
+        }
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    let read_interest = std.sys.Interest.of(.Readable)
+    try {
+        std.sys.Poll.register_fd(mut poller, video_fd.borrow(), std.sys.Token { raw: TOK_SYNC_WAIT }, read_interest)?
+    } catch {
+        e => fail .Io(e),
+    }
+    if poll_shell {
+        try {
+            std.sys.Poll.register_fd(mut poller, shell_fd.borrow(), std.sys.Token { raw: TOK_PAIR_SECOND }, read_interest)?
+        } catch {
+            e => fail .Io(e),
+        }
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    loop {
+        if std.tasks.scope_cancelled() {
+            fail .Protocol("adb dummy byte wait cancelled")
+        }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            fail .Io(std.sys.io(.TimedOut, "adb dummy byte"))
+        }
+        events.clear()
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Poll.wait(mut poller, mut events, .Some(remaining_deadline_ns(deadline_ns, now_ns)))?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0) => {
+                if std.tasks.scope_cancelled() {
+                    fail .Protocol("adb dummy byte wait cancelled")
+                }
+                if std.sys.Clock.now() >= deadline_ns {
+                    fail .Io(std.sys.io(.TimedOut, "adb dummy byte"))
+                }
+            },
+            .Ok(_) => {
+                let video_ready = false
+                let shell_ready = false
+                for ev in events {
+                    if !(ev.readable || ev.hangup || ev.error) {
+                        continue
+                    }
+                    if ev.token.raw == TOK_SYNC_WAIT {
+                        video_ready = true
+                    } else if ev.token.raw == TOK_PAIR_SECOND {
+                        shell_ready = true
+                    }
+                }
+                if video_ready {
+                    dummy.clear()
+                    let rstep: Result<u64, std.sys.IoError> = try {
+                        .Ok(std.sys.Net.recv_upto(video_fd, mut dummy, 1)?)
+                    } catch {
+                        e => .Err(e),
+                    }
+                    match rstep {
+                        .Ok(0) => fail .Truncated,
+                        .Ok(_) => {
+                            if dummy.view_of()[0] != 0 {
+                                fail .Protocol("expected 0x00 dummy byte from scrcpy-server")
+                            }
+                            return .GotDummyByte
+                        },
+                        .Err(err) => {
+                            if !is_retryable_io(err) {
+                                fail .Io(err.clone())
+                            }
+                        },
+                    }
+                }
+                if shell_ready {
+                    return .ShellReadable
+                }
+            },
+            .Err(err) => {
+                if std.tasks.scope_cancelled() {
+                    fail .Protocol("adb dummy byte wait cancelled")
+                }
+                if err.kind is .Other { code } && code == std.os.EINTR {
+                    continue
+                }
+                fail .Io(err.clone())
+            },
+        }
+    }
+}
+
+/// Installs an ADB reverse tunnel (`reverse:forward:<remote>;<local>`) within `deadline_ns`,
+/// cancelling promptly on `std.tasks.scope_cancelled()`.
+pub fn smart_reverse_deadline(
+    endpoint: Endpoint,
+    serial: str,
+    remote: str,
+    local: str,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AdbSmartError } {
+    validate_non_empty_no_nul(serial, "serial")?
+    validate_non_empty_no_nul(remote, "remote")?
+    validate_non_empty_no_nul(local, "local")?
+    let fd = smart_connect_deadline(endpoint, deadline_ns, true)?
+    defer std.sys.Net.close_quiet(move fd)
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch {
+        e => fail .Io(e),
+    }
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        e => fail .Io(e),
+    }
+    defer {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            fd.borrow(),
+            std.sys.Token { raw: TOK_SYNC_WAIT },
+            std.sys.Interest.of(.Writable),
+        )?
+    } catch {
+        e => fail .Io(e),
+    }
+    let interest_write = true
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    send_smart_cmd_deadline(fd, "host:transport:$serial", mut poller, mut events, mut interest_write, deadline_ns, true)?
+    read_smart_status_deadline(fd, mut poller, mut events, mut interest_write, deadline_ns, true)?
+    send_smart_cmd_deadline(fd, "reverse:forward:$remote;$local", mut poller, mut events, mut interest_write, deadline_ns, true)?
+    read_smart_status_deadline(fd, mut poller, mut events, mut interest_write, deadline_ns, true)?
+    read_optional_second_status_deadline(fd, mut poller, mut events, mut interest_write, deadline_ns, true)?
+}
+
+/// Removes an ADB reverse tunnel (`reverse:killforward:<remote>`) within `deadline_ns`.
+/// Ignores `std.tasks.scope_cancelled()` so cleanup inside a cancelled task's `defer` completes.
+pub fn smart_reverse_remove_deadline(
+    endpoint: Endpoint,
+    serial: str,
+    remote: str,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AdbSmartError } {
+    validate_non_empty_no_nul(serial, "serial")?
+    validate_non_empty_no_nul(remote, "remote")?
+    let fd = smart_connect_deadline(endpoint, deadline_ns, false)?
+    defer std.sys.Net.close_quiet(move fd)
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch {
+        e => fail .Io(e),
+    }
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        e => fail .Io(e),
+    }
+    defer {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            fd.borrow(),
+            std.sys.Token { raw: TOK_SYNC_WAIT },
+            std.sys.Interest.of(.Writable),
+        )?
+    } catch {
+        e => fail .Io(e),
+    }
+    let interest_write = true
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    send_smart_cmd_deadline(fd, "host:transport:$serial", mut poller, mut events, mut interest_write, deadline_ns, false)?
+    read_smart_status_deadline(fd, mut poller, mut events, mut interest_write, deadline_ns, false)?
+    send_smart_cmd_deadline(fd, "reverse:killforward:$remote", mut poller, mut events, mut interest_write, deadline_ns, false)?
+    read_smart_status_deadline(fd, mut poller, mut events, mut interest_write, deadline_ns, false)?
+    read_optional_second_status_deadline(fd, mut poller, mut events, mut interest_write, deadline_ns, false)?
 }
 
 /// Pushes `payload` to `remote_path` on `serial` via the ADB `sync:` protocol using a
@@ -856,7 +1361,7 @@ pub fn smart_push_bytes_with_timeout(
 
     let eff_timeout_ns = if timeout_ns == 0 { DEFAULT_ADB_TIMEOUT_NS } else { timeout_ns }
     let deadline_ns = std.sys.Clock.now().saturating_add(eff_timeout_ns)
-    let fd = smart_connect_deadline(endpoint, deadline_ns)?
+    let fd = smart_connect_deadline(endpoint, deadline_ns, true)?
     defer std.sys.Net.close_quiet(move fd)
     try {
         std.sys.Net.set_nonblocking(fd, true)?
@@ -886,11 +1391,11 @@ pub fn smart_push_bytes_with_timeout(
     let interest_write = true
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
 
-    send_smart_cmd_deadline(fd, "host:transport:$serial", mut poller, mut events, mut interest_write, deadline_ns)?
-    read_smart_status_deadline(fd, mut poller, mut events, mut interest_write, deadline_ns)?
-    send_smart_cmd_deadline(fd, "sync:", mut poller, mut events, mut interest_write, deadline_ns)?
-    read_smart_status_deadline(fd, mut poller, mut events, mut interest_write, deadline_ns)?
-    send_all_bytes_deadline(fd, send_pkt, mut poller, mut events, mut interest_write, deadline_ns)?
+    send_smart_cmd_deadline(fd, "host:transport:$serial", mut poller, mut events, mut interest_write, deadline_ns, true)?
+    read_smart_status_deadline(fd, mut poller, mut events, mut interest_write, deadline_ns, true)?
+    send_smart_cmd_deadline(fd, "sync:", mut poller, mut events, mut interest_write, deadline_ns, true)?
+    read_smart_status_deadline(fd, mut poller, mut events, mut interest_write, deadline_ns, true)?
+    send_all_bytes_deadline(fd, send_pkt, mut poller, mut events, mut interest_write, deadline_ns, true)?
 
     let total = payload.len()
     let max_chunk = if total < SYNC_DATA_MAX { total } else { SYNC_DATA_MAX }
@@ -908,17 +1413,686 @@ pub fn smart_push_bytes_with_timeout(
             AdbWireError.SyncDataTooLarge => fail .TooLarge,
             e => fail .Protocol("failed to encode sync DATA chunk: $e"),
         }
-        send_all_bytes_deadline(fd, chunk_buf, mut poller, mut events, mut interest_write, deadline_ns)?
+        send_all_bytes_deadline(fd, chunk_buf, mut poller, mut events, mut interest_write, deadline_ns, true)?
         continue(off + take)
     }
 
     let done_pkt = std.bytes.Bytes.with_capacity(8)
     encode_sync_done(0u32, mut done_pkt)
-    send_all_bytes_deadline(fd, done_pkt, mut poller, mut events, mut interest_write, deadline_ns)?
+    send_all_bytes_deadline(fd, done_pkt, mut poller, mut events, mut interest_write, deadline_ns, true)?
 
     read_sync_response_deadline(fd, mut poller, mut events, mut interest_write, deadline_ns)?
 
     let quit_pkt = std.bytes.Bytes.with_capacity(8)
     encode_sync_quit(mut quit_pkt)
-    send_all_bytes_deadline(fd, quit_pkt, mut poller, mut events, mut interest_write, deadline_ns)?
+    send_all_bytes_deadline(fd, quit_pkt, mut poller, mut events, mut interest_write, deadline_ns, true)?
+}
+
+/// Runs `shell:<shell_cmd>` on `serial` with a bounded monotonic deadline and returns the
+/// trimmed stdout/stderr text (reading at most `max_bytes`, defaulting to 4 KiB when 0).
+pub fn smart_shell_output_bounded(
+    endpoint: Endpoint,
+    serial: str,
+    shell_cmd: str,
+    max_bytes: u64,
+    timeout_ns: u64,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AdbSmartError } {
+    validate_non_empty_no_nul(serial, "serial")?
+    validate_non_empty_no_nul(shell_cmd, "shell_cmd")?
+    let eff_timeout_ns = if timeout_ns == 0 { DEFAULT_ADB_TIMEOUT_NS } else { timeout_ns }
+    let eff_max = if max_bytes == 0 { 4_096 } else { max_bytes }
+    let deadline_ns = std.sys.Clock.now().saturating_add(eff_timeout_ns)
+    let fd = smart_connect_deadline(endpoint, deadline_ns, true)?
+    defer std.sys.Net.close_quiet(move fd)
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch {
+        e => fail .Io(e),
+    }
+
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        e => fail .Io(e),
+    }
+    defer {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            fd.borrow(),
+            std.sys.Token { raw: TOK_SYNC_WAIT },
+            std.sys.Interest.of(.Writable),
+        )?
+    } catch {
+        e => fail .Io(e),
+    }
+    let interest_write = true
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+
+    send_smart_cmd_deadline(fd, "host:transport:$serial", mut poller, mut events, mut interest_write, deadline_ns, true)?
+    read_smart_status_deadline(fd, mut poller, mut events, mut interest_write, deadline_ns, true)?
+    send_smart_cmd_deadline(fd, "shell:$shell_cmd", mut poller, mut events, mut interest_write, deadline_ns, true)?
+    read_smart_status_deadline(fd, mut poller, mut events, mut interest_write, deadline_ns, true)?
+
+    let init_cap = std.num.min(eff_max, 256)
+    let out = std.bytes.Bytes.with_capacity(init_cap)
+    loop {
+        if out.len() >= eff_max {
+            break
+        }
+        if std.tasks.scope_cancelled() {
+            fail .Protocol("adb shell cancelled")
+        }
+        let rem = eff_max - out.len()
+        if std.sys.Clock.now() >= deadline_ns {
+            fail .Io(std.sys.io(.TimedOut, "adb shell"))
+        }
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut out, rem)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0) => break,
+            .Ok(_) => continue,
+            .Err(err) => {
+                if is_retryable_io(err) {
+                    wait_sync_fd(fd, mut poller, mut events, mut interest_write, false, deadline_ns, true)?
+                    continue
+                }
+                fail .Io(err.clone())
+            },
+        }
+    }
+    let text = try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => fail .Protocol("invalid utf-8 in adb shell output"),
+    }
+    text.trim()
+}
+
+/// Runs `shell:<shell_cmd>` on `serial` with a bounded monotonic deadline and returns the
+/// trimmed first output line (reading at most 4 KiB).
+pub fn smart_shell_trimmed_line(
+    endpoint: Endpoint,
+    serial: str,
+    shell_cmd: str,
+    timeout_ns: u64,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AdbSmartError } {
+    validate_non_empty_no_nul(serial, "serial")?
+    validate_non_empty_no_nul(shell_cmd, "shell_cmd")?
+    let eff_timeout_ns = if timeout_ns == 0 { DEFAULT_ADB_TIMEOUT_NS } else { timeout_ns }
+    let deadline_ns = std.sys.Clock.now().saturating_add(eff_timeout_ns)
+    let fd = smart_connect_deadline(endpoint, deadline_ns, true)?
+    defer std.sys.Net.close_quiet(move fd)
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch {
+        e => fail .Io(e),
+    }
+
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        e => fail .Io(e),
+    }
+    defer {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            fd.borrow(),
+            std.sys.Token { raw: TOK_SYNC_WAIT },
+            std.sys.Interest.of(.Writable),
+        )?
+    } catch {
+        e => fail .Io(e),
+    }
+    let interest_write = true
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+
+    send_smart_cmd_deadline(fd, "host:transport:$serial", mut poller, mut events, mut interest_write, deadline_ns, true)?
+    read_smart_status_deadline(fd, mut poller, mut events, mut interest_write, deadline_ns, true)?
+    send_smart_cmd_deadline(fd, "shell:$shell_cmd", mut poller, mut events, mut interest_write, deadline_ns, true)?
+    read_smart_status_deadline(fd, mut poller, mut events, mut interest_write, deadline_ns, true)?
+
+    let out = std.bytes.Bytes.with_capacity(256)
+    let max_bytes: u64 = 4_096
+    loop {
+        if out.len() >= max_bytes {
+            break
+        }
+        if std.tasks.scope_cancelled() {
+            fail .Protocol("adb shell cancelled")
+        }
+        let rem = max_bytes - out.len()
+        if std.sys.Clock.now() >= deadline_ns {
+            fail .Io(std.sys.io(.TimedOut, "adb shell"))
+        }
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut out, rem)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0) => break,
+            .Ok(_) => {
+                let saw_nl = for b in out.view_of() {
+                    if b == '\n' {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if saw_nl {
+                    break
+                }
+            },
+            .Err(err) => {
+                if is_retryable_io(err) {
+                    wait_sync_fd(fd, mut poller, mut events, mut interest_write, false, deadline_ns, true)?
+                    continue
+                }
+                fail .Io(err.clone())
+            },
+        }
+    }
+    let text = try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => fail .Protocol("invalid utf-8 in adb shell output"),
+    }
+    match try text.find("\n") {
+        .Ok(nl) => {
+            let line: view str = text[0..nl]
+            line.to_owned().trim()
+        },
+        .Err(NotFound {}) => text.trim(),
+    }
+}
+
+priv const TOK_PAIR_FIRST: u64 = 1
+priv const TOK_PAIR_SECOND: u64 = 2
+
+@derive(Copy, Eq)
+priv enum PairStage {
+    SendTransport
+    ReadTransportStatus
+    ReadTransportFailLen
+    ReadTransportFailBody
+    WaitGate
+    SendAbstract
+    ReadAbstractStatus
+    ReadAbstractFailLen
+    ReadAbstractFailBody
+    Done
+}
+
+priv struct PairConnState {
+    token: u64
+    stage: PairStage
+    tx_off: u64
+    rx: std.bytes.Bytes
+    fail_len: u64
+    interest_write: bool
+    registered: bool
+}
+
+priv fn PairConnState.new(token: u64) -> PairConnState {
+    PairConnState {
+        token
+        stage: .SendTransport
+        tx_off: 0
+        rx: std.bytes.Bytes.with_capacity(64)
+        fail_len: 0
+        interest_write: true
+        registered: false
+    }
+}
+
+priv fn set_pair_interest(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut st: PairConnState,
+    want_write: bool,
+) needs { std.sys.Poll } fails { AdbSmartError } {
+    if st.interest_write == want_write {
+        return
+    }
+    let interest = if want_write {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    try {
+        std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: st.token }, interest)?
+    } catch {
+        e => fail .Io(e),
+    }
+    st.interest_write = want_write
+}
+
+priv fn advance_pair_send(
+    fd: std.os.Fd,
+    tx: std.bytes.Bytes,
+    mut st: PairConnState,
+) -> bool needs { std.sys.Net } fails { AdbSmartError } {
+    let total = tx.len()
+    loop {
+        if st.tx_off >= total {
+            return true
+        }
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(fd, tx, st.tx_off)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0) => fail .Truncated,
+            .Ok(sent) => st.tx_off += sent,
+            .Err(err) => {
+                if is_retryable_io(err) {
+                    return false
+                }
+                fail .Io(err.clone())
+            },
+        }
+    }
+}
+
+priv fn advance_pair_recv(
+    fd: std.os.Fd,
+    want: u64,
+    mut st: PairConnState,
+) -> bool needs { std.sys.Net } fails { AdbSmartError } {
+    loop {
+        if st.rx.len() >= want {
+            return true
+        }
+        let rem = want - st.rx.len()
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut st.rx, rem)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0) => fail .Truncated,
+            .Ok(_) => (),
+            .Err(err) => {
+                if is_retryable_io(err) {
+                    return false
+                }
+                fail .Io(err.clone())
+            },
+        }
+    }
+}
+
+priv fn advance_pair_conn(
+    fd: std.os.Fd,
+    tx_transport: std.bytes.Bytes,
+    tx_abstract: std.bytes.Bytes,
+    mut poller: std.sys.Poller,
+    mut st: PairConnState,
+    allow_abstract: bool,
+) needs { std.sys.Net, std.sys.Poll } fails { AdbSmartError } {
+    loop {
+        match st.stage {
+            .SendTransport => {
+                if !advance_pair_send(fd, tx_transport, mut st)? {
+                    set_pair_interest(fd, mut poller, mut st, true)?
+                    return
+                }
+                st.rx.clear()
+                st.stage = .ReadTransportStatus
+            },
+            .ReadTransportStatus => {
+                if !advance_pair_recv(fd, 4, mut st)? {
+                    set_pair_interest(fd, mut poller, mut st, false)?
+                    return
+                }
+                let tag = st.rx.view_of()
+                if bytes_eq4(tag, b"OKAY") {
+                    st.tx_off = 0
+                    st.rx.clear()
+                    if allow_abstract {
+                        st.stage = .SendAbstract
+                    } else {
+                        st.stage = .WaitGate
+                        if st.registered {
+                            if (try std.sys.Poll.deregister_fd(mut poller, fd.borrow())) is .Err(e) {
+                                if !(e.kind is .NotFound) {
+                                    fail .Io(e)
+                                }
+                            }
+                            st.registered = false
+                        }
+                        return
+                    }
+                } else if bytes_eq4(tag, b"FAIL") {
+                    st.rx.clear()
+                    st.stage = .ReadTransportFailLen
+                } else {
+                    fail .Protocol("expected OKAY or FAIL status from adb server")
+                }
+            },
+            .ReadTransportFailLen => {
+                if !advance_pair_recv(fd, 4, mut st)? {
+                    set_pair_interest(fd, mut poller, mut st, false)?
+                    return
+                }
+                let len = decode_hex4(st.rx.view_of())?
+                if len > SMART_PAYLOAD_MAX {
+                    fail .TooLarge
+                }
+                st.fail_len = len
+                st.rx.clear()
+                if len == 0 {
+                    fail .ServerFail("")
+                }
+                st.stage = .ReadTransportFailBody
+            },
+            .ReadTransportFailBody => {
+                if !advance_pair_recv(fd, st.fail_len, mut st)? {
+                    set_pair_interest(fd, mut poller, mut st, false)?
+                    return
+                }
+                let msg = try {
+                    st.rx.to_str()?
+                } catch {
+                    std.Malformed { .. } => fail .Protocol("invalid utf-8 in adb payload"),
+                }
+                fail .ServerFail(msg)
+            },
+            .WaitGate => return,
+            .SendAbstract => {
+                if !advance_pair_send(fd, tx_abstract, mut st)? {
+                    set_pair_interest(fd, mut poller, mut st, true)?
+                    return
+                }
+                st.rx.clear()
+                st.stage = .ReadAbstractStatus
+            },
+            .ReadAbstractStatus => {
+                if !advance_pair_recv(fd, 4, mut st)? {
+                    set_pair_interest(fd, mut poller, mut st, false)?
+                    return
+                }
+                let tag = st.rx.view_of()
+                if bytes_eq4(tag, b"OKAY") {
+                    st.rx.clear()
+                    st.stage = .Done
+                    if st.registered {
+                        if (try std.sys.Poll.deregister_fd(mut poller, fd.borrow())) is .Err(e) {
+                            if !(e.kind is .NotFound) {
+                                fail .Io(e)
+                            }
+                        }
+                        st.registered = false
+                    }
+                    return
+                } else if bytes_eq4(tag, b"FAIL") {
+                    st.rx.clear()
+                    st.stage = .ReadAbstractFailLen
+                } else {
+                    fail .Protocol("expected OKAY or FAIL status from adb server")
+                }
+            },
+            .ReadAbstractFailLen => {
+                if !advance_pair_recv(fd, 4, mut st)? {
+                    set_pair_interest(fd, mut poller, mut st, false)?
+                    return
+                }
+                let len = decode_hex4(st.rx.view_of())?
+                if len > SMART_PAYLOAD_MAX {
+                    fail .TooLarge
+                }
+                st.fail_len = len
+                st.rx.clear()
+                if len == 0 {
+                    fail .ServerFail("")
+                }
+                st.stage = .ReadAbstractFailBody
+            },
+            .ReadAbstractFailBody => {
+                if !advance_pair_recv(fd, st.fail_len, mut st)? {
+                    set_pair_interest(fd, mut poller, mut st, false)?
+                    return
+                }
+                let msg = try {
+                    st.rx.to_str()?
+                } catch {
+                    std.Malformed { .. } => fail .Protocol("invalid utf-8 in adb payload"),
+                }
+                fail .ServerFail(msg)
+            },
+            .Done => return,
+        }
+    }
+}
+
+priv fn release_second_abstract_gate(
+    fd2: std.os.Fd,
+    tx_transport: std.bytes.Bytes,
+    tx_abstract: std.bytes.Bytes,
+    mut poller: std.sys.Poller,
+    mut st2: PairConnState,
+) needs { std.sys.Net, std.sys.Poll } fails { AdbSmartError } {
+    st2.stage = .SendAbstract
+    if !st2.registered {
+        try {
+            std.sys.Poll.register_fd(
+                mut poller,
+                fd2.borrow(),
+                std.sys.Token { raw: st2.token },
+                std.sys.Interest.of(.Writable),
+            )?
+        } catch {
+            e => fail .Io(e),
+        }
+        st2.registered = true
+        st2.interest_write = true
+    }
+    advance_pair_conn(fd2, tx_transport, tx_abstract, mut poller, mut st2, true)?
+}
+
+/// Selection mask specifying which sockets `smart_open_localabstract_pair` should open.
+@derive(Copy, Eq, Show)
+pub struct AbstractPairRequest {
+    pub first: bool
+    pub second: bool
+}
+
+/// Opens up to two direct `localabstract:<socket_name>` streams on `serial`, performing both
+/// TCP connects and `host:transport:<serial>` -> `OKAY` handshakes in parallel inside one
+/// `std.sys.Poll` loop, then issuing `localabstract:<socket_name>` strictly in order:
+/// connection 1 (audio) must receive `OKAY` before connection 2 (control) sends
+/// `localabstract:<socket_name>`, guaranteeing deterministic `[audio, control]` server accept
+/// ordering while overlapping transport setup RTTs. Closes both sockets cleanly on any error.
+pub fn smart_open_localabstract_pair(
+    endpoint: Endpoint,
+    serial: str,
+    socket_name: str,
+    request: AbstractPairRequest,
+    timeout_ns: u64,
+) -> (Option<std.os.Fd>, Option<std.os.Fd>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AdbSmartError } {
+    let open_first = request.first
+    let open_second = request.second
+    if !open_first && !open_second {
+        return (.None, .None)
+    }
+    validate_non_empty_no_nul(serial, "serial")?
+    validate_non_empty_no_nul(socket_name, "socket_name")?
+
+    let transport_cmd = "host:transport:$serial"
+    let abstract_cmd = "localabstract:$socket_name"
+    let tx_transport = std.bytes.Bytes.with_capacity(4 + transport_cmd.len())
+    let tx_abstract = std.bytes.Bytes.with_capacity(4 + abstract_cmd.len())
+    try {
+        encode_smart_request(transport_cmd, mut tx_transport)?
+        encode_smart_request(abstract_cmd, mut tx_abstract)?
+    } catch {
+        AdbWireError.InvalidService => fail .Protocol("empty adb smart-socket command"),
+        AdbWireError.PayloadTooLarge => fail .TooLarge,
+        e => fail .Protocol("failed to encode smart-socket command: $e"),
+    }
+
+    let eff_timeout_ns = if timeout_ns == 0 { DEFAULT_ADB_TIMEOUT_NS } else { timeout_ns }
+    let deadline_ns = std.sys.Clock.now().saturating_add(eff_timeout_ns)
+
+    let fd1_opt: Option<std.os.Fd> = .None
+    defer if move fd1_opt is .Some(fd) {
+        std.sys.Net.close_quiet(move fd)
+    }
+    let fd2_opt: Option<std.os.Fd> = .None
+    defer if move fd2_opt is .Some(fd) {
+        std.sys.Net.close_quiet(move fd)
+    }
+
+    if open_first {
+        let fd = smart_connect_deadline(endpoint, deadline_ns, true)?
+        try {
+            std.sys.Net.set_nonblocking(fd, true)?
+        } catch {
+            e => {
+                std.sys.Net.close_quiet(move fd)
+                fail .Io(e)
+            },
+        }
+        if move std.mem.replace(mut fd1_opt, .Some(move fd)) is .Some(old) {
+            std.sys.Net.close_quiet(move old)
+        }
+    }
+    if open_second {
+        let fd = smart_connect_deadline(endpoint, deadline_ns, true)?
+        try {
+            std.sys.Net.set_nonblocking(fd, true)?
+        } catch {
+            e => {
+                std.sys.Net.close_quiet(move fd)
+                fail .Io(e)
+            },
+        }
+        if move std.mem.replace(mut fd2_opt, .Some(move fd)) is .Some(old) {
+            std.sys.Net.close_quiet(move old)
+        }
+    }
+
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        e => fail .Io(e),
+    }
+    let st1 = PairConnState.new(TOK_PAIR_FIRST)
+    let st2 = PairConnState.new(TOK_PAIR_SECOND)
+    if !open_first {
+        st1.stage = .Done
+    }
+    if !open_second {
+        st2.stage = .Done
+    }
+    defer {
+        if st1.registered && fd1_opt is .Some(fd) {
+            let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        }
+        if st2.registered && fd2_opt is .Some(fd) {
+            let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        }
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+
+    let write_interest = std.sys.Interest.of(.Writable)
+    if fd1_opt is .Some(fd) {
+        try {
+            std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: TOK_PAIR_FIRST }, write_interest)?
+        } catch {
+            e => fail .Io(e),
+        }
+        st1.registered = true
+    }
+    if fd2_opt is .Some(fd) {
+        try {
+            std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: TOK_PAIR_SECOND }, write_interest)?
+        } catch {
+            e => fail .Io(e),
+        }
+        st2.registered = true
+    }
+
+    // Kick off both `host:transport:<serial>` writes immediately before entering poll wait.
+    // Connection 2 stays gated in `.WaitGate` until connection 1 completes `localabstract:`.
+    if fd1_opt is .Some(fd) {
+        advance_pair_conn(fd, tx_transport, tx_abstract, mut poller, mut st1, true)?
+    }
+    if fd2_opt is .Some(fd) {
+        advance_pair_conn(fd, tx_transport, tx_abstract, mut poller, mut st2, st1.stage == .Done)?
+    }
+    if st1.stage == .Done && st2.stage == .WaitGate && fd2_opt is .Some(fd2) {
+        release_second_abstract_gate(fd2, tx_transport, tx_abstract, mut poller, mut st2)?
+    }
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    while st1.stage != .Done || st2.stage != .Done {
+        if std.tasks.scope_cancelled() {
+            fail .Protocol("adb localabstract open cancelled")
+        }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            fail .Io(std.sys.io(.TimedOut, "adb localabstract"))
+        }
+        events.clear()
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Poll.wait(mut poller, mut events, .Some(remaining_deadline_ns(deadline_ns, now_ns)))?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0) => {
+                if std.tasks.scope_cancelled() {
+                    fail .Protocol("adb localabstract open cancelled")
+                }
+                if std.sys.Clock.now() >= deadline_ns {
+                    fail .Io(std.sys.io(.TimedOut, "adb localabstract"))
+                }
+            },
+            .Ok(_) => {
+                let hit1 = false
+                let hit2 = false
+                for ev in events {
+                    if ev.token.raw == TOK_PAIR_FIRST {
+                        hit1 = true
+                    } else if ev.token.raw == TOK_PAIR_SECOND {
+                        hit2 = true
+                    }
+                }
+                if hit1 && st1.stage != .Done && fd1_opt is .Some(fd) {
+                    advance_pair_conn(fd, tx_transport, tx_abstract, mut poller, mut st1, true)?
+                }
+                if st1.stage == .Done && st2.stage == .WaitGate && fd2_opt is .Some(fd2) {
+                    release_second_abstract_gate(fd2, tx_transport, tx_abstract, mut poller, mut st2)?
+                } else if hit2 && st2.stage != .Done && st2.stage != .WaitGate && fd2_opt is .Some(fd) {
+                    advance_pair_conn(fd, tx_transport, tx_abstract, mut poller, mut st2, st1.stage == .Done)?
+                }
+            },
+            .Err(err) => {
+                if std.tasks.scope_cancelled() {
+                    fail .Protocol("adb localabstract open cancelled")
+                }
+                if err.kind is .Other { code } && code == std.os.EINTR {
+                    continue
+                }
+                fail .Io(err.clone())
+            },
+        }
+    }
+
+    let out1 = std.mem.replace(mut fd1_opt, .None)
+    let out2 = std.mem.replace(mut fd2_opt, .None)
+    (move out1, move out2)
 }

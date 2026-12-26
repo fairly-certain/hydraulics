@@ -123,41 +123,6 @@ priv fn hid_mouse_button_bit(btn: hydraulics.core.HostMouseButton) -> u8 {
     }
 }
 
-/// Probes direct USB availability when `--direct-usb` is requested, logging diagnostics
-/// before falling back to ADB Smart-Socket when exclusive USB access is unavailable.
-pub fn probe_direct_usb_fallback(
-    options: hydraulics.core.Options,
-) needs { std.sys.Stdio, hydraulics.media.native.IoSinkSys } {
-    if !options.direct_usb {
-        return
-    }
-    let usb_ver = hydraulics.media.native.probe_usb_version()
-    if usb_ver == 0 {
-        std.sys.Stdio.eprintln("[hydraulics] warn: --direct-usb requested but libusb-1.0.so.0 is unavailable; falling back to ADB smart-socket")
-        return
-    }
-    let adb_count = hydraulics.media.native.count_adb_devices() catch {
-        e => {
-            std.sys.Stdio.eprintln("[hydraulics] warn: --direct-usb enumeration failed (${e}); falling back to ADB smart-socket")
-            return
-        }
-    }
-    if adb_count <= 0 {
-        write_line("INFO: Direct USB probe: libusb=$usb_ver adb_usb_devices=$adb_count (using ADB smart-socket)")
-        return
-    }
-    match try hydraulics.media.native.UsbDevice.open_adb(options.serial) {
-        .Ok(usb) => {
-            let mps = usb.max_packet_size()
-            hydraulics.media.native.UsbDevice.close(move usb)
-            write_line("INFO: Direct USB probe: claimed ADB interface (wMaxPacketSize=$mps); continuing over ADB smart-socket for scrcpy server transport")
-        }
-        .Err(e) => {
-            std.sys.Stdio.eprintln("[hydraulics] warn: --direct-usb found $adb_count USB ADB device(s) but could not claim exclusively (${e}); falling back to ADB smart-socket")
-        }
-    }
-}
-
 /// Runs pure AOA2 HID over direct USB (`--otg`), bypassing the ADB server entirely.
 pub fn run_otg(
     options: hydraulics.core.Options,
@@ -169,7 +134,7 @@ pub fn run_otg(
     std.sys.Stdio,
     hydraulics.media.native.VkWlSys,
     hydraulics.media.native.Sdl3Sys,
-    hydraulics.media.native.IoSinkSys,
+    hydraulics.media.native.UsbSys,
 } {
     if options.no_window {
         std.sys.Stdio.eprintln("[hydraulics] error: --otg requires an input window unless interactive")

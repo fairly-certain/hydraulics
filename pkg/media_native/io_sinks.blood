@@ -34,7 +34,7 @@ pub enum IoSinkError {
     Failed { code: i32 }
 }
 
-/// Foreign C shim for FFmpeg muxing, Linux V4L2 output, and libusb ADB/AOA2 HID.
+/// Foreign C shim for FFmpeg muxing, Linux V4L2 output, and IPC socket hardening.
 pub extern service IoSinkSys {
     fn rec_open(
         path: std.ffi.CStr,
@@ -63,6 +63,12 @@ pub extern service IoSinkSys {
     fn v4l2_write_decoder_frame(handle: u64, vdec_handle: u64) -> i32 = "hyd_v4l2_write_decoder_frame"
     fn v4l2_close(handle: u64) = "hyd_v4l2_close"
 
+    fn ipc_harden_dir(path: std.ffi.CStr) -> i32 = "hyd_ipc_harden_dir"
+    fn ipc_chmod_0600(path: std.ffi.CStr) -> i32 = "hyd_ipc_chmod_0600"
+}
+
+/// Shareable foreign C shim for mutex-safe libusb ADB/AOA2 HID operations.
+pub shareable extern service UsbSys {
     fn usb_probe_version() -> i32 = "hyd_usb_probe_version"
     fn usb_count_adb_devices() -> i32 = "hyd_usb_count_adb_devices"
     fn usb_open_adb(serial_or_null: std.ffi.CStr, @ptr mut out_max_packet_size: [u16]) -> u64 = "hyd_usb_open_adb"
@@ -74,9 +80,6 @@ pub extern service IoSinkSys {
     fn usb_aoa_send_hid_event(handle: u64, accessory_id: u16, @ptr report: [u8], report_len: u16) -> i32 = "hyd_usb_aoa_send_hid_event"
     fn usb_aoa_unregister_hid(handle: u64, accessory_id: u16) -> i32 = "hyd_usb_aoa_unregister_hid"
     fn usb_close(handle: u64) = "hyd_usb_close"
-
-    fn ipc_harden_dir(path: std.ffi.CStr) -> i32 = "hyd_ipc_harden_dir"
-    fn ipc_chmod_0600(path: std.ffi.CStr) -> i32 = "hyd_ipc_chmod_0600"
 }
 
 priv fn check_io_status(rc: i32) fails { IoSinkError } {
@@ -301,13 +304,13 @@ pub fn V4l2Sink.close(move s: V4l2Sink) needs { IoSinkSys } {
 }
 
 /// Probes dynamically loaded `libusb-1.0.so.0` returning `major*10000 + minor*100 + micro`, or `0`.
-pub fn probe_usb_version() -> i32 needs { IoSinkSys } {
-    IoSinkSys.usb_probe_version()
+pub fn probe_usb_version() -> i32 needs { UsbSys } {
+    UsbSys.usb_probe_version()
 }
 
 /// Counts attached USB devices exposing an ADB bulk interface (`0xFF/0x42/0x01`).
-pub fn count_adb_devices() -> i32 needs { IoSinkSys } fails { IoSinkError } {
-    let rc = IoSinkSys.usb_count_adb_devices()
+pub fn count_adb_devices() -> i32 needs { UsbSys } fails { IoSinkError } {
+    let rc = UsbSys.usb_count_adb_devices()
     if rc < 0 {
         check_io_status(rc)?
     }
@@ -321,16 +324,16 @@ pub linear struct UsbDevice {
 }
 
 /// Opens the matching Android ADB USB device (or the first available when `serial` is `.None`).
-pub fn UsbDevice.open_adb(serial: Option<str>) -> UsbDevice needs { IoSinkSys } fails { IoSinkError } {
+pub fn UsbDevice.open_adb(serial: Option<str>) -> UsbDevice needs { UsbSys } fails { IoSinkError } {
     let max_pkt: Vec<u16> = [0]
     let handle = match serial {
-        .None => IoSinkSys.usb_open_adb(c"", mut max_pkt)
+        .None => UsbSys.usb_open_adb(c"", mut max_pkt)
         .Some(s) => {
             provide { std.mem.Arena } {
                 let c_serial = std.ffi.CStr.from_str(s) catch {
                     std.Malformed { .. } => fail .InteriorNul
                 }
-                IoSinkSys.usb_open_adb(c_serial, mut max_pkt)
+                UsbSys.usb_open_adb(c_serial, mut max_pkt)
             }
         }
     }
@@ -341,15 +344,15 @@ pub fn UsbDevice.open_adb(serial: Option<str>) -> UsbDevice needs { IoSinkSys } 
 }
 
 /// Opens an attached USB device for AOA2 HID control transfers without requiring or claiming an ADB interface.
-pub fn UsbDevice.open_aoa(serial: Option<str>) -> UsbDevice needs { IoSinkSys } fails { IoSinkError } {
+pub fn UsbDevice.open_aoa(serial: Option<str>) -> UsbDevice needs { UsbSys } fails { IoSinkError } {
     let handle = match serial {
-        .None => IoSinkSys.usb_open_aoa(c"")
+        .None => UsbSys.usb_open_aoa(c"")
         .Some(s) => {
             provide { std.mem.Arena } {
                 let c_serial = std.ffi.CStr.from_str(s) catch {
                     std.Malformed { .. } => fail .InteriorNul
                 }
-                IoSinkSys.usb_open_aoa(c_serial)
+                UsbSys.usb_open_aoa(c_serial)
             }
         }
     }
@@ -380,7 +383,7 @@ pub fn UsbDevice.bulk_write(
     data: [u8],
     send_zlp: bool,
     timeout_ms: u32
-) -> u32 needs { IoSinkSys } fails { IoSinkError } {
+) -> u32 needs { UsbSys } fails { IoSinkError } {
     if u.handle == 0 {
         fail .InvalidHandle
     }
@@ -388,7 +391,7 @@ pub fn UsbDevice.bulk_write(
         fail .InvalidArg
     }
     let zlp_flag: i32 = if send_zlp { 1 } else { 0 }
-    let rc = IoSinkSys.usb_bulk_write(u.handle, data, data.len().to_u32(), zlp_flag, timeout_ms)
+    let rc = UsbSys.usb_bulk_write(u.handle, data, data.len().to_u32(), zlp_flag, timeout_ms)
     if rc < 0 {
         check_io_status(rc)?
     }
@@ -400,14 +403,14 @@ pub fn UsbDevice.bulk_read(
     u: UsbDevice,
     mut out_buf: [u8],
     timeout_ms: u32
-) -> u32 needs { IoSinkSys } fails { IoSinkError } {
+) -> u32 needs { UsbSys } fails { IoSinkError } {
     if u.handle == 0 {
         fail .InvalidHandle
     }
     if out_buf.is_empty() || out_buf.len() > 0x7FFF_FFFF {
         fail .InvalidArg
     }
-    let rc = IoSinkSys.usb_bulk_read(u.handle, mut out_buf, out_buf.len().to_u32(), timeout_ms)
+    let rc = UsbSys.usb_bulk_read(u.handle, mut out_buf, out_buf.len().to_u32(), timeout_ms)
     if rc < 0 {
         check_io_status(rc)?
     }
@@ -419,11 +422,11 @@ pub fn UsbDevice.aoa_register_hid(
     u: UsbDevice,
     accessory_id: u16,
     desc_len: u16
-) needs { IoSinkSys } fails { IoSinkError } {
+) needs { UsbSys } fails { IoSinkError } {
     if u.handle == 0 {
         fail .InvalidHandle
     }
-    let rc = IoSinkSys.usb_aoa_register_hid(u.handle, accessory_id, desc_len)
+    let rc = UsbSys.usb_aoa_register_hid(u.handle, accessory_id, desc_len)
     check_io_status(rc)?
 }
 
@@ -432,14 +435,14 @@ pub fn UsbDevice.aoa_set_hid_report_desc(
     u: UsbDevice,
     accessory_id: u16,
     desc: [u8]
-) needs { IoSinkSys } fails { IoSinkError } {
+) needs { UsbSys } fails { IoSinkError } {
     if u.handle == 0 {
         fail .InvalidHandle
     }
     if desc.is_empty() || desc.len() > 65535 {
         fail .InvalidArg
     }
-    let rc = IoSinkSys.usb_aoa_set_hid_report_desc(u.handle, accessory_id, desc, desc.len().to_u16())
+    let rc = UsbSys.usb_aoa_set_hid_report_desc(u.handle, accessory_id, desc, desc.len().to_u16())
     check_io_status(rc)?
 }
 
@@ -448,14 +451,14 @@ pub fn UsbDevice.aoa_send_hid_event(
     u: UsbDevice,
     accessory_id: u16,
     report: [u8]
-) needs { IoSinkSys } fails { IoSinkError } {
+) needs { UsbSys } fails { IoSinkError } {
     if u.handle == 0 {
         fail .InvalidHandle
     }
     if report.is_empty() || report.len() > 65535 {
         fail .InvalidArg
     }
-    let rc = IoSinkSys.usb_aoa_send_hid_event(u.handle, accessory_id, report, report.len().to_u16())
+    let rc = UsbSys.usb_aoa_send_hid_event(u.handle, accessory_id, report, report.len().to_u16())
     check_io_status(rc)?
 }
 
@@ -463,19 +466,19 @@ pub fn UsbDevice.aoa_send_hid_event(
 pub fn UsbDevice.aoa_unregister_hid(
     u: UsbDevice,
     accessory_id: u16
-) needs { IoSinkSys } fails { IoSinkError } {
+) needs { UsbSys } fails { IoSinkError } {
     if u.handle == 0 {
         fail .InvalidHandle
     }
-    let rc = IoSinkSys.usb_aoa_unregister_hid(u.handle, accessory_id)
+    let rc = UsbSys.usb_aoa_unregister_hid(u.handle, accessory_id)
     check_io_status(rc)?
 }
 
 /// Explicitly releases the ADB interface (if claimed) and closes the USB device and libusb context.
-pub fn UsbDevice.close(move u: UsbDevice) needs { IoSinkSys } {
+pub fn UsbDevice.close(move u: UsbDevice) needs { UsbSys } {
     let UsbDevice { handle, max_packet_size: _ } = u
     if handle != 0 {
-        IoSinkSys.usb_close(handle)
+        UsbSys.usb_close(handle)
     }
 }
 

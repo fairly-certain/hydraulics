@@ -7,6 +7,12 @@ const INPUT_EVENT_BATCH: u64 = 32
 const MAX_DROP_PUSH_BYTES: u64 = 268_435_456
 const DROP_QUEUE_CAP: u64 = 64
 const DROP_TRANSFER_TIMEOUT_NS: u64 = 30_000_000_000
+const REVERSE_SETUP_TIMEOUT_NS: u64 = 2_000_000_000
+const REVERSE_REMOVE_TIMEOUT_NS: u64 = 1_500_000_000
+const SERVER_PUSH_TIMEOUT_NS: u64 = 15_000_000_000
+const TOK_REV_LISTENER: u64 = 10
+const TOK_SIGNAL: u64 = 11
+const TOK_CONN_DONE: u64 = 12
 const EV_FLAG_REPEAT: u32 = 1
 const EV_FLAG_FROM_TOUCH: u32 = 4
 const EV_FLAG_CLIPBOARD_OWNER: u32 = 1
@@ -731,20 +737,34 @@ priv fn enqueue_drop_payload(
     }
 }
 
+pub fn apk_install_output_ok(output: str) -> bool {
+    let saw_success = false
+    let saw_exit_zero = false
+    for line in output.lines() {
+        let trimmed = line.trim()
+        if trimmed == "Success" {
+            saw_success = true
+        } else if trimmed == "EXIT:0" {
+            saw_exit_zero = true
+        }
+    }
+    saw_success && saw_exit_zero
+}
+
 priv fn drop_worker_loop(
     drop_ch: std.sync.Channel<DropWorkItem>,
     cancel: std.sync.Atomic<bool>,
     endpoint: hydraulics.adb.Endpoint,
-    adb_program: str,
     serial: str,
 ) needs {
     std.sys.Net,
     std.sys.Poll,
     std.sys.Fs,
-    std.sys.Process,
     std.sys.Clock,
     std.sys.Stdio,
 } {
+    let pid = std.os.current_pid()
+    let apk_seq: u64 = 0
     loop {
         if cancel.load(.Acquire) {
             break
@@ -758,14 +778,49 @@ priv fn drop_worker_loop(
         match item.kind {
             .Apk => {
                 write_line("INFO: Installing ${item.local_path}...")
-                match try hydraulics.adb.adb_install_apk_with_program(
-                    adb_program,
+                let apk_bytes = std.sys.Fs.read_regular_bounded(item.local_path, MAX_DROP_PUSH_BYTES) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("[hydraulics] warn: failed reading '${item.local_path}': ${e}")
+                        continue
+                    }
+                }
+                if cancel.load(.Acquire) {
+                    break
+                }
+                apk_seq += 1
+                let remote_apk = "/data/local/tmp/hydraulics-install-${pid}-${apk_seq}.apk"
+                if (try hydraulics.adb.smart_push_bytes_with_timeout(
+                    endpoint,
                     serial,
-                    item.local_path,
+                    remote_apk,
+                    0o644,
+                    apk_bytes.view_of(),
+                    DROP_TRANSFER_TIMEOUT_NS,
+                )) is .Err(e) {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: failed pushing APK '${item.local_path}': ${e}")
+                    continue
+                }
+                if cancel.load(.Acquire) {
+                    break
+                }
+                let install_cmd = "pm install -r $remote_apk; rc=$$?; rm -f $remote_apk; echo EXIT:$$rc"
+                match try hydraulics.adb.smart_shell_output_bounded(
+                    endpoint,
+                    serial,
+                    install_cmd,
+                    4_096,
                     DROP_TRANSFER_TIMEOUT_NS,
                 ) {
-                    .Ok(()) => write_line("INFO: ${item.local_path} successfully installed")
-                    .Err(e) => std.sys.Stdio.eprintln("[hydraulics] warn: failed installing '${item.local_path}': ${e}")
+                    .Ok(out) => {
+                        if apk_install_output_ok(out) {
+                            write_line("INFO: ${item.local_path} successfully installed")
+                        } else {
+                            std.sys.Stdio.eprintln("[hydraulics] warn: failed installing '${item.local_path}': $out")
+                        }
+                    }
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("[hydraulics] warn: failed installing '${item.local_path}': ${e}")
+                    }
                 }
             }
             .PushFile => {
@@ -1296,6 +1351,455 @@ priv fn open_sdl3_window_with_icon(
     .Ok(move win)
 }
 
+priv fn accept_mirror_sockets_reverse(
+    move listener: std.os.Fd,
+    want_audio: bool,
+    want_control: bool,
+    move shell_fd: std.os.Fd,
+) -> MirrorConnectResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let shell_open = true
+    let conn_poller = std.sys.Poll.open() catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            return MirrorConnectResult {
+                shell_fd: .Some(move shell_fd)
+                shell_open: false
+                video_fd: .None
+                audio_fd: .None
+                control_fd: .None
+                err_msg: .Some("failed opening reverse accept poller: ${e}")
+            }
+        }
+    }
+    defer {
+        let _ = try std.sys.Poll.close(mut conn_poller)
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let read_interest = std.sys.Interest.of(.Readable)
+    if (try std.sys.Poll.register_fd(mut conn_poller, shell_fd.borrow(), std.sys.Token { raw: TOK_SHELL }, read_interest)) is .Err(e) {
+        return MirrorConnectResult {
+            shell_fd: .Some(move shell_fd)
+            shell_open: false
+            video_fd: .None
+            audio_fd: .None
+            control_fd: .None
+            err_msg: .Some("failed registering shell socket: ${e}")
+        }
+    }
+    if (try std.sys.Poll.register_fd(mut conn_poller, listener.borrow(), std.sys.Token { raw: TOK_REV_LISTENER }, read_interest)) is .Err(e) {
+        deregister_quiet(mut conn_poller, shell_fd)
+        return MirrorConnectResult {
+            shell_fd: .Some(move shell_fd)
+            shell_open
+            video_fd: .None
+            audio_fd: .None
+            control_fd: .None
+            err_msg: .Some("failed registering reverse listener: ${e}")
+        }
+    }
+    let video_fd: Option<std.os.Fd> = .None
+    let audio_fd: Option<std.os.Fd> = .None
+    let control_fd: Option<std.os.Fd> = .None
+    let shell_buf = std.bytes.Bytes.with_capacity(SHELL_READ_CHUNK)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let deadline_ns = std.sys.Clock.now().saturating_add(HANDSHAKE_TIMEOUT_NS)
+    let err_msg: Option<str> = .None
+
+    while video_fd is .None || (want_audio && audio_fd is .None) || (want_control && control_fd is .None) {
+        if std.tasks.scope_cancelled() {
+            err_msg = .Some("reverse accept cancelled")
+            break
+        }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            err_msg = .Some("timed out waiting for scrcpy-server reverse connection")
+            break
+        }
+        events.clear()
+        let _n = std.sys.Poll.wait(mut conn_poller, mut events, .Some(remaining_ns(deadline_ns, now_ns))) catch {
+            e => {
+                err_msg = .Some("poll wait failed during reverse accept: ${e}")
+                break
+            }
+        }
+        if std.tasks.scope_cancelled() {
+            err_msg = .Some("reverse accept cancelled")
+            break
+        }
+        let shell_ready = false
+        let listener_ready = false
+        for ev in events {
+            if !(ev.readable || ev.hangup || ev.error) {
+                continue
+            }
+            if ev.token.raw == TOK_SHELL {
+                shell_ready = true
+            } else if ev.token.raw == TOK_REV_LISTENER {
+                listener_ready = true
+            }
+        }
+        if shell_ready && shell_open {
+            match drain_shell_output(shell_fd, mut shell_buf) {
+                .Ok(true) => ()
+                .Ok(false) => {
+                    shell_open = false
+                    deregister_quiet(mut conn_poller, shell_fd)
+                    err_msg = .Some("scrcpy-server exited before connecting back")
+                    break
+                }
+                .Err(msg) => {
+                    err_msg = .Some(msg.clone())
+                    break
+                }
+            }
+        }
+        if listener_ready {
+            loop {
+                let step: Result<std.os.Fd, std.sys.IoError> = try {
+                    .Ok(std.sys.Net.accept_nonblocking(listener)?)
+                } catch {
+                    e => .Err(e)
+                }
+                match move step {
+                    .Ok(accepted) => {
+                        if video_fd is .None {
+                            if move std.mem.replace(mut video_fd, .Some(move accepted)) is .Some(old) {
+                                std.sys.Net.close_quiet(move old)
+                            }
+                        } else if want_audio && audio_fd is .None {
+                            if move std.mem.replace(mut audio_fd, .Some(move accepted)) is .Some(old) {
+                                std.sys.Net.close_quiet(move old)
+                            }
+                        } else if want_control && control_fd is .None {
+                            if move std.mem.replace(mut control_fd, .Some(move accepted)) is .Some(old) {
+                                std.sys.Net.close_quiet(move old)
+                            }
+                        } else {
+                            std.sys.Net.close_quiet(move accepted)
+                        }
+                    }
+                    .Err(std.sys.IoError { kind, .. }) => {
+                        if !(kind is .WouldBlock) {
+                            err_msg = .Some("reverse accept failed: ${kind.message()}")
+                        }
+                        break
+                    }
+                }
+            }
+            if err_msg is .Some(_) {
+                break
+            }
+        }
+    }
+    deregister_quiet(mut conn_poller, listener)
+    if shell_open {
+        deregister_quiet(mut conn_poller, shell_fd)
+    }
+    MirrorConnectResult {
+        shell_fd: .Some(move shell_fd)
+        shell_open
+        video_fd
+        audio_fd
+        control_fd
+        err_msg
+    }
+}
+
+priv linear enum MirrorListenPlan {
+    Forward
+    Reverse(std.os.Fd)
+}
+
+priv fn MirrorListenPlan.close_listener(move plan: MirrorListenPlan) needs { std.sys.Net } {
+    match move plan {
+        .Forward => ()
+        .Reverse(l) => std.sys.Net.close_quiet(move l)
+    }
+}
+
+priv fn try_setup_local_reverse(
+    endpoint: hydraulics.adb.Endpoint,
+    serial: str,
+    socket_name: str,
+    options: hydraulics.core.Options,
+    transport_label: str,
+) -> MirrorListenPlan needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let is_loopback_host = endpoint.host == "127.0.0.1"
+        || endpoint.host == "::1"
+        || endpoint.host == "localhost"
+    if transport_label == "direct-usb"
+        || endpoint.port != hydraulics.adb.DEFAULT_ADB_PORT
+        || !is_loopback_host
+        || options.force_adb_forward
+    {
+        return .Forward
+    }
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8 }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), opts) catch {
+        e => {
+            std.sys.Stdio.eprintln("[hydraulics] warn: reverse listen failed (${e}); falling back to forward")
+            return .Forward
+        }
+    }
+    if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(_) {
+        std.sys.Net.close_quiet(move listener)
+        return .Forward
+    }
+    let port = std.sys.Net.local_port(listener) catch {
+        e => {
+            std.sys.Stdio.eprintln("[hydraulics] warn: reverse local_port failed (${e}); falling back to forward")
+            std.sys.Net.close_quiet(move listener)
+            return .Forward
+        }
+    }
+    let remote = "localabstract:$socket_name"
+    let local = "tcp:$port"
+    let setup_dl = std.sys.Clock.now().saturating_add(REVERSE_SETUP_TIMEOUT_NS)
+    if (try hydraulics.adb.smart_reverse_deadline(endpoint, serial, remote, local, setup_dl)) is .Err(_) {
+        std.sys.Net.close_quiet(move listener)
+        return .Forward
+    }
+    .Reverse(move listener)
+}
+
+priv linear struct MirrorConnectResult {
+    shell_fd: Option<std.os.Fd>
+    shell_open: bool
+    video_fd: Option<std.os.Fd>
+    audio_fd: Option<std.os.Fd>
+    control_fd: Option<std.os.Fd>
+    err_msg: Option<str>
+}
+
+priv fn MirrorConnectResult.close(move r: MirrorConnectResult) needs { std.sys.Net } {
+    let MirrorConnectResult { shell_fd, shell_open: _, video_fd, audio_fd, control_fd, err_msg: _ } = r
+    if move shell_fd is .Some(sh) {
+        std.sys.Net.close_quiet(move sh)
+    }
+    if move video_fd is .Some(v) {
+        std.sys.Net.close_quiet(move v)
+    }
+    if move audio_fd is .Some(a) {
+        std.sys.Net.close_quiet(move a)
+    }
+    if move control_fd is .Some(c) {
+        std.sys.Net.close_quiet(move c)
+    }
+}
+
+priv fn connect_mirror_sockets(
+    endpoint: hydraulics.adb.Endpoint,
+    video_spec: hydraulics.adb.TunnelSpec,
+    socket_name: str,
+    want_audio: bool,
+    want_control: bool,
+    move shell_fd: std.os.Fd,
+) -> MirrorConnectResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let shell_open = true
+    let conn_poller = std.sys.Poll.open() catch {
+        e => {
+            return MirrorConnectResult {
+                shell_fd: .Some(move shell_fd)
+                shell_open: false
+                video_fd: .None
+                audio_fd: .None
+                control_fd: .None
+                err_msg: .Some("failed opening connect poller: ${e}")
+            }
+        }
+    }
+    defer {
+        let _ = try std.sys.Poll.close(mut conn_poller)
+    }
+    let read_interest = std.sys.Interest.of(.Readable)
+    if (try std.sys.Poll.register_fd(mut conn_poller, shell_fd.borrow(), std.sys.Token { raw: TOK_SHELL }, read_interest)) is .Err(e) {
+        return MirrorConnectResult {
+            shell_fd: .Some(move shell_fd)
+            shell_open: false
+            video_fd: .None
+            audio_fd: .None
+            control_fd: .None
+            err_msg: .Some("failed registering shell socket: ${e}")
+        }
+    }
+    let shell_buf = std.bytes.Bytes.with_capacity(SHELL_READ_CHUNK)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let video_res = connect_video_polling_shell(
+        endpoint,
+        video_spec,
+        shell_fd,
+        mut conn_poller,
+        mut events,
+        mut shell_buf,
+        mut shell_open,
+    )
+    if shell_open {
+        deregister_quiet(mut conn_poller, shell_fd)
+    }
+    let video_fd = match move video_res {
+        .Ok(fd) => move fd
+        .Err(msg) => {
+            return MirrorConnectResult {
+                shell_fd: .Some(move shell_fd)
+                shell_open
+                video_fd: .None
+                audio_fd: .None
+                control_fd: .None
+                err_msg: .Some(msg)
+            }
+        }
+    }
+    match try hydraulics.adb.smart_open_localabstract_pair(
+        endpoint,
+        video_spec.serial,
+        socket_name,
+        hydraulics.adb.AbstractPairRequest { first: want_audio, second: want_control },
+        HANDSHAKE_TIMEOUT_NS,
+    ) {
+        .Ok((a_fd, c_fd)) => {
+            MirrorConnectResult {
+                shell_fd: .Some(move shell_fd)
+                shell_open
+                video_fd: .Some(move video_fd)
+                audio_fd: move a_fd
+                control_fd: move c_fd
+                err_msg: .None
+            }
+        }
+        .Err(e) => {
+            MirrorConnectResult {
+                shell_fd: .Some(move shell_fd)
+                shell_open
+                video_fd: .Some(move video_fd)
+                audio_fd: .None
+                control_fd: .None
+                err_msg: .Some("failed to connect secondary sockets: ${e}")
+            }
+        }
+    }
+}
+
+priv fn wait_done_or_signal(
+    done: std.sync.Atomic<bool>,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
+    mut wait_poller_opt: Option<std.sys.Poller>,
+) -> Option<std.sys.Signal> needs { std.sys.Poll, std.sys.Signals, std.sys.Stdio } {
+    if sig_watcher_opt is .None {
+        return .None
+    }
+    let terminated_by_sig: Option<std.sys.Signal> = .None
+    if move std.mem.replace(mut wait_poller_opt, .None) is .Some(wp) {
+        let sig_reg = false
+        if sig_watcher_opt is .Some(sw) {
+            if std.sys.Signals.poll_fd(sw) is .Some(sfd) {
+                if (try std.sys.Poll.register_fd(mut wp, sfd, std.sys.Token { raw: TOK_SIGNAL }, std.sys.Interest.of(.Readable))) is .Ok(()) {
+                    sig_reg = true
+                }
+            }
+        }
+        let wait_evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+        while !done.load(.Acquire) {
+            if poll_pending_signal(sig_watcher_opt) is .Some(sig) {
+                terminated_by_sig = .Some(sig)
+                break
+            }
+            wait_evs.clear()
+            let _wn = try std.sys.Poll.wait(mut wp, mut wait_evs, .Some(100_000_000))
+        }
+        if sig_reg {
+            if sig_watcher_opt is .Some(sw) {
+                if std.sys.Signals.poll_fd(sw) is .Some(sfd) {
+                    if (try std.sys.Poll.deregister_fd(mut wp, sfd)) is .Err(e) && !(e.kind is .NotFound) {
+                        std.sys.Stdio.eprintln("[hydraulics] warn: failed deregistering signal fd: ${e}")
+                    }
+                }
+            }
+        }
+        if move std.mem.replace(mut wait_poller_opt, .Some(wp)) is .Some(old_wp) {
+            if (try std.sys.Poll.close(mut old_wp)) is .Err(e) {
+                std.sys.Stdio.eprintln("[hydraulics] warn: failed closing previous wait poller: ${e}")
+            }
+        }
+    }
+    terminated_by_sig
+}
+
+priv linear enum PreparedWayland {
+    None
+    Ready(hydraulics.media.native.WaylandWindow)
+}
+
+priv fn PreparedWayland.close(move p: PreparedWayland) needs { hydraulics.media.native.VkWlSys } {
+    match move p {
+        .None => ()
+        .Ready(w) => w.close()
+    }
+}
+
+priv fn finish_wayland_window(
+    options: hydraulics.core.Options,
+    move wl_win: hydraulics.media.native.WaylandWindow,
+    mut poller: std.sys.Poller,
+) -> (ActiveWindow, i32) needs {
+    std.sys.Poll,
+    std.sys.Stdio,
+    hydraulics.media.native.VkWlSys,
+} {
+    if !(options.display_orientation is .Orient0) {
+        if (try wl_win.set_orientation(options.display_orientation.to_u8().to_u32())) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] warn: failed setting Wayland orientation: ${e}")
+        }
+    }
+    if options.fullscreen {
+        if (try wl_win.set_fullscreen(true)) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] warn: failed entering fullscreen: ${e}")
+        }
+    }
+    let wl_fd = wl_win.fd()
+    let read_interest = std.sys.Interest.of(.Readable)
+    if wl_fd >= 0 {
+        if (try std.sys.Poll.register(mut poller, wl_fd, std.sys.Token { raw: TOK_WAYLAND }, read_interest)) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] warn: failed registering Wayland fd: ${e}")
+            return (.Wayland(move wl_win), -1)
+        }
+    }
+    (.Wayland(move wl_win), wl_fd)
+}
+
+priv fn finalize_prepared_wayland(
+    options: hydraulics.core.Options,
+    move wl_win: hydraulics.media.native.WaylandWindow,
+    title: str,
+    win_w: u32,
+    win_h: u32,
+    mut poller: std.sys.Poller,
+) -> Result<(ActiveWindow, i32), str> needs {
+    std.sys.Env,
+    std.sys.Poll,
+    std.sys.Fs,
+    std.sys.Stdio,
+    hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.Sdl3Sys,
+} {
+    match try wl_win.map(title, win_w, win_h) {
+        .Ok(()) => return .Ok(finish_wayland_window(options, move wl_win, mut poller))
+        .Err(e) => {
+            wl_win.close()
+            if options.video_backend is .Vulkan {
+                return .Err("failed mapping Vulkan/Wayland window (--video-backend=vulkan): ${e}")
+            }
+            std.sys.Stdio.eprintln("[hydraulics] warn: Wayland window map failed (${e}), falling back to SDL3")
+        }
+    }
+    let sdl_win = open_sdl3_window_with_icon(title, win_w, win_h, options.fullscreen)?
+    if !(options.display_orientation is .Orient0) {
+        if (try sdl_win.set_orientation(options.display_orientation.to_u8().to_u32())) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] warn: failed setting SDL3 orientation: ${e}")
+        }
+    }
+    .Ok((.Sdl3(move sdl_win), -1))
+}
+
 pub fn open_window_for_session(
     options: hydraulics.core.Options,
     title: str,
@@ -1312,27 +1816,7 @@ pub fn open_window_for_session(
 } {
     if std.os.target() is .Linux && !(options.video_backend is .Sdl3) {
         match try hydraulics.media.native.WaylandWindow.open_with_options(title, win_w, win_h, options.window_borderless) {
-            .Ok(wl_win) => {
-                if !(options.display_orientation is .Orient0) {
-                    if (try wl_win.set_orientation(options.display_orientation.to_u8().to_u32())) is .Err(e) {
-                        std.sys.Stdio.eprintln("[hydraulics] warn: failed setting Wayland orientation: ${e}")
-                    }
-                }
-                if options.fullscreen {
-                    if (try wl_win.set_fullscreen(true)) is .Err(e) {
-                        std.sys.Stdio.eprintln("[hydraulics] warn: failed entering fullscreen: ${e}")
-                    }
-                }
-                let wl_fd = wl_win.fd()
-                let read_interest = std.sys.Interest.of(.Readable)
-                if wl_fd >= 0 {
-                    if (try std.sys.Poll.register(mut poller, wl_fd, std.sys.Token { raw: TOK_WAYLAND }, read_interest)) is .Err(e) {
-                        std.sys.Stdio.eprintln("[hydraulics] warn: failed registering Wayland fd: ${e}")
-                        return .Ok((.Wayland(move wl_win), -1))
-                    }
-                }
-                return .Ok((.Wayland(move wl_win), wl_fd))
-            }
+            .Ok(wl_win) => return .Ok(finish_wayland_window(options, move wl_win, mut poller))
             .Err(e) => {
                 if options.video_backend is .Vulkan {
                     return .Err("failed opening Vulkan/Wayland window (--video-backend=vulkan): ${e}")
@@ -1621,6 +2105,30 @@ priv fn raise_active_window(
 /// and optional control fds inside a single `std.sys.Poll` (`epoll`) loop.
 /// Supports live PipeWire/SDL3 audio playback, recording, V4L2 sink, flex-display,
 /// screen power toggles, and `--focus-serial` IPC.
+priv fn close_signal_watcher_quiet(move opt: Option<std.sys.SignalWatcher>) needs { std.sys.Signals, std.sys.Stdio } {
+    if move opt is .Some(w) {
+        if (try std.sys.Signals.close(move w)) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] warn: failed closing signal watcher: ${e}")
+        }
+    }
+}
+
+priv fn poll_pending_signal(opt: Option<std.sys.SignalWatcher>) -> Option<std.sys.Signal> needs { std.sys.Signals, std.sys.Stdio } {
+    let .Some(w) = opt else {
+        return .None
+    }
+    std.sys.Signals.try_recv(w) catch {
+        e => {
+            std.sys.Stdio.eprintln("[hydraulics] warn: failed reading signal watcher: ${e}")
+            .None
+        }
+    }
+}
+
+priv fn signal_exit_code(sig: std.sys.Signal) -> u8 {
+    (128 + sig.number()).to_u8()
+}
+
 pub fn run_mirror(
     options: hydraulics.core.Options,
     server_path_arg: Option<str>,
@@ -1629,6 +2137,7 @@ pub fn run_mirror(
     std.sys.Net,
     std.sys.Unix,
     std.sys.Poll,
+    std.sys.Signals,
     std.sys.Env,
     std.sys.Fs,
     std.sys.Process,
@@ -1638,6 +2147,7 @@ pub fn run_mirror(
     hydraulics.media.native.Sdl3Sys,
     hydraulics.media.native.AudioSys,
     hydraulics.media.native.IoSinkSys,
+    hydraulics.media.native.UsbSys,
 } {
     if options.raw_stream {
         std.sys.Stdio.eprintln("[hydraulics] error: --raw-stream is not supported in mirror mode")
@@ -1648,6 +2158,85 @@ pub fn run_mirror(
         return 2
     }
 
+    // Open signal watcher before spawning any worker thread so workers inherit the blocked mask.
+    let sig_watcher_opt: Option<std.sys.SignalWatcher> = match try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) {
+        .Ok(w) => .Some(move w)
+        .Err(e) => {
+            std.sys.Stdio.eprintln("[hydraulics] warn: failed watching SIGINT/SIGTERM: ${e}")
+            .None
+        }
+    }
+
+    if options.direct_usb {
+        match DirectUsbBridge.try_start(options) {
+            .Active(bridge) => {
+                let info = bridge.info()
+                let ep = bridge.endpoint()
+                let stop_h = bridge.stop_handle()
+                let bridge_ch: std.sync.Channel<DirectUsbBridge> = std.sync.Channel.new(1)
+                defer std.sync.Channel.close_drain(move bridge_ch, { move b => b.close() })
+                if bridge_ch.try_send(move bridge) is .Err(err) {
+                    match move err {
+                        .Full { item: b } | .Closed { item: b } => b.close()
+                    }
+                    stop_h.signal_and_release()
+                    std.sys.Stdio.eprintln("[hydraulics] warn: failed handing off Direct USB bridge; falling back to ADB smart-socket")
+                    return run_mirror_on(options, server_path_arg, resolve_adb_endpoint(), .None, "smart-abstract", move sig_watcher_opt)
+                }
+                write_line("INFO: Direct USB active (serial=${info.serial}, endpoint=${ep.host}:${ep.port}, max_payload=${info.max_payload}, wMaxPacketSize=${info.max_packet_size})")
+                let rc: u8 = scope {
+                    let usb_task = fork {
+                        match try bridge_ch.recv() {
+                            .Ok(b) => b.run()
+                            .Err(_) => {
+                                let ok: Result<(), str> = .Ok(())
+                                ok
+                            }
+                        }
+                    }
+                    defer {
+                        stop_h.signal_and_release()
+                        let joined = std.tasks.Task.join_ok(move usb_task)
+                        if joined is .Err(msg) {
+                            std.sys.Stdio.eprintln("[hydraulics] warn: Direct USB bridge exited with error: $msg")
+                        }
+                    }
+                    run_mirror_on(options, server_path_arg, ep, .Some(info.serial), "direct-usb", move sig_watcher_opt)
+                }
+                return rc
+            }
+            .Fallback(reason) => {
+                write_line("INFO: Direct USB unavailable ($reason); falling back to ADB smart-socket")
+            }
+        }
+    }
+    run_mirror_on(options, server_path_arg, resolve_adb_endpoint(), .None, "smart-abstract", move sig_watcher_opt)
+}
+
+priv fn run_mirror_on(
+    options: hydraulics.core.Options,
+    server_path_arg: Option<str>,
+    endpoint: hydraulics.adb.Endpoint,
+    forced_serial: Option<str>,
+    transport_label: str,
+    move sig_watcher_opt: Option<std.sys.SignalWatcher>,
+) -> u8 needs {
+    std.tasks.Tasks,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.Sdl3Sys,
+    hydraulics.media.native.AudioSys,
+    hydraulics.media.native.IoSinkSys,
+} {
+    defer close_signal_watcher_quiet(move sig_watcher_opt)
     let recorder = match LiveRecorder.from_options(options) {
         .Ok(r) => move r
         .Err(msg) => {
@@ -1657,21 +2246,161 @@ pub fn run_mirror(
     }
     defer recorder.close_quiet()
 
-    probe_direct_usb_fallback(options)
-
-    let endpoint = resolve_adb_endpoint()
-    let serial = match select_device_serial(endpoint, options) {
-        .Ok(s) => s
-        .Err(msg) => {
-            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-            return 1
+    let conn_wait_poller_opt: Option<std.sys.Poller> = match try std.sys.Poll.open() {
+        .Ok(p) => .Some(p)
+        .Err(_) => .None
+    }
+    let conn_waker_opt: Option<std.sys.Waker> = match move std.mem.replace(mut conn_wait_poller_opt, .None) {
+        .Some(p) => {
+            let w_res = match try p.waker(std.sys.Token { raw: TOK_CONN_DONE }) {
+                .Ok(w) => .Some(w)
+                .Err(_) => .None
+            }
+            if move std.mem.replace(mut conn_wait_poller_opt, .Some(p)) is .Some(old_p) {
+                if (try std.sys.Poll.close(mut old_p)) is .Err(e) {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: failed closing previous wait poller: ${e}")
+                }
+            }
+            w_res
         }
+        .None => .None
+    }
+    defer {
+        if move conn_waker_opt is .Some(w) {
+            std.sys.Waker.release(move w)
+        }
+        if move conn_wait_poller_opt is .Some(p) {
+            let _ = try std.sys.Poll.close(mut p)
+        }
+    }
+
+    let serial = match forced_serial {
+        .Some(s) => s
+        .None => match options.serial {
+            .Some(s) => {
+                if s.is_empty() {
+                    std.sys.Stdio.eprintln("[hydraulics] error: empty device serial")
+                    return 1
+                }
+                s.clone()
+            }
+            .None => {
+                let disc_done = std.sync.Atomic.new<bool>(false)
+                let disc_waker_ch: std.sync.Channel<std.sys.Waker> = std.sync.Channel.new(1)
+                defer std.sync.Channel.close_drain(move disc_waker_ch, { move w => std.sys.Waker.release(move w) })
+                if conn_waker_opt is .Some(w) {
+                    if disc_waker_ch.try_send(w.share()) is .Err(err) {
+                        match move err {
+                            .Full { item: dropped } | .Closed { item: dropped } => std.sys.Waker.release(move dropped),
+                        }
+                    }
+                }
+                let disc_sig: Option<std.sys.Signal> = .None
+                let disc_res: Result<str, str> = scope {
+                    let disc_dl = std.sys.Clock.now().saturating_add(HANDSHAKE_TIMEOUT_NS)
+                    let disc_task = fork {
+                        defer {
+                            disc_done.store(true, .Release)
+                            if disc_waker_ch.try_recv() is .Ok(w) {
+                                w.wake()
+                                std.sys.Waker.release(move w)
+                            }
+                        }
+                        select_device_serial_deadline(endpoint, options, disc_dl)
+                    }
+                    if conn_waker_opt is .Some(_) {
+                        disc_sig = wait_done_or_signal(disc_done, sig_watcher_opt, mut conn_wait_poller_opt)
+                    }
+                    if disc_sig is .Some(_) {
+                        std.tasks.Task.cancel(move disc_task)
+                        .Err("cancelled")
+                    } else {
+                        std.tasks.Task.join_ok(move disc_task)
+                    }
+                }
+                if disc_sig is .Some(sig) {
+                    return signal_exit_code(sig)
+                }
+                match disc_res {
+                    .Ok(s) => s
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                        return 1
+                    }
+                }
+            }
+        }
+    }
+
+    if poll_pending_signal(sig_watcher_opt) is .Some(sig) {
+        return signal_exit_code(sig)
     }
 
     let skip_push = std.sys.Env.var_non_empty("HYDRAULICS_SKIP_PUSH") == .Some("1")
     if !skip_push {
-        let server_path = match resolve_server_path(server_path_arg) {
-            .Ok(p) => p
+        let server_path = match check_native_server_candidate(endpoint, serial, options, server_path_arg) {
+            .Ok(.Use(p)) => p
+            .Ok(.Fallback) => match resolve_server_path(server_path_arg) {
+                .Ok(p) => p
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                    return 1
+                }
+            }
+            .Ok(.NeedProbe(native_path)) => {
+                let probe_done = std.sync.Atomic.new<bool>(false)
+                let probe_waker_ch: std.sync.Channel<std.sys.Waker> = std.sync.Channel.new(1)
+                defer std.sync.Channel.close_drain(move probe_waker_ch, { move w => std.sys.Waker.release(move w) })
+                if conn_waker_opt is .Some(w) {
+                    if probe_waker_ch.try_send(w.share()) is .Err(err) {
+                        match move err {
+                            .Full { item: dropped } | .Closed { item: dropped } => std.sys.Waker.release(move dropped),
+                        }
+                    }
+                }
+                let probe_sig: Option<std.sys.Signal> = .None
+                let raw_probe: Option<str> = scope {
+                    let probe_task = fork {
+                        defer {
+                            probe_done.store(true, .Release)
+                            if probe_waker_ch.try_recv() is .Ok(w) {
+                                w.wake()
+                                std.sys.Waker.release(move w)
+                            }
+                        }
+                        let res_probe: Option<str> = match try hydraulics.adb.smart_shell_output_bounded(
+                            endpoint,
+                            serial,
+                            "getprop ro.product.cpu.abi; getprop ro.build.version.sdk",
+                            256,
+                            2_000_000_000,
+                        ) {
+                            .Ok(raw_info) => .Some(raw_info)
+                            .Err(_) => .None
+                        }
+                        res_probe
+                    }
+                    if conn_waker_opt is .Some(_) {
+                        probe_sig = wait_done_or_signal(probe_done, sig_watcher_opt, mut conn_wait_poller_opt)
+                    }
+                    if probe_sig is .Some(_) {
+                        std.tasks.Task.cancel(move probe_task)
+                        .None
+                    } else {
+                        std.tasks.Task.join_ok(move probe_task)
+                    }
+                }
+                if probe_sig is .Some(sig) {
+                    return signal_exit_code(sig)
+                }
+                match finish_native_server_probe(serial, native_path, raw_probe, server_path_arg) {
+                    .Ok(p) => p
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+                        return 1
+                    }
+                }
+            }
             .Err(msg) => {
                 std.sys.Stdio.eprintln("[hydraulics] error: $msg")
                 return 1
@@ -1683,33 +2412,239 @@ pub fn run_mirror(
                 return 1
             }
         }
-        if (try hydraulics.adb.smart_push_bytes(endpoint, serial, REMOTE_SERVER_PATH, SERVER_PUSH_MODE, jar_bytes)) is .Err(e) {
-            std.sys.Stdio.eprintln("[hydraulics] error: adb push failed: ${e}")
+        let push_done = std.sync.Atomic.new<bool>(false)
+        let push_waker_ch: std.sync.Channel<std.sys.Waker> = std.sync.Channel.new(1)
+        defer std.sync.Channel.close_drain(move push_waker_ch, { move w => std.sys.Waker.release(move w) })
+        if conn_waker_opt is .Some(w) {
+            if push_waker_ch.try_send(w.share()) is .Err(err) {
+                match move err {
+                    .Full { item: dropped } | .Closed { item: dropped } => std.sys.Waker.release(move dropped),
+                }
+            }
+        }
+        let push_sig: Option<std.sys.Signal> = .None
+        let push_res: Result<(), str> = scope {
+            let push_task = fork {
+                defer {
+                    push_done.store(true, .Release)
+                    if push_waker_ch.try_recv() is .Ok(w) {
+                        w.wake()
+                        std.sys.Waker.release(move w)
+                    }
+                }
+                let res_push: Result<(), str> = match try hydraulics.adb.smart_push_bytes_with_timeout(
+                    endpoint,
+                    serial,
+                    REMOTE_SERVER_PATH,
+                    SERVER_PUSH_MODE,
+                    jar_bytes,
+                    SERVER_PUSH_TIMEOUT_NS,
+                ) {
+                    .Ok(()) => .Ok(())
+                    .Err(e) => .Err("adb push failed: ${e}")
+                }
+                res_push
+            }
+            if conn_waker_opt is .Some(_) {
+                push_sig = wait_done_or_signal(push_done, sig_watcher_opt, mut conn_wait_poller_opt)
+            }
+            if push_sig is .Some(_) {
+                std.tasks.Task.cancel(move push_task)
+                .Err("cancelled")
+            } else {
+                std.tasks.Task.join_ok(move push_task)
+            }
+        }
+        if push_sig is .Some(sig) {
+            return signal_exit_code(sig)
+        }
+        if push_res is .Err(msg) {
+            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
             return 1
         }
     }
 
+    if poll_pending_signal(sig_watcher_opt) is .Some(sig) {
+        return signal_exit_code(sig)
+    }
+
     let scid = new_scid()
-    let server_args = match hydraulics.core.build_server_args(options, scid, .Forward) {
+    let socket_name = hydraulics.adb.scrcpy_socket_name(scid)
+    let server_args_rev = match hydraulics.core.build_server_args(options, scid, .Reverse) {
         .Ok(args) => args
         .Err(msg) => {
             std.sys.Stdio.eprintln("[hydraulics] error: $msg")
             return 2
         }
     }
-    let shell_cmd = format_shell_command(server_args)
-    let shell_fd = hydraulics.adb.smart_open_shell(endpoint, serial, shell_cmd) catch {
-        e => {
-            std.sys.Stdio.eprintln("[hydraulics] error: failed to launch scrcpy-server: ${e}")
-            return 1
+    let server_args_fwd = match hydraulics.core.build_server_args(options, scid, .Forward) {
+        .Ok(args) => args
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+            return 2
         }
     }
-    defer std.sys.Net.close_quiet(move shell_fd)
+    let shell_cmd_rev = format_shell_command(server_args_rev)
+    let shell_cmd_fwd = format_shell_command(server_args_fwd)
 
-    if (try std.sys.Net.set_nonblocking(shell_fd, true)) is .Err(e) {
-        std.sys.Stdio.eprintln("[hydraulics] error: failed setting shell socket non-blocking: ${e}")
+    let video_spec = hydraulics.adb.TunnelSpec {
+        serial: serial.clone()
+        scid
+        send_dummy_byte: options.send_dummy_byte
+    }
+
+    // Fork reverse tunnel setup, bounded `smart_open_shell_deadline`, and ADB socket connect
+    // so the device starts encoding immediately while the main thread pre-opens VideoDecoder +
+    // Wayland/libdecor/Vulkan in parallel AND watches SIGINT/SIGTERM for immediate teardown.
+    let conn_out_ch: std.sync.Channel<MirrorConnectResult> = std.sync.Channel.new(1)
+    defer std.sync.Channel.close_drain(move conn_out_ch, { move r => r.close() })
+
+    let decoder: ActiveDecoder = .None
+    defer decoder.close()
+    let preopened_codec_id: u32 = 0
+    let active_dec_tag: u32 = hydraulics.media.native.DEC_NONE
+    let req_hwdec = hwdec_to_native(options.hwdec)
+    let expected_cid = video_codec_id(options.video_codec)
+
+    let prepared_wl: PreparedWayland = .None
+    defer prepared_wl.close()
+
+    let want_audio = !options.no_audio
+    let want_control = !options.no_control
+    let terminated_by_sig: Option<std.sys.Signal> = .None
+    let conn_done = std.sync.Atomic.new<bool>(false)
+    let waker_in_ch: std.sync.Channel<std.sys.Waker> = std.sync.Channel.new(1)
+    defer std.sync.Channel.close_drain(move waker_in_ch, { move w => std.sys.Waker.release(move w) })
+    if conn_waker_opt is .Some(w) {
+        if waker_in_ch.try_send(w.share()) is .Err(err) {
+            match move err {
+                .Full { item: dropped } | .Closed { item: dropped } => std.sys.Waker.release(move dropped),
+            }
+        }
+    }
+    let conn_res_opt: Option<MirrorConnectResult> = scope {
+        let conn_task = fork {
+            defer {
+                conn_done.store(true, .Release)
+                if waker_in_ch.try_recv() is .Ok(w) {
+                    w.wake()
+                    std.sys.Waker.release(move w)
+                }
+            }
+            let listen_plan = try_setup_local_reverse(endpoint, serial, socket_name, options, transport_label)
+            let use_reverse = listen_plan is .Reverse(_)
+            let remote_name = "localabstract:$socket_name"
+            defer {
+                if use_reverse {
+                    let rm_dl = std.sys.Clock.now().saturating_add(REVERSE_REMOVE_TIMEOUT_NS)
+                    if (try hydraulics.adb.smart_reverse_remove_deadline(endpoint, serial, remote_name, rm_dl)) is .Err(e) {
+                        std.sys.Stdio.eprintln("[hydraulics] warn: failed removing reverse tunnel $remote_name: ${e}")
+                    }
+                }
+            }
+            let shell_cmd = if use_reverse { shell_cmd_rev } else { shell_cmd_fwd }
+            let shell_dl = std.sys.Clock.now().saturating_add(HANDSHAKE_TIMEOUT_NS)
+            let res = match try hydraulics.adb.smart_open_shell_deadline(endpoint, serial, shell_cmd, shell_dl) {
+                .Err(e) => {
+                    MirrorListenPlan.close_listener(move listen_plan)
+                    MirrorConnectResult {
+                        shell_fd: .None
+                        shell_open: false
+                        video_fd: .None
+                        audio_fd: .None
+                        control_fd: .None
+                        err_msg: .Some("failed to launch scrcpy-server: ${e}")
+                    }
+                }
+                .Ok(sh) => match move listen_plan {
+                    .Reverse(rev_listener) => accept_mirror_sockets_reverse(
+                        move rev_listener,
+                        want_audio,
+                        want_control,
+                        move sh,
+                    )
+                    .Forward => connect_mirror_sockets(endpoint, video_spec, socket_name, want_audio, want_control, move sh)
+                }
+            }
+            if conn_out_ch.try_send(move res) is .Err(err) {
+                match move err {
+                    .Full { item: r } | .Closed { item: r } => r.close()
+                }
+            }
+        }
+        // Pre-open VideoDecoder and Wayland/libdecor/Vulkan on main thread in parallel
+        // with reverse setup, shell launch, Android ART boot, and ADB socket connection.
+        if (try hydraulics.media.native.VideoDecoder.open(expected_cid, req_hwdec)) is .Ok(pre_dec) {
+            active_dec_tag = pre_dec.active_backend()
+            preopened_codec_id = expected_cid
+            ActiveDecoder.close(std.mem.replace(mut decoder, .Open(move pre_dec)))
+        }
+        if std.os.target() is .Linux && !(options.video_backend is .Sdl3) {
+            if (try hydraulics.media.native.WaylandWindow.prepare(options.window_borderless)) is .Ok(wl_win) {
+                PreparedWayland.close(std.mem.replace(mut prepared_wl, .Ready(move wl_win)))
+            }
+        }
+        if conn_waker_opt is .Some(_) {
+            terminated_by_sig = wait_done_or_signal(conn_done, sig_watcher_opt, mut conn_wait_poller_opt)
+        }
+        if terminated_by_sig is .Some(_) {
+            std.tasks.Task.cancel(move conn_task)
+            .None
+        } else {
+            std.tasks.Task.join_ok(move conn_task)
+            match try conn_out_ch.recv() {
+                .Ok(r) => .Some(move r)
+                .Err(_) => .None
+            }
+        }
+    }
+    if terminated_by_sig is .Some(sig) {
+        if move conn_res_opt is .Some(r) {
+            r.close()
+        }
+        return signal_exit_code(sig)
+    }
+    let .Some(conn_res) = move conn_res_opt else {
+        std.sys.Stdio.eprintln("[hydraulics] error: socket connector task exited without result")
         return 1
     }
+    let MirrorConnectResult {
+        shell_fd: shell_fd_opt,
+        shell_open,
+        video_fd: video_fd_opt,
+        audio_fd: audio_fd_opt,
+        control_fd: control_fd_opt,
+        err_msg: conn_err,
+    } = conn_res
+    defer if move audio_fd_opt is .Some(afd) {
+        std.sys.Net.close_quiet(move afd)
+    }
+    defer if move control_fd_opt is .Some(cfd) {
+        std.sys.Net.close_quiet(move cfd)
+    }
+    if conn_err is .Some(msg) {
+        if move shell_fd_opt is .Some(sfd) {
+            std.sys.Net.close_quiet(move sfd)
+        }
+        if move video_fd_opt is .Some(vfd) {
+            std.sys.Net.close_quiet(move vfd)
+        }
+        std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+        return 1
+    }
+    let .Some(shell_fd_back) = move shell_fd_opt else {
+        if move video_fd_opt is .Some(vfd) {
+            std.sys.Net.close_quiet(move vfd)
+        }
+        std.sys.Stdio.eprintln("[hydraulics] error: missing shell socket after connect")
+        return 1
+    }
+    defer std.sys.Net.close_quiet(move shell_fd_back)
+    let .Some(video_fd) = move video_fd_opt else {
+        std.sys.Stdio.eprintln("[hydraulics] error: missing video socket after connect")
+        return 1
+    }
+    defer std.sys.Net.close_quiet(move video_fd)
 
     let poller = std.sys.Poll.open() catch {
         e => {
@@ -1720,82 +2655,30 @@ pub fn run_mirror(
     defer {
         let _ = try std.sys.Poll.close(mut poller)
     }
-
     let read_interest = std.sys.Interest.of(.Readable)
-    if (try std.sys.Poll.register_fd(mut poller, shell_fd.borrow(), std.sys.Token { raw: TOK_SHELL }, read_interest)) is .Err(e) {
-        std.sys.Stdio.eprintln("[hydraulics] error: failed registering shell socket: ${e}")
-        return 1
+    let main_sig_registered = false
+    if sig_watcher_opt is .Some(sw) {
+        if std.sys.Signals.poll_fd(sw) is .Some(sfd) {
+            if (try std.sys.Poll.register_fd(mut poller, sfd, std.sys.Token { raw: TOK_SIGNAL }, read_interest)) is .Ok(()) {
+                main_sig_registered = true
+            }
+        }
     }
-    let shell_open = true
-    let shell_buf = std.bytes.Bytes.with_capacity(SHELL_READ_CHUNK)
-    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(16)
-
-    // Pre-open the video decoder immediately after spawning scrcpy-server so FFmpeg +
-    // Vulkan Video device initialization overlaps with Android ART boot (~150-250 ms).
-    let decoder: ActiveDecoder = .None
-    defer decoder.close()
-    let preopened_codec_id: u32 = 0
-    let active_dec_tag: u32 = hydraulics.media.native.DEC_NONE
-    let req_hwdec = hwdec_to_native(options.hwdec)
-    let expected_cid = video_codec_id(options.video_codec)
-    if (try hydraulics.media.native.VideoDecoder.open(expected_cid, req_hwdec)) is .Ok(pre_dec) {
-        active_dec_tag = pre_dec.active_backend()
-        preopened_codec_id = expected_cid
-        ActiveDecoder.close(std.mem.replace(mut decoder, .Open(move pre_dec)))
+    defer if main_sig_registered {
+        if sig_watcher_opt is .Some(sw) {
+            if std.sys.Signals.poll_fd(sw) is .Some(sfd) {
+                let _ = try std.sys.Poll.deregister_fd(mut poller, sfd)
+            }
+        }
     }
-
-    let video_spec = hydraulics.adb.TunnelSpec {
-        serial: serial.clone()
-        scid
-        send_dummy_byte: options.send_dummy_byte
-    }
-    let video_fd = match connect_video_polling_shell(
-        endpoint,
-        video_spec,
-        shell_fd,
-        mut poller,
-        mut events,
-        mut shell_buf,
-        mut shell_open,
-    ) {
-        .Ok(fd) => move fd
-        .Err(msg) => {
-            std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+    if shell_open {
+        if (try std.sys.Poll.register_fd(mut poller, shell_fd_back.borrow(), std.sys.Token { raw: TOK_SHELL }, read_interest)) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] error: failed registering shell socket: ${e}")
             return 1
         }
     }
-    defer std.sys.Net.close_quiet(move video_fd)
-
-    let socket_name = hydraulics.adb.scrcpy_socket_name(scid)
-    let audio_fd_opt: Option<std.os.Fd> = if !options.no_audio {
-        match try hydraulics.adb.smart_open_localabstract(endpoint, serial, socket_name) {
-            .Ok(fd) => .Some(move fd)
-            .Err(e) => {
-                std.sys.Stdio.eprintln("[hydraulics] error: failed to connect audio socket: ${e}")
-                return 1
-            }
-        }
-    } else {
-        .None
-    }
-    defer if move audio_fd_opt is .Some(afd) {
-        std.sys.Net.close_quiet(move afd)
-    }
-
-    let control_fd_opt: Option<std.os.Fd> = if !options.no_control {
-        match try hydraulics.adb.smart_open_localabstract(endpoint, serial, socket_name) {
-            .Ok(fd) => .Some(move fd)
-            .Err(e) => {
-                std.sys.Stdio.eprintln("[hydraulics] error: failed to connect control socket: ${e}")
-                return 1
-            }
-        }
-    } else {
-        .None
-    }
-    defer if move control_fd_opt is .Some(cfd) {
-        std.sys.Net.close_quiet(move cfd)
-    }
+    let shell_buf = std.bytes.Bytes.with_capacity(SHELL_READ_CHUNK)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(16)
 
     if (try std.sys.Net.set_nonblocking(video_fd, true)) is .Err(e) {
         std.sys.Stdio.eprintln("[hydraulics] error: failed setting video socket non-blocking: ${e}")
@@ -1904,7 +2787,6 @@ pub fn run_mirror(
         .Some(t) => t.clone()
         .None => ""
     }
-    let adb_program = hydraulics.adb.resolve_adb_program()
     let drop_ch = std.sync.Channel.new<DropWorkItem>(DROP_QUEUE_CAP)
     defer std.sync.Channel.release(move drop_ch)
     let drop_cancel = std.sync.Atomic.new<bool>(!control_open)
@@ -1947,12 +2829,16 @@ pub fn run_mirror(
 
     scope {
     let drop_worker = fork {
-        drop_worker_loop(drop_ch, drop_cancel, endpoint, adb_program, serial)
+        drop_worker_loop(drop_ch, drop_cancel, endpoint, serial)
     }
     defer {
         drop_cancel.store(true, .Release)
         std.sync.Channel.close(drop_ch)
         std.tasks.Task.cancel(move drop_worker)
+    }
+    if poll_pending_signal(sig_watcher_opt) is .Some(sig) {
+        terminated_by_sig = .Some(sig)
+        stop_loop = true
     }
     while !stop_loop {
         let now_ns = std.sys.Clock.now()
@@ -2014,6 +2900,7 @@ pub fn run_mirror(
         let wayland_ready = false
         let ipc_ready = false
         let ipc_client_ready = false
+        let signal_ready = false
         for ev in events {
             let hit = ev.readable || ev.hangup || ev.error
             if !hit {
@@ -2027,16 +2914,24 @@ pub fn run_mirror(
                 TOK_WAYLAND => wayland_ready = true
                 TOK_IPC => ipc_ready = true
                 TOK_IPC_CLIENT => ipc_client_ready = true
+                TOK_SIGNAL => signal_ready = true
                 _ => ()
+            }
+        }
+        if signal_ready {
+            if poll_pending_signal(sig_watcher_opt) is .Some(sig) {
+                terminated_by_sig = .Some(sig)
+                stop_loop = true
+                continue
             }
         }
 
         if shell_ready && shell_open {
-            match drain_shell_output(shell_fd, mut shell_buf) {
+            match drain_shell_output(shell_fd_back, mut shell_buf) {
                 .Ok(true) => ()
                 .Ok(false) => {
                     shell_open = false
-                    deregister_quiet(mut poller, shell_fd)
+                    deregister_quiet(mut poller, shell_fd_back)
                     if !has_limit || std.sys.Clock.now() < limit_deadline_ns {
                         std.sys.Stdio.eprintln("[hydraulics] error: scrcpy-server exited unexpectedly")
                         exit_code = 1
@@ -2132,7 +3027,11 @@ pub fn run_mirror(
                                 let (init_w, init_h) = compute_initial_window_size(options, width, height)
                                 win_w = init_w
                                 win_h = init_h
-                                match open_window_for_session(options, device_title, win_w, win_h, mut poller) {
+                                let opened_res: Result<(ActiveWindow, i32), str> = match move std.mem.replace(mut prepared_wl, .None) {
+                                    .Ready(wl_win) => finalize_prepared_wayland(options, move wl_win, device_title, win_w, win_h, mut poller)
+                                    .None => open_window_for_session(options, device_title, win_w, win_h, mut poller)
+                                }
+                                match opened_res {
                                     .Ok((opened_win, opened_fd)) => {
                                         active_pres_tag = window_backend_tag(opened_win)
                                         ActiveWindow.close(std.mem.replace(mut window, move opened_win))
@@ -2174,7 +3073,7 @@ pub fn run_mirror(
                                         serial: serial.clone()
                                         pid
                                         window_title: device_title.clone()
-                                        transport: "smart-abstract"
+                                        transport: transport_label.clone()
                                         started_at_ms: wall_ms()
                                         backend: pres_name
                                     }
@@ -2572,12 +3471,13 @@ pub fn run_mirror(
         0
     }
 
-    if exit_code == 0 && options.power_off_on_close && control_open && control_fd_opt is .Some(cfd) {
+    let clean_ok = exit_code == 0 || terminated_by_sig is .Some(_)
+    if clean_ok && options.power_off_on_close && control_open && control_fd_opt is .Some(cfd) {
         if (try sender.send_msg(cfd, .SetDisplayPower { on: false })) is .Err(e) {
             std.sys.Stdio.eprintln("[hydraulics] warn: failed powering off device on close: ${e}")
         }
     }
-    if recorder.finish(exit_code == 0) is .Err(msg) {
+    if recorder.finish(clean_ok) is .Err(msg) {
         std.sys.Stdio.eprintln("[hydraulics] error: $msg")
         exit_code = 1
     }
@@ -2587,6 +3487,9 @@ pub fn run_mirror(
         let backend_name = "${dec_backend_label(active_dec_tag)}+${present_backend_label(active_pres_tag)}"
         let json = hydraulics.media.format_summary_json(summary, backend_name, steady_allocs)
         write_line("[hydraulics] telemetry: $json")
+    }
+    if terminated_by_sig is .Some(sig) {
+        return signal_exit_code(sig)
     }
     if exit_code == 0 {
         write_line("[hydraulics] summary: frames=${summary.frames} dropped=${summary.dropped} steady_allocs=$steady_allocs")
