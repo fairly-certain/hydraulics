@@ -8,7 +8,7 @@ Rules:
   4. no-vm-engine-on-sim-pkgs
   5. tag-uncacheable-tests
   6. no-lint-allowlist-regressions
-  7. no-monolithic-mirror-regression
+  7. no-monolithic-mirror-regression (500L fn cap on mirror*.blood + workspace 750L file-size ratchet via scripts/file-size-owed.json)
   8. agents-docs-sync
 """
 
@@ -1774,30 +1774,74 @@ def check_lint_allowlist(root: pathlib.Path, findings: list[Finding]) -> None:
             )
 
 
+FILE_SIZE_CAP = 750
+FILE_SIZE_OWED_REL = "scripts/file-size-owed.json"
+
+
 def check_mirror_monolith(root: pathlib.Path, findings: list[Finding]) -> None:
     apps_dir = root / "apps/hydraulics"
-    if not apps_dir.is_dir():
-        return
-    for p in sorted(apps_dir.glob("mirror*.blood")):
-        if p.name.endswith("_tests.blood"):
-            continue
-        raw = p.read_text(encoding="utf-8", errors="ignore")
-        stripped = strip_blood_comments_and_literals(raw)
-        offsets = _line_offsets(stripped)
-        rel = _rel(root, p)
-        for fn_name, start_off, _open_idx, close_idx in _iter_fn_decls(stripped):
-            start_line = bisect_right(offsets, start_off)
-            end_line = bisect_right(offsets, close_idx)
-            span = end_line - start_line + 1
-            if span > 500:
+    if apps_dir.is_dir():
+        for p in sorted(apps_dir.glob("mirror*.blood")):
+            if p.name.endswith("_tests.blood"):
+                continue
+            raw = p.read_text(encoding="utf-8", errors="ignore")
+            stripped = strip_blood_comments_and_literals(raw)
+            offsets = _line_offsets(stripped)
+            rel = _rel(root, p)
+            for fn_name, start_off, _open_idx, close_idx in _iter_fn_decls(stripped):
+                start_line = bisect_right(offsets, start_off)
+                end_line = bisect_right(offsets, close_idx)
+                span = end_line - start_line + 1
+                if span > 500:
+                    findings.append(
+                        Finding(
+                            "no-monolithic-mirror-regression",
+                            rel,
+                            start_line,
+                            f"function '{fn_name}' is {span} lines (limit 500)",
+                        )
+                    )
+
+    owed_path = root / FILE_SIZE_OWED_REL
+    owed: dict[str, int] = {}
+    if owed_path.exists() or owed_path.is_symlink():
+        try:
+            data = _strict_json_loads(owed_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            findings.append(Finding("no-monolithic-mirror-regression", FILE_SIZE_OWED_REL, exc.lineno, f"invalid JSON: {exc.msg}"))
+            return
+        except (OSError, ValueError) as exc:
+            findings.append(Finding("no-monolithic-mirror-regression", FILE_SIZE_OWED_REL, 1, f"invalid JSON: {exc}"))
+            return
+        if not isinstance(data, dict):
+            findings.append(Finding("no-monolithic-mirror-regression", FILE_SIZE_OWED_REL, 1, f"{FILE_SIZE_OWED_REL} must be a JSON object"))
+            return
+        for key, val in data.items():
+            if not isinstance(val, int) or isinstance(val, bool) or val <= FILE_SIZE_CAP:
                 findings.append(
                     Finding(
                         "no-monolithic-mirror-regression",
-                        rel,
-                        start_line,
-                        f"function '{fn_name}' is {span} lines (limit 500)",
+                        FILE_SIZE_OWED_REL,
+                        1,
+                        f"ceiling for {key!r} must be an integer > {FILE_SIZE_CAP}, got {val!r}",
                     )
                 )
+                continue
+            owed[key] = val
+
+    skip_dirs = {".git", "upstream", "build", ".cache", "target"}
+    for p in sorted(root.rglob("*.blood")):
+        if any(part in skip_dirs for part in p.parts):
+            continue
+        rel = _rel(root, p)
+        lines = p.read_bytes().count(b"\n")
+        cap = owed.get(rel, FILE_SIZE_CAP)
+        if lines > cap:
+            if rel in owed:
+                msg = f"{rel} has {lines} lines (owed ceiling {cap}; oversized files may only shrink)"
+            else:
+                msg = f"{rel} has {lines} lines (new file cap {FILE_SIZE_CAP})"
+            findings.append(Finding("no-monolithic-mirror-regression", rel, 1, msg))
 
 
 def check_agents_docs(root: pathlib.Path, findings: list[Finding]) -> None:
@@ -2461,6 +2505,24 @@ def run_self_test() -> int:
         )
 
     with_fixture(t_edge_yaml_flow_quoted_brace)
+
+    # Edge case 18: Workspace file-size ratchet (new >750L and owed growth caught; owed <= ceiling passes)
+    def t_edge_file_size_ratchet(r: pathlib.Path) -> None:
+        (r / "scripts/file-size-owed.json").write_text(
+            '{"pkg/core/big_ok.blood": 760, "pkg/core/big_grew.blood": 760}\n',
+            encoding="utf-8",
+        )
+        (r / "pkg/core/big_ok.blood").write_text("// line\n" * 760, encoding="utf-8")
+        (r / "pkg/core/big_grew.blood").write_text("// line\n" * 761, encoding="utf-8")
+        (r / "pkg/core/new_big.blood").write_text("// line\n" * 751, encoding="utf-8")
+        findings = [f for f in run_all_checks(r) if f.rule == "no-monolithic-mirror-regression"]
+        got = sorted(f.path for f in findings)
+        if got == ["pkg/core/big_grew.blood", "pkg/core/new_big.blood"]:
+            results.append((True, "PASS: edge 18 workspace file-size ratchet"))
+        else:
+            results.append((False, f"FAIL: edge 18 workspace file-size ratchet: got {got}"))
+
+    with_fixture(t_edge_file_size_ratchet)
 
     passed = sum(1 for ok, _ in results if ok)
     for _, msg in results:

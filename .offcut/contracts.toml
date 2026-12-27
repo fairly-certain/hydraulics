@@ -1,0 +1,37 @@
+# Verified repo invariants for `hydraulics`, consumed locally by Offcut.
+
+[[artifacts]]
+ecosystem = "repo"
+name = "hydraulics"
+version = "local"
+knowledge_class = "private-org"
+
+[[notes]]
+target = "repo:hydraulics@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "pkg/proto and pkg/core must stay 100% pure Blood (caps: []); they are shared by the desktop client and the android-arm64/x86_64 native server. Keep pkg/host FFI-free so test verdict caching stays enabled."
+fix = "Never add OS, FFI, or host capabilities to pkg/proto, pkg/core, or pkg/host."
+path_globs = ["pkg/proto/**", "pkg/core/**", "pkg/host/**"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:hydraulics@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "Apache-2.0 clean-room boundary: never link or vendor GPL libraries. upstream/ checkouts are gitignored and read-only, and no scrcpy-server fallback exists."
+fix = "Keep C shims minimal behind extern service and rely solely on hydraulics-server.jar."
+path_globs = ["pkg/media*/**", "android/**", "apps/hydraulics/**"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:hydraulics@local"
+kind = "repo_override"
+severity = 2
+knowledge_class = "private-org"
+fact = "Tag tests with @tag(\"fuzz\"), @tag(\"uncached\"), @tag(\"slow\"), or @tag(\"sim\") as required. Keep blood-lint.json allow empty, mirror*.blood functions <= 500 lines, and .blood files <= 750 lines (or their shrinking ceiling in scripts/file-size-owed.json)."
+fix = "Run make hygiene and make check before committing."
+path_globs = ["pkg/**", "apps/**", "android/**", "scripts/file-size-owed.json", "blood-lint.json"]
+trust = "human-authored"
