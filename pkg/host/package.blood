@@ -1,0 +1,14 @@
+/// FFI-free host utilities, protocol/JSON builders, server JAR verification,
+/// audio drift planning, IPC codecs, and pure host policy helpers.
+Package {
+    name: "hydraulics.host"
+    src: "."
+    caps: [.Net, .Process, .Env, .Fs, .Clock, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "hydraulics.proto" },
+        Dep { name: "hydraulics.core" },
+        Dep { name: "hydraulics.adb", caps: [.Net, .Process, .Env, .Fs, .Clock] },
+        Dep { name: "hydraulics.media" },
+        Dep { name: "hydraulics.client", caps: [.Net, .Process, .Env, .Fs, .Clock, .Scheduler] },
+    ]
+}

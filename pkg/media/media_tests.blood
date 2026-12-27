@@ -277,6 +277,7 @@ test "format_summary_json_with_ffmpeg emits ffmpeg_loaded boolean" {
     assert c_pending.field("audio_underruns")?.as_u64()? == 1
 }
 
+@tag("fuzz")
 test "telemetry percentiles are monotonic across random sequences" (seed: u64) {
     verify.property(verify.TrialOptions { name: "telemetry_monotonic", seed, trials: 256 }) { mut t =>
         let cap = t.uint_span(1, 32)
@@ -324,6 +325,7 @@ test "decode_png_icon decodes minimal embedded PNG and rejects garbage" {
     assert bad is .Err(.DecodeFailed(_))
 }
 
+@tag("uncached")
 test "decode_png_icon decodes upstream scrcpy PNG icons when present" {
     let paths: [str; 2] = [
         "upstream/prebuilt/scrcpy-linux-x86_64-v5.2/scrcpy.png",

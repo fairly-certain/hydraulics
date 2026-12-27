@@ -128,6 +128,7 @@ priv fn assert_open_rejected(peer: str) needs {
     }
 }
 
+@tag("uncached")
 test "ssh_peer open rejects invalid peer names before touching network or ssh" {
     provide { std.sys.Host } {
         assert_open_rejected("")
@@ -168,6 +169,7 @@ priv fn run_sh_cmd(cmd_args: [str]) needs {
     let _ = std.sys.Process.run(cmd)?
 }
 
+@tag("uncached")
 test "ssh_peer verify_private_dir accepts 0700 and rejects 0755 and symlinks" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("hs_perm_")?
@@ -209,6 +211,7 @@ priv fn remove_short_dir_quiet(dir: str) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.remove_tree(dir)
 }
 
+@tag("uncached")
 test "ssh_peer warm mux opens forwards and close_checked runs exact -O cancel args" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("hs_m_")?
@@ -253,6 +256,7 @@ test "ssh_peer warm mux opens forwards and close_checked runs exact -O cancel ar
     }
 }
 
+@tag("uncached")
 test "ssh_peer isolated fallback creates 0700 dir runs -O exit and cleans up" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("hs_i_")?
@@ -306,6 +310,7 @@ test "ssh_peer isolated fallback creates 0700 dir runs -O exit and cleans up" {
     }
 }
 
+@tag("uncached")
 test "ssh_peer close_checked surfaces non-zero exit and stderr on mux cancel and isolated exit" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("hs_f_")?

@@ -6,9 +6,6 @@ pub const MAX_USB_STREAMS: u64 = 16
 /// Default host banner sent in ADB `A_CNXN` (NUL-terminated per AOSP wire format).
 pub const DIRECT_USB_HOST_BANNER: str = "host::features=stat_v2,shell_v2,cmd\0"
 
-/// Fallback serial label used when no explicit serial or `ANDROID_SERIAL` is supplied.
-pub const DIRECT_USB_DEFAULT_SERIAL: str = "direct-usb"
-
 /// ADB protocol version returned for smart-socket `host:version` queries.
 pub const DIRECT_USB_ADB_VERSION_HEX: str = "0029"
 
@@ -1000,8 +997,8 @@ priv fn parse_resolved_usb_serial(raw: str) -> Result<str, str> {
     if trimmed.is_empty() {
         return .Err("empty ro.serialno from USB ADB device")
     }
-    if trimmed == DIRECT_USB_DEFAULT_SERIAL {
-        return .Err("device reported sentinel serial '$DIRECT_USB_DEFAULT_SERIAL'")
+    if trimmed == hydraulics.host.DIRECT_USB_DEFAULT_SERIAL {
+        return .Err("device reported sentinel serial '${hydraulics.host.DIRECT_USB_DEFAULT_SERIAL}'")
     }
     if trimmed.len() > 128 {
         return .Err("ro.serialno exceeds 128 bytes")
@@ -2215,7 +2212,7 @@ priv fn resolve_direct_usb_serial(options: hydraulics.core.Options) -> str needs
     if std.sys.Env.var_non_empty("ANDROID_SERIAL") is .Some(s) {
         return s
     }
-    DIRECT_USB_DEFAULT_SERIAL
+    hydraulics.host.DIRECT_USB_DEFAULT_SERIAL
 }
 
 /// Evaluates pre-claim eligibility for direct USB transport, returning `.Some(reason)`
@@ -2357,9 +2354,9 @@ pub fn DirectUsbBridge.try_start_with_env(
     }
     let serial = match serial_opt {
         .Some(s) => {
-            if s == DIRECT_USB_DEFAULT_SERIAL {
+            if s == hydraulics.host.DIRECT_USB_DEFAULT_SERIAL {
                 hydraulics.media.native.UsbDevice.close(move usb)
-                return emit_direct_usb_fallback("invalid_serial", "invalid sentinel serial '$DIRECT_USB_DEFAULT_SERIAL'")
+                return emit_direct_usb_fallback("invalid_serial", "invalid sentinel serial '${hydraulics.host.DIRECT_USB_DEFAULT_SERIAL}'")
             }
             s.clone()
         }

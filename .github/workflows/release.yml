@@ -177,7 +177,7 @@ jobs:
           RELEASE_TAG: ${{ needs.validate.outputs.tag }}
         run: |
           make check
-          make build
+          make build-dist
           VER_OUT="$(./build/hydraulics --version)"
           echo "${VER_OUT}"
           if [ "${RELEASE_IS_TAG}" = "true" ]; then
@@ -293,7 +293,7 @@ jobs:
           RELEASE_TAG: ${{ needs.validate.outputs.tag }}
         run: |
           make check
-          make build
+          make build-dist
           VER_OUT="$(./build/hydraulics --version)"
           echo "${VER_OUT}"
           if [ "${RELEASE_IS_TAG}" = "true" ]; then
@@ -395,7 +395,7 @@ jobs:
           RELEASE_TAG: ${{ needs.validate.outputs.tag }}
         run: |
           make check
-          make build
+          make build-dist
           VER_OUT="$(./build/hydraulics --version)"
           echo "${VER_OUT}"
           if [ "${RELEASE_IS_TAG}" = "true" ]; then

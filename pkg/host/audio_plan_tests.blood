@@ -1,4 +1,4 @@
-namespace hydraulics
+namespace hydraulics.host
 
 test "audio drift push plan handles startup, underrun, burst overflow, and post-burst recovery" {
     let rate: u64 = 48_000

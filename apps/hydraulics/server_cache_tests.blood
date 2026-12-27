@@ -1,82 +1,5 @@
 namespace hydraulics
 
-test "server_cache full_sha256_hex and content_addressed_server_path match known vectors" {
-    let empty_hex = full_sha256_hex(b"")
-    assert empty_hex == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-
-    let abc_hex = full_sha256_hex(b"abc")
-    assert abc_hex == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-
-    let path = content_addressed_server_path(b"abc")
-    assert path == "/data/local/tmp/hydraulics-server-ba7816bf8f01cfea414140de5dae2223.jar"
-    assert is_valid_safe_server_path(path)
-    assert is_safe_remote_target(path)
-    assert is_safe_remote_target(REMOTE_SERVER_PATH)
-
-    assert !is_valid_safe_server_path("/data/local/tmp/hydraulics-server-BA7816BF8F01CFEA414140DE5DAE2223.jar")
-    assert !is_valid_safe_server_path("/data/local/tmp/hydraulics-server-ba7816bf.jar")
-    assert !is_safe_remote_target("/data/local/tmp/hydraulics-server-';rm -rf /;.jar")
-
-    let tmp_a = unique_sibling_tmp_path("ba7816bf8f01cfea414140de5dae2223", 1234, 99)
-    let tmp_b = unique_sibling_tmp_path("ba7816bf8f01cfea414140de5dae2223", 1234, 100)
-    let tmp_upstream = unique_sibling_tmp_path("upstream", 53608, 2469885002)
-    assert tmp_a == "/data/local/tmp/.hydraulics-server-ba7816bf8f01cfea414140de5dae2223.1234.99.tmp"
-    assert tmp_a != tmp_b
-    assert is_valid_safe_tmp_path(tmp_a)
-    assert is_valid_safe_tmp_path(tmp_upstream)
-    assert !is_valid_safe_tmp_path("/data/local/tmp/.hydraulics-server-bad'quote.tmp")
-    assert !is_valid_safe_tmp_path("/data/local/tmp/.hydraulics-server-a..b.tmp")
-}
-
-test "server_cache parse_sha256sum_output validates exact 64-hex token and delimiter" {
-    let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    let upper = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
-    let mismatch = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ae"
-
-    assert parse_sha256sum_output("${expected}  /data/local/tmp/hydraulics-server-ba7816bf8f01cfea414140de5dae2223.jar\n") == .Some(expected.clone())
-    assert parse_sha256sum_output("  ${upper}\t/data/local/tmp/foo.jar  \r\n") == .Some(expected.clone())
-    assert parse_sha256sum_output("${expected} /data/local/tmp/foo.jar") == .Some(expected.clone())
-
-    assert sha256sum_matches_jar("${expected}  /data/local/tmp/foo.jar\n", expected)
-    assert sha256sum_matches_jar("${upper}\t/data/local/tmp/foo.jar", expected)
-    assert !sha256sum_matches_jar("${mismatch}  /data/local/tmp/foo.jar", expected)
-    assert !sha256sum_matches_jar("${expected}  /data/local/tmp/foo.jar", "short")
-
-    // Reject missing delimiter, truncated/overlong digests, non-hex chars, errors, escaped paths, multiline output.
-    assert parse_sha256sum_output(expected) is .None
-    assert parse_sha256sum_output("${expected}  ") is .None
-    assert parse_sha256sum_output("ba7816bf  /data/local/tmp/foo.jar") is .None
-    assert parse_sha256sum_output("${expected}a  /data/local/tmp/foo.jar") is .None
-    assert parse_sha256sum_output("zz7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  /data/local/tmp/foo.jar") is .None
-    assert parse_sha256sum_output("sha256sum: /data/local/tmp/foo.jar: Permission denied") is .None
-    assert parse_sha256sum_output("\\${expected}  /data/local/tmp/foo.jar") is .None
-    assert parse_sha256sum_output("${expected}  /data/local/tmp/foo.jar\nextra") is .None
-    assert parse_sha256sum_output("") is .None
-}
-
-test "server_cache build_promote_server_cmd verifies native sha256 before mv and rejects unsafe inputs" {
-    let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    let remote = server_path_from_hex64(expected)
-    let tmp = unique_sibling_tmp_path("ba7816bf8f01cfea414140de5dae2223", 1234, 99)
-
-    let native_cmd = build_promote_server_cmd(tmp, remote, expected)
-    match native_cmd {
-        .Ok(cmd_str) => {
-            assert cmd_str.starts_with("got=")
-            assert cmd_str.contains("sha256sum '${tmp}' 2>/dev/null")
-            assert cmd_str.contains("in '${expected}'[[:space:]]*) mv -f '${tmp}' '${remote}' && echo OK ;; *) rm -f '${tmp}'; echo MISMATCH ;; esac")
-        }
-        .Err(_) => assert false,
-    }
-
-    assert build_promote_server_cmd(tmp, remote, expected) is .Ok(_)
-    assert !is_valid_lower_hex64("BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD")
-    assert !is_valid_lower_hex64("short")
-    assert build_promote_server_cmd(tmp, remote, "bad'digest") is .Err(_)
-    assert build_promote_server_cmd("/data/local/tmp/.hydraulics-server-bad'quote.tmp", remote, expected) is .Err(_)
-    assert build_promote_server_cmd(tmp, "/data/local/tmp/hydraulics-server-';rm.jar", expected) is .Err(_)
-}
-
 test "server_cache stat-keyed jar sha256 cache roundtrips, invalidates on mtime/size, and rejects symlinks" {
     provide { std.sys.Host } {
         provide { hydraulics.media.native.IoSinkSys } {
@@ -85,7 +8,7 @@ test "server_cache stat-keyed jar sha256 cache roundtrips, invalidates on mtime/
             let cache_dir = dir.join("cache")?
             let jar_path = dir.join("hydraulics-server.jar")?
             std.sys.Fs.write(jar_path, b"abc")?
-            let sha = full_sha256_hex(b"abc")
+            let sha = hydraulics.host.full_sha256_hex(b"abc")
 
             assert lookup_local_jar_sha256_cached(cache_dir, jar_path) is .None
             let jar_id = hydraulics.media.native.ipc_stat_file_id(jar_path)?
@@ -93,7 +16,7 @@ test "server_cache stat-keyed jar sha256 cache roundtrips, invalidates on mtime/
             assert lookup_local_jar_sha256_cached(cache_dir, jar_path) == .Some(sha.clone())
             assert lookup_local_jar_sha256_cached(cache_dir, dir.join("other.jar")?) is .None
 
-            let cp = jar_sha256_cache_path(cache_dir)
+            let cp = hydraulics.host.jar_sha256_cache_path(cache_dir)
             let st = std.sys.Fs.stat(cp)?
             assert (st.mode & 0o7777u16) == 0o600u16
 
@@ -126,7 +49,7 @@ test "M3 jar sha256 cache enforces candidate precedence and invalidates on inode
         let high_jar = dir.join("high.jar")?
         let low_jar = dir.join("low.jar")?
         std.sys.Fs.write(low_jar, b"low")?
-        let low_sha = full_sha256_hex(b"low")
+        let low_sha = hydraulics.host.full_sha256_hex(b"low")
         let low_id = hydraulics.media.native.ipc_stat_file_id(low_jar)?
         assert store_local_jar_sha256_cached_if_unchanged(cache_dir, low_jar, low_id, low_sha)
 
@@ -136,7 +59,7 @@ test "M3 jar sha256 cache enforces candidate precedence and invalidates on inode
 
         // Once a higher-priority JAR appears, NEVER skip it to return the cached lower-priority JAR.
         std.sys.Fs.write(high_jar, b"high")?
-        let high_sha = full_sha256_hex(b"high")
+        let high_sha = hydraulics.host.full_sha256_hex(b"high")
         assert lookup_first_matching_jar_sha_cached(cache_dir, cands) is .None
 
         // After caching high_jar, high_jar hits cleanly.
@@ -146,11 +69,11 @@ test "M3 jar sha256 cache enforces candidate precedence and invalidates on inode
 
         // Mismatched inode with identical (path, dev, size, mtime_ns) invalidates cache.
         let real_id = hydraulics.media.native.ipc_stat_file_id(high_jar)?
-        let cp = jar_sha256_cache_path(cache_dir)
+        let cp = hydraulics.host.jar_sha256_cache_path(cache_dir)
         assert write_jar_sha256_cache(
             cache_dir,
             cp,
-            JarShaCacheEntry {
+            hydraulics.host.JarShaCacheEntry {
                 path: high_jar.clone()
                 dev: real_id.dev
                 ino: real_id.ino.wrapping_add(1)
@@ -166,7 +89,7 @@ test "M3 jar sha256 cache enforces candidate precedence and invalidates on inode
         assert write_jar_sha256_cache(
             cache_dir,
             cp,
-            JarShaCacheEntry {
+            hydraulics.host.JarShaCacheEntry {
                 path: high_jar.clone()
                 dev: real_id.dev.wrapping_add(1)
                 ino: real_id.ino
@@ -187,7 +110,7 @@ test "M3 store_local_jar_sha256_cached_if_unchanged discards cache write on mid-
         let jar_path = dir.join("server.jar")?
         std.sys.Fs.write(jar_path, b"original-jar-content")?
         let before_id = hydraulics.media.native.ipc_stat_file_id(jar_path)?
-        let orig_sha = full_sha256_hex(b"original-jar-content")
+        let orig_sha = hydraulics.host.full_sha256_hex(b"original-jar-content")
 
         // Simulate a file swap between read and cache write (different inode/content).
         let replacement = dir.join("replacement.jar")?
@@ -199,7 +122,7 @@ test "M3 store_local_jar_sha256_cached_if_unchanged discards cache write on mid-
 
         // With matching stat identity, the cache entry persists normally.
         let after_id = hydraulics.media.native.ipc_stat_file_id(jar_path)?
-        let swapped_sha = full_sha256_hex(b"swapped-jar-content!")
+        let swapped_sha = hydraulics.host.full_sha256_hex(b"swapped-jar-content!")
         assert store_local_jar_sha256_cached_if_unchanged(cache_dir, jar_path, after_id, swapped_sha)
         assert lookup_local_jar_sha256_cached(cache_dir, jar_path) == .Some(swapped_sha)
     }

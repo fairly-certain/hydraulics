@@ -11,6 +11,7 @@ Package {
         Dep { name: "hydraulics.media" },
         Dep { name: "hydraulics.media.native", allow_ffi: true },
         Dep { name: "hydraulics.client", caps: [.Net, .Process, .Env, .Fs, .Clock, .Scheduler] },
+        Dep { name: "hydraulics.host", caps: [.Net, .Process, .Env, .Fs, .Clock, .Stdio, .Scheduler] },
         Dep { name: "image", source: .Blood },
     ]
 }

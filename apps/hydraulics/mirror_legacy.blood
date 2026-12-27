@@ -391,7 +391,7 @@ priv fn prepare_legacy_server_jar(
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
 } {
-    let remote_jar_path = REMOTE_SERVER_PATH
+    let remote_jar_path = hydraulics.host.REMOTE_SERVER_PATH
     let prepared_was_cached = false
     let saved_jar_bytes: Vec<u8> = []
     let skip_push = std.sys.Env.var_non_empty("HYDRAULICS_SKIP_PUSH") == .Some("1")
@@ -590,8 +590,8 @@ priv fn connect_legacy_mirror_with_repair(
                 return .Exit(2)
             }
         }
-        let shell_cmd_rev = format_shell_command_with_path(remote_jar_path, server_args_rev)
-        let shell_cmd_fwd = format_shell_command_with_path(remote_jar_path, server_args_fwd)
+        let shell_cmd_rev = hydraulics.host.format_shell_command_with_path(remote_jar_path, server_args_rev)
+        let shell_cmd_fwd = hydraulics.host.format_shell_command_with_path(remote_jar_path, server_args_fwd)
         let video_spec = hydraulics.adb.TunnelSpec {
             serial: serial.clone()
             scid
@@ -1063,7 +1063,7 @@ priv fn legacy_handle_video_packet(
             std.sys.Stdio.eprintln("[hydraulics] warn: $msg")
         }
     }
-    if video_batch_budget_exhausted(batch_video_frames, std.sys.Clock.now().saturating_sub(batch_start_ns)) {
+    if hydraulics.host.video_batch_budget_exhausted(batch_video_frames, std.sys.Clock.now().saturating_sub(batch_start_ns)) {
         batch_budget_hit = true
         video_backlog_pending = true
     }
@@ -1324,7 +1324,7 @@ priv fn legacy_pump_video_ready(
         if st.stop_loop {
             break
         }
-        if batch_budget_hit || video_batch_budget_exhausted(batch_video_frames, std.sys.Clock.now().saturating_sub(batch_start_ns)) {
+        if batch_budget_hit || hydraulics.host.video_batch_budget_exhausted(batch_video_frames, std.sys.Clock.now().saturating_sub(batch_start_ns)) {
             video_backlog_pending = true
             break
         }
@@ -2111,13 +2111,13 @@ priv fn run_mirror_on(
     let prewarmed_dec: ActiveDecoder = .None
     defer prewarmed_dec.close()
     let prewarmed_vcodec: u32 = 0
-    let requested_vcodec = video_codec_id(options.video_codec)
+    let requested_vcodec = hydraulics.host.video_codec_id(options.video_codec)
     let req_hwdec = hwdec_to_native(options.hwdec)
     if std.os.target() is .Linux && !(options.video_backend is .Sdl3) {
         hydraulics.media.native.prepare_vulkan_loader_env()
     }
 
-    if should_use_daemon(options) && std.sys.Env.var_non_empty("HYDRAULICS_SKIP_PUSH") != .Some("1") {
+    if hydraulics.host.should_use_daemon(options) && std.sys.Env.var_non_empty("HYDRAULICS_SKIP_PUSH") != .Some("1") {
         match try_connect_hyd1_daemon_with_prewarm(
             options, endpoint, serial, transport_label, requested_vcodec, req_hwdec, mirror_start_ns,
             mut recorder, mut prepared_wl, mut prepared_sdl3, mut prepared_metal, mut prewarmed_dec,
@@ -2210,7 +2210,7 @@ priv fn run_mirror_on(
     }
     let meta = MirrorSessionMeta {
         serial: move serial
-        session_peer: if !options.peer.is_empty() { options.peer.clone() } else { resolve_session_peer() }
+        session_peer: if !options.peer.is_empty() { options.peer.clone() } else { hydraulics.host.resolve_session_peer() }
         transport_label: transport_label.clone()
         sessions_dir
         sessions_dir_ok

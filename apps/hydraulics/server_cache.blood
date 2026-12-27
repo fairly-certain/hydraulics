@@ -1,208 +1,5 @@
 namespace hydraulics
 
-pub const SERVER_VERIFY_TIMEOUT_NS: u64 = 2_000_000_000
-pub const SERVER_VERIFY_MAX_BYTES: u64 = 256
-pub const SERVER_RENAME_TIMEOUT_NS: u64 = 2_000_000_000
-pub const SERVER_CLEANUP_TIMEOUT_NS: u64 = 1_500_000_000
-
-const SERVER_REMOTE_DIR: str = "/data/local/tmp"
-const SERVER_REMOTE_PREFIX: str = "/data/local/tmp/hydraulics-server-"
-const SERVER_REMOTE_SUFFIX: str = ".jar"
-const SERVER_TMP_PREFIX: str = "/data/local/tmp/.hydraulics-server-"
-const SERVER_TMP_SUFFIX: str = ".tmp"
-
-priv fn is_lower_hex_byte(b: u8) -> bool {
-    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
-}
-
-priv fn is_ascii_hex_byte(b: u8) -> bool {
-    is_lower_hex_byte(b) || (b >= 'A' && b <= 'F')
-}
-
-priv fn ascii_lower_byte(b: u8) -> u8 {
-    if b >= 'A' && b <= 'F' { b + 32 } else { b }
-}
-
-priv fn is_safe_tmp_char(b: u8) -> bool {
-    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || b == '.' || b == '-'
-}
-
-/// Returns the full 64-character lowercase hex SHA-256 digest of `bytes`.
-pub fn full_sha256_hex(bytes: [u8]) -> str {
-    let digest: [u8; 32] = std.crypto.sha256(bytes)
-    let out = std.bytes.Bytes.with_capacity(64)
-    for i in 0..32 {
-        let b = digest[i]
-        out.push_byte(std.enc.hex_digit_lower(((b >> 4) & 0x0fu8).to_u64()))
-        out.push_byte(std.enc.hex_digit_lower((b & 0x0fu8).to_u64()))
-    }
-    out.into_str_lossy()
-}
-
-/// Builds `/data/local/tmp/hydraulics-server-<first32hex>.jar` from a validated 64-hex digest.
-priv fn server_path_from_hex64(hex64: str) -> str {
-    let hex32: view str = hex64[0..32]
-    "${SERVER_REMOTE_PREFIX}${hex32.to_owned()}${SERVER_REMOTE_SUFFIX}"
-}
-
-/// Returns a deterministic content-addressed remote path in `/data/local/tmp/`
-/// keyed by the first 128 bits (32 lowercase hex chars) of the JAR's SHA-256 digest.
-priv fn content_addressed_server_path(jar_bytes: [u8]) -> str {
-    server_path_from_hex64(full_sha256_hex(jar_bytes))
-}
-
-/// Validates that `path` has the exact shell-safe shape
-/// `/data/local/tmp/hydraulics-server-[0-9a-f]{32}.jar`.
-pub fn is_valid_safe_server_path(path: str) -> bool {
-    if !path.starts_with(SERVER_REMOTE_PREFIX) || !path.ends_with(SERVER_REMOTE_SUFFIX) {
-        return false
-    }
-    let prefix_len = SERVER_REMOTE_PREFIX.len()
-    let suffix_len = SERVER_REMOTE_SUFFIX.len()
-    if path.len() != prefix_len + 32 + suffix_len {
-        return false
-    }
-    for i in 0..32 {
-        if !is_lower_hex_byte(path.byte(prefix_len + i)) {
-            return false
-        }
-    }
-    true
-}
-
-/// Validates that `path` is safe to interpolate inside single quotes in an Android shell command.
-pub fn is_safe_remote_target(path: str) -> bool {
-    path == REMOTE_SERVER_PATH || is_valid_safe_server_path(path)
-}
-
-/// Validates that `path` is a safe atomic sibling temp path in `/data/local/tmp/`.
-pub fn is_valid_safe_tmp_path(path: str) -> bool {
-    if !path.starts_with(SERVER_TMP_PREFIX) || !path.ends_with(SERVER_TMP_SUFFIX) || path.contains("..") {
-        return false
-    }
-    let start = SERVER_TMP_PREFIX.len()
-    let end = path.len() - SERVER_TMP_SUFFIX.len()
-    if end <= start {
-        return false
-    }
-    for i in start..end {
-        if !is_safe_tmp_char(path.byte(i)) {
-            return false
-        }
-    }
-    true
-}
-
-/// Constructs a unique sibling staging path in `/data/local/tmp/` for atomic `mv -f` upload.
-pub fn unique_sibling_tmp_path(tag: str, pid: u32, nonce: u64) -> str {
-    "${SERVER_TMP_PREFIX}${tag}.${pid}.${nonce}${SERVER_TMP_SUFFIX}"
-}
-
-/// Parses `sha256sum <path>` output, returning the leading 64-character lowercase hex digest
-/// only when exactly 64 ASCII hex characters are followed by a space or tab delimiter and no
-/// embedded newlines appear in the trimmed output.
-pub fn parse_sha256sum_output(raw: str) -> Option<str> {
-    let trimmed = raw.trim()
-    if trimmed.len() < 65 {
-        return .None
-    }
-    let delim = trimmed.byte(64)
-    if delim != ' ' && delim != '\t' {
-        return .None
-    }
-    let out = std.bytes.Bytes.with_capacity(64)
-    for i in 0..64 {
-        let b = trimmed.byte(i)
-        if !is_ascii_hex_byte(b) {
-            return .None
-        }
-        out.push_byte(ascii_lower_byte(b))
-    }
-    for i in 65..trimmed.len() {
-        let b = trimmed.byte(i)
-        if b == '\n' || b == '\r' {
-            return .None
-        }
-    }
-    .Some(out.into_str_lossy())
-}
-
-/// Returns `true` when `sha256sum` output parses cleanly and matches `expected_hex64`
-/// case-insensitively.
-pub fn sha256sum_matches_jar(raw: str, expected_hex64: str) -> bool {
-    if expected_hex64.len() != 64 {
-        return false
-    }
-    let .Some(got) = parse_sha256sum_output(raw) else {
-        return false
-    }
-    for i in 0..64 {
-        if got.byte(i) != ascii_lower_byte(expected_hex64.byte(i)) {
-            return false
-        }
-    }
-    true
-}
-
-/// Returns `true` when `s` is exactly 64 lowercase hexadecimal ASCII characters.
-pub fn is_valid_lower_hex64(s: str) -> bool {
-    if s.len() != 64 {
-        return false
-    }
-    for i in 0..64 {
-        if !is_lower_hex_byte(s.byte(i)) {
-            return false
-        }
-    }
-    true
-}
-
-/// Builds the atomic remote staging promote command for `mv -f <tmp_path> <remote_path>`.
-/// When `expected_hex64` is non-empty (native JAR), verifies `<tmp_path>`'s full 64-hex
-/// SHA-256 on the device before `mv -f` inside the same single shell command, removing
-/// `<tmp_path>` and printing `MISMATCH` on any hash mismatch or `sha256sum` failure.
-pub fn build_promote_server_cmd(
-    tmp_path: str,
-    remote_path: str,
-    expected_hex64: str,
-) -> Result<str, str> {
-    if !is_valid_safe_tmp_path(tmp_path) {
-        return .Err("unsafe remote staging path: $tmp_path")
-    }
-    if !is_safe_remote_target(remote_path) {
-        return .Err("unsafe remote server path: $remote_path")
-    }
-    if expected_hex64.is_empty() {
-        return .Ok("mv -f '$tmp_path' '$remote_path' && echo OK")
-    }
-    if !is_valid_lower_hex64(expected_hex64) {
-        return .Err("invalid expected sha256 digest: $expected_hex64")
-    }
-    let out = std.bytes.Bytes.with_capacity(256)
-    out.push_str("got=")
-    out.push_byte('$')
-    out.push_str("(sha256sum '")
-    out.push_str(tmp_path)
-    out.push_str("' 2>/dev/null); case \"")
-    out.push_byte('$')
-    out.push_str("got\" in '")
-    out.push_str(expected_hex64)
-    out.push_str("'[[:space:]]*) mv -f '")
-    out.push_str(tmp_path)
-    out.push_str("' '")
-    out.push_str(remote_path)
-    out.push_str("' && echo OK ;; *) rm -f '")
-    out.push_str(tmp_path)
-    out.push_str("'; echo MISMATCH ;; esac")
-    .Ok(out.into_str_lossy())
-}
-
-/// Result of preparing a `hydraulics-server.jar` on the target Android device.
-pub struct PreparedServerJar {
-    pub remote_path: str
-    pub was_cached: bool
-}
-
 priv fn cleanup_remote_tmp(
     endpoint: hydraulics.adb.Endpoint,
     serial: str,
@@ -212,7 +9,7 @@ priv fn cleanup_remote_tmp(
     std.sys.Poll,
     std.sys.Clock,
 } {
-    if std.tasks.scope_cancelled() || !is_valid_safe_tmp_path(tmp_path) {
+    if std.tasks.scope_cancelled() || !hydraulics.host.is_valid_safe_tmp_path(tmp_path) {
         return
     }
     match try hydraulics.adb.smart_shell_output_bounded(
@@ -220,7 +17,7 @@ priv fn cleanup_remote_tmp(
         serial,
         "rm -f '$tmp_path'",
         64,
-        SERVER_CLEANUP_TIMEOUT_NS,
+        hydraulics.host.SERVER_CLEANUP_TIMEOUT_NS,
     ) {
         .Ok(_) => ()
         .Err(_) => () // Best-effort cleanup of temp sibling after failed upload.
@@ -237,14 +34,14 @@ priv fn cleanup_remote_tmp_until(
     std.sys.Poll,
     std.sys.Clock,
 } {
-    if std.tasks.scope_cancelled() || !is_valid_safe_tmp_path(tmp_path) {
+    if std.tasks.scope_cancelled() || !hydraulics.host.is_valid_safe_tmp_path(tmp_path) {
         return
     }
     let now = std.sys.Clock.now()
     if now >= deadline_ns {
         return
     }
-    let wait_ns = std.num.min(SERVER_CLEANUP_TIMEOUT_NS, deadline_ns - now)
+    let wait_ns = std.num.min(hydraulics.host.SERVER_CLEANUP_TIMEOUT_NS, deadline_ns - now)
     match try hydraulics.adb.smart_shell_output_bounded(
         endpoint,
         serial,
@@ -265,15 +62,15 @@ pub fn prepare_server_jar_on_device_until(
     jar_bytes: [u8],
     force_push: bool,
     deadline_ns: u64,
-) -> Result<PreparedServerJar, str> needs {
+) -> Result<hydraulics.host.PreparedServerJar, str> needs {
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
 } {
-    validate_server_jar_bytes("hydraulics-server.jar", jar_bytes, .None)?
-    let expected_hex64 = full_sha256_hex(jar_bytes)
-    let remote_path = server_path_from_hex64(expected_hex64)
-    if !is_safe_remote_target(remote_path) {
+    hydraulics.host.validate_server_jar_bytes("hydraulics-server.jar", jar_bytes, .None)?
+    let expected_hex64 = hydraulics.host.full_sha256_hex(jar_bytes)
+    let remote_path = hydraulics.host.server_path_from_hex64(expected_hex64)
+    if !hydraulics.host.is_safe_remote_target(remote_path) {
         return .Err("unsafe remote server path: $remote_path")
     }
     if !force_push {
@@ -281,17 +78,17 @@ pub fn prepare_server_jar_on_device_until(
         if now_v >= deadline_ns {
             return .Err("deadline expired before adb sha256sum verify")
         }
-        let verify_wait_ns = std.num.min(SERVER_VERIFY_TIMEOUT_NS, deadline_ns - now_v)
+        let verify_wait_ns = std.num.min(hydraulics.host.SERVER_VERIFY_TIMEOUT_NS, deadline_ns - now_v)
         match try hydraulics.adb.smart_shell_output_bounded(
             endpoint,
             serial,
             "sha256sum '$remote_path' 2>/dev/null",
-            SERVER_VERIFY_MAX_BYTES,
+            hydraulics.host.SERVER_VERIFY_MAX_BYTES,
             verify_wait_ns,
         ) {
             .Ok(raw_sum) => {
-                if sha256sum_matches_jar(raw_sum, expected_hex64) {
-                    return .Ok(PreparedServerJar { remote_path, was_cached: true })
+                if hydraulics.host.sha256sum_matches_jar(raw_sum, expected_hex64) {
+                    return .Ok(hydraulics.host.PreparedServerJar { remote_path, was_cached: true })
                 }
             }
             .Err(_) => {
@@ -305,8 +102,8 @@ pub fn prepare_server_jar_on_device_until(
     let tag: str = hex32.to_owned()
     let pid = std.os.current_pid()
     let nonce = std.sys.Clock.now() & 0xffff_ffff
-    let tmp_path = unique_sibling_tmp_path(tag, pid, nonce)
-    if !is_valid_safe_tmp_path(tmp_path) {
+    let tmp_path = hydraulics.host.unique_sibling_tmp_path(tag, pid, nonce)
+    if !hydraulics.host.is_valid_safe_tmp_path(tmp_path) {
         return .Err("unsafe remote staging path: $tmp_path")
     }
     let now_p = std.sys.Clock.now()
@@ -318,14 +115,14 @@ pub fn prepare_server_jar_on_device_until(
         endpoint,
         serial,
         tmp_path,
-        SERVER_PUSH_MODE,
+        hydraulics.host.SERVER_PUSH_MODE,
         jar_bytes,
         push_wait_ns,
     )) is .Err(e) {
         cleanup_remote_tmp_until(endpoint, serial, tmp_path, deadline_ns)
         return .Err("adb push failed: ${e}")
     }
-    let promote_cmd = match build_promote_server_cmd(tmp_path, remote_path, expected_hex64) {
+    let promote_cmd = match hydraulics.host.build_promote_server_cmd(tmp_path, remote_path, expected_hex64) {
         .Ok(cmd) => cmd
         .Err(msg) => {
             cleanup_remote_tmp_until(endpoint, serial, tmp_path, deadline_ns)
@@ -337,7 +134,7 @@ pub fn prepare_server_jar_on_device_until(
         cleanup_remote_tmp_until(endpoint, serial, tmp_path, deadline_ns)
         return .Err("deadline expired before adb atomic rename")
     }
-    let rename_wait_ns = std.num.min(SERVER_RENAME_TIMEOUT_NS, deadline_ns - now_r)
+    let rename_wait_ns = std.num.min(hydraulics.host.SERVER_RENAME_TIMEOUT_NS, deadline_ns - now_r)
     match try hydraulics.adb.smart_shell_output_bounded(
         endpoint,
         serial,
@@ -360,7 +157,7 @@ pub fn prepare_server_jar_on_device_until(
             return .Err("adb atomic rename failed: ${e}")
         }
     }
-    .Ok(PreparedServerJar { remote_path, was_cached: false })
+    .Ok(hydraulics.host.PreparedServerJar { remote_path, was_cached: false })
 }
 
 /// Resolves the content-addressed remote `hydraulics-server.jar` path, verifying cached
@@ -372,38 +169,22 @@ pub fn prepare_server_jar_on_device(
     jar_bytes: [u8],
     force_push: bool,
     push_timeout_ns: u64,
-) -> Result<PreparedServerJar, str> needs {
+) -> Result<hydraulics.host.PreparedServerJar, str> needs {
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
 } {
     let dl = std.sys.Clock.now()
-        .saturating_add(SERVER_VERIFY_TIMEOUT_NS)
+        .saturating_add(hydraulics.host.SERVER_VERIFY_TIMEOUT_NS)
         .saturating_add(push_timeout_ns)
-        .saturating_add(SERVER_RENAME_TIMEOUT_NS)
+        .saturating_add(hydraulics.host.SERVER_RENAME_TIMEOUT_NS)
     prepare_server_jar_on_device_until(endpoint, serial, jar_bytes, force_push, dl)
 }
 
 const JAR_SHA_CACHE_MAX_BYTES: u64 = 4_096
 
 /// Stat- and inode-keyed local SHA-256 cache entry for `hydraulics-server.jar`.
-@derive(Eq, Show)
-pub struct JarShaCacheEntry {
-    pub path: str
-    pub dev: u64
-    pub ino: u64
-    pub size: u64
-    pub mtime_ns: i64
-    pub sha256: str
-}
-
-/// Returns `<cache_dir>/jar-sha256.json`.
-pub fn jar_sha256_cache_path(cache_dir: str) -> str {
-    std.path.join(cache_dir, "jar-sha256.json")
-}
-
-/// Reads and strictly validates the local `0600` stat-keyed JAR SHA-256 cache JSON file.
-pub fn read_jar_sha256_cache(path: str) -> Option<JarShaCacheEntry> needs { hydraulics.media.native.IoSinkSys } {
+pub fn read_jar_sha256_cache(path: str) -> Option<hydraulics.host.JarShaCacheEntry> needs { hydraulics.media.native.IoSinkSys } {
     let .Some(raw) = hydraulics.media.native.ipc_read_private_file_0600(path, JAR_SHA_CACHE_MAX_BYTES) else {
         return .None
     }
@@ -459,7 +240,7 @@ pub fn read_jar_sha256_cache(path: str) -> Option<JarShaCacheEntry> needs { hydr
         } else if f.key_eq("sha256") {
             if has_sha { return .None }
             let s = f.value.as_str() catch { std.json.Bad { .. } => return .None }
-            if !is_valid_lower_hex64(s) { return .None }
+            if !hydraulics.host.is_valid_lower_hex64(s) { return .None }
             sha256 = s
             has_sha = true
         } else {
@@ -469,16 +250,16 @@ pub fn read_jar_sha256_cache(path: str) -> Option<JarShaCacheEntry> needs { hydr
     if !c.at_end() || !has_path || !has_dev || !has_ino || !has_size || !has_mtime || !has_sha {
         return .None
     }
-    .Some(JarShaCacheEntry { path: jar_path, dev, ino, size, mtime_ns, sha256 })
+    .Some(hydraulics.host.JarShaCacheEntry { path: jar_path, dev, ino, size, mtime_ns, sha256 })
 }
 
 /// Atomically writes `entry` to `cache_path` inside a `0700` directory with exact mode `0600`.
 pub fn write_jar_sha256_cache(
     cache_dir: str,
     cache_path: str,
-    entry: JarShaCacheEntry,
+    entry: hydraulics.host.JarShaCacheEntry,
 ) -> Result<(), str> needs { std.sys.Fs, hydraulics.media.native.IoSinkSys } {
-    if entry.path.is_empty() || !is_valid_lower_hex64(entry.sha256) {
+    if entry.path.is_empty() || !hydraulics.host.is_valid_lower_hex64(entry.sha256) {
         return .Err("invalid jar sha256 cache entry")
     }
     ensure_private_sessions_dir(cache_dir)?
@@ -527,7 +308,7 @@ pub fn lookup_local_jar_sha256_cached(
     if cache_dir.is_empty() || jar_path.is_empty() {
         return .None
     }
-    let cache_path = jar_sha256_cache_path(cache_dir)
+    let cache_path = hydraulics.host.jar_sha256_cache_path(cache_dir)
     let .Some(entry) = read_jar_sha256_cache(cache_path) else {
         return .None
     }
@@ -560,7 +341,7 @@ pub fn store_local_jar_sha256_cached_if_unchanged(
     expected_id: hydraulics.media.native.FileStatIdentity,
     sha256: str,
 ) -> bool needs { std.sys.Fs, std.sys.Stdio, hydraulics.media.native.IoSinkSys } {
-    if cache_dir.is_empty() || jar_path.is_empty() || !is_valid_lower_hex64(sha256) {
+    if cache_dir.is_empty() || jar_path.is_empty() || !hydraulics.host.is_valid_lower_hex64(sha256) {
         return false
     }
     let st = hydraulics.media.native.ipc_stat_file_id(jar_path) catch {
@@ -578,8 +359,8 @@ pub fn store_local_jar_sha256_cached_if_unchanged(
     {
         return false
     }
-    let cache_path = jar_sha256_cache_path(cache_dir)
-    let entry = JarShaCacheEntry {
+    let cache_path = hydraulics.host.jar_sha256_cache_path(cache_dir)
+    let entry = hydraulics.host.JarShaCacheEntry {
         path: jar_path.clone()
         dev: expected_id.dev
         ino: expected_id.ino

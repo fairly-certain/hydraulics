@@ -1,0 +1,69 @@
+namespace hydraulics.host
+
+pub const SDL_POLL_ACTIVE_NS: u64 = 8_000_000
+pub const SDL_POLL_IDLE_NS: u64 = 16_000_000
+pub const SDL_POLL_PASSIVE_NS: u64 = 33_000_000
+pub const SDL_INPUT_ACTIVE_WINDOW_NS: u64 = 250_000_000
+
+pub fn video_batch_budget_exhausted(frames_in_batch: u32, elapsed_ns: u64) -> bool {
+    frames_in_batch >= 4 || elapsed_ns >= 8_000_000
+}
+
+/// Polling cadence state for event-polled windows (`SDL3` / macOS).
+@derive(Copy, Eq, Show)
+pub struct SdlPollState {
+    pub no_control: bool
+    pub suspended: bool
+}
+
+pub fn sdl_poll_interval_ns(state: SdlPollState, recent_input: bool) -> u64 {
+    if state.no_control || state.suspended {
+        SDL_POLL_PASSIVE_NS
+    } else if recent_input {
+        SDL_POLL_ACTIVE_NS
+    } else {
+        SDL_POLL_IDLE_NS
+    }
+}
+
+pub fn next_sdl_poll_deadline(
+    now_ns: u64,
+    state: SdlPollState,
+    got_input: bool,
+    mut sdl_active_until_ns: u64,
+) -> u64 {
+    if got_input {
+        sdl_active_until_ns = now_ns.saturating_add(SDL_INPUT_ACTIVE_WINDOW_NS)
+    }
+    let interval = sdl_poll_interval_ns(
+        state,
+        now_ns < sdl_active_until_ns,
+    )
+    now_ns.saturating_add(interval)
+}
+
+/// Action taken when macOS VideoToolbox session initialisation fails.
+@derive(Copy, Eq, Show)
+pub enum MetalVtFailureAction {
+    FallbackToSdl3
+    FailClosed
+    WarnAndContinue
+}
+
+/// Decides how to react to a VideoToolbox session initialisation failure:
+/// - Explicit `--video-backend=metal`: always fail closed immediately.
+/// - Automatic selection (`--video-backend=auto`) before the first presented frame:
+///   tear down Metal and seamlessly fall back to SDL3 + FFmpeg.
+/// - After the first frame has already been presented: warn and keep running.
+pub fn decide_metal_vt_init_failure(
+    requested: hydraulics.core.VideoBackend,
+    first_frame_emitted: bool,
+) -> MetalVtFailureAction {
+    if requested is .Metal {
+        .FailClosed
+    } else if requested is .Auto && !first_frame_emitted {
+        .FallbackToSdl3
+    } else {
+        .WarnAndContinue
+    }
+}

@@ -377,6 +377,8 @@ test "client banner reports hydraulics v2 HYD1 protocol" {
     assert banner() == "hydraulics 0.2.0 (HYD1 protocol v1)"
 }
 
+@tag("uncached")
+@tag("sim")
 test "SimNet bidirectional streaming under Tasks.Deterministic passes cleanly" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.tasks.Tasks.Deterministic } {
         std.sim.Env.seed(42)
@@ -384,6 +386,8 @@ test "SimNet bidirectional streaming under Tasks.Deterministic passes cleanly" {
     }
 }
 
+@tag("uncached")
+@tag("sim")
 test "SimNet bidirectional streaming survives short_io and eagain_one_in 3" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.tasks.Tasks.Deterministic } {
         std.sim.Env.seed(1337)

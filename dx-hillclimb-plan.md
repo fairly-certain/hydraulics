@@ -77,8 +77,26 @@
 
 ---
 
+## Final Verified Results (DX-1 through DX-4)
+
+All four repositories earned independent cross-provider Astra (`gpt-6.3-astra`) **APPROVE** verdicts.
+
+| Repo / Metric | Before | After | Delta / Evidence |
+| --- | ---: | ---: | --- |
+| Hydraulics `hydraulics.main` `--opt 1 --lto off` warm `emit scan` (8c Boat) | `17,252 ms` | **`87.4 ms`** | **`197x` faster** (`ccfe583`) |
+| Hydraulics `hydraulics.main` `--opt 3 --lto thin` 1-line `emit scan` / wall / RSS | `27,769 ms` / `37.55 s` / `7,286 MiB` | **`102.4 ms`** / **`4.26 s`** / **`614 MiB`** | **`271x` scan / `8.8x` wall / `11.9x` less RAM** (`ccfe583`) |
+| Hydraulics `hydraulics.main` `--opt 1 --lto off` cold `emit ir` / wall / RSS | `19,423 ms` / `83.22 s` / `8,137 MiB` | **`348–706 ms`** / **`8.46–10.96 s`** / **`1,079–1,163 MiB`** | Eliminates 8 GiB Boat OOMs (`ccfe583`) |
+| Hydraulics `make check-non-blood` warm no-op (8c Boat / Linux / Mac) | `8.68 s` | **`0.062 s`** / **`0.135 s`** / **`0.181 s`** | **`140x` faster on Boat** (prerequisite stamps + `check-contracts.py --stamp` + 60 s Java timeout) |
+| Hydraulics `blood test --dev` cached verdicts (8c Boat) | `169 / 431` | **`224 / 431`** (`pkg/host` `48/48` cached, `pkg/core` `97/117`) | `+55` cached; remaining uncached tests are live-host/socket/fork or link native `libs: [...]` (honestly below the speculative `320` target) |
+| Hydraulics `make fast BASE=HEAD` (1-line `pkg/host` / `pkg/core` edit, 8c Boat) | `20.69 s` | **`1.26 s`** / **`2.41 s`** | **`16.5x` / `8.6x` faster** (`59/59` tier tests, `37/37` hygiene self-tests) |
+| Hydraulics `scripts/build-android-server.sh` `--force` / warm no-op (Linux) | `24–40 s` | **`6.80–7.98 s`** / **`1.38 s`** | **`3–5x` faster** clean, **`17–29x` faster** warm; parallel `arm64-v8a` + `x86_64` with `env -i` allowlist, kernel `flock`, isolated `--dev` outputs, byte-identical SHA-256 `9c240fe9...865d5a` |
+| Cradle `pkg/core` warm repeat (`blood test --dev`) | `0.86–3.29 s` (`89/92` cached) | **`0.03–0.05 s` (`92/92` cached)** | **`17–65x` faster** (`65abc00`, pure `join_posix_path` matching `std.path.join` across 676 differential cases) |
+| Cradle `make fast` (1-line `pkg/core` edit) / `make check` cold (8c Boat) | `18.05 s` / `60.26 s` | **`2.02 s`** / **`18.06 s`** | **`8.9x` / `3.3x` faster** (`aa3285b`, `65abc00`; `209/267` fast tests, `267/267` full, `56/56` tier tests, `24/24` hygiene self-tests in `56.6 ms`) |
+| Cradle `make build-dev` / `make build` (`-O2 --lto off`) cold (8c Boat) | `25.93 s` | **`2.71 s`** (`1.68 s` incr) / **`7.21 s`** | **`3.6x` faster** default build; `build-dist`/`install`/`pre-push` keep `--opt 3 --lto thin` |
+| `.github` `reusable-check-blood.yml` (`6887c43`) | Uncached | Pinned `vX.Y.Z` + `SHA256SUMS.txt`, 5-path Blood cache allowlist + `BLOOD_DB` (excluding `plan.key`), `~/Library/Caches/Homebrew/downloads` | Verified green on `.github` (`14 s`), `cradle` (`65abc00`, `2m10s`), and `hydraulics` (`ccfe583` Linux `1m26s`) |
+| `somewhere` `sw dev` (`feat/dx4-sw-dev` `6be59a21` in `/tmp/sw-dx4-wt`) | Fixed 4c/8 GiB, full dirty re-upload | `--memory-mib`, `--resource-profile`, SHA-256 content-hash delta sync + `--full` | Astra **APPROVE**, `-race -count=5`, `golangci-lint` 0 issues; push to `main` blocked only by 4 pre-existing unrelated `origin/main` test failures in `pre-push` |
+
 ## What's Next
-1. Provision 8-core / 16 GiB Boat VMs (`boat/hyd-dx-8c`, `boat/cradle-dx-8c`).
-2. Launch **DX-1 (Hydraulics `mirror.blood` decomposition)** and **DX-2/3 (Cradle tiered Makefile & cached dev tests)** in parallel via Neon sub-orchestrators with Helium workers, followed by Astra `xhigh` reviews.
-3. Follow immediately with **DX-2/3 (Hydraulics verdict cache split, slow-test hygiene, file-tracked C/Java, incremental `build-android-server.sh`)**, then **DX-4 (`somewhere` `sw dev` + `.github` Blood CI caching)**.
-4. Record final before/after DX benchmark ledger on 8-core Boat & Apple Silicon Mac, verify 100% green CI, and destroy `boat/hyd-dx-8c` and `boat/cradle-dx-8c`.
+- Monitor `hydraulics` DX-2/3 CI (`main`) and verify green Linux + macOS runs with Blood cache hits.
+- Destroy temporary Boat VMs (`boat/hyd-dx-8c`, `boat/cradle-dx-8c`).
+- Land `somewhere` `feat/dx4-sw-dev` (`6be59a21`) once owner decides how to handle the 4 pre-existing unrelated `origin/main` test failures.

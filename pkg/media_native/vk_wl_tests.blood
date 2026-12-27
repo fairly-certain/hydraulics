@@ -15,6 +15,7 @@ priv fn sample_h264_idr_128x128() -> Vec<u8> {
     ]
 }
 
+@tag("uncached")
 test "simd yuv to bgra matches scalar across formats matrices and odd widths" {
     provide { VkWlSys } {
         let max_diff = VkWlSys.vdec_self_test_simd()
@@ -24,6 +25,7 @@ test "simd yuv to bgra matches scalar across formats matrices and odd widths" {
     }
 }
 
+@tag("uncached")
 test "wayland suspended state transition parsing and invalid handles" {
     provide { VkWlSys } {
         assert VkWlSys.wl_is_suspended(0) == 0
@@ -35,6 +37,7 @@ test "wayland suspended state transition parsing and invalid handles" {
     }
 }
 
+@tag("uncached")
 test "vk probe reports live Vulkan Video decode capabilities" {
     provide { VkWlSys } {
         let caps = probe_vk_caps()?
@@ -58,6 +61,7 @@ test "vk probe reports live Vulkan Video decode capabilities" {
     }
 }
 
+@tag("uncached")
 test "h264 decoder decodes Annex-B IDR frame and converts BGRA" {
     provide { VkWlSys } {
         let dec = VideoDecoder.open(hydraulics.proto.VIDEO_CODEC_H264, 0)?
@@ -91,6 +95,7 @@ test "h264 decoder decodes Annex-B IDR frame and converts BGRA" {
     }
 }
 
+@tag("uncached")
 test "decoder snapshot_rgba handles invalid handle, EAGAIN, ENOBUFS sizing, and packs RGBA8" {
     provide { VkWlSys } {
         let empty: Vec<u8> = []
@@ -154,6 +159,7 @@ priv fn sample_h264_idr_128x128_rgb_quad() -> Vec<u8> {
     ]
 }
 
+@tag("uncached")
 test "decoder snapshot_rgba preserves exact RGBA channel order without R/B swap" {
     provide { VkWlSys } {
         let dec = VideoDecoder.open(hydraulics.proto.VIDEO_CODEC_H264, 0)?
@@ -186,6 +192,7 @@ test "decoder snapshot_rgba preserves exact RGBA channel order without R/B swap"
     }
 }
 
+@tag("uncached")
 test "h265 av1 vp8 vp9 decoders open and close cleanly" {
     provide { VkWlSys } {
         let codecs = [
@@ -205,6 +212,7 @@ test "h265 av1 vp8 vp9 decoders open and close cleanly" {
     }
 }
 
+@tag("uncached")
 test "wayland window opens Vulkan swapchain and presents decoded H264 frame" {
     if !(std.os.target() is .Linux) {
         return ()
@@ -285,6 +293,7 @@ test "wayland window opens Vulkan swapchain and presents decoded H264 frame" {
     }
 }
 
+@tag("uncached")
 test "shared vulkan device survives closing decoder before window" {
     if !(std.os.target() is .Linux) {
         return ()
@@ -338,6 +347,7 @@ test "shared vulkan device survives closing decoder before window" {
     }
 }
 
+@tag("uncached")
 test "shared vulkan device supports opening window before decoder" {
     if !(std.os.target() is .Linux) {
         return ()
@@ -365,6 +375,7 @@ test "shared vulkan device supports opening window before decoder" {
     }
 }
 
+@tag("uncached")
 test "wayland control rejects invalid handle orientation raise and drop path" {
     assert EV_DROP_FILE == 20
     provide { VkWlSys } {
@@ -378,6 +389,7 @@ test "wayland control rejects invalid handle orientation raise and drop path" {
     }
 }
 
+@tag("uncached")
 test "pipeline cache hardening rejects symlinks fifos perms and corrupt headers" {
     if !(std.os.target() is .Linux) {
         return ()
@@ -400,6 +412,7 @@ test "pipeline cache hardening rejects symlinks fifos perms and corrupt headers"
     }
 }
 
+@tag("uncached")
 test "wayland map rejects invalid handle and dimensions" {
     provide { VkWlSys } {
         let backend: u32 = PRESENT_NONE
@@ -440,6 +453,7 @@ test "wayland map rejects invalid handle and dimensions" {
     }
 }
 
+@tag("uncached")
 test "wayland prepare closes cleanly without map and prewarms persistent pipeline cache" {
     if !(std.os.target() is .Linux) {
         return ()

@@ -4,7 +4,7 @@ test "flow parses all supported ops and compiles cleanly to batch JSON" {
     let raw = r#"{"version":1,"name":"login_flow","steps":[{"op":"launch","package":"com.example.app","force_stop":true},{"op":"wait_for","activity":"MainActivity","timeout_ms":3000},{"op":"wait_idle","quiet_ms":200},{"op":"wait_change","timeout_ms":1000},{"op":"fill","selector":{"resource_id":"com.example.app:id/user","enabled":true},"value":"alice","clear":false},{"op":"scroll_to","selector":{"text_contains":"Submit","clickable":true},"direction":"up","max_scrolls":3},{"op":"tap","selector":{"text":"OK","index":0}},{"op":"long_press","selector":{"content_desc":"Item"},"duration_ms":900},{"op":"key","key":"enter"},{"op":"open","url":"https://example.com/path"},{"op":"assert_present","selector":{"class_name":"android.widget.TextView"}},{"op":"assert_gone","selector":{"text":"Loading"}}]}"#
     let flow = match parse_semantic_flow_json(raw) {
         .Ok(f) => f
-        .Err(msg) => { dbg(msg); assert false; return }
+        .Err(_) => { assert false; return }
     }
     assert flow.version == 1
     assert flow.name == "login_flow"
@@ -19,11 +19,11 @@ test "flow parses all supported ops and compiles cleanly to batch JSON" {
 
     let batch_json = match compile_flow_to_batch_steps_json(flow) {
         .Ok(s) => s
-        .Err(msg) => { dbg(msg); assert false; return }
+        .Err(_) => { assert false; return }
     }
     let validated = match validate_batch_steps_json(batch_json) {
         .Ok(v) => v
-        .Err(msg) => { dbg(msg); assert false; return }
+        .Err(_) => { assert false; return }
     }
     assert validated.step_count == 12
     assert validated.has_mutating
@@ -33,7 +33,7 @@ test "flow identifies read-only flows and fallback_ratio batch eligibility" {
     let ro = r#"{"version":1,"steps":[{"op":"wait_idle"},{"op":"assert_present","selector":{"text":"Home"}},{"op":"assert_gone","selector":{"text":"Spinner"}}]}"#
     let ro_flow = match parse_semantic_flow_json(ro) {
         .Ok(f) => f
-        .Err(msg) => { dbg(msg); assert false; return }
+        .Err(_) => { assert false; return }
     }
     assert ro_flow.name == "flow"
     assert !flow_has_mutations(ro_flow)
@@ -42,7 +42,7 @@ test "flow identifies read-only flows and fallback_ratio batch eligibility" {
     let healed = r#"{"version":1,"steps":[{"op":"tap","selector":{"text":"Pay"},"fallback_ratio":[0.5,0.85]}]}"#
     let healed_flow = match parse_semantic_flow_json(healed) {
         .Ok(f) => f
-        .Err(msg) => { dbg(msg); assert false; return }
+        .Err(_) => { assert false; return }
     }
     assert flow_has_mutations(healed_flow)
     assert !flow_is_batch_eligible(healed_flow)
@@ -101,7 +101,7 @@ test "flow rejects more than 64 steps and handles 33..64 non-batch steps" {
     w33.end_object()
     let f33 = match parse_semantic_flow_json(w33.finish()) {
         .Ok(f) => f
-        .Err(msg) => { dbg(msg); assert false; return }
+        .Err(_) => { assert false; return }
     }
     assert f33.steps.len() == 33
     assert !flow_is_batch_eligible(f33)
@@ -126,13 +126,13 @@ test "flow accepts role selector, serializes it to batch JSON, and rejects timeo
     let raw = r#"{"version":1,"steps":[{"op":"tap","selector":{"role":"button","text":"Continue"}},{"op":"wait_for","selector":{"role":"heading"},"timeout_ms":1500},{"op":"assert_present","selector":{"role":"dialog"},"timeout_ms":800},{"op":"assert_gone","selector":{"role":"progress"},"timeout_ms":900}]}"#
     let flow = match parse_semantic_flow_json(raw) {
         .Ok(f) => f
-        .Err(msg) => { dbg(msg); assert false; return }
+        .Err(_) => { assert false; return }
     }
     let .Some(sel0) = flow.steps[0].selector else { assert false; return }
     assert sel0.role == .Some("button")
     let batch_json = match compile_flow_to_batch_steps_json(flow) {
         .Ok(s) => s
-        .Err(msg) => { dbg(msg); assert false; return }
+        .Err(_) => { assert false; return }
     }
     assert batch_json.contains("\"role\":\"button\"")
     assert batch_json.contains("\"role\":\"heading\"")

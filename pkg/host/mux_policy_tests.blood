@@ -1,0 +1,37 @@
+namespace hydraulics.host
+
+test "M3 compute_mux_wait_ms bounds slack <= 3000ms and matches server cap" {
+    assert MUX_CONNECT_SLACK_MS <= 3_000
+    assert compute_mux_wait_ms(0, 0) == 10_000 + MUX_CONNECT_SLACK_MS
+    assert compute_mux_wait_ms(5_000, 10_000) == 10_000 + MUX_CONNECT_SLACK_MS
+    assert compute_mux_wait_ms(10_000, 15_000) == 15_000 + MUX_CONNECT_SLACK_MS
+    assert compute_mux_wait_ms(65_000, 70_000) == 70_000 + MUX_CONNECT_SLACK_MS
+    assert compute_mux_wait_ms(999_999, 999_999) == MUX_MAX_RPC_TIMEOUT_MS + MUX_CONNECT_SLACK_MS
+}
+
+test "wave 4 B4 direct-USB pooling rejects ambiguity, sentinel serial, and forwards ANDROID_SERIAL" {
+    let opts_empty = hydraulics.core.Options.default()
+    assert resolve_caller_mux_serial(opts_empty, .Some("USB99")) == "USB99"
+    assert resolve_caller_mux_serial(opts_empty, .None) == ""
+    let opts_explicit = hydraulics.core.Options.default()
+    opts_explicit.serial = .Some("USB01")
+    assert resolve_caller_mux_serial(opts_explicit, .Some("USB99")) == "USB01"
+    let opts_usb_sel = hydraulics.core.Options.default()
+    opts_usb_sel.select_usb = true
+    assert resolve_caller_mux_serial(opts_usb_sel, .Some("USB99")) == ""
+    let opts_tcp_sel = hydraulics.core.Options.default()
+    opts_tcp_sel.select_tcpip = true
+    assert resolve_caller_mux_serial(opts_tcp_sel, .Some("USB99")) == ""
+
+    // >1 attached USB handset rejects unqualified reuse even when 1 bridge is already pooled.
+    assert check_direct_usb_pool_reuse_policy("", .Ok(2), ["USB1"]) is .Err(_)
+    assert check_direct_usb_pool_reuse_policy("", .Ok(0), ["USB1"]) is .Err(_)
+    assert check_direct_usb_pool_reuse_policy("", .Err("usb error"), ["USB1"]) is .Err(_)
+    assert check_direct_usb_pool_reuse_policy("", .Ok(1), ["direct-usb"]) is .Err(_)
+    assert check_direct_usb_pool_reuse_policy("", .Ok(1), ["USB1", "USB2"]) is .Err(_)
+    assert check_direct_usb_pool_reuse_policy("", .Ok(1), ["USB1"]) == .Ok(.Some("USB1"))
+    assert check_direct_usb_pool_reuse_policy("", .Ok(1), []) == .Ok(.None)
+    assert check_direct_usb_pool_reuse_policy("direct-usb", .Ok(1), ["direct-usb"]) is .Err(_)
+    assert check_direct_usb_pool_reuse_policy("USB2", .Ok(2), ["USB1"]) == .Ok(.None)
+    assert check_direct_usb_pool_reuse_policy("USB1", .Ok(2), ["USB1"]) == .Ok(.Some("USB1"))
+}

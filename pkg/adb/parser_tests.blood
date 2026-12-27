@@ -426,6 +426,7 @@ pub fn bench_adb_parse(mut b: std.perf.Bencher) -> u64 {
     h
 }
 
+@tag("slow")
 test "adb_parse checksum matches bench_scrcpy_c oracle" {
     assert adb_parse_checksum(1_000_000) == 4676859270750982501
 }

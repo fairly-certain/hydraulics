@@ -3,15 +3,19 @@ name: CI
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - '**/*.md'
-      - 'docs/**'
-      - 'LICENSE*'
+    paths:
+      - '**'
+      - '!**/*.md'
+      - 'AGENTS.md'
+      - '!docs/**'
+      - '!LICENSE*'
   pull_request:
-    paths-ignore:
-      - '**/*.md'
-      - 'docs/**'
-      - 'LICENSE*'
+    paths:
+      - '**'
+      - '!**/*.md'
+      - 'AGENTS.md'
+      - '!docs/**'
+      - '!LICENSE*'
   workflow_dispatch:
 
 concurrency:
@@ -44,9 +48,19 @@ jobs:
       macos-brew-packages: sdl3 ffmpeg opus libusb
       linux-command: |
         make check
-        make build
+        if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
+          make build
+        else
+          make test-release
+          make build-dist
+        fi
         ./build/hydraulics --version
       macos-command: |
         make check
-        make build
+        if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
+          make build
+        else
+          make test-release
+          make build-dist
+        fi
         ./build/hydraulics --version

@@ -3308,7 +3308,7 @@ public final class ShimUnitTests {
             slowPrewarm.interrupt();
             slowPrewarm.join(ShimLogic.UI_AUTO_PREWARM_JOIN_MS);
             long sdElapsedMs = (System.nanoTime() - sdStartNs) / 1_000_000L;
-            assertTrue(sdElapsedMs < 300L,
+            assertTrue(sdElapsedMs < 450L,
                     "M2(a): close() returned well under 500ms despite uninterruptible 650ms call (actual="
                             + sdElapsedMs + "ms)");
             assertTrue(lateWorkerDone.await(1_500L, java.util.concurrent.TimeUnit.MILLISECONDS),

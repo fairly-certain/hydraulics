@@ -1,65 +1,5 @@
 namespace hydraulics
 
-test "sdl_poll_interval_ns selects passive, active, and idle cadences" {
-    assert sdl_poll_interval_ns(false, false, true) == SDL_POLL_ACTIVE_NS
-    assert sdl_poll_interval_ns(false, false, false) == SDL_POLL_IDLE_NS
-    assert sdl_poll_interval_ns(true, false, false) == SDL_POLL_PASSIVE_NS
-    assert sdl_poll_interval_ns(true, false, true) == SDL_POLL_PASSIVE_NS
-    assert sdl_poll_interval_ns(false, true, false) == SDL_POLL_PASSIVE_NS
-    assert sdl_poll_interval_ns(false, true, true) == SDL_POLL_PASSIVE_NS
-    assert sdl_poll_interval_ns(true, true, true) == SDL_POLL_PASSIVE_NS
-
-    assert SDL_POLL_ACTIVE_NS == 8_000_000
-    assert SDL_POLL_IDLE_NS == 16_000_000
-    assert SDL_POLL_PASSIVE_NS == 33_000_000
-    assert SDL_INPUT_ACTIVE_WINDOW_NS == 250_000_000
-}
-
-test "next_sdl_poll_deadline extends active window for 250ms on input and falls back afterwards" {
-    let active_until: u64 = 0
-    let t0: u64 = 1_000_000_000
-
-    // No input yet -> idle cadence (16 ms).
-    let d0 = next_sdl_poll_deadline(t0, false, false, false, mut active_until)
-    assert active_until == 0
-    assert d0 == t0 + SDL_POLL_IDLE_NS
-
-    // Input arrives -> active window opens for 250 ms and cadence tightens to 8 ms.
-    let d1 = next_sdl_poll_deadline(t0 + 10_000_000, false, false, true, mut active_until)
-    assert active_until == t0 + 10_000_000 + SDL_INPUT_ACTIVE_WINDOW_NS
-    assert d1 == t0 + 10_000_000 + SDL_POLL_ACTIVE_NS
-
-    // 1 ms before active window expires -> still 8 ms.
-    let d2 = next_sdl_poll_deadline(active_until - 1, false, false, false, mut active_until)
-    assert d2 == active_until - 1 + SDL_POLL_ACTIVE_NS
-
-    // At active window expiry -> returns to idle (16 ms).
-    let d3 = next_sdl_poll_deadline(active_until, false, false, false, mut active_until)
-    assert d3 == active_until + SDL_POLL_IDLE_NS
-
-    // Passive (--no-control or suspended) stays at 33 ms even when input just arrived.
-    let passive_until: u64 = 0
-    let d4 = next_sdl_poll_deadline(t0, true, false, true, mut passive_until)
-    assert d4 == t0 + SDL_POLL_PASSIVE_NS
-    let d5 = next_sdl_poll_deadline(t0, false, true, true, mut passive_until)
-    assert d5 == t0 + SDL_POLL_PASSIVE_NS
-}
-
-test "M3 video_batch_budget_exhausted bounds frames and elapsed time per poll iteration" {
-    // Below both frame cap (4) and elapsed cap (8 ms).
-    assert !video_batch_budget_exhausted(0, 0)
-    assert !video_batch_budget_exhausted(3, 7_999_999)
-
-    // Reaching frame cap (4) stops the batch even at 0 ns elapsed.
-    assert video_batch_budget_exhausted(4, 0)
-    assert video_batch_budget_exhausted(5, 1_000_000)
-
-    // Reaching elapsed time cap (8 ms) stops the batch even after 0 or 1 frame.
-    assert video_batch_budget_exhausted(0, 8_000_000)
-    assert video_batch_budget_exhausted(1, 8_000_001)
-    assert video_batch_budget_exhausted(4, 8_000_000)
-}
-
 priv fn build_synthetic_legacy_video_stream(frame_count: u32) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(256 + frame_count.to_u64() * 32)
     // 64-byte device name header.
@@ -179,7 +119,7 @@ test "M3 bounded drain-first NbStream processes all 40 frames despite immediate 
                         if ev is .Packet { .. } {
                             frames += 1
                             batch_frames += 1
-                            if video_batch_budget_exhausted(batch_frames, 0) {
+                            if hydraulics.host.video_batch_budget_exhausted(batch_frames, 0) {
                                 budget_hit = true
                                 break
                             }
@@ -270,7 +210,7 @@ test "M3 bounded drain-first HYD1 processes 16 frames and preserves trailing ERR
                         if hdr.frame_type == hydraulics.proto.HYD1_FRAME_VIDEO {
                             frames += 1
                             batch_frames += 1
-                            if video_batch_budget_exhausted(batch_frames, 0) {
+                            if hydraulics.host.video_batch_budget_exhausted(batch_frames, 0) {
                                 budget_hit = true
                                 break
                             }
@@ -422,7 +362,7 @@ test "M3 direct mirror defers shell EOF termination until buffered 40-frame vide
                             if ev is .Packet { .. } {
                                 frames += 1
                                 batch_frames += 1
-                                if video_batch_budget_exhausted(batch_frames, 0) {
+                                if hydraulics.host.video_batch_budget_exhausted(batch_frames, 0) {
                                     batch_budget_hit = true
                                     video_backlog_pending = true
                                     break
@@ -1065,14 +1005,6 @@ test "B1 late pre-keyframe audio after recording start is discarded at first-key
     }
 }
 
-test "B5 decide_metal_vt_init_failure falls back on auto before first frame and fails closed on explicit metal" {
-    assert decide_metal_vt_init_failure(.Auto, false) == .FallbackToSdl3
-    assert decide_metal_vt_init_failure(.Auto, true) == .WarnAndContinue
-    assert decide_metal_vt_init_failure(.Metal, false) == .FailClosed
-    assert decide_metal_vt_init_failure(.Metal, true) == .FailClosed
-    assert decide_metal_vt_init_failure(.Sdl3, false) == .WarnAndContinue
-    assert decide_metal_vt_init_failure(.Vulkan, false) == .WarnAndContinue
-}
 
 test "M8 recording format and pure MP4 vs libavformat muxer routing" {
     assert should_use_pure_mp4(hydraulics.media.native.REC_FMT_MP4, hydraulics.proto.VIDEO_CODEC_H264, 0)

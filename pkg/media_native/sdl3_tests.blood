@@ -1,5 +1,6 @@
 namespace hydraulics.media.native
 
+@tag("uncached")
 test "sdl3 dynamic probe loads libSDL3 >= 3.2.0" {
     let ver = provide { Sdl3Sys } {
         probe_sdl3_version()
@@ -15,6 +16,7 @@ test "sdl3 dynamic probe loads libSDL3 >= 3.2.0" {
     }
 }
 
+@tag("uncached")
 test "sdl3 invalid and zero handles fail safely without crashing" {
     provide { Sdl3Sys } {
         let bgra: Vec<u8> = Vec.filled(4 * 4 * 4, 0)
@@ -53,6 +55,7 @@ test "sdl3 invalid and zero handles fail safely without crashing" {
     }
 }
 
+@tag("uncached")
 test "sdl3 wrapper rejects bad arguments cleanly" {
     provide { Sdl3Sys } {
         let zero_open_rejected = try {

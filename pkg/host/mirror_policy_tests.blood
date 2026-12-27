@@ -1,0 +1,78 @@
+namespace hydraulics.host
+
+test "sdl_poll_interval_ns selects passive, active, and idle cadences" {
+    let active = SdlPollState { no_control: false, suspended: false }
+    let no_ctrl = SdlPollState { no_control: true, suspended: false }
+    let susp = SdlPollState { no_control: false, suspended: true }
+    let both = SdlPollState { no_control: true, suspended: true }
+    assert sdl_poll_interval_ns(active, true) == SDL_POLL_ACTIVE_NS
+    assert sdl_poll_interval_ns(active, false) == SDL_POLL_IDLE_NS
+    assert sdl_poll_interval_ns(no_ctrl, false) == SDL_POLL_PASSIVE_NS
+    assert sdl_poll_interval_ns(no_ctrl, true) == SDL_POLL_PASSIVE_NS
+    assert sdl_poll_interval_ns(susp, false) == SDL_POLL_PASSIVE_NS
+    assert sdl_poll_interval_ns(susp, true) == SDL_POLL_PASSIVE_NS
+    assert sdl_poll_interval_ns(both, true) == SDL_POLL_PASSIVE_NS
+
+    assert SDL_POLL_ACTIVE_NS == 8_000_000
+    assert SDL_POLL_IDLE_NS == 16_000_000
+    assert SDL_POLL_PASSIVE_NS == 33_000_000
+    assert SDL_INPUT_ACTIVE_WINDOW_NS == 250_000_000
+}
+
+test "next_sdl_poll_deadline extends active window for 250ms on input and falls back afterwards" {
+    let active_until: u64 = 0
+    let t0: u64 = 1_000_000_000
+    let active = SdlPollState { no_control: false, suspended: false }
+    let no_ctrl = SdlPollState { no_control: true, suspended: false }
+    let susp = SdlPollState { no_control: false, suspended: true }
+
+    // No input yet -> idle cadence (16 ms).
+    let d0 = next_sdl_poll_deadline(t0, active, false, mut active_until)
+    assert active_until == 0
+    assert d0 == t0 + SDL_POLL_IDLE_NS
+
+    // Input arrives -> active window opens for 250 ms and cadence tightens to 8 ms.
+    let d1 = next_sdl_poll_deadline(t0 + 10_000_000, active, true, mut active_until)
+    assert active_until == t0 + 10_000_000 + SDL_INPUT_ACTIVE_WINDOW_NS
+    assert d1 == t0 + 10_000_000 + SDL_POLL_ACTIVE_NS
+
+    // 1 ms before active window expires -> still 8 ms.
+    let d2 = next_sdl_poll_deadline(active_until - 1, active, false, mut active_until)
+    assert d2 == active_until - 1 + SDL_POLL_ACTIVE_NS
+
+    // At active window expiry -> returns to idle (16 ms).
+    let d3 = next_sdl_poll_deadline(active_until, active, false, mut active_until)
+    assert d3 == active_until + SDL_POLL_IDLE_NS
+
+    // Passive (--no-control or suspended) stays at 33 ms even when input just arrived.
+    let passive_until: u64 = 0
+    let d4 = next_sdl_poll_deadline(t0, no_ctrl, true, mut passive_until)
+    assert d4 == t0 + SDL_POLL_PASSIVE_NS
+    let d5 = next_sdl_poll_deadline(t0, susp, true, mut passive_until)
+    assert d5 == t0 + SDL_POLL_PASSIVE_NS
+}
+
+test "M3 video_batch_budget_exhausted bounds frames and elapsed time per poll iteration" {
+    // Below both frame cap (4) and elapsed cap (8 ms).
+    assert !video_batch_budget_exhausted(0, 0)
+    assert !video_batch_budget_exhausted(3, 7_999_999)
+
+    // Reaching frame cap (4) stops the batch even at 0 ns elapsed.
+    assert video_batch_budget_exhausted(4, 0)
+    assert video_batch_budget_exhausted(5, 1_000_000)
+
+    // Reaching elapsed time cap (8 ms) stops the batch even after 0 or 1 frame.
+    assert video_batch_budget_exhausted(0, 8_000_000)
+    assert video_batch_budget_exhausted(1, 8_000_001)
+    assert video_batch_budget_exhausted(4, 8_000_000)
+}
+
+test "B5 decide_metal_vt_init_failure falls back on auto before first frame and fails closed on explicit metal" {
+    assert decide_metal_vt_init_failure(.Auto, false) == .FallbackToSdl3
+    assert decide_metal_vt_init_failure(.Auto, true) == .WarnAndContinue
+    assert decide_metal_vt_init_failure(.Metal, false) == .FailClosed
+    assert decide_metal_vt_init_failure(.Metal, true) == .FailClosed
+    assert decide_metal_vt_init_failure(.Sdl3, false) == .WarnAndContinue
+    assert decide_metal_vt_init_failure(.Vulkan, false) == .WarnAndContinue
+    assert decide_metal_vt_init_failure(.Vulkan, true) == .WarnAndContinue
+}

@@ -62,8 +62,7 @@ test "mux_ipc round-trips response with base64 binary payload and error metadata
     assert ok_wire.ends_with("\n")
     let ok_resp = match decode_mux_response(ok_wire) {
         .Ok(r) => r
-        .Err(msg) => {
-            dbg(msg)
+        .Err(_) => {
             assert false
             return
         }
@@ -75,8 +74,7 @@ test "mux_ipc round-trips response with base64 binary payload and error metadata
     assert ok_resp.elapsed_ms == 7
     let decoded = match ok_resp.decode_payload() {
         .Ok(b) => b
-        .Err(msg) => {
-            dbg(msg)
+        .Err(_) => {
             assert false
             return
         }

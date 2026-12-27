@@ -1,0 +1,216 @@
+namespace hydraulics.host
+
+/// Default warm RPC timeout (ms) when a mux client passes `0`. Matches `DAEMON_AGENT_RPC_TIMEOUT_NS`.
+pub const MUX_DEFAULT_WARM_TIMEOUT_MS: u64 = 5_000
+/// Default cold RPC timeout (ms) when a mux client passes `0`. Matches `DAEMON_AGENT_COLD_RPC_TIMEOUT_NS`.
+pub const MUX_DEFAULT_COLD_TIMEOUT_MS: u64 = 10_000
+/// Hard upper cap (ms) on any single mux RPC wait so `batch` (max 70s cold) fits with margin.
+pub const MUX_MAX_RPC_TIMEOUT_MS: u64 = 75_000
+/// Local IPC framing/connect slack (ms) added above `max(warm, cold)` so outer callers (e.g. Cradle)
+/// can size their process deadline strictly above `min(max(warm, cold), 75_000) + 3_000`.
+pub const MUX_CONNECT_SLACK_MS: u64 = 3_000
+
+/// Computes the bounded client-side wait (ms) for a mux RPC roundtrip.
+/// Clamps to `MUX_MAX_RPC_TIMEOUT_MS` to match `dispatch_mux_rpc`, then adds `MUX_CONNECT_SLACK_MS`.
+pub fn compute_mux_wait_ms(warm_timeout_ms: u64, cold_timeout_ms: u64) -> u64 {
+    let eff_warm = if warm_timeout_ms > 0 { warm_timeout_ms } else { MUX_DEFAULT_WARM_TIMEOUT_MS }
+    let eff_cold = if cold_timeout_ms > 0 { cold_timeout_ms } else { MUX_DEFAULT_COLD_TIMEOUT_MS }
+    let capped = std.num.min(std.num.max(eff_warm, eff_cold), MUX_MAX_RPC_TIMEOUT_MS)
+    capped.saturating_add(MUX_CONNECT_SLACK_MS)
+}
+
+/// Computes the exact remaining wait (ns) for a mux RPC bounded by an absolute monotonic
+/// `deadline_ns` without unconditionally adding `MUX_CONNECT_SLACK_MS`.
+/// Returns `.None` when `now_ns >= deadline_ns`.
+pub fn compute_mux_deadline_wait_ns(
+    now_ns: u64,
+    deadline_ns: u64,
+    warm_cap_ms: u64,
+    cold_cap_ms: u64,
+) -> Option<u64> {
+    if now_ns >= deadline_ns {
+        return .None
+    }
+    let rem_ns = deadline_ns.saturating_sub(now_ns)
+    let eff_warm = if warm_cap_ms > 0 { warm_cap_ms } else { MUX_DEFAULT_WARM_TIMEOUT_MS }
+    let eff_cold = if cold_cap_ms > 0 { cold_cap_ms } else { MUX_DEFAULT_COLD_TIMEOUT_MS }
+    let cap_ns = std.num.min(std.num.max(eff_warm, eff_cold), MUX_MAX_RPC_TIMEOUT_MS).saturating_mul(1_000_000)
+    .Some(std.num.min(rem_ns, cap_ns))
+}
+
+pub fn is_mutating_hyd1_rpc(opcode: u16) -> bool {
+    opcode == hydraulics.proto.HYD1_RPC_INPUT
+        || opcode == hydraulics.proto.HYD1_RPC_OPEN_URL
+        || opcode == hydraulics.proto.HYD1_RPC_LAUNCH_APP
+        || opcode == hydraulics.proto.HYD1_RPC_SEMANTIC_ACTION
+        || opcode == hydraulics.proto.HYD1_RPC_BATCH
+}
+
+/// Formats an ADB server endpoint canonically (`host:port` or `[ipv6]:port`).
+pub fn format_adb_endpoint(ep: hydraulics.adb.Endpoint) -> str {
+    if ep.host.contains(":") {
+        "[${ep.host}]:${ep.port}"
+    } else {
+        "${ep.host}:${ep.port}"
+    }
+}
+
+priv fn parse_mux_port_strict(raw: str) -> Option<u16> {
+    if raw.is_empty() || raw.len() > 5 {
+        return .None
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+    }
+    let val = std.num.parse_u64(raw) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    if val == 0 || val > 65_535 {
+        return .None
+    }
+    .Some(val.to_u16())
+}
+
+/// Strictly parses a `host:port` or `[ipv6]:port` ADB endpoint string.
+pub fn parse_mux_adb_endpoint(raw: str) -> Result<hydraulics.adb.Endpoint, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err("empty adb_endpoint")
+    }
+    if trimmed.starts_with("[") {
+        let close_idx = trimmed.find("]") catch {
+            NotFound {} => return .Err("malformed IPv6 adb_endpoint '$raw'"),
+        }
+        if close_idx <= 1 || close_idx + 2 >= trimmed.len() || trimmed.byte(close_idx + 1) != ':' {
+            return .Err("malformed IPv6 adb_endpoint '$raw'")
+        }
+        let host_s = {
+            let host_v: view str = trimmed[1..close_idx]
+            host_v.to_owned()
+        }
+        let port_s = {
+            let port_v: view str = trimmed[(close_idx + 2)..]
+            port_v.to_owned()
+        }
+        let .Some(port) = parse_mux_port_strict(port_s) else {
+            return .Err("invalid port in adb_endpoint '$raw'")
+        }
+        return .Ok(hydraulics.adb.Endpoint { host: host_s, port })
+    }
+    let colon_idx = trimmed.find(":") catch {
+        NotFound {} => return .Err("missing port in adb_endpoint '$raw'"),
+    }
+    if colon_idx == 0 || colon_idx + 1 >= trimmed.len() {
+        return .Err("malformed adb_endpoint '$raw'")
+    }
+    let host_s = {
+        let host_v: view str = trimmed[0..colon_idx]
+        host_v.to_owned()
+    }
+    let port_s = {
+        let port_v: view str = trimmed[(colon_idx + 1)..]
+        port_v.to_owned()
+    }
+    if port_s.contains(":") {
+        return .Err("malformed adb_endpoint '$raw'")
+    }
+    let .Some(port) = parse_mux_port_strict(port_s) else {
+        return .Err("invalid port in adb_endpoint '$raw'")
+    }
+    .Ok(hydraulics.adb.Endpoint { host: host_s, port })
+}
+
+pub fn effective_adb_endpoint_key_pure(
+    peer: str,
+    req_adb_endpoint: str,
+    default_endpoint: hydraulics.adb.Endpoint,
+) -> Result<(str, Option<hydraulics.adb.Endpoint>), str> {
+    if !peer.is_empty() {
+        return .Ok(("", .None))
+    }
+    let trimmed = req_adb_endpoint.trim()
+    if trimmed.is_empty() {
+        return .Ok((format_adb_endpoint(default_endpoint), .Some(default_endpoint.clone())))
+    }
+    let ep = parse_mux_adb_endpoint(trimmed)?
+    .Ok((format_adb_endpoint(ep), .Some(ep)))
+}
+
+/// Pure B4 policy deciding whether a pooled direct-USB bridge can be reused for `serial_req`.
+/// Rejects unqualified reuse whenever `> 1` USB ADB device is attached (even if 1 bridge is pooled),
+/// rejects enumeration errors or 0 attached devices, and never matches sentinel `"direct-usb"`.
+pub fn check_direct_usb_pool_reuse_policy(
+    serial_req: str,
+    attached_count: Result<i32, str>,
+    alive_serials: [str],
+) -> Result<Option<str>, str> {
+    if !serial_req.is_empty() {
+        if serial_req == DIRECT_USB_DEFAULT_SERIAL {
+            return .Err("invalid sentinel direct-usb serial '$DIRECT_USB_DEFAULT_SERIAL'")
+        }
+        for s in alive_serials {
+            if s == serial_req {
+                return .Ok(.Some(s.clone()))
+            }
+        }
+        return .Ok(.None)
+    }
+    match attached_count {
+        .Err(e) => .Err("USB ADB enumeration failed: $e")
+        .Ok(n) if n <= 0 => .Err("no USB ADB device attached")
+        .Ok(n) if n > 1 => .Err("multiple USB ADB devices attached ($n); pass -s <serial>")
+        .Ok(_) => {
+            if alive_serials.len() > 1 {
+                return .Err("multiple pooled direct-usb bridges active; pass -s <serial>")
+            }
+            if alive_serials.len() == 1 {
+                if alive_serials[0].is_empty() || alive_serials[0] == DIRECT_USB_DEFAULT_SERIAL {
+                    return .Err("refusing pooled bridge with unresolved serial")
+                }
+                return .Ok(.Some(alive_serials[0].clone()))
+            }
+            .Ok(.None)
+        }
+    }
+}
+
+/// Resolves the caller's target serial, falling back to `ANDROID_SERIAL` only
+/// when `options.serial` is empty and no conflicting `-d`/`-e` selector was passed (B4).
+pub fn resolve_caller_mux_serial(
+    options: hydraulics.core.Options,
+    env_serial: Option<str>,
+) -> str {
+    if options.serial is .Some(s) {
+        if !s.is_empty() {
+            return s.clone()
+        }
+    }
+    if !options.select_usb && !options.select_tcpip {
+        if env_serial is .Some(es) {
+            if !es.is_empty() {
+                return es.clone()
+            }
+        }
+    }
+    ""
+}
+
+/// Pure predicate matching `should_try_mux`: returns `true` when mux is disabled
+/// via `--no-mux` or `HYDRAULICS_NO_MUX=1`.
+pub fn is_mux_disabled_opt(no_mux: bool, env_no_mux: Option<str>) -> bool {
+    no_mux || env_no_mux == .Some("1")
+}
+
+/// Computes exact `dropped` value to serialize into an outgoing event frame (N2),
+/// including the pending eviction of the current enqueue before `queue_sub_line` runs.
+pub fn compute_outgoing_event_dropped(
+    upstream_dropped_total: u64,
+    local_dropped: u64,
+    will_evict: bool,
+) -> u64 {
+    let pending: u64 = if will_evict { 1 } else { 0 }
+    upstream_dropped_total.saturating_add(local_dropped).saturating_add(pending)
+}

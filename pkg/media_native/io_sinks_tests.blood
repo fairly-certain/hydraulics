@@ -79,6 +79,7 @@ priv fn write_sample_av_container(path: str, format: u32) needs { IoSinkSys } fa
     close_res?
 }
 
+@tag("uncached")
 test "recorder muxes H264 and Opus into valid MKV and MP4 containers" {
     provide { std.sys.Host } {
         provide { IoSinkSys } {
@@ -149,6 +150,7 @@ test "recorder muxes H264 and Opus into valid MKV and MP4 containers" {
     }
 }
 
+@tag("uncached")
 test "libusb dynamic probe reports version >= 1.0.20 and enumerates ADB devices" {
     provide { UsbSys } {
         let ver = probe_usb_version()
@@ -162,6 +164,7 @@ test "libusb dynamic probe reports version >= 1.0.20 and enumerates ADB devices"
     }
 }
 
+@tag("uncached")
 test "recorder v4l2 and usb invalid handles fail safely without crashing" {
     provide { IoSinkSys, UsbSys } {
         let payload: Vec<u8> = [0x01, 0x02, 0x03, 0x04]
@@ -198,6 +201,7 @@ test "recorder v4l2 and usb invalid handles fail safely without crashing" {
     }
 }
 
+@tag("uncached")
 test "wrappers reject bad arguments cleanly" {
     provide { IoSinkSys, UsbSys } {
         let bad_rec = try {
@@ -289,6 +293,7 @@ test "wrappers reject bad arguments cleanly" {
     }
 }
 
+@tag("uncached")
 test "ipc_harden_dir and ipc_chmod_0600 harden owned paths and reject bad paths" {
     provide { std.sys.Host } {
         provide { IoSinkSys } {
@@ -358,6 +363,7 @@ test "ipc_harden_dir and ipc_chmod_0600 harden owned paths and reject bad paths"
     }
 }
 
+@tag("uncached")
 test "recorder opens and closes MP4 with AAC frame_size cleanly" {
     provide { std.sys.Host } {
         provide { IoSinkSys } {
@@ -417,6 +423,7 @@ test "classify_usb_open_error maps all HYD_USB_ERR codes to actionable diagnosti
     assert IoSinkError.InteriorNul.message() == "interior NUL byte in path or serial"
 }
 
+@tag("uncached")
 test "B1 probe_ffmpeg_license returns valid UTF-8 string without panicking" {
     provide { IoSinkSys } {
         let lic = probe_ffmpeg_license()
@@ -427,6 +434,7 @@ test "B1 probe_ffmpeg_license returns valid UTF-8 string without panicking" {
     }
 }
 
+@tag("uncached")
 test "ipc_verify_private_socket_0600 and ipc_verify_peer_euid validate errors and reject bad files/symlinks" {
     provide { std.sys.Host } {
         provide { IoSinkSys } {
@@ -495,6 +503,7 @@ test "ipc_verify_private_socket_0600 and ipc_verify_peer_euid validate errors an
     }
 }
 
+@tag("uncached")
 test "som_draw_rgba and rgba_visual_diff draw overlays and measure tight bounding boxes" {
     provide { IoSinkSys } {
         let w: u32 = 48
@@ -527,6 +536,7 @@ test "som_draw_rgba and rgba_visual_diff draw overlays and measure tight boundin
     }
 }
 
+@tag("uncached")
 test "rgba_downscale averages blocks accurately and rejects invalid dimensions" {
     provide { IoSinkSys } {
         let src: Vec<u8> = [
@@ -541,6 +551,7 @@ test "rgba_downscale averages blocks accurately and rejects invalid dimensions" 
     }
 }
 
+@tag("uncached")
 test "ipc_create_private_file_0600 and ipc_publish_no_clobber prevent clobbering" {
     provide { std.sys.Host } {
         provide { IoSinkSys } {

@@ -458,6 +458,8 @@ priv layer YieldingSimNet: std.sys.Net needs { std.sys.Net } {
 // SimNet + Tasks.Deterministic smart-socket tests
 // ---------------------------------------------------------------------------
 
+@tag("uncached")
+@tag("sim")
 test "smart_version, smart_devices_l, and FAIL propagation work over SimNet" {
     provide {
         std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
@@ -507,6 +509,8 @@ test "smart_version, smart_devices_l, and FAIL propagation work over SimNet" {
     }
 }
 
+@tag("uncached")
+@tag("sim")
 test "smart_push_bytes chunks payloads over 64 KiB cleanly and sends QUIT" {
     provide {
         std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
@@ -559,6 +563,8 @@ test "smart_push_bytes chunks payloads over 64 KiB cleanly and sends QUIT" {
     }
 }
 
+@tag("uncached")
+@tag("sim")
 test "smart_push_bytes propagates sync FAIL responses and rejects paths over ADB_SYNC_MAX_PATH" {
     provide {
         std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
@@ -598,6 +604,8 @@ test "smart_push_bytes propagates sync FAIL responses and rejects paths over ADB
     }
 }
 
+@tag("uncached")
+@tag("sim")
 test "open_tunnel falls back from reverse FAIL to forward and connects cleanly" {
     provide {
         std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
@@ -669,6 +677,8 @@ test "open_tunnel falls back from reverse FAIL to forward and connects cleanly" 
     }
 }
 
+@tag("uncached")
+@tag("sim")
 test "smart_forward rejects OKAY followed by FAIL" {
     provide {
         std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
@@ -696,6 +706,8 @@ test "smart_forward rejects OKAY followed by FAIL" {
     }
 }
 
+@tag("uncached")
+@tag("sim")
 test "open_reverse_tunnel skips busy port, removes failed reverse rule, and cleans up on close" {
     provide {
         std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
@@ -744,6 +756,8 @@ test "open_reverse_tunnel skips busy port, removes failed reverse rule, and clea
     }
 }
 
+@tag("uncached")
+@tag("sim")
 test "mock_handle_conn rejects invalid host-serial reverse and forward:killforward routing" {
     provide {
         std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
@@ -790,6 +804,8 @@ test "mock_handle_conn rejects invalid host-serial reverse and forward:killforwa
     }
 }
 
+@tag("uncached")
+@tag("sim")
 test "smart_open_localabstract and smart_open_shell stream directly with zero TCP tunnel setup" {
     provide {
         std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
@@ -840,6 +856,8 @@ test "smart_open_localabstract and smart_open_shell stream directly with zero TC
     }
 }
 
+@tag("uncached")
+@tag("sim")
 test "smart-socket survives short_io and eagain_one_in fault injection without hangs" {
     provide {
         std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
@@ -882,6 +900,8 @@ test "smart-socket survives short_io and eagain_one_in fault injection without h
     }
 }
 
+@tag("uncached")
+@tag("sim")
 test "smart-socket propagates reset_one_in cleanly and leaks zero sockets" {
     provide {
         std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
@@ -976,6 +996,7 @@ test "adb_start_server_if_needed skips subprocess when smart_version answers and
     }
 }
 
+@tag("uncached")
 test "run_program_subprocess handles timeout_ns=0, captures stderr on failure, and avoids inherited pipe hangs" {
     provide { std.sys.SystemProcess } {
         let args_ok: Vec<str> = ["-c", "exit 0"]
@@ -1315,6 +1336,7 @@ test "tunnel lifecycle model proves zero leaked resources and Closing ~> CleanCl
     ])
 }
 
+@tag("uncached")
 test "smart_push_bytes_with_timeout times out against a hung loopback peer and completes valid multi-chunk pushes" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let addr = std.sys.SocketAddr.localhost(0)
@@ -1436,6 +1458,7 @@ priv fn mock_handle_sync_stat(
     }
 }
 
+@tag("uncached")
 test "smart_stat_remote_with_timeout handles regular file, missing, symlink, validation, and timeout" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let addr = std.sys.SocketAddr.localhost(0)
@@ -1565,6 +1588,7 @@ test "smart_stat_remote_with_timeout handles regular file, missing, symlink, val
     }
 }
 
+@tag("uncached")
 test "smart_open_localabstract_pair overlaps transport and enforces deterministic audio-then-control accept order" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let addr = std.sys.SocketAddr.localhost(0)
@@ -1722,6 +1746,7 @@ test "smart_open_localabstract_pair overlaps transport and enforces deterministi
     }
 }
 
+@tag("uncached")
 test "deadline socket helpers handle version, reverse setup, teardown, and bounded shell output" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let addr = std.sys.SocketAddr.localhost(0)

@@ -1,267 +1,5 @@
 namespace hydraulics
 
-test "ipc is_valid_activation_token enforces printable non-whitespace ASCII and 256-byte cap" {
-    assert is_valid_activation_token("tok-123_abc:XYZ/+=.")
-    assert !is_valid_activation_token("")
-    assert !is_valid_activation_token("has space")
-    assert !is_valid_activation_token("has\ttab")
-    assert !is_valid_activation_token("has\nnewline")
-    assert !is_valid_activation_token("has\x7fdel")
-    assert !is_valid_activation_token("has\x1fctrl")
-
-    let exact_256 = ""
-    for _ in 0..256 {
-        exact_256.push("a")
-    }
-    assert is_valid_activation_token(exact_256)
-    exact_256.push("b")
-    assert !is_valid_activation_token(exact_256)
-}
-
-test "ipc parse_ipc_command parses legacy focus, focus token, ping, and rejects malformed inputs" {
-    assert parse_ipc_command("focus") == .Focus { token: .None, json_reply: false }
-    assert parse_ipc_command("focus xdg-token-42") == .Focus { token: .Some("xdg-token-42"), json_reply: false }
-    assert parse_ipc_command("ping") == .Ping { json_reply: false }
-    assert parse_ipc_command("focus ") is .Invalid { json_reply: false, .. }
-    assert parse_ipc_command("focus bad token") is .Invalid { json_reply: false, .. }
-    assert parse_ipc_command("focus bad\ntoken") is .Invalid { json_reply: false, .. }
-    assert parse_ipc_command("unknown") is .Invalid { json_reply: false, .. }
-    assert parse_ipc_command("") is .Invalid { json_reply: false, .. }
-}
-
-test "ipc parse_ipc_command parses all JSON-lines v2 commands and rejects invalid inputs" {
-    assert parse_ipc_command("{\"op\":\"focus\"}") == .Focus { token: .None, json_reply: true }
-    assert parse_ipc_command("{\"op\":\"focus\",\"token\":\"tok-9\"}") == .Focus { token: .Some("tok-9"), json_reply: true }
-    assert parse_ipc_command("{\"op\":\"ping\"}") == .Ping { json_reply: true }
-    assert parse_ipc_command("{\"op\":\"quit\"}") == .Quit
-    assert parse_ipc_command("{\"op\":\"stats\"}") == .Stats
-    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.png\"}") == .Snapshot { path: "/tmp/a.png", format: "png", quality: 90, inline: false, crop: .None, max_size: 0, boxes: [] }
-    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.jpg\"}") == .Snapshot { path: "/tmp/a.jpg", format: "jpeg", quality: 90, inline: false, crop: .None, max_size: 0, boxes: [] }
-    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.out\",\"format\":\"JPEG\"}") == .Snapshot { path: "/tmp/a.out", format: "jpeg", quality: 90, inline: false, crop: .None, max_size: 0, boxes: [] }
-    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.jpg\",\"quality\":72}") == .Snapshot { path: "/tmp/a.jpg", format: "jpeg", quality: 72, inline: false, crop: .None, max_size: 0, boxes: [] }
-    assert parse_ipc_command("{\"op\":\"snapshot\",\"inline\":true}") == .Snapshot { path: "", format: "png", quality: 90, inline: true, crop: .None, max_size: 0, boxes: [] }
-    assert parse_ipc_command("{\"op\":\"snapshot\",\"inline\":true,\"format\":\"rgba\",\"quality\":80}") == .Snapshot { path: "", format: "rgba", quality: 80, inline: true, crop: .None, max_size: 0, boxes: [] }
-    assert parse_ipc_command("{\"op\":\"snapshot\",\"inline\":true,\"format\":\"jpg\",\"quality\":65}") == .Snapshot { path: "", format: "jpeg", quality: 65, inline: true, crop: .None, max_size: 0, boxes: [] }
-    assert parse_ipc_command("{\"op\":\"snapshot\",\"inline\":true,\"format\":\"webp\"}") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.rgba\",\"format\":\"rgba\"}") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{\"op\":\"snapshot\",\"inline\":true,\"quality\":0}") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{\"op\":\"snapshot\",\"inline\":true,\"quality\":101}") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{\"op\":\"snapshot\",\"inline\":\"yes\"}") is .Invalid { json_reply: true, .. }
-    let snap_ext = parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.png\",\"max_size\":720,\"crop\":[10,20,100,80],\"boxes\":[{\"x\":1,\"y\":2,\"w\":30,\"h\":20,\"lx\":1,\"ly\":2,\"lw\":24,\"lh\":11,\"color\":3869180159,\"label\":\"@e1\"}]}")
-    assert snap_ext is .Snapshot { path: "/tmp/a.png", format: "png", quality: 90, inline: false, crop: .Some(IpcCropRect { x: 10, y: 20, w: 100, h: 80 }), max_size: 720, .. }
-    assert parse_ipc_command("{\"op\":\"dump_ring\",\"path\":\"/tmp/clip.mp4\"}") == .DumpRing { path: "/tmp/clip.mp4" }
-    assert parse_ipc_command("{\"op\":\"dump_ring\",\"path\":\"/tmp/clip.mkv\"}") == .DumpRing { path: "/tmp/clip.mkv" }
-    assert parse_ipc_command("{\"op\":\"dump_ring\",\"path\":\"relative.mp4\"}") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{\"op\":\"dump_ring\",\"path\":\"/tmp/../clip.mp4\"}") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{\"op\":\"dump_ring\",\"path\":\"/tmp/./clip.mp4\"}") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{\"op\":\"dump_ring\",\"path\":\"/tmp/clip.avi\"}") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{\"op\":\"timeline_event\",\"event\":\"replay_step\",\"detail\":\"ok step=0 https://example.com?token=secret\"}")
-        == .TimelineEvent { event: "replay_step", detail: "ok step=0 https://example.com?<redacted>" }
-    assert parse_ipc_command("{\"op\":\"timeline_event\",\"event\":\"replay_done\"}")
-        == .TimelineEvent { event: "replay_done", detail: "" }
-    assert parse_ipc_command("{\"op\":\"timeline_event\",\"event\":\"\"}") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{\"op\":\"timeline_event\",\"event\":\"bad\\nname\"}") is .Invalid { json_reply: true, .. }
-    assert compute_scaled_dims(1080, 2340, 720) == (332, 720)
-    assert compute_scaled_dims(640, 480, 720) == (640, 480)
-    assert compute_scaled_dims(1080, 2340, 0) == (1080, 2340)
-    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.png\",\"crop\":[1,2,0,4]}") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.png\",\"boxes\":[{\"x\":1,\"y\":2}]}") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.png\",\"boxes\":[{\"x\":1,\"x\":2,\"y\":2,\"w\":3,\"h\":4,\"lx\":1,\"ly\":2,\"lw\":3,\"lh\":4,\"color\":255,\"label\":\"@e1\"}]}") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{\"op\":\"open_url\",\"url\":\"https://example.com/a?b=1\"}") == .OpenUrl { url: "https://example.com/a?b=1" }
-    assert parse_ipc_command("{\"op\":\"input\",\"kind\":\"key\",\"keycode\":4}") == .InputKey { keycode: 4 }
-    assert parse_ipc_command("{\"op\":\"input\",\"kind\":\"tap\",\"x\":120,\"y\":340}") == .InputTap { x: 120, y: 340 }
-    assert parse_ipc_command("{\"op\":\"input\",\"kind\":\"text\",\"text\":\"hello world\"}") == .InputText { text: "hello world" }
-    assert parse_ipc_command("{\"op\":\"rotate\"}") == .Rotate
-    assert parse_ipc_command("{\"op\":\"set_bitrate\",\"bitrate_bps\":4000000}") == .SetBitrate { bitrate_bps: 4_000_000 }
-    assert parse_ipc_command("{\"op\":\"toggle_audio\"}") == .ToggleAudio
-    assert parse_ipc_command("{\"op\":\"record_start\",\"path\":\"/tmp/rec.mp4\"}") == .RecordStart { path: "/tmp/rec.mp4" }
-    assert parse_ipc_command("{\"op\":\"record_stop\"}") == .RecordStop
-    assert parse_ipc_command("{\"op\":\"subscribe\"}") == .Subscribe
-
-    // Invalid JSON and missing/out-of-range fields
-    assert parse_ipc_command("{") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{\"op\":\"ping\"} junk") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{}") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{\"cmd\":\"ping\"}") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{\"op\":\"bogus\"}") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{\"op\":\"focus\",\"token\":\"bad tok\"}") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.bmp\",\"format\":\"bmp\"}") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/\"}") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"rel/shot.png\"}") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{\"op\":\"snapshot\"}") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{\"op\":\"open_url\",\"url\":\"https://x\\ny\"}") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{\"op\":\"open_url\"}") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{\"op\":\"input\",\"kind\":\"swipe\"}") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{\"op\":\"input\",\"kind\":\"key\"}") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{\"op\":\"input\",\"kind\":\"key\",\"keycode\":-1}") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{\"op\":\"input\",\"kind\":\"tap\",\"x\":10}") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{\"op\":\"input\",\"kind\":\"tap\",\"x\":-1,\"y\":10}") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{\"op\":\"input\",\"kind\":\"text\",\"text\":\"\"}") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{\"op\":\"set_bitrate\",\"bitrate_bps\":99999}") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{\"op\":\"set_bitrate\",\"bitrate_bps\":100000001}") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{\"op\":\"set_bitrate\"}") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{\"op\":\"record_start\"}") is .Invalid { json_reply: true, .. }
-}
-
-test "ipc json formatters produce valid newline-terminated JSON objects" {
-    let ok = format_ipc_ok_json()
-    assert ok == "{\"ok\":true,\"status\":\"ok\"}\n"
-    let err = format_ipc_err_json("boom \"quoted\"")
-    assert err.ends_with("\n")
-    let ce = std.json.Cursor.new(std.bytes.of_str(err.trim()))
-    assert !ce.bool_or("ok", true)?
-    assert ce.str_or("error", "")? == "boom \"quoted\""
-
-    let st = IpcStats {
-        serial: "emulator-5554"
-        peer: "macbook"
-        pid: 42
-        width: 1080
-        height: 2400
-        codec: "h264"
-        backend: "videotoolbox+macos-metal"
-        fps: 60
-        bitrate_bps: 8_000_000
-        decode_p50_us: 1200
-        present_p50_us: 800
-        total_p50_us: 2500
-        dropped: 3
-        suspended: false
-        recording: true
-        recording_muxer: "pure_blood_mp4"
-        audio: true
-        ffmpeg_loaded: false
-        video_ffmpeg_loaded: false
-        audio_ffmpeg_loaded: false
-        muxer_ffmpeg_loaded: false
-        sdl3_loaded: false
-        video_sdl3_loaded: false
-        audio_sdl3_loaded: false
-    }
-    let st_json = format_ipc_stats_json(st)
-    assert st_json.ends_with("\n")
-    let cs = std.json.Cursor.new(std.bytes.of_str(st_json.trim()))
-    assert cs.bool_or("ok", false)?
-    assert cs.str_or("serial", "")? == "emulator-5554"
-    assert cs.str_or("peer", "")? == "macbook"
-    assert cs.u64_or("pid", 0)? == 42
-    assert cs.u64_or("width", 0)? == 1080
-    assert cs.u64_or("fps", 0)? == 60
-    assert cs.u64_or("bitrate_bps", 0)? == 8_000_000
-    assert cs.str_or("backend", "")? == "videotoolbox+macos-metal"
-    assert cs.bool_or("recording", false)?
-    assert cs.str_or("recording_muxer", "")? == "pure_blood_mp4"
-    assert cs.bool_or("audio", false)?
-    assert !cs.bool_or("ffmpeg_loaded", true)?
-    assert !cs.bool_or("video_ffmpeg_loaded", true)?
-    assert !cs.bool_or("audio_ffmpeg_loaded", true)?
-    assert !cs.bool_or("muxer_ffmpeg_loaded", true)?
-    assert !cs.bool_or("sdl3_loaded", true)?
-    assert !cs.bool_or("video_sdl3_loaded", true)?
-    assert !cs.bool_or("audio_sdl3_loaded", true)?
-    assert parse_ipc_command("{\"op\":\"status\"}") == .Stats
-    assert parse_ipc_command("{\"op\":\"info\"}") == .Stats
-
-    let ev_json = format_ipc_event_stats_json(st)
-    assert ev_json.ends_with("\n")
-    let cv = std.json.Cursor.new(std.bytes.of_str(ev_json.trim()))
-    assert cv.str_or("event", "")? == "stats"
-    assert !cv.bool_or("video_sdl3_loaded", true)?
-    assert !cv.bool_or("audio_sdl3_loaded", true)?
-
-    // M5: verify video_sdl3_loaded and audio_sdl3_loaded serialize independently in stats/status/info and push events.
-    let st_asym = IpcStats {
-        serial: "emulator-5554"
-        peer: "macbook"
-        pid: 43
-        width: 1080
-        height: 2400
-        codec: "h264"
-        backend: "vulkan+wayland"
-        fps: 60
-        bitrate_bps: 8_000_000
-        decode_p50_us: 1000
-        present_p50_us: 500
-        total_p50_us: 1500
-        dropped: 0
-        suspended: false
-        recording: false
-        recording_muxer: "none"
-        audio: true
-        ffmpeg_loaded: false
-        video_ffmpeg_loaded: false
-        audio_ffmpeg_loaded: false
-        muxer_ffmpeg_loaded: false
-        sdl3_loaded: true
-        video_sdl3_loaded: false
-        audio_sdl3_loaded: true
-    }
-    let st_asym_json = format_ipc_stats_json(st_asym)
-    let csa = std.json.Cursor.new(std.bytes.of_str(st_asym_json.trim()))
-    assert csa.bool_or("sdl3_loaded", false)?
-    assert !csa.bool_or("video_sdl3_loaded", true)?
-    assert csa.bool_or("audio_sdl3_loaded", false)?
-    let ev_asym_json = format_ipc_event_stats_json(st_asym)
-    let cva = std.json.Cursor.new(std.bytes.of_str(ev_asym_json.trim()))
-    assert cva.bool_or("sdl3_loaded", false)?
-    assert !cva.bool_or("video_sdl3_loaded", true)?
-    assert cva.bool_or("audio_sdl3_loaded", false)?
-
-    let snap_json = format_ipc_snapshot_json("/tmp/x.png", 128, 128, 4096, 3, IpcSnapshotFlags { cropped: false, annotated: false })
-    assert snap_json.ends_with("\n")
-    let cp = std.json.Cursor.new(std.bytes.of_str(snap_json.trim()))
-    assert cp.bool_or("ok", false)?
-    assert cp.u64_or("width", 0)? == 128
-    assert cp.u64_or("height", 0)? == 128
-    assert cp.u64_or("bytes", 0)? == 4096
-    assert cp.u64_or("elapsed_ms", 99)? == 3
-    assert !cp.bool_or("cropped", true)?
-    assert !cp.bool_or("annotated", true)?
-
-    let snap_ext_json = format_ipc_snapshot_json("/tmp/c.png", 320, 240, 2048, 7, IpcSnapshotFlags { cropped: true, annotated: true })
-    let cpe = std.json.Cursor.new(std.bytes.of_str(snap_ext_json.trim()))
-    assert cpe.bool_or("ok", false)?
-    assert cpe.u64_or("width", 0)? == 320
-    assert cpe.u64_or("height", 0)? == 240
-    assert cpe.bool_or("cropped", false)?
-    assert cpe.bool_or("annotated", false)?
-
-    let snap_ann_only = format_ipc_snapshot_json("/tmp/a.png", 1080, 2400, 9000, 5, IpcSnapshotFlags { cropped: false, annotated: true })
-    let cpa = std.json.Cursor.new(std.bytes.of_str(snap_ann_only.trim()))
-    assert !cpa.bool_or("cropped", true)?
-    assert cpa.bool_or("annotated", false)?
-
-    let snap_crop_only = format_ipc_snapshot_json("/tmp/cr.png", 400, 300, 5000, 4, IpcSnapshotFlags { cropped: true, annotated: false })
-    let cpc = std.json.Cursor.new(std.bytes.of_str(snap_crop_only.trim()))
-    assert cpc.bool_or("cropped", false)?
-    assert !cpc.bool_or("annotated", true)?
-
-    let snap_inline = format_ipc_snapshot_inline_json(
-        64,
-        32,
-        "rgba",
-        8192,
-        2,
-        IpcSnapshotFlags { cropped: true, annotated: false },
-        "AQID",
-    )
-    assert snap_inline.ends_with("\n")
-    let cpi = std.json.Cursor.new(std.bytes.of_str(snap_inline.trim()))
-    assert cpi.bool_or("ok", false)?
-    assert cpi.u64_or("width", 0)? == 64
-    assert cpi.u64_or("height", 0)? == 32
-    assert cpi.str_or("format", "")? == "rgba"
-    assert cpi.u64_or("bytes", 0)? == 8192
-    assert cpi.u64_or("elapsed_ms", 99)? == 2
-    assert cpi.bool_or("cropped", false)?
-    assert !cpi.bool_or("annotated", true)?
-    assert cpi.str_or("payload_b64", "")? == "AQID"
-
-    let cl_json = format_ipc_event_closing_json("ser-1", "mac", 99)
-    assert cl_json.ends_with("\n")
-    let cc = std.json.Cursor.new(std.bytes.of_str(cl_json.trim()))
-    assert cc.str_or("event", "")? == "closing"
-}
 
 test "ipc encode_and_write_snapshot writes PNG and JPEG atomically and validates inputs" {
     provide { std.sys.Host, hydraulics.media.native.IoSinkSys } {
@@ -401,42 +139,6 @@ test "ipc png_encode_rgba_zlib round-trips byte-exact RGBA8 pixels via image.png
     }
 }
 
-test "ipc pick_live_session_for_focus isolates local vs remote peer sessions (B4)" {
-    let local_old = hydraulics.client.SessionRecord {
-        serial: "emulator-5554"
-        pid: 100
-        window_title: "Local"
-        transport: "usb"
-        started_at_ms: 1000
-        backend: "wayland"
-        peer: ""
-    }
-    let remote_newer = hydraulics.client.SessionRecord {
-        serial: "emulator-5554"
-        pid: 200
-        window_title: "Remote"
-        transport: "tcp"
-        started_at_ms: 9000
-        backend: "wayland"
-        peer: "macbook"
-    }
-    let records_local: Vec<hydraulics.client.SessionRecord> = [local_old.clone(), remote_newer.clone()]
-    assert pick_live_session_for_focus(move records_local, "emulator-5554", "") == .Some(local_old.clone())
-
-    let records_remote: Vec<hydraulics.client.SessionRecord> = [local_old.clone(), remote_newer.clone()]
-    assert pick_live_session_for_focus(move records_remote, "emulator-5554", "macbook") == .Some(remote_newer.clone())
-
-    let records_other: Vec<hydraulics.client.SessionRecord> = [local_old.clone(), remote_newer.clone()]
-    assert pick_live_session_for_focus(move records_other, "emulator-5554", "other-peer") is .None
-}
-
-test "ipc classify_focus_reply distinguishes empty/unexpected (1) from explicit err (4) (M6)" {
-    assert classify_focus_reply("ok") == 0
-    assert classify_focus_reply("ok_fallback") == 3
-    assert classify_focus_reply("err") == 4
-    assert classify_focus_reply("") == 1
-    assert classify_focus_reply("weird") == 1
-}
 
 test "ipc SessionIpcServer.accept_ready preserves in-flight client and serves queued peer (M7)" {
     provide { std.sys.Host, hydraulics.media.native.IoSinkSys } {
@@ -563,7 +265,7 @@ test "ipc poll_client_command extends idle deadline on partial reads without mov
             std.sys.Net.send(client, b"cus\n") catch { _ => { assert false; return } }
             let cmd = server.poll_client_command(mut poller)
             assert cmd == .Some("focus")
-            assert parse_ipc_command("focus") == .Focus { token: .None, json_reply: false }
+            assert hydraulics.host.parse_ipc_command("focus") == .Focus { token: .None, json_reply: false }
 
             server.reply_and_close(mut poller, b"ok\n")
             assert server.client_deadline_ns == 0
@@ -671,7 +373,7 @@ test "ipc subscribe allows concurrent single-shot requests, caps at 4, evicts de
             }
         }
         let sock_path = server.path.clone()
-        let ack = std.bytes.of_str(format_ipc_subscribed_json("ser-sub", "macbook", pid))
+        let ack = std.bytes.of_str(hydraulics.host.format_ipc_subscribed_json("ser-sub", "macbook", pid))
 
         // Open 4 subscribers (max cap = 4) and verify 5th is rejected while single-shot still works.
         let s1 = std.sys.Unix.connect(sock_path) catch { _ => { server.close(mut poller); assert false; return } }
@@ -757,49 +459,12 @@ test "ipc subscribe allows concurrent single-shot requests, caps at 4, evicts de
 
 test "ipc resolve_expected_focus_peer prefers explicit override over env (B1)" {
     provide { std.sys.Host } {
-        assert resolve_expected_focus_peer("macbook") == "macbook"
-        assert resolve_expected_focus_peer("other-host") == "other-host"
-        assert resolve_expected_focus_peer("") == resolve_session_peer()
+        assert hydraulics.host.resolve_expected_focus_peer("macbook") == "macbook"
+        assert hydraulics.host.resolve_expected_focus_peer("other-host") == "other-host"
+        assert hydraulics.host.resolve_expected_focus_peer("") == hydraulics.host.resolve_session_peer()
     }
 }
 
-test "ipc redact_url_for_log strips query strings and fragments (M5)" {
-    assert redact_url_for_log("") == ""
-    assert redact_url_for_log("https://example.com/path") == "https://example.com/path"
-    assert redact_url_for_log("https://example.com/path?token=secret&a=1") == "https://example.com/path?<redacted>"
-    assert redact_url_for_log("https://example.com/path#frag=secret") == "https://example.com/path#<redacted>"
-    assert redact_url_for_log("https://example.com/path?a=1#frag") == "https://example.com/path?<redacted>"
-    assert redact_url_for_log("https://example.com/path#frag?a=1") == "https://example.com/path#<redacted>"
-    assert redact_url_for_log("?secret=1") == "?<redacted>"
-    assert redact_url_for_log("#secret") == "#<redacted>"
-}
-
-test "ipc open_url_output_ok requires EXIT:0 and rejects Android failure strings (B3)" {
-    assert open_url_output_ok("Starting: Intent { act=android.intent.action.VIEW dat=https://example.com/ }\nEXIT:0\n") is .Ok(())
-    assert open_url_output_ok("Warning: Activity not started, its current task has been brought to the front\nEXIT:0\n") is .Ok(())
-    assert open_url_output_ok("Warning: Activity not started, intent has been delivered to currently running top-most instance\nEXIT:0\n") is .Ok(())
-    assert open_url_output_ok("Warning: Activity not started, unable to resolve Intent\nEXIT:0\n").is_err()
-    assert open_url_output_ok("EXIT:0") is .Ok(())
-
-    assert open_url_output_ok("Starting: Intent { act=android.intent.action.VIEW }").is_err()
-    assert open_url_output_ok("EXIT:1\n").is_err()
-    assert open_url_output_ok("Error: Activity not started, unable to resolve Intent\nEXIT:0\n").is_err()
-    assert open_url_output_ok("Error type 3\nEXIT:0\n").is_err()
-    assert open_url_output_ok("Activity not started\nEXIT:0\n").is_err()
-    assert open_url_output_ok("java.lang.IllegalArgumentException: bad uri\nEXIT:0\n").is_err()
-    assert open_url_output_ok("SecurityException: denied\nEXIT:0\n").is_err()
-    assert open_url_output_ok("Permission Denial: starting Intent\nEXIT:0\n").is_err()
-
-    // M5: Android Intent error echoing a URL with IPv6/brackets/sub-delimiters + secret query/fragment is redacted.
-    match open_url_output_ok("Error: Activity not started, unable to resolve Intent { act=android.intent.action.VIEW dat=https://[::1]/a,b(1)?token=TOPSECRET#frag }\nEXIT:0\n") {
-        .Ok(()) => assert false
-        .Err(reason) => {
-            assert reason.contains("https://[::1]/a,b(1)?<redacted>")
-            assert !reason.contains("TOPSECRET")
-            assert !reason.contains("frag")
-        }
-    }
-}
 
 test "ipc take_client_for_async unblocks queued clients and delivers async reply (B3)" {
     provide { std.sys.Host, hydraulics.media.native.IoSinkSys } {
@@ -838,7 +503,7 @@ test "ipc take_client_for_async unblocks queued clients and delivers async reply
             assert false
             return
         }
-        send_async_ipc_reply_and_close(move c0_fd, format_ipc_ok_json())
+        send_async_ipc_reply_and_close(move c0_fd, hydraulics.host.format_ipc_ok_json())
 
         // Case 2: queued peer c2 is accepted immediately while c1 is held for async reply.
         let c1 = std.sys.Unix.connect(sock_path) catch { _ => { assert false; return } }
@@ -877,7 +542,7 @@ test "ipc take_client_for_async unblocks queued clients and delivers async reply
             assert false
             return
         }
-        send_async_ipc_reply_and_close(move async_fd, format_ipc_err_json("Activity not started"))
+        send_async_ipc_reply_and_close(move async_fd, hydraulics.host.format_ipc_err_json("Activity not started"))
         let r1 = std.bytes.Bytes.with_capacity(128)
         let n1 = std.sys.Net.recv_upto(c1, mut r1, 128) catch { _ => { assert false; return } }
         assert n1 > 0
@@ -890,42 +555,6 @@ test "ipc take_client_for_async unblocks queued clients and delivers async reply
     }
 }
 
-test "B3 format_ipc_err_code_json emits explicit code, dispatched bool, and redacted error" {
-    let pre_cases: Vec<(str, str)> = [
-        ("session_closing", "worker queue closed"),
-        ("worker_queue_full", "worker queue full"),
-        ("control_disabled", "control disabled (--no-control)"),
-        ("unsupported_op", "unknown command"),
-        ("invalid_request", "invalid or missing url"),
-    ]
-    for (code, msg) in pre_cases {
-        let raw = format_ipc_err_code_json(code, false, msg)
-        assert raw.ends_with("\n")
-        let cur = std.json.Cursor.new(std.bytes.of_str(raw.trim()))
-        assert !cur.bool_or("ok", true)?
-        assert cur.str_or("code", "")? == code
-        assert !cur.bool_or("dispatched", true)?
-        assert cur.str_or("error", "")? == msg
-    }
-
-    let post_raw = format_ipc_err_code_json(
-        "rpc_failed",
-        true,
-        "failed opening https://example.com/path?token=TOPSECRET#frag",
-    )
-    assert post_raw.ends_with("\n")
-    let cp = std.json.Cursor.new(std.bytes.of_str(post_raw.trim()))
-    assert !cp.bool_or("ok", true)?
-    assert cp.str_or("code", "")? == "rpc_failed"
-    assert cp.bool_or("dispatched", false)?
-    let post_err = cp.str_or("error", "")?
-    assert post_err.contains("https://example.com/path?<redacted>")
-    assert !post_err.contains("TOPSECRET")
-    assert !post_err.contains("frag")
-
-    assert classify_ipc_invalid_code("unknown command") == "unsupported_op"
-    assert classify_ipc_invalid_code("malformed json") == "invalid_request"
-}
 
 test "M4 SessionIpcServer suspends listener poll registration while request slot is occupied" {
     provide { std.sys.Host, hydraulics.media.native.IoSinkSys } {
@@ -1013,11 +642,6 @@ test "M4 SessionIpcServer suspends listener poll registration while request slot
     }
 }
 
-test "ipc parse_ipc_command rejects duplicate top-level JSON keys including unicode escapes" {
-    assert parse_ipc_command("{\"op\":\"ping\",\"op\":\"quit\"}") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{\"op\":\"ping\",\"o\\u0070\":\"quit\"}") is .Invalid { json_reply: true, .. }
-    assert parse_ipc_command("{\"op\":\"open_url\",\"url\":\"https://a.example\",\"\\u0075rl\":\"https://b.example\"}") is .Invalid { json_reply: true, .. }
-}
 
 test "mirror HYD1_RPC_OPEN_URL helpers allocate stream IDs, match responses, redact errors, and handle error frames" {
     let empty_pending: Vec<PendingMirrorRpc> = Vec.new_linear()

@@ -1,0 +1,936 @@
+namespace hydraulics.host
+
+priv fn make_test_hash64(ch: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(64)
+    for _ in 0..64 {
+        b.push_byte(ch)
+    }
+    b.into_str_lossy()
+}
+
+priv fn make_test_tok32(ch: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(32)
+    for _ in 0..32 {
+        b.push_byte(ch)
+    }
+    b.into_str_lossy()
+}
+
+test "parse_daemon_state accepts valid state and CRLF line endings" {
+    let sha = make_test_hash64('a')
+    let tok = make_test_tok32('f')
+    let raw = "version=1\npid=4242\njar_sha256=$sha\ntoken=$tok\nsocket=hydraulicsd\n"
+    let .Some(st) = parse_daemon_state(raw) else {
+        assert false
+        return
+    }
+    assert st.version == 1
+    assert st.pid == 4242
+    assert st.jar_sha256 == sha
+    assert st.token_hex == tok
+    assert st.socket == "hydraulicsd"
+
+    let crlf = "version=1\r\npid=99\r\njar_sha256=$sha\r\ntoken=$tok\r\nsocket=hyd_1.0-test\r\n"
+    let .Some(st2) = parse_daemon_state(crlf) else {
+        assert false
+        return
+    }
+    assert st2.pid == 99
+    assert st2.socket == "hyd_1.0-test"
+}
+
+test "parse_daemon_state rejects corrupt hex, bad version, bad pid, bad socket, and truncated inputs" {
+    let sha = make_test_hash64('a')
+    let tok = make_test_tok32('0')
+    let bad_sha_upper = make_test_hash64('A')
+    let bad_tok_upper = make_test_tok32('F')
+
+    assert parse_daemon_state("").is_none()
+    assert parse_daemon_state("version=2\npid=10\njar_sha256=$sha\ntoken=$tok\nsocket=hydraulicsd\n").is_none()
+    assert parse_daemon_state("version=0\npid=10\njar_sha256=$sha\ntoken=$tok\nsocket=hydraulicsd\n").is_none()
+    assert parse_daemon_state("version=1\npid=0\njar_sha256=$sha\ntoken=$tok\nsocket=hydraulicsd\n").is_none()
+    assert parse_daemon_state("version=1\npid=-5\njar_sha256=$sha\ntoken=$tok\nsocket=hydraulicsd\n").is_none()
+    assert parse_daemon_state("version=1\npid=10\njar_sha256=$bad_sha_upper\ntoken=$tok\nsocket=hydraulicsd\n").is_none()
+    assert parse_daemon_state("version=1\npid=10\njar_sha256=deadbeef\ntoken=$tok\nsocket=hydraulicsd\n").is_none()
+    assert parse_daemon_state("version=1\npid=10\njar_sha256=$sha\ntoken=$bad_tok_upper\nsocket=hydraulicsd\n").is_none()
+    assert parse_daemon_state("version=1\npid=10\njar_sha256=$sha\ntoken=1234\nsocket=hydraulicsd\n").is_none()
+    assert parse_daemon_state("version=1\npid=10\njar_sha256=$sha\ntoken=$tok\nsocket=../bad\n").is_none()
+    assert parse_daemon_state("version=1\npid=10\njar_sha256=$sha\ntoken=$tok\nsocket=a;id\n").is_none()
+    assert parse_daemon_state("version=1\npid=10\njar_sha256=$sha\ntoken=$tok\nsocket=\n").is_none()
+    assert parse_daemon_state("version=1\npid=10\njar_sha256=$sha\ntoken=$tok\n").is_none()
+    assert parse_daemon_state("version=1\npid=10\nmalformed_line\njar_sha256=$sha\ntoken=$tok\nsocket=hyd\n").is_none()
+}
+
+test "parse_daemon_probe_output parses alive=1 and alive=0 and rejects malformed output" {
+    let sha = make_test_hash64('b')
+    let tok = make_test_tok32('c')
+    let alive_raw = "version=1\npid=123\njar_sha256=$sha\ntoken=$tok\nsocket=hydraulicsd\n__ALIVE__\n1\n"
+    let .Some(p1) = parse_daemon_probe_output(alive_raw) else {
+        assert false
+        return
+    }
+    assert p1.alive
+    assert !p1.state_incompatible
+    assert p1.state.pid == 123
+
+    let dead_raw = "version=1\npid=123\njar_sha256=$sha\ntoken=$tok\nsocket=hydraulicsd\n__ALIVE__\n0\n"
+    let .Some(p0) = parse_daemon_probe_output(dead_raw) else {
+        assert false
+        return
+    }
+    assert !p0.alive
+    assert !p0.state_incompatible
+
+    let bad_ver_raw = "version=2\npid=555\njar_sha256=$sha\ntoken=$tok\nsocket=hydraulicsd\n__ALIVE__\n1\n"
+    let .Some(pi) = parse_daemon_probe_output(bad_ver_raw) else {
+        assert false
+        return
+    }
+    assert pi.alive
+    assert pi.state_incompatible
+    assert pi.state.pid == 555
+
+    let corrupt_raw = "garbage-state\n__ALIVE__\n0\n"
+    let .Some(pc) = parse_daemon_probe_output(corrupt_raw) else {
+        assert false
+        return
+    }
+    assert !pc.alive
+    assert pc.state_incompatible
+    assert pc.state.pid == 0
+
+    assert parse_daemon_probe_output("").is_none()
+    assert parse_daemon_probe_output("version=1\npid=1\n__ALIVE__\nmaybe\n").is_none()
+}
+
+test "build_daemon_start_cmd cleans stale state and guards readiness poll" {
+    let sha = make_test_hash64('d')
+    let good_jar = "/data/local/tmp/hydraulics-server-0123456789abcdef0123456789abcdef.jar"
+    let .Ok(cmd) = build_daemon_start_cmd(good_jar, sha, 120_000) else {
+        assert false
+        return
+    }
+    let rm_idx: u64 = cmd.find("rm -f /data/local/tmp/hydraulicsd.state") catch {
+        NotFound {} => {
+            assert false
+            0
+        }
+    }
+    let spawn_idx: u64 = cmd.find("com.hydraulics.server.DaemonMain") catch {
+        NotFound {} => {
+            assert false
+            0
+        }
+    }
+    assert rm_idx < spawn_idx
+    assert cmd.contains("while IFS== read -r k v || [ -n \"$$k\" ]; do")
+    assert cmd.contains("[ -z \"$$old_pid\" ] || [ ! -d \"/proc/$$old_pid\" ] || [ \"$$old_ver\" != \"1\" ]")
+    assert cmd.contains("[ \"$$new_sha\" = \"$sha\" ]")
+    assert cmd.contains("[ \"$$new_pid\" != \"$$old_pid\" ]")
+    assert cmd.contains("[ -d \"/proc/$$new_pid\" ]")
+    assert cmd.contains("i -lt 330")
+    assert cmd.contains("sleep 0.015 2>/dev/null || sleep 0.1 2>/dev/null || sleep 1")
+    assert !cmd.contains("grep")
+    assert !cmd.contains("sed")
+    assert !cmd.contains("head")
+    assert cmd.contains("idle_timeout_ms=120000")
+    assert cmd.contains("</dev/null >/dev/null 2>&1 &")
+    assert build_daemon_start_cmd("/tmp/evil';id", sha, 120_000) is .Err(_)
+    assert build_daemon_start_cmd(good_jar, "short", 120_000) is .Err(_)
+
+    let kill_cmd = build_daemon_kill_stale_cmd(4321)
+    assert kill_cmd.contains("com\\.hydraulics\\.server\\.DaemonMain")
+    assert kill_cmd.contains("kill 4321")
+    assert kill_cmd.contains("rm -f /data/local/tmp/hydraulicsd.state")
+
+    assert parse_max_fps_milli("60") == 60_000
+    assert parse_max_fps_milli("29.97") == 29_970
+    assert parse_max_fps_milli("14.5") == 14_500
+    assert parse_max_fps_milli("bad") == 0
+    assert parse_angle_mdeg("-90.5") == -90_500
+}
+
+test "build_hyd1_session_tlvs emits empty HYD1_TLV_NEW_DISPLAY and display_id=-1" {
+    let opts = hydraulics.core.Options.default()
+    opts.new_display = .Some("")
+    let cfg = build_hyd1_session_config(opts)
+    assert cfg.has_new_display
+    assert cfg.new_display == ""
+    assert cfg.display_id.cast_signed() == -1
+
+    let .Ok(tlvs) = build_hyd1_session_tlvs(opts) else {
+        assert false
+        return
+    }
+    let saw_new_display = false
+    let saw_display_id = false
+    for entry in tlvs {
+        if entry.tag == hydraulics.proto.HYD1_TLV_NEW_DISPLAY {
+            assert entry.value.is_empty()
+            saw_new_display = true
+        }
+        if entry.tag == hydraulics.proto.HYD1_TLV_DISPLAY_ID {
+            assert entry.value.len() == 4
+            assert std.bytes.load_u32_be(entry.value, 0).cast_signed() == -1
+            saw_display_id = true
+        }
+    }
+    assert saw_new_display
+    assert saw_display_id
+}
+
+test "options_supported_by_daemon routes watchdog-managed device options to v1" {
+    assert options_supported_by_daemon(hydraulics.core.Options.default())
+    assert !options_supported_by_daemon(hydraulics.core.Options { stay_awake: true })
+    assert !options_supported_by_daemon(hydraulics.core.Options { show_touches: true })
+    assert !options_supported_by_daemon(hydraulics.core.Options { power_off_on_close: true })
+    assert !options_supported_by_daemon(hydraulics.core.Options { screen_off_timeout_ms: 30_000 })
+    assert !options_supported_by_daemon(hydraulics.core.Options { display_ime_policy: .Local })
+    assert !options_supported_by_daemon(hydraulics.core.Options { keep_active: true })
+    assert !options_supported_by_daemon(hydraulics.core.Options { list_encoders: true })
+}
+
+test "M1 should_use_daemon excludes direct_usb in both windowed and headless modes" {
+    assert should_use_daemon(hydraulics.core.Options.default())
+    assert should_use_daemon(hydraulics.core.Options { no_window: true })
+    assert !should_use_daemon(hydraulics.core.Options { direct_usb: true })
+    assert !should_use_daemon(hydraulics.core.Options { direct_usb: true, no_window: true })
+    assert !should_use_daemon(hydraulics.core.Options { use_daemon: false })
+    assert !should_use_daemon(hydraulics.core.Options { otg: true })
+    assert !should_use_daemon(hydraulics.core.Options { raw_stream: true })
+    assert !should_use_daemon(hydraulics.core.Options { no_video: true })
+    assert !should_use_daemon(hydraulics.core.Options { list_displays: true })
+}
+
+test "build_hyd1_session_tlvs encodes audio_source as UTF-8 name and preserves ShimLogic defaults" {
+    let opts = hydraulics.core.Options.default()
+    opts.audio_source = .Mic
+    opts.capture_orientation = .Exact { orientation: .Orient90, locked: true }
+    let .Ok(tlvs) = build_hyd1_session_tlvs(opts) else {
+        assert false
+        return
+    }
+    let saw_audio_src = false
+    let saw_display_ime = false
+    let saw_camera_facing = false
+    let saw_orient = false
+    for entry in tlvs {
+        if entry.tag == hydraulics.proto.HYD1_TLV_AUDIO_SOURCE {
+            match try std.text.from_utf8_slice(entry.value) {
+                .Ok(s) => assert s == "mic"
+                .Err(_) => assert false
+            }
+            saw_audio_src = true
+        }
+        if entry.tag == hydraulics.proto.HYD1_TLV_DISPLAY_IME {
+            saw_display_ime = true
+        }
+        if entry.tag == hydraulics.proto.HYD1_TLV_CAMERA_FACING {
+            saw_camera_facing = true
+        }
+        if entry.tag == hydraulics.proto.HYD1_TLV_CAPTURE_ORIENT {
+            assert entry.value.len() == 1
+            assert entry.value[0] == (1u8 | 0x08u8)
+            saw_orient = true
+        }
+    }
+    assert saw_audio_src
+    assert saw_orient
+    assert !saw_display_ime
+    assert !saw_camera_facing
+}
+
+test "build_hyd1_session_tlvs omits warm-encoder TLVs by default and emits both when enabled" {
+    let default_opts = hydraulics.core.Options.default()
+    let .Ok(default_tlvs) = build_hyd1_session_tlvs(default_opts) else {
+        assert false
+        return
+    }
+    for entry in default_tlvs {
+        assert entry.tag != hydraulics.proto.HYD1_TLV_WARM_ENCODER
+        assert entry.tag != hydraulics.proto.HYD1_TLV_WARM_ENCODER_TTL_MS
+    }
+
+    let warm_opts = hydraulics.core.Options.default()
+    warm_opts.warm_encoder = true
+    warm_opts.warm_encoder_ttl_ms = 22_000
+    let warm_cfg = build_hyd1_session_config(warm_opts)
+    assert warm_cfg.warm_encoder
+    assert warm_cfg.warm_encoder_ttl_ms == 22_000
+    let .Ok(warm_tlvs) = build_hyd1_session_tlvs(warm_opts) else {
+        assert false
+        return
+    }
+    let saw_warm = false
+    let saw_ttl = false
+    for entry in warm_tlvs {
+        if entry.tag == hydraulics.proto.HYD1_TLV_WARM_ENCODER {
+            assert entry.value.len() == 1 && entry.value[0] == 1
+            saw_warm = true
+        }
+        if entry.tag == hydraulics.proto.HYD1_TLV_WARM_ENCODER_TTL_MS {
+            assert entry.value.len() == 4
+            assert std.bytes.load_u32_be(entry.value, 0) == 22_000
+            saw_ttl = true
+        }
+    }
+    assert saw_warm && saw_ttl
+}
+
+test "parse_snapshot_response validates 12-byte header and PNG/JPEG magic" {
+    let png_buf = std.bytes.Bytes.with_capacity(32)
+    png_buf.push_u32_be(1080)
+    png_buf.push_u32_be(2400)
+    png_buf.push_byte(1)
+    png_buf.push_byte(0)
+    png_buf.push_u16_be(0)
+    png_buf.push_bytes(b"\x89PNG\r\n\x1a\nDATA")
+    let .Ok(png) = parse_snapshot_response(png_buf.view_of()) else {
+        assert false
+        return
+    }
+    assert png.width == 1080
+    assert png.height == 2400
+    assert png.format == "png"
+    assert png.ext == "png"
+    assert std.bytes.eq(png.image_bytes, b"\x89PNG\r\n\x1a\nDATA")
+
+    let jpg_buf = std.bytes.Bytes.with_capacity(32)
+    jpg_buf.push_u32_be(640)
+    jpg_buf.push_u32_be(480)
+    jpg_buf.push_byte(2)
+    jpg_buf.push_byte(0)
+    jpg_buf.push_u16_be(0)
+    jpg_buf.push_bytes(b"\xff\xd8\xff\xe0JFIF")
+    let .Ok(jpg) = parse_snapshot_response(jpg_buf.view_of()) else {
+        assert false
+        return
+    }
+    assert jpg.width == 640
+    assert jpg.height == 480
+    assert jpg.format == "jpeg"
+    assert jpg.ext == "jpg"
+    assert std.bytes.eq(jpg.image_bytes, b"\xff\xd8\xff\xe0JFIF")
+
+    // Truncated header
+    assert parse_snapshot_response(b"\x00\x00\x00\x01").is_err()
+
+    // Empty payload after valid 12-byte header
+    let empty_img = std.bytes.Bytes.with_capacity(12)
+    empty_img.push_u32_be(100)
+    empty_img.push_u32_be(100)
+    empty_img.push_byte(1)
+    empty_img.push_byte(0)
+    empty_img.push_u16_be(0)
+    assert parse_snapshot_response(empty_img.view_of()).is_err()
+
+    // Invalid PNG magic
+    let bad_png = std.bytes.Bytes.with_capacity(20)
+    bad_png.push_u32_be(100)
+    bad_png.push_u32_be(100)
+    bad_png.push_byte(1)
+    bad_png.push_byte(0)
+    bad_png.push_u16_be(0)
+    bad_png.push_bytes(b"NOPE1234")
+    assert parse_snapshot_response(bad_png.view_of()).is_err()
+
+    // Invalid JPEG magic
+    let bad_jpg = std.bytes.Bytes.with_capacity(20)
+    bad_jpg.push_u32_be(100)
+    bad_jpg.push_u32_be(100)
+    bad_jpg.push_byte(2)
+    bad_jpg.push_byte(0)
+    bad_jpg.push_u16_be(0)
+    bad_jpg.push_bytes(b"\x89PNG")
+    assert parse_snapshot_response(bad_jpg.view_of()).is_err()
+
+    // Unknown format code
+    let bad_fmt = std.bytes.Bytes.with_capacity(20)
+    bad_fmt.push_u32_be(100)
+    bad_fmt.push_u32_be(100)
+    bad_fmt.push_byte(9)
+    bad_fmt.push_byte(0)
+    bad_fmt.push_u16_be(0)
+    bad_fmt.push_bytes(b"\x89PNG")
+    assert parse_snapshot_response(bad_fmt.view_of()).is_err()
+
+    // Non-zero reserved bytes
+    let bad_rsv = std.bytes.Bytes.with_capacity(20)
+    bad_rsv.push_u32_be(100)
+    bad_rsv.push_u32_be(100)
+    bad_rsv.push_byte(1)
+    bad_rsv.push_byte(1)
+    bad_rsv.push_u16_be(0)
+    bad_rsv.push_bytes(b"\x89PNG")
+    assert parse_snapshot_response(bad_rsv.view_of()).is_err()
+
+    // Zero dimensions
+    let zero_dim = std.bytes.Bytes.with_capacity(20)
+    zero_dim.push_u32_be(0)
+    zero_dim.push_u32_be(100)
+    zero_dim.push_byte(1)
+    zero_dim.push_byte(0)
+    zero_dim.push_u16_be(0)
+    zero_dim.push_bytes(b"\x89PNG")
+    assert parse_snapshot_response(zero_dim.view_of()).is_err()
+}
+
+test "wave 3 RPC JSON request builders format fields and escape special characters" {
+    assert build_rpc_snapshot_json(2, "jpeg", 85, 720)
+        == "{\"display_id\":2,\"format\":\"jpeg\",\"quality\":85,\"max_size\":720}"
+
+    assert build_rpc_ui_tree_json(1, 32, 500, true)
+        == "{\"display_id\":1,\"max_depth\":32,\"max_nodes\":500,\"include_invisible\":true}"
+
+    let tap_opts = hydraulics.core.Options { rpc_input_kind: "tap", rpc_x1: 120, rpc_y1: 340, display_id: 2 }
+    assert build_rpc_input_json(tap_opts)
+        == .Ok("{\"kind\":\"tap\",\"x\":120,\"y\":340,\"display_id\":2}")
+
+    let swipe_opts = hydraulics.core.Options {
+        rpc_input_kind: "swipe"
+        rpc_x1: 10
+        rpc_y1: 20
+        rpc_x2: 300
+        rpc_y2: 400
+        rpc_duration_ms: 500
+        display_id: 0
+    }
+    assert build_rpc_input_json(swipe_opts)
+        == .Ok("{\"kind\":\"swipe\",\"x1\":10,\"y1\":20,\"x2\":300,\"y2\":400,\"duration_ms\":500,\"display_id\":0}")
+
+    let text_opts = hydraulics.core.Options {
+        rpc_input_kind: "text"
+        rpc_text: "hi \"there\" \\ line1\nline2"
+        display_id: 1
+    }
+    assert build_rpc_input_json(text_opts)
+        == .Ok("{\"kind\":\"text\",\"text\":\"hi \\\"there\\\" \\\\ line1\\nline2\",\"display_id\":1}")
+
+    let key_opts = hydraulics.core.Options { rpc_input_kind: "key", rpc_keycode: 187, display_id: 0 }
+    assert build_rpc_input_json(key_opts)
+        == .Ok("{\"kind\":\"key\",\"keycode\":187,\"display_id\":0}")
+
+    assert build_rpc_input_json(hydraulics.core.Options { rpc_input_kind: "bogus" }).is_err()
+    assert build_rpc_input_json(hydraulics.core.Options { rpc_input_kind: "tap", rpc_x1: -1 }).is_err()
+    assert build_rpc_input_json(hydraulics.core.Options { rpc_input_kind: "key", rpc_keycode: -4 }).is_err()
+
+    assert build_rpc_open_url_json("https://example.com/a?q=\"x\\y\"\nz", 3)
+        == "{\"url\":\"https://example.com/a?q=\\\"x\\\\y\\\"\\nz\",\"display_id\":3}"
+
+    assert build_rpc_launch_app_json("com.example.app", true, 2)
+        == "{\"package\":\"com.example.app\",\"force_stop\":true,\"display_id\":2}"
+
+    assert build_rpc_device_info_json() == "{}"
+}
+
+test "B2 format_rpc_error_json emits newline-terminated redacted envelope" {
+    let raw = format_rpc_error_json("daemon_unavailable", false, "failed opening https://example.com/p?token=secret#frag")
+    assert raw.ends_with("\n")
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw.trim()))
+    assert !cur.bool_or("ok", true)?
+    assert cur.str_or("code", "")? == "daemon_unavailable"
+    assert !cur.bool_or("dispatched", true)?
+    let err = cur.str_or("error", "")?
+    assert !err.contains("secret")
+    assert !err.contains("frag")
+    assert err.contains("https://example.com/p?<redacted>")
+
+    let post = format_rpc_error_json("timeout", true, "timed out waiting")
+    let cp = std.json.Cursor.new(std.bytes.of_str(post.trim()))
+    assert !cp.bool_or("ok", true)?
+    assert cp.str_or("code", "")? == "timeout"
+    assert cp.bool_or("dispatched", false)?
+}
+
+test "B3 compute_input_rpc_timeout_ns extends swipe budget by duration_ms" {
+    assert compute_input_rpc_timeout_ns("swipe", 5_000, false) == 10_000_000_000
+    assert compute_input_rpc_timeout_ns("swipe", 5_000, true) == 15_000_000_000
+    assert compute_input_rpc_timeout_ns("swipe", 250, false) == 5_250_000_000
+    assert compute_input_rpc_timeout_ns("tap", 5_000, false) == 5_000_000_000
+    assert compute_input_rpc_timeout_ns("tap", 5_000, true) == 10_000_000_000
+}
+
+test "N2 validate_rpc_json_payload strictly validates single RFC 8259 JSON object" {
+    assert validate_rpc_json_payload(std.bytes.of_str("{}").view_of()) == .Ok("{}")
+    assert validate_rpc_json_payload(std.bytes.of_str("  {\"roots\":[],\"truncated\":false}\n").view_of())
+        == .Ok("{\"roots\":[],\"truncated\":false}")
+    assert validate_rpc_json_payload(std.bytes.of_str("").view_of()).is_err()
+    assert validate_rpc_json_payload(std.bytes.of_str("{broken}").view_of()).is_err()
+    assert validate_rpc_json_payload(std.bytes.of_str("{}{}").view_of()).is_err()
+    assert validate_rpc_json_payload(std.bytes.of_str("{\"a\":1} trailing").view_of()).is_err()
+    assert validate_rpc_json_payload(std.bytes.of_str("[]").view_of()).is_err()
+    assert validate_rpc_json_payload(b"\xff\xfe").is_err()
+}
+
+test "Speedup 2 parse_snapshot_response validates fmt_code=3 RGBA8 exact length and overflow" {
+    let ok_rgba = std.bytes.Bytes.with_capacity(12 + 2 * 3 * 4)
+    ok_rgba.push_u32_be(2)
+    ok_rgba.push_u32_be(3)
+    ok_rgba.push_byte(hydraulics.proto.HYD1_SNAP_FMT_RGBA)
+    ok_rgba.push_byte(0)
+    ok_rgba.push_u16_be(0)
+    for i in 0..24 {
+        ok_rgba.push_byte(i.to_u8())
+    }
+    let .Ok(parsed) = parse_snapshot_response(ok_rgba.view_of()) else {
+        assert false
+        return
+    }
+    assert parsed.width == 2
+    assert parsed.height == 3
+    assert parsed.format == "rgba"
+    assert parsed.ext == "rgba"
+    assert parsed.image_bytes.len() == 24
+
+    // Short RGBA payload
+    let short_rgba = std.bytes.Bytes.with_capacity(12 + 23)
+    short_rgba.push_u32_be(2)
+    short_rgba.push_u32_be(3)
+    short_rgba.push_byte(hydraulics.proto.HYD1_SNAP_FMT_RGBA)
+    short_rgba.push_byte(0)
+    short_rgba.push_u16_be(0)
+    for _ in 0..23 {
+        short_rgba.push_byte(0)
+    }
+    assert parse_snapshot_response(short_rgba.view_of()).is_err()
+
+    // Extra trailing RGBA byte
+    let long_rgba = std.bytes.Bytes.with_capacity(12 + 25)
+    long_rgba.push_u32_be(2)
+    long_rgba.push_u32_be(3)
+    long_rgba.push_byte(hydraulics.proto.HYD1_SNAP_FMT_RGBA)
+    long_rgba.push_byte(0)
+    long_rgba.push_u16_be(0)
+    for _ in 0..25 {
+        long_rgba.push_byte(0)
+    }
+    assert parse_snapshot_response(long_rgba.view_of()).is_err()
+
+    // Overflowing dimensions
+    let ovf_rgba = std.bytes.Bytes.with_capacity(16)
+    ovf_rgba.push_u32_be(0xFFFF_FFFF)
+    ovf_rgba.push_u32_be(0xFFFF_FFFF)
+    ovf_rgba.push_byte(hydraulics.proto.HYD1_SNAP_FMT_RGBA)
+    ovf_rgba.push_byte(0)
+    ovf_rgba.push_u16_be(0)
+    ovf_rgba.push_bytes(b"\x01\x02\x03\x04")
+    assert parse_snapshot_response(ovf_rgba.view_of()).is_err()
+}
+
+test "parse_snapshot_response validates WebP RIFF magic and build_rpc_snapshot_json_with_crop encodes crop" {
+    let webp_payload = std.bytes.Bytes.with_capacity(32)
+    webp_payload.push_u32_be(640)
+    webp_payload.push_u32_be(360)
+    webp_payload.push_byte(hydraulics.proto.HYD1_SNAP_FMT_WEBP)
+    webp_payload.push_byte(0)
+    webp_payload.push_byte(0)
+    webp_payload.push_byte(0)
+    webp_payload.push_bytes(b"RIFF\x04\x00\x00\x00WEBPVP8 ")
+    let parsed = match parse_snapshot_response(webp_payload.view_of()) {
+        .Ok(p) => p
+        .Err(msg) => {
+            assert false
+            return
+        }
+    }
+    assert parsed.width == 640
+    assert parsed.height == 360
+    assert parsed.format == "webp"
+    assert parsed.ext == "webp"
+    assert parsed.image_bytes.len() == 16
+
+    // Invalid WebP magic rejected
+    let bad_webp = std.bytes.Bytes.with_capacity(32)
+    bad_webp.push_u32_be(640)
+    bad_webp.push_u32_be(360)
+    bad_webp.push_byte(hydraulics.proto.HYD1_SNAP_FMT_WEBP)
+    bad_webp.push_byte(0)
+    bad_webp.push_byte(0)
+    bad_webp.push_byte(0)
+    bad_webp.push_bytes(b"RIFF\x04\x00\x00\x00WAVEfmt ")
+    assert parse_snapshot_response(bad_webp.view_of()) is .Err(_)
+
+    // Truncated WebP header rejected
+    let short_webp = std.bytes.Bytes.with_capacity(24)
+    short_webp.push_u32_be(640)
+    short_webp.push_u32_be(360)
+    short_webp.push_byte(hydraulics.proto.HYD1_SNAP_FMT_WEBP)
+    short_webp.push_byte(0)
+    short_webp.push_byte(0)
+    short_webp.push_byte(0)
+    short_webp.push_bytes(b"RIFF\x04\x00")
+    assert parse_snapshot_response(short_webp.view_of()) is .Err(_)
+
+    let no_crop = build_rpc_snapshot_json(0, "webp", 85, 1080)
+    assert !no_crop.contains("\"crop\"")
+    assert no_crop.contains("\"format\":\"webp\"")
+
+    let with_crop = build_rpc_snapshot_json_with_crop(2, "webp", 80, 720, true, 10, 20, 300, 400)
+    let cur = std.json.Cursor.new(std.bytes.of_str(with_crop).view_of())
+    assert cur.u64_or("display_id", 0)? == 2
+    assert cur.str_or("format", "")? == "webp"
+    assert cur.u64_or("quality", 0)? == 80
+    assert cur.u64_or("max_size", 0)? == 720
+    let crop = cur.field("crop")?
+    assert crop.u64_or("x", 0)? == 10
+    assert crop.u64_or("y", 0)? == 20
+    assert crop.u64_or("w", 0)? == 300
+    assert crop.u64_or("h", 0)? == 400
+}
+
+test "wave 2 RPC JSON builders and strict response validation enforce contracts" {
+    let ui_req = build_rpc_ui_tree_json_ex(UiTreeRpcArgs {
+        display_id: 1
+        max_depth: 32
+        max_nodes: 500
+        include_invisible: false
+        compact: true
+    })
+    let cu = std.json.Cursor.new(std.bytes.of_str(ui_req).view_of())
+    assert cu.bool_or("compact", false)?
+    assert cu.u64_or("display_id", 99)? == 1
+
+    let act_opts = hydraulics.core.Options.default()
+    act_opts.rpc_act_kind = "fill"
+    act_opts.rpc_sel_ref = "@e4"
+    act_opts.rpc_sel_snapshot_id = "s9"
+    act_opts.rpc_act_value_set = true
+    act_opts.rpc_act_value = "alice@example.com"
+    act_opts.rpc_act_clear = false
+    let act_json = match build_rpc_semantic_action_json(act_opts) {
+        .Ok(s) => s
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let ca = std.json.Cursor.new(std.bytes.of_str(act_json).view_of())
+    assert ca.str_or("action", "")? == "fill"
+    let ca_sel = ca.field("selector")?
+    assert ca_sel.str_or("ref", "")? == "@e4"
+    assert ca_sel.str_or("snapshot_id", "")? == "s9"
+    assert ca.str_or("value", "")? == "alice@example.com"
+    assert !ca.bool_or("clear", true)?
+
+    let wait_opts = hydraulics.core.Options.default()
+    wait_opts.rpc_wait_mode = "for"
+    wait_opts.rpc_wait_condition = "enabled"
+    wait_opts.rpc_wait_timeout_ms = 8_000
+    wait_opts.rpc_sel_text_set = true
+    wait_opts.rpc_sel_text = "Continue"
+    let wait_json = match build_rpc_wait_json(wait_opts) {
+        .Ok(s) => s
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let cw = std.json.Cursor.new(std.bytes.of_str(wait_json).view_of())
+    assert cw.str_or("mode", "")? == "for"
+    assert cw.str_or("condition", "")? == "enabled"
+    assert cw.u64_or("timeout_ms", 0)? == 8_000
+    let cw_sel = cw.field("selector")?
+    assert cw_sel.str_or("text", "")? == "Continue"
+
+    assert compute_act_timeout_ns("tap", 5, false) == 10_000_000_000
+    assert compute_act_timeout_ns("tap", 5, true) == 15_000_000_000
+    assert compute_act_timeout_ns("scroll-to", 10, false) == 18_000_000_000
+    assert compute_act_timeout_ns("scroll-to", 10, true) == 23_000_000_000
+    assert compute_bounded_rpc_timeout_ns(8_000, false) == 13_000_000_000
+    assert compute_bounded_rpc_timeout_ns(8_000, true) == 18_000_000_000
+    assert compute_bounded_rpc_timeout_ns(30_000, true) == 40_000_000_000
+    assert compute_bounded_rpc_timeout_ns(60_000, true) == 70_000_000_000
+
+    let batch_json = match build_rpc_batch_json(0, 30_000, true, "[{\"op\":\"ui\"}]") {
+        .Ok(s) => s
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert batch_json.contains("\"capture_on_error\":true")
+    assert batch_json.contains("\"steps\":[{\"op\":\"ui\"}]")
+
+    assert validate_strict_rpc_result_json(b"{\"ok\":true,\"elapsed_ms\":4}") is .Ok((true, _, _))
+    assert validate_strict_rpc_result_json(b"{\"ok\":false,\"code\":\"invalid_config\",\"dispatched\":false,\"error\":\"bad\"}") is .Ok((false, "invalid_config", _))
+    // Missing ok, missing dispatched on failure, and duplicate keys all fail closed.
+    assert validate_strict_rpc_result_json(b"{\"status\":\"ok\"}") is .Err(_)
+    assert validate_strict_rpc_result_json(b"{\"ok\":false,\"code\":\"rpc_failed\",\"error\":\"missing dispatched\"}") is .Err(_)
+    assert validate_strict_rpc_result_json(b"{\"ok\":true,\"ok\":false}") is .Err(_)
+}
+
+test "M4 verify_mirror_snapshot_reply rejects unacknowledged crop or annotation and dimension mismatch" {
+    let want_both = MirrorSnapshotExpect { require_crop: true, require_annotated: true, expected_w: 300, expected_h: 400 }
+    let want_ann = MirrorSnapshotExpect { require_crop: false, require_annotated: true, expected_w: 1080, expected_h: 2400 }
+    let want_crop = MirrorSnapshotExpect { require_crop: true, require_annotated: false, expected_w: 300, expected_h: 400 }
+    let want_plain = MirrorSnapshotExpect { require_crop: false, require_annotated: false, expected_w: 1080, expected_h: 2400 }
+    let want_zero_w = MirrorSnapshotExpect { require_crop: true, require_annotated: true, expected_w: 0, expected_h: 400 }
+    let want_dim = MirrorSnapshotExpect { require_crop: false, require_annotated: false, expected_w: 300, expected_h: 400 }
+
+    let full_ack = "{\"ok\":true,\"path\":\"/tmp/a.png\",\"width\":300,\"height\":400,\"bytes\":1234,\"elapsed_ms\":4,\"cropped\":true,\"annotated\":true}\n"
+    assert verify_mirror_snapshot_reply(full_ack, want_both) == .Accepted { width: 300, height: 400, bytes: 1234 }
+
+    // Older mirror omits cropped and annotated fields; must reject with mirror_wrote_file: true.
+    let legacy_reply = "{\"ok\":true,\"path\":\"/tmp/a.png\",\"width\":1080,\"height\":2400,\"bytes\":9999,\"elapsed_ms\":4}\n"
+    assert verify_mirror_snapshot_reply(legacy_reply, want_ann) == .Rejected { mirror_wrote_file: true }
+    assert verify_mirror_snapshot_reply(legacy_reply, want_crop) == .Rejected { mirror_wrote_file: true }
+    assert verify_mirror_snapshot_reply(legacy_reply, want_both) == .Rejected { mirror_wrote_file: true }
+
+    // Explicit false acknowledgements must also reject when requested.
+    let unann = "{\"ok\":true,\"path\":\"/tmp/a.png\",\"width\":300,\"height\":400,\"bytes\":1234,\"cropped\":true,\"annotated\":false}"
+    assert verify_mirror_snapshot_reply(unann, want_both) == .Rejected { mirror_wrote_file: true }
+    let uncrop = "{\"ok\":true,\"path\":\"/tmp/a.png\",\"width\":300,\"height\":400,\"bytes\":1234,\"cropped\":false,\"annotated\":true}"
+    assert verify_mirror_snapshot_reply(uncrop, want_both) == .Rejected { mirror_wrote_file: true }
+
+    // Dimension mismatch or zero dimensions reject even when booleans are true.
+    let wrong_dim = "{\"ok\":true,\"path\":\"/tmp/a.png\",\"width\":1080,\"height\":2400,\"bytes\":9999,\"cropped\":true,\"annotated\":true}"
+    assert verify_mirror_snapshot_reply(wrong_dim, want_both) == .Rejected { mirror_wrote_file: true }
+    let zero_dim = "{\"ok\":true,\"path\":\"/tmp/a.png\",\"width\":0,\"height\":400,\"bytes\":0,\"cropped\":true,\"annotated\":true}"
+    assert verify_mirror_snapshot_reply(zero_dim, want_zero_w) == .Rejected { mirror_wrote_file: true }
+
+    // When neither crop nor annotation was required (e.g. empty UI tree), false flags are accepted if dims match.
+    let plain_ack = "{\"ok\":true,\"path\":\"/tmp/a.png\",\"width\":1080,\"height\":2400,\"bytes\":9999,\"cropped\":false,\"annotated\":false}"
+    assert verify_mirror_snapshot_reply(plain_ack, want_plain) == .Accepted { width: 1080, height: 2400, bytes: 9999 }
+
+    // Error replies and malformed JSON do not claim mirror_wrote_file.
+    assert verify_mirror_snapshot_reply("{\"ok\":false,\"error\":\"no frame\"}", want_both) == .Rejected { mirror_wrote_file: false }
+    assert verify_mirror_snapshot_reply("{bad", want_both) == .Rejected { mirror_wrote_file: false }
+    assert verify_mirror_snapshot_reply("{\"ok\":true,\"width\":300,\"height\":400} trailing", want_dim) == .Rejected { mirror_wrote_file: false }
+}
+
+test "M5 validate_shot_output_format rejects webp with annotate or diff-against" {
+    assert validate_shot_output_format("webp", true, "") is .Err(_)
+    assert validate_shot_output_format("webp", false, "/tmp/prev.png") is .Err(_)
+    assert validate_shot_output_format("webp", true, "/tmp/prev.png") is .Err(_)
+    assert validate_shot_output_format("webp", false, "") is .Ok(())
+    assert validate_shot_output_format("png", true, "/tmp/prev.png") is .Ok(())
+    assert validate_shot_output_format("jpeg", true, "/tmp/prev.png") is .Ok(())
+}
+
+test "wave 3 build_rpc_logcat_json and build_rpc_app_state_json encode filters cleanly" {
+    let lc_opts = hydraulics.core.Options.default()
+    lc_opts.rpc_logcat_package = "com.example.app"
+    lc_opts.rpc_logcat_pid = 4242
+    lc_opts.rpc_logcat_tag = "HydTag"
+    lc_opts.rpc_logcat_level = "E"
+    lc_opts.rpc_logcat_buffer = "crash"
+    lc_opts.rpc_logcat_lines = 50
+    lc_opts.rpc_logcat_max_bytes = 8192
+    lc_opts.rpc_logcat_since_ms_set = true
+    lc_opts.rpc_logcat_since_ms = 999
+    let lc_json = build_rpc_logcat_json(lc_opts)
+    assert lc_json.contains("\"package\":\"com.example.app\"")
+    assert lc_json.contains("\"pid\":4242")
+    assert lc_json.contains("\"tag\":\"HydTag\"")
+    assert lc_json.contains("\"level\":\"E\"")
+    assert lc_json.contains("\"buffer\":\"crash\"")
+    assert lc_json.contains("\"lines\":50")
+    assert lc_json.contains("\"max_bytes\":8192")
+    assert lc_json.contains("\"since_ms\":999")
+    assert lc_json.contains("\"timeout_ms\":3000")
+
+    let as_opts = hydraulics.core.Options.default()
+    as_opts.rpc_app_state_package = "com.example.app"
+    as_opts.rpc_app_state_gfxinfo = false
+    let as_json = build_rpc_app_state_json(as_opts)
+    assert as_json.contains("\"package\":\"com.example.app\"")
+    assert as_json.contains("\"include_gfxinfo\":false")
+    assert as_json.contains("\"include_notifications\":true")
+    assert as_json.contains("\"timeout_ms\":3000")
+
+    assert round_ratio_to_coord(0.5, 1080) == 540
+    assert round_ratio_to_coord(1.0, 1080) == 1079
+    assert round_ratio_to_coord(0.0, 1080) == 0
+}
+
+test "B1 B4 M1 M2 parse_device_info_display_dims, replay budgets, dispatched outcome, and ring i-frame-interval" {
+    // B1: Android displays[] schema selection + fallback rules.
+    let android_info = r#"{"model":"Pixel","displays":[{"id":2,"width":1920,"height":1080,"dpi":320},{"id":0,"width":1080,"height":2340,"dpi":420}]}"#
+    assert parse_device_info_display_dims(android_info, 0) == .Some((1080, 2340))
+    assert parse_device_info_display_dims(android_info, 2) == .Some((1920, 1080))
+    assert parse_device_info_display_dims(android_info, 9) is .None
+    let no_zero = r#"{"displays":[{"id":5,"width":800,"height":600}]}"#
+    assert parse_device_info_display_dims(no_zero, 0) == .Some((800, 600))
+    assert parse_device_info_display_dims(no_zero, 3) is .None
+    let legacy_top = r#"{"width":720,"height":1600}"#
+    assert parse_device_info_display_dims(legacy_top, 0) == .Some((720, 1600))
+    assert parse_device_info_display_dims(r#"{"displays":[{"id":0,"width":0,"height":2340}]}"#, 0) is .None
+
+    // B4: single replay deadline + bounded error diagnostic capture budget.
+    let dl = compute_replay_deadline_ns(1_000_000_000, 5_000)
+    assert dl == 16_000_000_000
+    assert replay_capture_budget_ns(dl, 1_000_000_000) == 3_000_000_000
+    assert replay_capture_budget_ns(dl, 14_500_000_000) == 1_500_000_000
+    assert replay_capture_budget_ns(dl, 16_000_000_000) == 0
+    assert replay_capture_budget_ns(dl, 17_000_000_000) == 0
+
+    // M1: exact dispatched flag preserved on ok:true replies; legacy omitted falls back to is_mutating.
+    let (ok1, d1, c1, _) = replay_step_rpc_outcome(b"{\"ok\":true,\"dispatched\":false}", true)
+    assert ok1 && !d1 && c1.is_empty()
+    let (ok2, d2, _, _) = replay_step_rpc_outcome(b"{\"ok\":true,\"dispatched\":true}", false)
+    assert ok2 && d2
+    let (ok3, d3, _, _) = replay_step_rpc_outcome(b"{\"ok\":true}", true)
+    assert ok3 && d3
+    let (ok4, d4, _, _) = replay_step_rpc_outcome(b"{\"ok\":true}", false)
+    assert ok4 && !d4
+
+    // M2: ring mode injects short i-frame-interval unless caller set one.
+    let ropts = hydraulics.core.Options.default()
+    ropts.record_ring_enabled = true
+    ropts.record_ring_secs = 2
+    assert effective_video_codec_options(ropts) == "i-frame-interval=1"
+    ropts.record_ring_secs = 10
+    assert effective_video_codec_options(ropts) == "i-frame-interval=2"
+    ropts.video_codec_options = .Some("bitrate-mode=2")
+    assert effective_video_codec_options(ropts) == "bitrate-mode=2,i-frame-interval=2"
+    ropts.video_codec_options = .Some("i-frame-interval=5")
+    assert effective_video_codec_options(ropts) == "i-frame-interval=5"
+    ropts.video_codec_options = .Some("i-frame-interval:int=4")
+    assert effective_video_codec_options(ropts) == "i-frame-interval:int=4"
+}
+
+test "phase 4 parse_hyd1_event_json, build_rpc_stream_events_json, and format_device_event_text" {
+    let raw = r#"{"seq":4,"ts_ms":1700000123456,"kind":"activity","package":"com.example.app","activity":".MainActivity","summary":"resumed","dropped":2,"extra_ignored":true}"#
+    let ev = match parse_hyd1_event_json(raw) {
+        .Ok(e) => e
+        .Err(m) => {
+            assert false
+            return
+        }
+    }
+    assert ev.ts_ms == 1700000123456
+    assert ev.kind == "activity"
+    assert ev.package_name == "com.example.app"
+    assert ev.activity == ".MainActivity"
+    assert ev.summary == "resumed"
+    assert ev.dropped == 2
+
+    let hb_raw = r#"{"seq":5,"ts_ms":1700000124000,"kind":"heartbeat","package":"","activity":"","summary":"","dropped":0}"#
+    assert parse_hyd1_event_json(hb_raw) is .Ok(ParsedHyd1Event { kind: "heartbeat", .. })
+    assert parse_hyd1_event_json(r#"{"ts_ms":1,"kind":"bogus"}"#) is .Err(_)
+    assert parse_hyd1_event_json(r#"{"kind":"activity"}"#) is .Err(_)
+    assert parse_hyd1_event_json(r#"{"ts_ms":1,"kind":"activity"} trailing"#) is .Err(_)
+
+    let req = build_rpc_stream_events_json(["activity", "crash"], 0)
+    assert req == "{\"kinds\":[\"activity\",\"crash\"],\"max_queue\":64}"
+
+    let txt = format_device_event_text(.DeviceEvent {
+        seq: 7
+        ts_ms: 1700000123456
+        serial: "emu-5554"
+        peer: "mac"
+        kind: "activity"
+        package_name: "com.example.app"
+        activity: ".Main"
+        summary: "ok"
+        dropped: 3
+    })
+    assert txt == "1700000123456 [7] activity mac:emu-5554 com.example.app/.Main ok (dropped=3)"
+}
+
+test "phase 4 parse_hyd1_snapshot_req_for_mirror accepts png/jpeg/rgba and rejects webp/non-zero display" {
+    assert parse_hyd1_snapshot_req_for_mirror("{\"display_id\":0,\"format\":\"png\",\"quality\":80,\"max_size\":720}")
+        is .Some(MirrorHyd1SnapReq { format: "png", quality: 80, max_size: 720, crop_set: false, .. })
+    assert parse_hyd1_snapshot_req_for_mirror("{\"display_id\":0,\"format\":\"rgba\",\"crop\":{\"x\":10,\"y\":20,\"w\":100,\"h\":50}}")
+        is .Some(MirrorHyd1SnapReq { format: "rgba", crop_set: true, crop_x: 10, crop_y: 20, crop_w: 100, crop_h: 50, .. })
+    assert parse_hyd1_snapshot_req_for_mirror("{\"display_id\":0,\"format\":\"jpg\",\"quality\":55}")
+        is .Some(MirrorHyd1SnapReq { format: "jpeg", quality: 55, .. })
+    assert parse_hyd1_snapshot_req_for_mirror("{\"display_id\":0,\"format\":\"webp\"}") is .None
+    assert parse_hyd1_snapshot_req_for_mirror("{\"display_id\":2,\"format\":\"png\"}")
+        is .Some(MirrorHyd1SnapReq { display_id: 2, format: "png", .. })
+    assert parse_hyd1_snapshot_req_for_mirror("{\"display_id\":0,\"format\":\"png\",\"quality\":0}") is .None
+    assert parse_hyd1_snapshot_req_for_mirror("{\"display_id\":0,\"format\":\"png\",\"crop\":{\"x\":0,\"y\":0,\"w\":0,\"h\":10}}") is .None
+    assert parse_hyd1_snapshot_req_for_mirror("{") is .None
+
+    // M7: duplicate inner JSON keys rejected cleanly.
+    assert parse_hyd1_snapshot_req_for_mirror("{\"display_id\":0,\"display_id\":0,\"format\":\"png\"}") is .None
+    assert parse_hyd1_snapshot_req_for_mirror("{\"display_id\":0,\"format\":\"png\",\"crop\":{\"x\":1,\"x\":2,\"y\":0,\"w\":10,\"h\":10}}") is .None
+    assert parse_hyd1_event_json(r#"{"ts_ms":1,"kind":"activity","kind":"crash"}"#) is .Err(_)
+    assert parse_hyd1_event_json(r#"{"ts_ms":1,"ts_ms":2,"kind":"activity"}"#) is .Err(_)
+
+    // Plain (non-annotated) mirror snapshot reply verification accepts unannotated replies and rejects dimension mismatch.
+    let plain_expect = MirrorSnapshotExpect {
+        require_crop: false
+        require_annotated: false
+        expected_w: 320
+        expected_h: 240
+    }
+    assert verify_mirror_snapshot_reply("{\"ok\":true,\"path\":\"/tmp/x.png\",\"width\":320,\"height\":240,\"bytes\":1234,\"cropped\":false,\"annotated\":false}\n", plain_expect)
+        == .Accepted { width: 320, height: 240, bytes: 1234 }
+    assert verify_mirror_snapshot_reply("{\"ok\":true,\"path\":\"/tmp/x.png\",\"width\":640,\"height\":480,\"bytes\":1234}\n", plain_expect)
+        == .Rejected { mirror_wrote_file: true }
+    assert verify_mirror_snapshot_reply("{\"ok\":true,\"ok\":true,\"width\":320,\"height\":240,\"bytes\":1234}\n", plain_expect)
+        == .Rejected { mirror_wrote_file: true }
+}
+
+test "wave 4 B3 validate_mirror_stats_equiv enforces transport/display/source/crop/res/freshness" {
+    let base_ok = "{\"ok\":true,\"width\":1080,\"height\":2400,\"adb_endpoint\":\"127.0.0.1:5037\",\"direct_usb\":false,\"display_id\":0,\"capture_source\":\"display\",\"cropped\":false,\"transformed\":false,\"native_width\":1080,\"native_height\":2400,\"last_frame_ms\":500,\"frame_seq\":12,\"last_input_ms\":400}\n"
+    assert validate_mirror_stats_equiv(base_ok, "127.0.0.1:5037", false, 0, 0, 450) == .Some((1080, 2400))
+    assert validate_mirror_stats_equiv(base_ok, "127.0.0.1:5037", false, 0, 720, 0) == .Some((1080, 2400))
+    // Wrong adb_endpoint or direct_usb.
+    assert validate_mirror_stats_equiv(base_ok, "127.0.0.1:5038", false, 0, 0, 0) is .None
+    assert validate_mirror_stats_equiv(base_ok, "127.0.0.1:5037", true, 0, 0, 0) is .None
+    // Wrong display_id.
+    assert validate_mirror_stats_equiv(base_ok, "127.0.0.1:5037", false, 2, 0, 0) is .None
+    // Stale frame after mux-tracked mutation.
+    assert validate_mirror_stats_equiv(base_ok, "127.0.0.1:5037", false, 0, 0, 501) is .None
+    // Camera source, cropped, transformed.
+    let cam = "{\"ok\":true,\"width\":1080,\"height\":2400,\"adb_endpoint\":\"127.0.0.1:5037\",\"direct_usb\":false,\"display_id\":0,\"capture_source\":\"camera\",\"cropped\":false,\"transformed\":false,\"native_width\":1080,\"native_height\":2400,\"last_frame_ms\":500,\"frame_seq\":1,\"last_input_ms\":0}\n"
+    assert validate_mirror_stats_equiv(cam, "127.0.0.1:5037", false, 0, 0, 0) is .None
+    let cropped = "{\"ok\":true,\"width\":1080,\"height\":2400,\"adb_endpoint\":\"127.0.0.1:5037\",\"direct_usb\":false,\"display_id\":0,\"capture_source\":\"display\",\"cropped\":true,\"transformed\":false,\"native_width\":1080,\"native_height\":2400,\"last_frame_ms\":500,\"frame_seq\":1,\"last_input_ms\":0}\n"
+    assert validate_mirror_stats_equiv(cropped, "127.0.0.1:5037", false, 0, 0, 0) is .None
+    let transformed = "{\"ok\":true,\"width\":1080,\"height\":2400,\"adb_endpoint\":\"127.0.0.1:5037\",\"direct_usb\":false,\"display_id\":0,\"capture_source\":\"display\",\"cropped\":false,\"transformed\":true,\"native_width\":1080,\"native_height\":2400,\"last_frame_ms\":500,\"frame_seq\":1,\"last_input_ms\":0}\n"
+    assert validate_mirror_stats_equiv(transformed, "127.0.0.1:5037", false, 0, 0, 0) is .None
+    // Downscaled mirror rejects full-res (max_size==0) and larger max_size (upscaling), allows smaller.
+    let scaled = "{\"ok\":true,\"width\":324,\"height\":720,\"adb_endpoint\":\"127.0.0.1:5037\",\"direct_usb\":false,\"display_id\":0,\"capture_source\":\"display\",\"cropped\":false,\"transformed\":false,\"native_width\":0,\"native_height\":0,\"last_frame_ms\":500,\"frame_seq\":1,\"last_input_ms\":0}\n"
+    assert validate_mirror_stats_equiv(scaled, "127.0.0.1:5037", false, 0, 0, 0) is .None
+    assert validate_mirror_stats_equiv(scaled, "127.0.0.1:5037", false, 0, 1080, 0) is .None
+    assert validate_mirror_stats_equiv(scaled, "127.0.0.1:5037", false, 0, 720, 0) == .Some((324, 720))
+    // Stale mirror internal last_input_ms and missing frame_seq.
+    let stale_in = "{\"ok\":true,\"width\":1080,\"height\":2400,\"adb_endpoint\":\"127.0.0.1:5037\",\"direct_usb\":false,\"display_id\":0,\"capture_source\":\"display\",\"cropped\":false,\"transformed\":false,\"native_width\":1080,\"native_height\":2400,\"last_frame_ms\":400,\"frame_seq\":2,\"last_input_ms\":500}\n"
+    assert validate_mirror_stats_equiv(stale_in, "127.0.0.1:5037", false, 0, 0, 0) is .None
+    let legacy = "{\"ok\":true,\"width\":1080,\"height\":2400}\n"
+    assert validate_mirror_stats_equiv(legacy, "127.0.0.1:5037", false, 0, 0, 0) is .None
+}
+
+test "wave 4 M7 and N3 event identity and pre-ACK deadline timeout" {
+    assert validate_subscribed_event_identity(
+        EventDeviceIdentity { serial: "USB1", peer: "mac" },
+        EventDeviceIdentity { serial: "USB1", peer: "mac" },
+    ) is .Ok(())
+    assert validate_subscribed_event_identity(
+        EventDeviceIdentity { serial: "", peer: "" },
+        EventDeviceIdentity { serial: "emu-5554", peer: "" },
+    ) is .Ok(())
+    assert validate_subscribed_event_identity(
+        EventDeviceIdentity { serial: "USB1", peer: "" },
+        EventDeviceIdentity { serial: "emu-5554", peer: "" },
+    ) is .Err(_)
+    assert validate_subscribed_event_identity(
+        EventDeviceIdentity { serial: "USB1", peer: "mac" },
+        EventDeviceIdentity { serial: "USB1", peer: "" },
+    ) is .Err(_)
+    assert validate_subscribed_event_identity(
+        EventDeviceIdentity { serial: "", peer: "" },
+        EventDeviceIdentity { serial: "", peer: "" },
+    ) is .Err(_)
+
+    assert validate_stream_event_identity(
+        EventDeviceIdentity { serial: "USB1", peer: "mac" },
+        EventDeviceIdentity { serial: "USB1", peer: "mac" },
+    ) is .Ok(())
+    assert validate_stream_event_identity(
+        EventDeviceIdentity { serial: "USB1", peer: "mac" },
+        EventDeviceIdentity { serial: "USB2", peer: "mac" },
+    ) is .Err(_)
+    assert validate_stream_event_identity(
+        EventDeviceIdentity { serial: "USB1", peer: "mac" },
+        EventDeviceIdentity { serial: "USB1", peer: "other" },
+    ) is .Err(_)
+
+    assert events_deadline_exit_action(false, 50, .Some(100), 200) == 0
+    assert events_deadline_exit_action(false, 100, .Some(100), 200) == 2
+    assert events_deadline_exit_action(false, 200, .None, 200) == 2
+    assert events_deadline_exit_action(true, 100, .Some(100), 200) == 1
+    assert events_deadline_exit_action(true, 250, .None, 200) == 0
+}

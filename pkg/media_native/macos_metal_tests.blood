@@ -69,6 +69,7 @@ priv fn macos_sample_h264_corrupt_ps() -> Vec<u8> {
     ]
 }
 
+@tag("uncached")
 test "macos metal probe matches target platform" {
     assert METAL_PRESENT_SKIPPED == 1
     assert METAL_ERR_SESSION_INIT == -10
@@ -84,6 +85,7 @@ test "macos metal probe matches target platform" {
     }
 }
 
+@tag("uncached")
 test "macos metal invalid and zero handles fail safely on all platforms" {
     provide { MacOsMetalSys } {
         let empty: Vec<u8> = []
@@ -128,6 +130,7 @@ test "macos metal invalid and zero handles fail safely on all platforms" {
     }
 }
 
+@tag("uncached")
 test "macos videotoolbox decodes h264 128x128 and switches mid-stream to 256x256" {
     if !(std.os.target() is .MacOs) {
         return ()
@@ -187,6 +190,7 @@ test "macos videotoolbox decodes h264 128x128 and switches mid-stream to 256x256
     }
 }
 
+@tag("uncached")
 test "macos videotoolbox reports session init failure on corrupt parameter sets" {
     if !(std.os.target() is .MacOs) {
         return ()
@@ -202,6 +206,7 @@ test "macos videotoolbox reports session init failure on corrupt parameter sets"
     }
 }
 
+@tag("uncached")
 test "macos videotoolbox decodes h265 128x128 keyframe" {
     if !(std.os.target() is .MacOs) {
         return ()

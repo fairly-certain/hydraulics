@@ -22,8 +22,7 @@ test "compact_ui_tree_json shrinks realistic hierarchy by >= 65% and preserves a
     let full = full_hierarchy_fixture()?
     let compact = match compact_ui_tree_json(full) {
         .Ok(s) => s
-        .Err(msg) => {
-            dbg(msg)
+        .Err(_) => {
             assert false
             return
         }
@@ -40,8 +39,7 @@ test "compact_ui_tree_json shrinks realistic hierarchy by >= 65% and preserves a
 
     let tree = match parse_ui_tree_elements(compact) {
         .Ok(t) => t
-        .Err(msg) => {
-            dbg(msg)
+        .Err(_) => {
             assert false
             return
         }
@@ -459,23 +457,23 @@ test "ui_tree benchmark Settings fixture has ~200 nodes, compacts cleanly, and d
 
     let prev_compact = match compact_ui_tree_json(prev_full) {
         .Ok(s) => s
-        .Err(msg) => { dbg(msg); assert false; return }
+        .Err(_) => { assert false; return }
     }
     let curr_compact = match compact_ui_tree_json(curr_full) {
         .Ok(s) => s
-        .Err(msg) => { dbg(msg); assert false; return }
+        .Err(_) => { assert false; return }
     }
     assert prev_compact.len() * 100 <= prev_full.len() * 45
 
     let tree = match parse_ui_tree_elements(prev_compact) {
         .Ok(t) => t
-        .Err(msg) => { dbg(msg); assert false; return }
+        .Err(_) => { assert false; return }
     }
     assert tree.elements.len() == 70
 
     let diff = match diff_ui_trees_json(prev_compact, curr_compact) {
         .Ok(s) => s
-        .Err(msg) => { dbg(msg); assert false; return }
+        .Err(_) => { assert false; return }
     }
     assert diff.contains("\"changed\":true")
     assert diff.contains("\"added\":[")
@@ -496,7 +494,7 @@ test "ui_tree benchmark Settings fixture has ~200 nodes, compacts cleanly, and d
     assert mut_full.len() == prev_full.len() && mut_full != prev_full
     let mut_compact = match compact_ui_tree_json(mut_full) {
         .Ok(s) => s
-        .Err(msg) => { dbg(msg); assert false; return }
+        .Err(_) => { assert false; return }
     }
     assert mut_compact.len() == prev_compact.len()
     let h_mut_compact = ui_bench_compact_diff_step(mut_full, prev_compact, curr_compact, 0xcbf29ce484222325)
@@ -507,7 +505,7 @@ test "ui_tree benchmark Settings fixture has ~200 nodes, compacts cleanly, and d
     assert mut_curr_compact.len() == curr_compact.len() && mut_curr_compact != curr_compact
     let mut_diff = match diff_ui_trees_json(prev_compact, mut_curr_compact) {
         .Ok(s) => s
-        .Err(msg) => { dbg(msg); assert false; return }
+        .Err(_) => { assert false; return }
     }
     assert mut_diff.len() == diff.len()
     let h_mut_diff = ui_bench_compact_diff_step(prev_full, prev_compact, mut_curr_compact, 0xcbf29ce484222325)

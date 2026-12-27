@@ -197,7 +197,10 @@ priv fn hyd1_init_session_from_hello(
     st.session_ready = true
     if is_polled_window(window) {
         st.next_sdl_poll_ns = start_ns.saturating_add(
-            sdl_poll_interval_ns(options.no_control, false, false),
+            hydraulics.host.sdl_poll_interval_ns(
+                hydraulics.host.SdlPollState { no_control: options.no_control, suspended: false },
+                false,
+            ),
         )
     }
     if control_open && control_fd_opt is .Some(cfd) {
@@ -265,7 +268,7 @@ priv fn hyd1_handle_error_frame(
         .Ok(ef) => "daemon error (${ef.code}): ${ef.message}"
         .Err(e) => "malformed HYD1 ERROR frame: ${e}"
     }
-    match classify_hyd1_error_frame(options, hdr.stream_id, err_detail) {
+    match hydraulics.host.classify_hyd1_error_frame(options, hdr.stream_id, err_detail) {
         .Ok(false) => {
             std.sys.Stdio.eprintln("[hydraulics] warn: audio stream unavailable: $err_detail")
             hst.audio_enabled = false
@@ -644,7 +647,7 @@ priv fn hyd1_handle_video_frame(
         .NoFrame | .SkippedDrawable => ()
         .Error(msg) | .VtSessionInitFailed(msg) => std.sys.Stdio.eprintln("[hydraulics] warn: $msg")
     }
-    if video_batch_budget_exhausted(batch_video_frames, std.sys.Clock.now().saturating_sub(batch_start_ns)) {
+    if hydraulics.host.video_batch_budget_exhausted(batch_video_frames, std.sys.Clock.now().saturating_sub(batch_start_ns)) {
         batch_budget_hit = true
         hst.video_backlog_pending = true
     }
@@ -848,7 +851,7 @@ priv fn hyd1_handle_pong_frame(
         0
     }
     hst.last_dropped_total = cur_drops
-    let queue_depth = compute_abr_queue_depth(rx_buf_len, hst.peak_burst_frames)
+    let queue_depth = hydraulics.host.compute_abr_queue_depth(rx_buf_len, hst.peak_burst_frames)
     hst.peak_burst_frames = 0
     burst_video_frames = 0
     let action = abr.on_sample(hydraulics.core.AbrSample {
@@ -1055,7 +1058,7 @@ priv fn hyd1_pump_rx_ready(
         if st.stop_loop {
             break
         }
-        if batch_budget_hit || video_batch_budget_exhausted(batch_video_frames, std.sys.Clock.now().saturating_sub(batch_start_ns)) {
+        if batch_budget_hit || hydraulics.host.video_batch_budget_exhausted(batch_video_frames, std.sys.Clock.now().saturating_sub(batch_start_ns)) {
             hst.video_backlog_pending = true
             break
         }
@@ -1285,7 +1288,7 @@ priv fn hyd1_step_loop(
                 }
             }
         }
-        hst.next_ping_ns = now_ns.saturating_add(HYD1_PING_INTERVAL_NS)
+        hst.next_ping_ns = now_ns.saturating_add(hydraulics.host.HYD1_PING_INTERVAL_NS)
     }
     let is_sdl_active = is_polled_window(window)
     let sdl_suspended = hst.was_suspended || st.display_paused
@@ -1574,7 +1577,7 @@ priv fn hyd1_resolve_hello_audio(
     hello_audio_codec: u32,
     mut recorder: LiveRecorder,
 ) -> Option<(bool, u32)> needs { std.sys.Fs, std.sys.Stdio, hydraulics.media.native.IoSinkSys } {
-    match classify_hyd1_hello_audio(options, hello_audio_codec) {
+    match hydraulics.host.classify_hyd1_hello_audio(options, hello_audio_codec) {
         .Enabled(cid) => .Some((true, cid))
         .Disabled(reason) => {
             if !reason.is_empty() { std.sys.Stdio.eprintln("[hydraulics] warn: $reason") }
@@ -1695,7 +1698,7 @@ priv fn run_mirror_hyd1(
         .Some(t) => if !t.is_empty() { t.clone() } else { hello.model.clone() }
         .None => hello.model.clone()
     }
-    let vcodec = if hello.video_codec != 0 { hello.video_codec } else { video_codec_id(options.video_codec) }
+    let vcodec = if hello.video_codec != 0 { hello.video_codec } else { hydraulics.host.video_codec_id(options.video_codec) }
     let .Some((audio_enabled, acodec)) = hyd1_resolve_hello_audio(options, hello.audio_codec, mut recorder) else {
         return 1
     }
@@ -1750,7 +1753,7 @@ priv fn run_mirror_hyd1(
     let has_limit = options.time_limit_ms > 0
     let meta = MirrorSessionMeta {
         serial: serial.clone()
-        session_peer: if !options.peer.is_empty() { options.peer.clone() } else { resolve_session_peer() }
+        session_peer: if !options.peer.is_empty() { options.peer.clone() } else { hydraulics.host.resolve_session_peer() }
         transport_label: transport_label.clone()
         sessions_dir
         sessions_dir_ok
@@ -1800,7 +1803,7 @@ priv fn run_mirror_hyd1(
     let sender = hydraulics.client.ControlSender.new()
     let resizer = hydraulics.core.ResizeDebouncer.new()
     let telemetry = hydraulics.media.TelemetryTracker.new(hydraulics.media.DEFAULT_TELEMETRY_CAPACITY)
-    let abr = build_session_abr(options)
+    let abr = hydraulics.host.build_session_abr(options)
     let io = new_hyd1_io_bufs()
     let hyd1_tx = Hyd1TxQueue.new(HYD1_TX_QUEUE_MAX_BYTES)
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(16)
@@ -1834,7 +1837,7 @@ priv fn run_mirror_hyd1(
         last_encode_us: 0
         last_dropped_total: 0
         peak_burst_frames: 0
-        next_ping_ns: start_ns.saturating_add(HYD1_PING_INTERVAL_NS)
+        next_ping_ns: start_ns.saturating_add(hydraulics.host.HYD1_PING_INTERVAL_NS)
         last_cached_geom_w
         last_cached_geom_h
         video_backlog_pending: false

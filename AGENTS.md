@@ -18,8 +18,20 @@
 - `pkg/proto` (`caps: []`) and `pkg/core` (`caps: []`) are **100% pure Blood** and shared by both the desktop client and the `android-arm64` native server. Never add OS/FFI/host capabilities to them.
 - `pkg/media` holds typed Blood service contracts. Primary Linux backend is **Vulkan Video + Wayland + PipeWire**; fallback backend is **SDL3 + FFmpeg / VA-API / VideoToolbox / D3D11VA**. Keep C shims minimal and behind `extern service`.
 - `pkg/adb` and `pkg/client` take narrow `std.sys.*` services so all state machines and framing run deterministically under `std.sim.NetEnv` and `std.tasks.Tasks.Deterministic`. `pkg/adb/ssh_peer.blood` manages native OpenSSH ControlMaster `--peer` forwarding.
+- `pkg/host` (`hydraulics.host`) holds FFI-free host utilities, protocol helpers, and policy logic so Blood test verdict caching stays enabled (zero native link inputs).
 - `apps/hydraulics/` implements the clean v2 subcommand CLI (`mirror`, `sessions`, `focus`, `doctor`, `version`, `daemon`, `shot`, `ui`, `input`, `open`, `launch`, `device-info`), JSON-lines IPC v2, host `<10 ms` framebuffer snapshots, and the authenticated `HYD1` daemon client.
 - `android/server/` (`--target android-arm64` / `x86_64 --emit cdylib`) shares `pkg/proto` and `pkg/core` and pairs with the minimal hidden-API Java/DEX shim (`com.hydraulics.server.DaemonMain`, `com.hydraulics.server.Server`, Binder RPC bridges) in `android/java-shim/`. No `scrcpy-server` fallback exists.
+
+## Dev Loop & Verification Tiers
+- `make fast`: runs `scripts/check-dev-hygiene.py`, then diff-scoped `blood check --all-errors` and `blood test --dev --skip-tag fuzz,uncached,slow` on changed packages only (via `scripts/check-tier.sh`, supports `PLAN=1` and `BASE=<ref>`).
+- `make smoke`: runs `scripts/check-dev-hygiene.py`, then diff-scoped `blood check --all-errors`, `blood lint`, and `blood test --dev --skip-tag slow` on changed packages plus dependants.
+- `make check`: runs `make hygiene`, workspace `typecheck`, `lint`, `make test-scripts`, incremental `make check-non-blood`, and full `blood test --dev`.
+- `make pre-push`: runs `make hygiene`, `typecheck`, `lint`, `make test-scripts`, `make check-non-blood`, `make test-release`, and `make build-dist`.
+- `make hygiene`: runs `python3 scripts/check-dev-hygiene.py` (8 static rules; `--self-test` verifies all rules and parser edge cases).
+- `make test-scripts`: runs `bash scripts/test-check-tier.sh` and `python3 scripts/check-dev-hygiene.py --self-test`.
+- Builds: `make build-dev` (`--dev`), `make build` (`--release --opt 2 --lto off`, configurable via `BLOOD_OPT`/`BLOOD_LTO`), `make build-dist` (`--release --opt 3 --lto thin`, used by `make install`), `make test-release` (`blood test --release --skip-tag sim` + `blood test --dev --tag sim`).
+- Daemon: `make daemon-start`, `make daemon-stop`, `make daemon-status`. Use `BLOOD_DAEMON=1` for local serial work.
+- Test cohort tags: `@tag("fuzz")` on `(seed: u64)` property tests, `@tag("uncached")` on tests using `extern service`, `std.perf.now_ns`, or `fork {`, `@tag("slow")` on long simulations/oracles, and `@tag("sim")` on deterministic VM-fiber (`Tasks.Deterministic`/`SimClock`) simulations.
 
 ## Multi-Agent Roles (Neon + Helium)
 - **Coordinator (Neon XHigh):** plans slices, freezes oracles, fans out Helium workers, dispatches independent Neon reviewers, tracks benchmarks, and makes structural island decisions.

@@ -1,0 +1,220 @@
+namespace hydraulics.host
+
+pub const SERVER_VERIFY_TIMEOUT_NS: u64 = 2_000_000_000
+pub const SERVER_VERIFY_MAX_BYTES: u64 = 256
+pub const SERVER_RENAME_TIMEOUT_NS: u64 = 2_000_000_000
+pub const SERVER_CLEANUP_TIMEOUT_NS: u64 = 1_500_000_000
+
+const SERVER_REMOTE_DIR: str = "/data/local/tmp"
+const SERVER_REMOTE_PREFIX: str = "/data/local/tmp/hydraulics-server-"
+const SERVER_REMOTE_SUFFIX: str = ".jar"
+const SERVER_TMP_PREFIX: str = "/data/local/tmp/.hydraulics-server-"
+const SERVER_TMP_SUFFIX: str = ".tmp"
+
+priv fn is_lower_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+}
+
+priv fn is_ascii_hex_byte(b: u8) -> bool {
+    is_lower_hex_byte(b) || (b >= 'A' && b <= 'F')
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'F' { b + 32 } else { b }
+}
+
+priv fn is_safe_tmp_char(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || b == '.' || b == '-'
+}
+
+/// Returns the full 64-character lowercase hex SHA-256 digest of `bytes`.
+pub fn full_sha256_hex(bytes: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(bytes)
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        let b = digest[i]
+        out.push_byte(std.enc.hex_digit_lower(((b >> 4) & 0x0fu8).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((b & 0x0fu8).to_u64()))
+    }
+    out.into_str_lossy()
+}
+
+/// Builds `/data/local/tmp/hydraulics-server-<first32hex>.jar` from a validated 64-hex digest.
+pub fn server_path_from_hex64(hex64: str) -> str {
+    let hex32: view str = hex64[0..32]
+    "${SERVER_REMOTE_PREFIX}${hex32.to_owned()}${SERVER_REMOTE_SUFFIX}"
+}
+
+/// Returns a deterministic content-addressed remote path in `/data/local/tmp/`
+/// keyed by the first 128 bits (32 lowercase hex chars) of the JAR's SHA-256 digest.
+pub fn content_addressed_server_path(jar_bytes: [u8]) -> str {
+    server_path_from_hex64(full_sha256_hex(jar_bytes))
+}
+
+/// Validates that `path` has the exact shell-safe shape
+/// `/data/local/tmp/hydraulics-server-[0-9a-f]{32}.jar`.
+pub fn is_valid_safe_server_path(path: str) -> bool {
+    if !path.starts_with(SERVER_REMOTE_PREFIX) || !path.ends_with(SERVER_REMOTE_SUFFIX) {
+        return false
+    }
+    let prefix_len = SERVER_REMOTE_PREFIX.len()
+    let suffix_len = SERVER_REMOTE_SUFFIX.len()
+    if path.len() != prefix_len + 32 + suffix_len {
+        return false
+    }
+    for i in 0..32 {
+        if !is_lower_hex_byte(path.byte(prefix_len + i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates that `path` is safe to interpolate inside single quotes in an Android shell command.
+pub fn is_safe_remote_target(path: str) -> bool {
+    path == REMOTE_SERVER_PATH || is_valid_safe_server_path(path)
+}
+
+/// Validates that `path` is a safe atomic sibling temp path in `/data/local/tmp/`.
+pub fn is_valid_safe_tmp_path(path: str) -> bool {
+    if !path.starts_with(SERVER_TMP_PREFIX) || !path.ends_with(SERVER_TMP_SUFFIX) || path.contains("..") {
+        return false
+    }
+    let start = SERVER_TMP_PREFIX.len()
+    let end = path.len() - SERVER_TMP_SUFFIX.len()
+    if end <= start {
+        return false
+    }
+    for i in start..end {
+        if !is_safe_tmp_char(path.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Constructs a unique sibling staging path in `/data/local/tmp/` for atomic `mv -f` upload.
+pub fn unique_sibling_tmp_path(tag: str, pid: u32, nonce: u64) -> str {
+    "${SERVER_TMP_PREFIX}${tag}.${pid}.${nonce}${SERVER_TMP_SUFFIX}"
+}
+
+/// Parses `sha256sum <path>` output, returning the leading 64-character lowercase hex digest
+/// only when exactly 64 ASCII hex characters are followed by a space or tab delimiter and no
+/// embedded newlines appear in the trimmed output.
+pub fn parse_sha256sum_output(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.len() < 65 {
+        return .None
+    }
+    let delim = trimmed.byte(64)
+    if delim != ' ' && delim != '\t' {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..64 {
+        let b = trimmed.byte(i)
+        if !is_ascii_hex_byte(b) {
+            return .None
+        }
+        out.push_byte(ascii_lower_byte(b))
+    }
+    for i in 65..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '\n' || b == '\r' {
+            return .None
+        }
+    }
+    .Some(out.into_str_lossy())
+}
+
+/// Returns `true` when `sha256sum` output parses cleanly and matches `expected_hex64`
+/// case-insensitively.
+pub fn sha256sum_matches_jar(raw: str, expected_hex64: str) -> bool {
+    if expected_hex64.len() != 64 {
+        return false
+    }
+    let .Some(got) = parse_sha256sum_output(raw) else {
+        return false
+    }
+    for i in 0..64 {
+        if got.byte(i) != ascii_lower_byte(expected_hex64.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` when `s` is exactly 64 lowercase hexadecimal ASCII characters.
+pub fn is_valid_lower_hex64(s: str) -> bool {
+    if s.len() != 64 {
+        return false
+    }
+    for i in 0..64 {
+        if !is_lower_hex_byte(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Builds the atomic remote staging promote command for `mv -f <tmp_path> <remote_path>`.
+/// When `expected_hex64` is non-empty (native JAR), verifies `<tmp_path>`'s full 64-hex
+/// SHA-256 on the device before `mv -f` inside the same single shell command, removing
+/// `<tmp_path>` and printing `MISMATCH` on any hash mismatch or `sha256sum` failure.
+pub fn build_promote_server_cmd(
+    tmp_path: str,
+    remote_path: str,
+    expected_hex64: str,
+) -> Result<str, str> {
+    if !is_valid_safe_tmp_path(tmp_path) {
+        return .Err("unsafe remote staging path: $tmp_path")
+    }
+    if !is_safe_remote_target(remote_path) {
+        return .Err("unsafe remote server path: $remote_path")
+    }
+    if expected_hex64.is_empty() {
+        return .Ok("mv -f '$tmp_path' '$remote_path' && echo OK")
+    }
+    if !is_valid_lower_hex64(expected_hex64) {
+        return .Err("invalid expected sha256 digest: $expected_hex64")
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("got=")
+    out.push_byte('$')
+    out.push_str("(sha256sum '")
+    out.push_str(tmp_path)
+    out.push_str("' 2>/dev/null); case \"")
+    out.push_byte('$')
+    out.push_str("got\" in '")
+    out.push_str(expected_hex64)
+    out.push_str("'[[:space:]]*) mv -f '")
+    out.push_str(tmp_path)
+    out.push_str("' '")
+    out.push_str(remote_path)
+    out.push_str("' && echo OK ;; *) rm -f '")
+    out.push_str(tmp_path)
+    out.push_str("'; echo MISMATCH ;; esac")
+    .Ok(out.into_str_lossy())
+}
+
+/// Result of preparing a `hydraulics-server.jar` on the target Android device.
+pub struct PreparedServerJar {
+    pub remote_path: str
+    pub was_cached: bool
+}
+
+/// Stat- and inode-keyed local SHA-256 cache entry for `hydraulics-server.jar`.
+@derive(Eq, Show)
+pub struct JarShaCacheEntry {
+    pub path: str
+    pub dev: u64
+    pub ino: u64
+    pub size: u64
+    pub mtime_ns: i64
+    pub sha256: str
+}
+
+/// Returns `<cache_dir>/jar-sha256.json`.
+pub fn jar_sha256_cache_path(cache_dir: str) -> str {
+    std.path.join(cache_dir, "jar-sha256.json")
+}

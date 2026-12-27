@@ -1154,61 +1154,6 @@ test "drain_clients_io_and_proto visits all 3 simultaneous clients without skipp
     }
 }
 
-test "ABI/SDK cache hardening, APK install output validation, and android exe-dir lookup" {
-
-    assert is_valid_android_abi("arm64-v8a")
-    assert is_valid_android_abi("x86_64")
-    assert is_valid_android_abi("armeabi-v7a")
-    assert is_valid_android_abi("x86")
-    assert !is_valid_android_abi("riscv64")
-    assert !is_valid_android_abi("arm64-v8a;rm -rf /")
-
-    assert parse_android_sdk("28") == .Some(28)
-    assert parse_android_sdk("35") == .Some(35)
-    assert parse_android_sdk("0").is_none()
-    assert parse_android_sdk("100").is_none()
-    assert parse_android_sdk("+28").is_none()
-    assert parse_android_sdk("28a").is_none()
-
-    assert native_server_abi_sdk_supported("arm64-v8a", 28)
-    assert native_server_abi_sdk_supported("arm64-v8a", 35)
-    assert !native_server_abi_sdk_supported("arm64-v8a", 27)
-    assert native_server_abi_sdk_supported("x86_64", 28)
-    assert native_server_abi_sdk_supported("x86_64", 35)
-    assert !native_server_abi_sdk_supported("x86_64", 27)
-    assert !native_server_abi_sdk_supported("armeabi-v7a", 35)
-    assert !native_server_abi_sdk_supported("x86", 35)
-
-    assert parse_abi_sdk_output("arm64-v8a\n34\n") == .Some(("arm64-v8a", 34))
-    assert parse_abi_sdk_output("x86_64\r\n28\r\n") == .Some(("x86_64", 28))
-    assert parse_abi_sdk_output("arm64-v8a\n").is_none()
-    assert parse_abi_sdk_output("riscv64\n34\n").is_none()
-    assert parse_abi_sdk_output("arm64-v8a\n0\n").is_none()
-
-    assert parse_abi_sdk_cache_line("ser1\tarm64-v8a\t34") == .Some(("ser1", "arm64-v8a", 34))
-    assert parse_abi_sdk_cache_line("ser1\tarm64-v8a").is_none()
-    assert parse_abi_sdk_cache_line("direct-usb\tarm64-v8a\t34").is_none()
-    assert parse_abi_sdk_cache_line("ser1\tbogus\t34").is_none()
-    assert parse_abi_sdk_cache_line("ser1\tarm64-v8a\t100").is_none()
-
-    let cache_text = "direct-usb\tarm64-v8a\t34\noldser\tarm64-v8a\nbad\triscv64\t35\ngoodser\tx86_64\t33\n"
-    assert lookup_cached_abi_sdk_in_text(cache_text, "direct-usb").is_none()
-    assert lookup_cached_abi_sdk_in_text(cache_text, "oldser").is_none()
-    assert lookup_cached_abi_sdk_in_text(cache_text, "bad").is_none()
-    assert lookup_cached_abi_sdk_in_text(cache_text, "goodser") == .Some(("x86_64", 33))
-
-    assert format_abi_sdk_cache_update(cache_text, "direct-usb", "arm64-v8a", 34).is_none()
-    assert format_abi_sdk_cache_update(cache_text, "s2", "bogus", 34).is_none()
-    assert format_abi_sdk_cache_update(cache_text, "s2", "arm64-v8a", 0).is_none()
-    let updated = format_abi_sdk_cache_update(cache_text, "s2", "arm64-v8a", 35)
-    assert updated == .Some("goodser\tx86_64\t33\ns2\tarm64-v8a\t35\n")
-
-    assert apk_install_output_ok("Performing Streamed Install\nSuccess\nEXIT:0\n")
-    assert !apk_install_output_ok("Success\nEXIT:1\n")
-    assert !apk_install_output_ok("Failure [NotSuccess]\nEXIT:0\n")
-    assert !apk_install_output_ok("Success\nEXIT:01\n")
-}
-
 priv fn build_test_zip(entries: [(str, [u8])]) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     let cd = std.bytes.Bytes.new()
@@ -1272,54 +1217,6 @@ priv fn build_test_zip(entries: [(str, [u8])]) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-test "jar_contains_abi verifies exact native lib entries and rejects corrupt zips" {
-    let dex: [u8; 4] = [0x64, 0x65, 0x78, 0x0a]
-    let so_bytes: [u8; 4] = [0x7f, 0x45, 0x4c, 0x46]
-    let arm64_only = build_test_zip([
-        ("classes.dex", dex),
-        ("lib/arm64-v8a/libhydraulics_server.so", so_bytes),
-    ])
-    assert jar_contains_abi(arm64_only, "arm64-v8a")
-    assert !jar_contains_abi(arm64_only, "x86_64")
-    assert !jar_contains_abi(arm64_only, "armeabi-v7a")
-    assert !jar_contains_abi(arm64_only, "arm64")
-
-    let dual = build_test_zip([
-        ("classes.dex", dex),
-        ("lib/arm64-v8a/libhydraulics_server.so", so_bytes),
-        ("lib/x86_64/libhydraulics_server.so", so_bytes),
-    ])
-    assert jar_contains_abi(dual, "arm64-v8a")
-    assert jar_contains_abi(dual, "x86_64")
-    assert !jar_contains_abi(dual, "x86")
-
-    // Empty, truncated, corrupt, and ZIP64-sentinel buffers must return false cleanly.
-    assert !jar_contains_abi([], "arm64-v8a")
-    assert !jar_contains_abi(arm64_only[0..10], "arm64-v8a")
-    assert !jar_contains_abi(arm64_only[0..(arm64_only.len() - 1)], "arm64-v8a")
-    let bad_cd = dual.clone()
-    let cd_pos: u64 = 0
-    for i in 0..(bad_cd.len() - 4) {
-        if bad_cd[i] == 0x50 && bad_cd[i + 1] == 0x4b && bad_cd[i + 2] == 0x01 && bad_cd[i + 3] == 0x02 {
-            cd_pos = i
-            break
-        }
-    }
-    assert cd_pos > 0
-    bad_cd[cd_pos] = 0xff
-    assert !jar_contains_abi(bad_cd, "arm64-v8a")
-
-    let zip64 = std.bytes.Bytes.new()
-    zip64.push_u32_le(0x0605_4b50u32)
-    zip64.push_u16_le(0u16)
-    zip64.push_u16_le(0u16)
-    zip64.push_u16_le(1u16)
-    zip64.push_u16_le(1u16)
-    zip64.push_u32_le(0xffff_ffffu32)
-    zip64.push_u32_le(0xffff_ffffu32)
-    zip64.push_u16_le(0u16)
-    assert !jar_contains_abi(zip64.view_of(), "arm64-v8a")
-}
 
 test "exe-relative symlink-resolved asset lookup and jar_file_contains_abi" {
     provide {
@@ -1363,7 +1260,7 @@ test "exe-relative symlink-resolved asset lookup and jar_file_contains_abi" {
         let arm64_jar = build_test_zip([
             ("classes.dex", [0x64, 0x65, 0x78, 0x0a]),
             ("lib/arm64-v8a/libhydraulics_server.so", [0x7f, 0x45, 0x4c, 0x46]),
-            (SERVER_JAR_V2_MARKER, b"v2"),
+            (hydraulics.host.SERVER_JAR_V2_MARKER, b"v2"),
         ])
         std.sys.Fs.write(real_exe, b"bin")?
         std.sys.Fs.write(tar_exe, b"bin")?
@@ -1397,7 +1294,7 @@ test "exe-relative symlink-resolved asset lookup and jar_file_contains_abi" {
         assert found_override == .Ok(.Some(override_jar))
 
         // Verify candidate ordering includes Homebrew and system paths.
-        let cands = share_asset_candidates(.Some("/opt/cellar/bin"), .Some("/ovr"), .Some("/home/u"), "icon.png")
+        let cands = hydraulics.host.share_asset_candidates(.Some("/opt/cellar/bin"), .Some("/ovr"), .Some("/home/u"), "icon.png")
         assert cands[0] == "/ovr/icon.png"
         assert cands[1] == "/opt/cellar/share/hydraulics/icon.png"
         assert cands[2] == "/opt/cellar/bin/share/hydraulics/icon.png"
@@ -1407,7 +1304,7 @@ test "exe-relative symlink-resolved asset lookup and jar_file_contains_abi" {
         assert cands.contains("/usr/local/share/hydraulics/icon.png")
         assert cands.contains("/usr/share/hydraulics/icon.png")
 
-        let jar_cands = share_asset_candidates(.Some("/repo/build"), .Some("/ovr"), .Some("/home/u"), "hydraulics-server.jar")
+        let jar_cands = hydraulics.host.share_asset_candidates(.Some("/repo/build"), .Some("/ovr"), .Some("/home/u"), "hydraulics-server.jar")
         assert jar_cands[0] == "/ovr/hydraulics-server.jar"
         assert jar_cands[1] == "/repo/share/hydraulics/hydraulics-server.jar"
         assert jar_cands[2] == "/repo/build/share/hydraulics/hydraulics-server.jar"
@@ -1415,8 +1312,8 @@ test "exe-relative symlink-resolved asset lookup and jar_file_contains_abi" {
         assert jar_cands[4] == "/home/u/.local/share/hydraulics/hydraulics-server.jar"
 
         // Verify detect_server_jar_abis and format_shell_command launch com.hydraulics.server.Server with no keep_jar.
-        assert detect_server_jar_abis(arm64_jar) == ["arm64-v8a"]
-        let cmd = format_shell_command_with_path(REMOTE_SERVER_PATH, ["5.2", "scid=00000001"])
+        assert hydraulics.host.detect_server_jar_abis(arm64_jar) == ["arm64-v8a"]
+        let cmd = hydraulics.host.format_shell_command_with_path(hydraulics.host.REMOTE_SERVER_PATH, ["5.2", "scid=00000001"])
         assert cmd == "CLASSPATH=/data/local/tmp/hydraulics-server.jar app_process / com.hydraulics.server.Server 5.2 scid=00000001"
         assert !cmd.contains("keep_jar")
         assert !cmd.contains("genymobile")
@@ -1446,7 +1343,7 @@ test "B1 v2 marker validation accepts v2 jars and rejects legacy v1 jars in vali
         let v2_arm64 = build_test_zip([
             ("classes.dex", dex),
             ("lib/arm64-v8a/libhydraulics_server.so", so_bytes),
-            (SERVER_JAR_V2_MARKER, b"v2\n"),
+            (hydraulics.host.SERVER_JAR_V2_MARKER, b"v2\n"),
         ])
         let v1_arm64 = build_test_zip([
             ("classes.dex", dex),
@@ -1454,14 +1351,14 @@ test "B1 v2 marker validation accepts v2 jars and rejects legacy v1 jars in vali
         ])
         let marker_only = build_test_zip([
             ("classes.dex", dex),
-            (SERVER_JAR_V2_MARKER, b"v2\n"),
+            (hydraulics.host.SERVER_JAR_V2_MARKER, b"v2\n"),
         ])
 
-        assert jar_contains_entry(v2_arm64, SERVER_JAR_V2_MARKER)
-        assert !jar_contains_entry(v1_arm64, SERVER_JAR_V2_MARKER)
-        assert is_native_server_jar(v2_arm64)
-        assert !is_native_server_jar(v1_arm64)
-        assert !is_native_server_jar(marker_only)
+        assert hydraulics.host.jar_contains_entry(v2_arm64, hydraulics.host.SERVER_JAR_V2_MARKER)
+        assert !hydraulics.host.jar_contains_entry(v1_arm64, hydraulics.host.SERVER_JAR_V2_MARKER)
+        assert hydraulics.host.is_native_server_jar(v2_arm64)
+        assert !hydraulics.host.is_native_server_jar(v1_arm64)
+        assert !hydraulics.host.is_native_server_jar(marker_only)
 
         let tmp = std.r#test.TempDir.with_prefix("hyd_v2_marker_")?
         defer {
@@ -1490,7 +1387,7 @@ test "B1 v2 marker validation accepts v2 jars and rejects legacy v1 jars in vali
         assert validate_explicit_server_jar(v2_exe_jar, .Some("arm64-v8a")) is .Ok(_)
         match validate_explicit_server_jar(v1_override_jar, .None) {
             .Err(msg) => {
-                assert msg.contains(SERVER_JAR_V2_MARKER)
+                assert msg.contains(hydraulics.host.SERVER_JAR_V2_MARKER)
                 assert msg.contains("legacy/v1")
             }
             .Ok(_) => assert false,
@@ -1505,77 +1402,10 @@ test "B1 v2 marker validation accepts v2 jars and rejects legacy v1 jars in vali
         // Auto-discovery reports the exact incompatibility error when only v1 jars exist.
         match resolve_native_server_path_from_candidates([v1_override_jar, v1_home_jar]) {
             .Err(msg) => {
-                assert msg.contains(SERVER_JAR_V2_MARKER)
+                assert msg.contains(hydraulics.host.SERVER_JAR_V2_MARKER)
                 assert msg.contains("legacy/v1")
             }
             .Ok(_) => assert false,
         }
-    }
-}
-
-test "M2 abi cache scopes by peer+endpoint and triggers NeedProbe on cached incompatibility" {
-    let local_ep = hydraulics.adb.Endpoint { host: "127.0.0.1", port: 5037 }
-    let peer_ep = hydraulics.adb.Endpoint { host: "127.0.0.1", port: 15037 }
-
-    let .Some(k_local) = abi_cache_key("", local_ep, "emulator-5554") else {
-        assert false
-        return
-    }
-    let .Some(k_peer_diff_port) = abi_cache_key("mac", peer_ep, "emulator-5554") else {
-        assert false
-        return
-    }
-    let .Some(k_peer_same_port) = abi_cache_key("mac", local_ep, "emulator-5554") else {
-        assert false
-        return
-    }
-    assert k_local != k_peer_diff_port
-    assert k_local != k_peer_same_port
-    assert k_peer_diff_port != k_peer_same_port
-    assert abi_cache_key("", local_ep, DIRECT_USB_DEFAULT_SERIAL).is_none()
-
-    let v2_arm64 = build_test_zip([
-        ("classes.dex", [0x64, 0x65, 0x78, 0x0a]),
-        ("lib/arm64-v8a/libhydraulics_server.so", [0x7f, 0x45, 0x4c, 0x46]),
-        (SERVER_JAR_V2_MARKER, b"v2"),
-    ])
-
-    // Local emulator is arm64-v8a/34; remote --peer mac emulator with same serial is x86_64/34.
-    let cache = ""
-    let .Some(c1) = format_abi_sdk_cache_update(cache, k_local, "arm64-v8a", 34) else {
-        assert false
-        return
-    }
-    let .Some(c2) = format_abi_sdk_cache_update(c1, k_peer_diff_port, "x86_64", 34) else {
-        assert false
-        return
-    }
-    // Local hit matches arm64-only v2 JAR -> .Use
-    assert match evaluate_abi_cache_for_jar(c2, "", local_ep, "emulator-5554", v2_arm64, "/tmp/v2.jar") {
-        .Use(p) => p == "/tmp/v2.jar"
-        .NeedProbe(_) => false
-    }
-    // Remote peer has x86_64 (not in arm64-only JAR) -> .NeedProbe (no collision with local, no blind reject)
-    assert match evaluate_abi_cache_for_jar(c2, "mac", peer_ep, "emulator-5554", v2_arm64, "/tmp/v2.jar") {
-        .NeedProbe(p) => p == "/tmp/v2.jar"
-        .Use(_) => false
-    }
-    // Cached unsupported ABI -> .NeedProbe instead of rejecting from stale cache
-    let .Some(c_bad_abi) = format_abi_sdk_cache_update("", k_local, "armeabi-v7a", 34) else {
-        assert false
-        return
-    }
-    assert match evaluate_abi_cache_for_jar(c_bad_abi, "", local_ep, "emulator-5554", v2_arm64, "/tmp/v2.jar") {
-        .NeedProbe(p) => p == "/tmp/v2.jar"
-        .Use(_) => false
-    }
-    // Cached low SDK -> .NeedProbe instead of rejecting from stale cache
-    let .Some(c_low_sdk) = format_abi_sdk_cache_update("", k_local, "arm64-v8a", 27) else {
-        assert false
-        return
-    }
-    assert match evaluate_abi_cache_for_jar(c_low_sdk, "", local_ep, "emulator-5554", v2_arm64, "/tmp/v2.jar") {
-        .NeedProbe(p) => p == "/tmp/v2.jar"
-        .Use(_) => false
     }
 }

@@ -230,12 +230,12 @@ priv fn doctor_cmd(explicit_server_jar: Option<str>, mux_socket_override: str, n
     let jar_error = ""
     match resolve_hydraulics_server_path(explicit_server_jar) {
         .Ok(path) => match try std.sys.Fs.read(path) {
-            .Ok(raw) => match validate_server_jar_bytes(path, raw, .None) {
+            .Ok(raw) => match hydraulics.host.validate_server_jar_bytes(path, raw, .None) {
                 .Ok(()) => {
                     jar_found = true
                     jar_path = path
-                    jar_sha256 = full_sha256_hex(raw)
-                    jar_abis = detect_server_jar_abis(raw)
+                    jar_sha256 = hydraulics.host.full_sha256_hex(raw)
+                    jar_abis = hydraulics.host.detect_server_jar_abis(raw)
                 }
                 .Err(msg) => {
                     jar_error = msg
@@ -658,7 +658,7 @@ pub fn main() -> u8 {
                         hydraulics.media.native.IoSinkSys,
                         hydraulics.media.native.UsbSys,
                     } {
-                        if should_use_daemon(options)
+                        if hydraulics.host.should_use_daemon(options)
                             && std.sys.Env.var_non_empty("HYDRAULICS_SKIP_PUSH") != .Some("1")
                         {
                             if run_hyd1_headless(options, sig_watcher_opt) is .Some(rc) {

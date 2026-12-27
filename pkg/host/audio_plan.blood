@@ -1,0 +1,85 @@
+namespace hydraulics.host
+
+/// Pure decision returned by `plan_audio_push` for one incoming decoded packet.
+@derive(Copy, Eq, Show)
+pub struct AudioPushDecision {
+    pub discontinuity: bool
+    pub silence_pad_frames: u64
+    pub skip_frames: u64
+    pub send_frames: u64
+    pub max_buffered: u64
+}
+
+/// Pure drift-controller pre-push transition shared by `AudioPipe` and unit tests.
+/// Computes pull/underrun updates, discontinuity silence padding, and proactive overflow trim
+/// against `max_buffered_samples()` so no burst frames are double-counted or dropped stale.
+pub fn plan_audio_push(
+    mut ctrl: hydraulics.core.AudioDriftController,
+    queued_before: u64,
+    d_played: u64,
+    d_underrun: u64,
+    pts_us: i64,
+    frames: u64,
+) -> AudioPushDecision {
+    let delta_pulled = d_played.saturating_add(d_underrun)
+    if delta_pulled > 0 {
+        // Only `d_played` frames were actually present in the ring before the pulls;
+        // passing `queued_before + d_played` preserves real underrun counts and prevents
+        // startup silence from flipping `played = true` with zero buffered audio.
+        let _ = ctrl.on_pull(queued_before.saturating_add(d_played), delta_pulled)
+    }
+    let plan = ctrl.on_before_push(pts_us, frames, queued_before)
+    let silence_pad_frames = if plan.discontinuity { plan.silence_pad_samples } else { 0 }
+    let max_buffered = ctrl.max_buffered_samples()
+    let projected = queued_before.saturating_add(silence_pad_frames).saturating_add(frames)
+    let skip_frames = if projected > max_buffered {
+        std.num.min(projected - max_buffered, frames)
+    } else {
+        0
+    }
+    AudioPushDecision {
+        discontinuity: plan.discontinuity
+        silence_pad_frames
+        skip_frames
+        send_frames: frames - skip_frames
+        max_buffered
+    }
+}
+
+/// Pure drift-controller post-push commit matching `plan_audio_push`.
+pub fn finish_audio_push(
+    mut ctrl: hydraulics.core.AudioDriftController,
+    decision: AudioPushDecision,
+    accepted_frames: u64,
+    queued_after: u64,
+) -> hydraulics.core.AudioRegulationAction {
+    let dropped_by_ring = if decision.send_frames > accepted_frames {
+        decision.send_frames - accepted_frames
+    } else {
+        0
+    }
+    let total_dropped = decision.skip_frames.saturating_add(dropped_by_ring)
+    let input_frames = decision.skip_frames.saturating_add(decision.send_frames)
+    // When we proactively trimmed incoming frames, clamp the reported post-push level to
+    // `max_buffered` so excess already sitting in the hardware ring is not double-counted
+    // by `on_after_push` while every trimmed or ring-rejected frame is counted once.
+    let eff_queued = if decision.skip_frames > 0 {
+        std.num.min(queued_after, decision.max_buffered)
+    } else {
+        queued_after
+    }
+    // Pass pre-drop `input_frames` as `written_samples` so `instant_comp` stays 0 (no
+    // resampler compensation active) and `total_dropped` is subtracted once, not twice.
+    ctrl.on_after_push(input_frames, total_dropped, eff_queued)
+}
+
+pub fn target_audio_buffer_ms(options: hydraulics.core.Options, codec_id: u32) -> u32 {
+    if options.audio_buffer_ms >= 0 {
+        return std.num.min(options.audio_buffer_ms.to_u64(), 2_000).to_u32()
+    }
+    if codec_id == hydraulics.proto.AUDIO_CODEC_FLAC {
+        hydraulics.core.DEFAULT_FLAC_AUDIO_BUFFER_MS.to_u32()
+    } else {
+        hydraulics.core.DEFAULT_AUDIO_BUFFER_MS.to_u32()
+    }
+}

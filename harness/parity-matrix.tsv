@@ -47,7 +47,7 @@ media	wayland_present_and_input_primary	new(linux_primary)	3	implemented	pkg/med
 media	video_decode_sdl3_ffmpeg_fallback	app/src/hwdec.c,interop/,screen.c	3	implemented	pkg/media_native/sdl3_tests.blood,apps/hydraulics/mirror.blood
 media	icons_pure_blood_png	app/src/icon.c	3	implemented	pkg/media/media_tests.blood
 media	audio_decode_opus_flac_aac_raw	app/src/decoder.c	4	implemented	pkg/media/jitter_sim_tests.blood,pkg/media_native/audio_tests.blood
-media	audio_output_pipewire_primary_sdl3_fallback	app/src/audio_player.c	4	implemented	pkg/media_native/audio_tests.blood,apps/hydraulics/audio_pipe_tests.blood
+media	audio_output_pipewire_primary_sdl3_fallback	app/src/audio_player.c	4	implemented	pkg/media_native/audio_tests.blood,pkg/host/audio_plan_tests.blood
 media	recorder_muxer	app/src/recorder.c	4	implemented	pkg/media_native/io_sinks_tests.blood,apps/hydraulics/recording.blood
 media	v4l2_sink_linux	app/src/v4l2_sink.c	4	implemented	pkg/media_native/io_sinks_tests.blood,apps/hydraulics/mirror.blood
 media	usb_otg_aoa_hid	app/src/usb/	4	implemented	pkg/media_native/io_sinks_tests.blood,apps/hydraulics/otg.blood

@@ -1,0 +1,388 @@
+namespace hydraulics.host
+
+pub const REMOTE_SERVER_PATH: str = "/data/local/tmp/hydraulics-server.jar"
+pub const SERVER_JAR_V2_MARKER: str = "META-INF/hydraulics-server-v2.marker"
+pub const SERVER_PUSH_MODE: u32 = 0o644
+pub const DIRECT_USB_DEFAULT_SERIAL: str = "direct-usb"
+
+priv const ABI_CACHE_MAX_ENTRIES: u64 = 256
+priv const MIN_NATIVE_SERVER_SDK: u32 = 28
+
+/// Builds ordered asset lookup paths for `filename` under `$HYDRAULICS_SHARE_DIR`,
+/// executable-relative Homebrew/tarball/build directories, `$HOME/.local/share/hydraulics`,
+/// and system Homebrew/POSIX share directories.
+pub fn share_asset_candidates(
+    exe_dir: Option<str>,
+    share_dir_override: Option<str>,
+    home: Option<str>,
+    filename: str,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    if share_dir_override is .Some(dir) {
+        if !dir.is_empty() {
+            out.push(std.path.join(dir, filename))
+        }
+    }
+    if exe_dir is .Some(dir) {
+        if !dir.is_empty() {
+            if (try std.path.parent(dir)) is .Ok(prefix_dir) {
+                out.push(std.path.join(prefix_dir, "share/hydraulics/$filename"))
+            }
+            out.push(std.path.join(dir, "share/hydraulics/$filename"))
+            if filename == "hydraulics-server.jar" {
+                out.push(std.path.join(dir, "android/$filename"))
+            }
+        }
+    }
+    if home is .Some(h) {
+        if !h.is_empty() {
+            out.push(std.path.join(h, ".local/share/hydraulics/$filename"))
+        }
+    }
+    out.push("/opt/homebrew/share/hydraulics/$filename")
+    out.push("/home/linuxbrew/.linuxbrew/share/hydraulics/$filename")
+    out.push("/usr/local/share/hydraulics/$filename")
+    out.push("/usr/share/hydraulics/$filename")
+    out
+}
+
+priv fn read_u16_le(bytes: [u8], off: u64) -> u16 {
+    bytes[off].to_u16() | (bytes[off + 1].to_u16() << 8)
+}
+
+priv fn read_u32_le(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1].to_u32() << 8)
+        | (bytes[off + 2].to_u32() << 16)
+        | (bytes[off + 3].to_u32() << 24)
+}
+
+/// Scans a ZIP/JAR Central Directory with strict bounds checks to verify whether
+/// the exact entry `entry_name` exists.
+pub fn jar_contains_entry(jar_bytes: [u8], entry_name: str) -> bool {
+    let len = jar_bytes.len()
+    if len < 22 || entry_name.is_empty() {
+        return false
+    }
+    let max_back: u64 = 65_535
+    let min_off: u64 = if len - 22 > max_back { len - 22 - max_back } else { 0 }
+    let eocd_opt: Option<u64> = loop (off: u64 = len - 22) {
+        if read_u32_le(jar_bytes, off) == 0x0605_4b50 {
+            let cmt_len = read_u16_le(jar_bytes, off + 20).to_u64()
+            if off + 22 + cmt_len == len {
+                break .Some(off)
+            }
+        }
+        if off == min_off {
+            break .None
+        }
+        continue(off - 1)
+    }
+    let .Some(eocd_off) = eocd_opt else {
+        return false
+    }
+    let total_entries = read_u16_le(jar_bytes, eocd_off + 10).to_u64()
+    let cd_size_u32 = read_u32_le(jar_bytes, eocd_off + 12)
+    let cd_offset_u32 = read_u32_le(jar_bytes, eocd_off + 16)
+    if cd_size_u32 == 0xffff_ffff || cd_offset_u32 == 0xffff_ffff {
+        return false
+    }
+    let cd_size = cd_size_u32.to_u64()
+    let cd_offset = cd_offset_u32.to_u64()
+    if cd_offset > eocd_off || cd_size > eocd_off - cd_offset {
+        return false
+    }
+    let cd_end = cd_offset + cd_size
+    let pos = cd_offset
+    for _i in 0..total_entries {
+        if cd_end - pos < 46 {
+            return false
+        }
+        if read_u32_le(jar_bytes, pos) != 0x0201_4b50 {
+            return false
+        }
+        let name_len = read_u16_le(jar_bytes, pos + 28).to_u64()
+        let extra_len = read_u16_le(jar_bytes, pos + 30).to_u64()
+        let comment_len = read_u16_le(jar_bytes, pos + 32).to_u64()
+        let tail = name_len + extra_len + comment_len
+        if cd_end - pos - 46 < tail {
+            return false
+        }
+        if name_len == entry_name.len() {
+            let name_start = pos + 46
+            let matched = for k in 0..name_len {
+                if jar_bytes[name_start + k] != entry_name.byte(k) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if matched {
+                return true
+            }
+        }
+        pos += 46 + tail
+    }
+    false
+}
+
+/// Scans a ZIP/JAR Central Directory with strict bounds checks to verify whether
+/// the exact entry `lib/<abi>/libhydraulics_server.so` exists.
+pub fn jar_contains_abi(jar_bytes: [u8], abi: str) -> bool {
+    if abi.is_empty() {
+        return false
+    }
+    jar_contains_entry(jar_bytes, "lib/$abi/libhydraulics_server.so")
+}
+
+/// Returns `true` when `jar_bytes` contains at least one supported native ABI (`arm64-v8a` or `x86_64`).
+pub fn jar_has_supported_abi(jar_bytes: [u8]) -> bool {
+    jar_contains_abi(jar_bytes, "arm64-v8a") || jar_contains_abi(jar_bytes, "x86_64")
+}
+
+/// Returns `true` when `jar_bytes` contains the v2 compatibility marker entry.
+pub fn jar_has_v2_marker(jar_bytes: [u8]) -> bool {
+    jar_contains_entry(jar_bytes, SERVER_JAR_V2_MARKER)
+}
+
+/// Detects a valid v2 `hydraulics-server.jar` directly from the ZIP Central Directory.
+pub fn is_native_server_jar(jar_bytes: [u8]) -> bool {
+    jar_has_v2_marker(jar_bytes) && jar_has_supported_abi(jar_bytes)
+}
+
+/// Validates `raw` bytes as a v2 `hydraulics-server.jar` (requiring `META-INF/hydraulics-server-v2.marker`
+/// and either `required_abi` or a supported native ABI).
+pub fn validate_server_jar_bytes(
+    path: str,
+    raw: [u8],
+    required_abi: Option<str>,
+) -> Result<(), str> {
+    if required_abi is .None && is_native_server_jar(raw) {
+        return .Ok(())
+    }
+    if !jar_has_v2_marker(raw) {
+        if jar_has_supported_abi(raw) {
+            return .Err("'$path' is an incompatible legacy/v1 hydraulics-server.jar (missing $SERVER_JAR_V2_MARKER); rebuild or install hydraulics-server.jar v2")
+        }
+        return .Err("'$path' is not a valid hydraulics-server.jar v2 (missing $SERVER_JAR_V2_MARKER and libhydraulics_server.so for arm64-v8a or x86_64)")
+    }
+    if required_abi is .Some(abi) {
+        if !jar_contains_abi(raw, abi) {
+            return .Err("hydraulics-server.jar at '$path' does not contain lib/$abi/libhydraulics_server.so")
+        }
+    } else if !jar_has_supported_abi(raw) {
+        return .Err("'$path' is not a valid hydraulics-server.jar (missing libhydraulics_server.so for arm64-v8a or x86_64)")
+    }
+    .Ok(())
+}
+
+/// Returns the ordered list of Android ABIs present in `jar_bytes` (`lib/<abi>/libhydraulics_server.so`).
+pub fn detect_server_jar_abis(jar_bytes: [u8]) -> Vec<str> {
+    let known: [str; 4] = ["arm64-v8a", "x86_64", "armeabi-v7a", "x86"]
+    let out: Vec<str> = []
+    for abi in known {
+        if jar_contains_abi(jar_bytes, abi) {
+            out.push(abi.clone())
+        }
+    }
+    out
+}
+
+priv fn is_clean_cache_token(s: str) -> bool {
+    if s.is_empty() || s.len() > 256 {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 0 || b == '\t' || b == '\n' || b == '\r' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_valid_android_abi(abi: str) -> bool {
+    abi == "arm64-v8a"
+        || abi == "x86_64"
+        || abi == "armeabi-v7a"
+        || abi == "x86"
+}
+
+pub fn parse_android_sdk(raw: str) -> Option<u32> {
+    if raw.is_empty() || raw.len() > 2 {
+        return .None
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+    }
+    let val = std.num.parse_u64(raw) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    if val >= 1 && val <= 99 {
+        .Some(val.to_u32())
+    } else {
+        .None
+    }
+}
+
+pub fn native_server_abi_sdk_supported(abi: str, sdk: u32) -> bool {
+    (abi == "arm64-v8a" || abi == "x86_64") && sdk >= MIN_NATIVE_SERVER_SDK
+}
+
+pub fn parse_abi_sdk_output(raw: str) -> Option<(str, u32)> {
+    let lines = raw.lines()
+    if lines.len() < 2 {
+        return .None
+    }
+    let abi = lines[0].trim()
+    let sdk_str = lines[1].trim()
+    if !is_valid_android_abi(abi) {
+        return .None
+    }
+    let .Some(sdk) = parse_android_sdk(sdk_str) else {
+        return .None
+    }
+    .Some((abi, sdk))
+}
+
+pub fn parse_abi_sdk_cache_line(line: str) -> Option<(str, str, u32)> {
+    let parts = line.split("\t")
+    if parts.len() != 3 {
+        return .None
+    }
+    let serial = parts[0].clone()
+    let abi = parts[1].trim()
+    let sdk_str = parts[2].trim()
+    if serial == DIRECT_USB_DEFAULT_SERIAL || !is_clean_cache_token(serial) {
+        return .None
+    }
+    if !is_valid_android_abi(abi) {
+        return .None
+    }
+    let .Some(sdk) = parse_android_sdk(sdk_str) else {
+        return .None
+    }
+    .Some((serial, abi, sdk))
+}
+
+pub fn lookup_cached_abi_sdk_in_text(text: str, serial: str) -> Option<(str, u32)> {
+    if serial == DIRECT_USB_DEFAULT_SERIAL || !is_clean_cache_token(serial) {
+        return .None
+    }
+    for line in text.lines() {
+        if parse_abi_sdk_cache_line(line) is .Some((k, abi, sdk)) {
+            if k == serial {
+                return .Some((abi, sdk))
+            }
+        }
+    }
+    .None
+}
+
+pub fn format_abi_sdk_cache_update(
+    existing_text: str,
+    serial: str,
+    abi: str,
+    sdk: u32,
+) -> Option<str> {
+    if serial == DIRECT_USB_DEFAULT_SERIAL
+        || !is_clean_cache_token(serial)
+        || !is_valid_android_abi(abi)
+        || sdk < 1
+        || sdk > 99
+    {
+        return .None
+    }
+    let out = ""
+    let count: u64 = 0
+    for line in existing_text.lines() {
+        if count + 1 >= ABI_CACHE_MAX_ENTRIES {
+            break
+        }
+        if parse_abi_sdk_cache_line(line) is .Some((k, v_abi, v_sdk)) {
+            if k != serial {
+                out.push("$k\t$v_abi\t$v_sdk\n")
+                count += 1
+            }
+        }
+    }
+    out.push("$serial\t$abi\t$sdk\n")
+    .Some(out)
+}
+
+/// Computes a collision-free ABI cache key scoped by `(peer, endpoint, serial)`.
+/// Returns `.None` for the placeholder `direct-usb` serial or tokens containing control chars.
+pub fn abi_cache_key(
+    peer: str,
+    endpoint: hydraulics.adb.Endpoint,
+    serial: str,
+) -> Option<str> {
+    if serial == DIRECT_USB_DEFAULT_SERIAL || !is_clean_cache_token(serial) {
+        return .None
+    }
+    if !peer.is_empty() && !is_clean_cache_token(peer) {
+        return .None
+    }
+    if !is_clean_cache_token(endpoint.host) {
+        return .None
+    }
+    let scope = if peer.is_empty() { "local" } else { "peer:$peer" }
+    let raw_key = "${scope.len()}:$scope|${endpoint.host.len()}:${endpoint.host}:${endpoint.port}|${serial.len()}:$serial"
+    let hex = full_sha256_hex(raw_key)
+    let short_hex: view str = hex[0..32]
+    .Some("v2-${short_hex.to_owned()}")
+}
+
+pub enum NativeServerLookup {
+    Use(str)
+    NeedProbe(str)
+}
+
+/// Evaluates whether a cached `(abi, sdk)` entry for `(peer, endpoint, serial)` matches
+/// `jar_bytes`. Returns `.NeedProbe` whenever the entry is missing, unsupported, or does
+/// not match `jar_bytes` so stale cache data never causes blind rejection.
+pub fn evaluate_abi_cache_for_jar(
+    cache_text: str,
+    peer: str,
+    endpoint: hydraulics.adb.Endpoint,
+    serial: str,
+    jar_bytes: [u8],
+    jar_path: str,
+) -> NativeServerLookup {
+    if abi_cache_key(peer, endpoint, serial) is .Some(key) {
+        if lookup_cached_abi_sdk_in_text(cache_text, key) is .Some((cached_abi, cached_sdk)) {
+            if native_server_abi_sdk_supported(cached_abi, cached_sdk)
+                && validate_server_jar_bytes(jar_path, jar_bytes, .Some(cached_abi)) is .Ok(())
+            {
+                return .Use(jar_path.clone())
+            }
+        }
+    }
+    .NeedProbe(jar_path.clone())
+}
+
+pub fn format_shell_command_with_path(remote_jar_path: str, args: [str]) -> str {
+    let out = "CLASSPATH=$remote_jar_path app_process / com.hydraulics.server.Server"
+    for arg in args {
+        out.push(" ")
+        out.push(arg)
+    }
+    out
+}
+
+pub fn apk_install_output_ok(output: str) -> bool {
+    let saw_success = false
+    let saw_exit_zero = false
+    for line in output.lines() {
+        let trimmed = line.trim()
+        if trimmed == "Success" {
+            saw_success = true
+        } else if trimmed == "EXIT:0" {
+            saw_exit_zero = true
+        }
+    }
+    saw_success && saw_exit_zero
+}

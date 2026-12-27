@@ -1,9 +1,17 @@
+SHELL := /usr/bin/env bash
+.SHELLFLAGS := -euo pipefail -c
+
 BLOOD ?= $(HOME)/.blood/bin/blood
 BLOOD_CC ?=
 BLOOD_CPU ?=
 BLOOD_JOBS ?=
 BLOOD_THREADS ?=
-BLOOD_LTO ?= thin
+BLOOD_OPT ?= 2
+BLOOD_LTO ?= off
+BLOOD_DIST_LTO ?= thin
+BASE ?= origin/main
+PLAN ?= 0
+STAMP_DIR := build/stamps
 LLVM_PROFDATA ?=
 PREFIX ?= $(HOME)/.local/bin
 SHARE_DIR ?= $(HOME)/.local/share/hydraulics
@@ -11,24 +19,96 @@ SERVER_JAR ?= build/android/hydraulics-server.jar
 
 BLOOD_BUILD_ENV := $(strip $(if $(BLOOD_CC),BLOOD_CC="$(BLOOD_CC)",) $(if $(BLOOD_CPU),BLOOD_CPU="$(BLOOD_CPU)",) $(if $(BLOOD_JOBS),BLOOD_JOBS="$(BLOOD_JOBS)",) $(if $(BLOOD_THREADS),BLOOD_THREADS="$(BLOOD_THREADS)",))
 
+NON_BLOOD_STAMPS := \
+	$(STAMP_DIR)/check-contracts.stamp \
+	$(STAMP_DIR)/test-wl-csd.stamp \
+	$(STAMP_DIR)/test-png-encode.stamp \
+	$(STAMP_DIR)/test-vk-video-parse.stamp \
+	$(STAMP_DIR)/test-macos-metal.stamp \
+	$(STAMP_DIR)/test-macos-audio.stamp \
+	$(STAMP_DIR)/test-hyd1.stamp \
+	$(STAMP_DIR)/test-java.stamp \
+	$(STAMP_DIR)/test-bench.stamp
+
 .DEFAULT_GOAL := typecheck
-.PHONY: check check-contracts test-c test-wl-csd test-png-encode test-vk-video-parse test-vk-live test-macos-metal test-macos-audio test-hyd1 test-java test-bench typecheck lint test build pgo-build install clean
+.PHONY: \
+	FORCE \
+	hygiene test-scripts fast smoke typecheck lint test test-release check check-non-blood \
+	check-contracts test-c test-wl-csd test-png-encode test-vk-video-parse test-vk-live \
+	test-macos-metal test-macos-audio test-hyd1 test-java test-bench \
+	build-dev build build-dist pgo-build build-pgo install \
+	daemon-start daemon-stop daemon-status pre-push clean
 
-check-contracts:
-	python3 scripts/check-contracts.py
+FORCE:
 
-test-wl-csd:
-	mkdir -p build
-	@if [ "$$(uname -s)" = "Linux" ]; then \
+hygiene:
+	python3 scripts/check-dev-hygiene.py
+
+test-scripts:
+	bash scripts/test-check-tier.sh && python3 scripts/check-dev-hygiene.py --self-test
+
+fast:
+	BLOOD="$(BLOOD)" BASE="$(BASE)" PLAN="$(PLAN)" bash scripts/check-tier.sh fast
+
+smoke:
+	BLOOD="$(BLOOD)" BASE="$(BASE)" PLAN="$(PLAN)" bash scripts/check-tier.sh smoke
+
+typecheck:
+	"$(BLOOD)" check --all-errors
+
+lint:
+	"$(BLOOD)" lint
+
+test:
+	"$(BLOOD)" test --dev
+
+test-release:
+	"$(BLOOD)" test --release --skip-tag sim
+	"$(BLOOD)" test --dev --tag sim
+
+check: hygiene typecheck lint test-scripts check-non-blood test
+
+check-non-blood: $(NON_BLOOD_STAMPS)
+
+check-contracts: $(STAMP_DIR)/check-contracts.stamp
+test-wl-csd: $(STAMP_DIR)/test-wl-csd.stamp
+test-png-encode: $(STAMP_DIR)/test-png-encode.stamp
+test-vk-video-parse: $(STAMP_DIR)/test-vk-video-parse.stamp
+test-macos-metal: $(STAMP_DIR)/test-macos-metal.stamp
+test-macos-audio: $(STAMP_DIR)/test-macos-audio.stamp
+test-c: $(STAMP_DIR)/test-wl-csd.stamp $(STAMP_DIR)/test-png-encode.stamp $(STAMP_DIR)/test-vk-video-parse.stamp $(STAMP_DIR)/test-macos-metal.stamp $(STAMP_DIR)/test-macos-audio.stamp
+test-hyd1: $(STAMP_DIR)/test-hyd1.stamp
+test-java: $(STAMP_DIR)/test-java.stamp
+test-bench: $(STAMP_DIR)/test-bench.stamp
+
+$(STAMP_DIR)/check-contracts.stamp: FORCE
+	@set -euo pipefail; \
+	python3 scripts/check-contracts.py --stamp "$@"
+
+$(STAMP_DIR)/test-wl-csd.stamp: \
+		pkg/media_native/c/tests/test_wl_csd.c \
+		pkg/media_native/c/hydraulics_wl_csd.c \
+		pkg/media_native/c/hydraulics_wl_csd.h \
+		Makefile
+	@set -euo pipefail; \
+	mkdir -p build; \
+	if [ "$$(uname -s)" = "Linux" ]; then \
 		gcc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -fsanitize=address,undefined -Ipkg/media_native/c pkg/media_native/c/tests/test_wl_csd.c pkg/media_native/c/hydraulics_wl_csd.c -o build/test_wl_csd; \
 	else \
 		cc -std=c11 -Wall -Wextra -Werror -Ipkg/media_native/c pkg/media_native/c/tests/test_wl_csd.c pkg/media_native/c/hydraulics_wl_csd.c -o build/test_wl_csd; \
-	fi
-	./build/test_wl_csd
+	fi; \
+	./build/test_wl_csd; \
+	mkdir -p "$(STAMP_DIR)" && touch "$@"
 
-test-png-encode:
-	mkdir -p build
-	@set -e; \
+$(STAMP_DIR)/test-png-encode.stamp: \
+		pkg/media_native/c/tests/test_png_encode.c \
+		pkg/media_native/c/hydraulics_io.c \
+		pkg/media_native/c/hydraulics_io.h \
+		pkg/media_native/c/hydraulics_abi.h \
+		pkg/media_native/c/hydraulics_vk_wl.h \
+		Makefile
+	@set -euo pipefail; \
+	mkdir -p build; \
 	if [ "$$(uname -s)" = "Linux" ]; then \
 		extra_inc=""; \
 		if [ ! -f /usr/include/libavcodec/avcodec.h ] && [ -d pkg/media_native/c/sysroot_inc ]; then \
@@ -40,12 +120,18 @@ test-png-encode:
 		if [ -d /opt/homebrew/include ]; then extra_inc="$$extra_inc -I/opt/homebrew/include"; fi; \
 		if [ -d /usr/local/include ]; then extra_inc="$$extra_inc -I/usr/local/include"; fi; \
 		cc -std=c11 -Wall -Wextra -Werror -pthread -Ipkg/media_native/c $$extra_inc pkg/media_native/c/tests/test_png_encode.c pkg/media_native/c/hydraulics_io.c -o build/test_png_encode; \
-	fi
-	./build/test_png_encode
+	fi; \
+	./build/test_png_encode; \
+	mkdir -p "$(STAMP_DIR)" && touch "$@"
 
-test-vk-video-parse:
-	mkdir -p build
-	@set -e; \
+$(STAMP_DIR)/test-vk-video-parse.stamp: \
+		pkg/media_native/c/tests/test_vk_video_parse.c \
+		pkg/media_native/c/hydraulics_vk_video.c \
+		pkg/media_native/c/hydraulics_vk_video.h \
+		pkg/media_native/c/hydraulics_abi.h \
+		Makefile
+	@set -euo pipefail; \
+	mkdir -p build; \
 	if [ "$$(uname -s)" = "Linux" ]; then \
 		extra_inc=""; \
 		if [ ! -f /usr/include/vulkan/vulkan.h ] && [ -d pkg/media_native/c/sysroot_inc ]; then \
@@ -55,16 +141,17 @@ test-vk-video-parse:
 			-Ipkg/media_native/c $$extra_inc \
 			pkg/media_native/c/tests/test_vk_video_parse.c \
 			pkg/media_native/c/hydraulics_vk_video.c \
-			-o build/test_vk_video_parse && \
+			-o build/test_vk_video_parse; \
 		./build/test_vk_video_parse; \
 	else \
 		cc -std=c11 -Wall -Wextra -Werror -fsyntax-only \
 			-Ipkg/media_native/c pkg/media_native/c/hydraulics_vk_video.c; \
-	fi
+	fi; \
+	mkdir -p "$(STAMP_DIR)" && touch "$@"
 
 test-vk-live:
-	mkdir -p build
-	@set -e; \
+	@set -euo pipefail; \
+	mkdir -p build; \
 	if [ "$$(uname -s)" != "Linux" ]; then \
 		echo "[test-vk-live] skipping: Linux-only Vulkan Video target"; \
 		exit 0; \
@@ -90,7 +177,7 @@ test-vk-live:
 		pkg/media_native/c/protocols/pointer-constraints-unstable-v1-protocol.c \
 		-lwayland-client -lxkbcommon -ldl -lm \
 		-o build/test_vk_live; \
-	layer_env=""; \
+	layer_path=""; \
 	has_layer=0; \
 	for d in $${VK_ADD_LAYER_PATH:-} $${VK_LAYER_PATH:-} /etc/vulkan/explicit_layer.d /usr/share/vulkan/explicit_layer.d; do \
 		[ -n "$$d" ] || continue; \
@@ -115,18 +202,27 @@ test-vk-live:
 		if [ -n "$$so_path" ] && [ -f "$$so_path" ]; then \
 			mkdir -p build/vk-layers; \
 			printf '{\n  "file_format_version": "1.2.0",\n  "layer": {\n    "name": "VK_LAYER_KHRONOS_validation",\n    "type": "GLOBAL",\n    "library_path": "%s",\n    "api_version": "1.3.280",\n    "implementation_version": "1",\n    "description": "Khronos Validation Layer"\n  }\n}\n' "$$so_path" > build/vk-layers/VkLayer_khronos_validation.json; \
-			layer_env="VK_ADD_LAYER_PATH=$(CURDIR)/build/vk-layers"; \
+			layer_path="$(CURDIR)/build/vk-layers"; \
 			echo "[test-vk-live] using validation layer SO: $$so_path"; \
 		else \
 			echo "[test-vk-live] error: VK_LAYER_KHRONOS_validation manifest/library not found" >&2; \
 			exit 1; \
 		fi; \
 	fi; \
-	env $$layer_env HYD_VK_REQUIRE_VALIDATION=1 ./build/test_vk_live
+	if [ -n "$$layer_path" ]; then \
+		VK_ADD_LAYER_PATH="$$layer_path" HYD_VK_REQUIRE_VALIDATION=1 ./build/test_vk_live; \
+	else \
+		HYD_VK_REQUIRE_VALIDATION=1 ./build/test_vk_live; \
+	fi
 
-test-macos-audio:
-	mkdir -p build
-	@set -e; \
+$(STAMP_DIR)/test-macos-audio.stamp: \
+		pkg/media_native/c/tests/test_macos_audio.c \
+		pkg/media_native/c/hydraulics_audio.c \
+		pkg/media_native/c/hydraulics_audio.h \
+		pkg/media_native/c/hydraulics_abi.h \
+		Makefile
+	@set -euo pipefail; \
+	mkdir -p build; \
 	if [ "$$(uname -s)" = "Darwin" ]; then \
 		extra_inc=""; \
 		if [ -d /opt/homebrew/include ]; then extra_inc="$$extra_inc -I/opt/homebrew/include"; fi; \
@@ -135,7 +231,7 @@ test-macos-audio:
 			pkg/media_native/c/tests/test_macos_audio.c \
 			pkg/media_native/c/hydraulics_audio.c \
 			-framework AudioToolbox -framework CoreAudio -lm \
-			-o build/test_macos_audio && \
+			-o build/test_macos_audio; \
 		./build/test_macos_audio; \
 	else \
 		extra_inc=""; \
@@ -145,29 +241,43 @@ test-macos-audio:
 		gcc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -fsyntax-only \
 			-Ipkg/media_native/c -I/usr/include/pipewire-0.3 -I/usr/include/spa-0.2 $$extra_inc \
 			pkg/media_native/c/hydraulics_audio.c pkg/media_native/c/tests/test_macos_audio.c; \
-	fi
+	fi; \
+	mkdir -p "$(STAMP_DIR)" && touch "$@"
 
-test-macos-metal:
-	mkdir -p build
-	@if [ "$$(uname -s)" = "Darwin" ]; then \
+$(STAMP_DIR)/test-macos-metal.stamp: \
+		pkg/media_native/c/tests/test_macos_metal.m \
+		pkg/media_native/c/hydraulics_macos_metal.m \
+		pkg/media_native/c/hydraulics_macos_metal.h \
+		pkg/media_native/c/hydraulics_macos_metal_stub.c \
+		pkg/media_native/c/hydraulics_abi.h \
+		Makefile
+	@set -euo pipefail; \
+	mkdir -p build; \
+	if [ "$$(uname -s)" = "Darwin" ]; then \
 		clang -std=c11 -DHYD_TESTING -Wall -Wextra -Werror -Ipkg/media_native/c \
 			pkg/media_native/c/tests/test_macos_metal.m \
 			pkg/media_native/c/hydraulics_macos_metal.m \
 			-framework Cocoa -framework Metal -framework QuartzCore \
 			-framework VideoToolbox -framework CoreMedia -framework CoreVideo \
 			-framework IOSurface \
-			-o build/test_macos_metal && \
+			-o build/test_macos_metal; \
 		./build/test_macos_metal; \
 	else \
 		gcc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -fsyntax-only \
 			-Ipkg/media_native/c pkg/media_native/c/hydraulics_macos_metal_stub.c; \
-	fi
+	fi; \
+	mkdir -p "$(STAMP_DIR)" && touch "$@"
 
-test-c: test-wl-csd test-png-encode test-vk-video-parse test-macos-metal test-macos-audio
-
-test-hyd1:
-	mkdir -p build
-	@if [ "$$(uname -s)" = "Linux" ]; then \
+$(STAMP_DIR)/test-hyd1.stamp: \
+		android/server/c/tests/test_hyd_hyd1.c \
+		android/server/c/hyd_hyd1.c \
+		android/server/c/hyd_hyd1.h \
+		android/server/c/hyd_android_sys.c \
+		android/server/c/hyd_android_sys.h \
+		Makefile
+	@set -euo pipefail; \
+	mkdir -p build; \
+	if [ "$$(uname -s)" = "Linux" ]; then \
 		gcc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -fsanitize=address,undefined -pthread \
 			-Iandroid/server/c \
 			android/server/c/tests/test_hyd_hyd1.c \
@@ -181,42 +291,58 @@ test-hyd1:
 			android/server/c/hyd_hyd1.c \
 			android/server/c/hyd_android_sys.c \
 			-o build/test_hyd_hyd1; \
-	fi
-	./build/test_hyd_hyd1
+	fi; \
+	./build/test_hyd_hyd1; \
+	mkdir -p "$(STAMP_DIR)" && touch "$@"
 
-test-bench:
-	python3 harness/benchmarks/test_bench_v2_rpc.py
+$(STAMP_DIR)/test-bench.stamp: \
+		harness/benchmarks/test_bench_v2_rpc.py \
+		harness/benchmarks/bench_v2_rpc.py \
+		Makefile
+	@set -euo pipefail; \
+	python3 harness/benchmarks/test_bench_v2_rpc.py; \
+	mkdir -p "$(STAMP_DIR)" && touch "$@"
 
-test-java:
-	@if javac -version >/dev/null 2>&1 && java -version >/dev/null 2>&1; then \
+$(STAMP_DIR)/test-java.stamp: \
+		android/java-shim/src/com/hydraulics/server/ShimLogic.java \
+		android/java-shim/tests/ShimUnitTests.java \
+		Makefile
+	@set -euo pipefail; \
+	if javac -version >/dev/null 2>&1 && java -version >/dev/null 2>&1; then \
 		tmp_dir="$$(mktemp -d)"; \
 		trap 'rm -rf "$$tmp_dir"' EXIT; \
 		javac -Xlint:all -Werror -d "$$tmp_dir" \
 			android/java-shim/src/com/hydraulics/server/ShimLogic.java \
-			android/java-shim/tests/ShimUnitTests.java && \
-		java -cp "$$tmp_dir" ShimUnitTests; \
+			android/java-shim/tests/ShimUnitTests.java; \
+		if command -v timeout >/dev/null 2>&1; then \
+			timeout 60 java -cp "$$tmp_dir" ShimUnitTests; \
+		elif command -v gtimeout >/dev/null 2>&1; then \
+			gtimeout 60 java -cp "$$tmp_dir" ShimUnitTests; \
+		else \
+			python3 -c 'import subprocess, sys; sys.exit(subprocess.run(sys.argv[1:], timeout=60).returncode)' java -cp "$$tmp_dir" ShimUnitTests; \
+		fi; \
+		mkdir -p "$(STAMP_DIR)" && touch "$@"; \
 	else \
 		echo "[test-java] skipping: javac/java not available"; \
 	fi
 
-typecheck:
-	"$(BLOOD)" check --all-errors
-
-lint:
-	"$(BLOOD)" lint
-
-test:
-	"$(BLOOD)" test
-
-check: check-contracts test-c test-hyd1 test-java test-bench typecheck lint test
+build-dev:
+	mkdir -p build
+	$(if $(BLOOD_BUILD_ENV),$(BLOOD_BUILD_ENV) ,)"$(BLOOD)" build --dev hydraulics.main -o build/hydraulics
 
 build:
 	mkdir -p build
-	$(if $(BLOOD_BUILD_ENV),$(BLOOD_BUILD_ENV) ,)"$(BLOOD)" build --release --opt 3 --lto "$(BLOOD_LTO)" hydraulics.main -o build/hydraulics
+	$(if $(BLOOD_BUILD_ENV),$(BLOOD_BUILD_ENV) ,)"$(BLOOD)" build --release --opt "$(BLOOD_OPT)" --lto "$(BLOOD_LTO)" hydraulics.main -o build/hydraulics
+
+build-dist:
+	mkdir -p build
+	$(if $(BLOOD_BUILD_ENV),$(BLOOD_BUILD_ENV) ,)"$(BLOOD)" build --release --opt 3 --lto thin hydraulics.main -o build/hydraulics
+
+build-pgo: pgo-build
 
 pgo-build:
-	mkdir -p build
-	@set -eu; \
+	@set -euo pipefail; \
+	mkdir -p build; \
 	pgo_dir=""; \
 	pgo_gen=""; \
 	profraw_dir=""; \
@@ -407,7 +533,7 @@ pgo-build:
 		exit 1; \
 	fi; \
 	echo "[pgo-build] Stage 1: building instrumented binary with $$cc_bin and $$profdata"; \
-	$(if $(BLOOD_BUILD_ENV),$(BLOOD_BUILD_ENV) ,)BLOOD_CC="$$cc_bin" "$(BLOOD)" build --release --opt 3 --lto "$(BLOOD_LTO)" --pgo "generate=$$profraw_dir" hydraulics.main -o "$$pgo_gen"; \
+	$(if $(BLOOD_BUILD_ENV),$(BLOOD_BUILD_ENV) ,)BLOOD_CC="$$cc_bin" "$(BLOOD)" build --release --opt 3 --lto "$(BLOOD_DIST_LTO)" --pgo "generate=$$profraw_dir" hydraulics.main -o "$$pgo_gen"; \
 	echo "[pgo-build] Stage 2: running isolated offline PGO training workload"; \
 	printf '%s\n' '{"steps":[{"op":"wait","mode":"idle","quiet_ms":150},{"op":"ui"},{"op":"semantic","action":"tap","selector":{"role":"button","text":"Continue"}},{"op":"semantic","action":"fill","selector":{"resource_id":"com.example.settings:id/search","enabled":true},"value":"display"},{"op":"key","key":"enter"},{"op":"shot","format":"webp","quality":80}]}' >"$$pgo_dir/valid-batch.json"; \
 	printf '%s\n' '{"version":1,"name":"pgo_train_flow","steps":[{"op":"launch","package":"com.example.settings","force_stop":true},{"op":"wait_for","activity":"MainActivity","timeout_ms":3000},{"op":"wait_idle","quiet_ms":200},{"op":"fill","selector":{"resource_id":"com.example.settings:id/search","enabled":true},"value":"display","clear":true},{"op":"scroll_to","selector":{"text_contains":"Brightness","clickable":true},"direction":"down","max_scrolls":4},{"op":"tap","selector":{"role":"button","text":"Display","index":0}},{"op":"long_press","selector":{"content_desc":"Night Light"},"duration_ms":750},{"op":"key","key":"enter"},{"op":"open","url":"https://example.com/settings/display"},{"op":"wait_for","selector":{"role":"heading","text":"Display"},"timeout_ms":2000},{"op":"assert_present","selector":{"resource_id":"com.example.settings:id/brightness_slider"},"timeout_ms":1500},{"op":"assert_gone","selector":{"role":"progress","text":"Loading"},"timeout_ms":1000}]}' >"$$pgo_dir/valid-flow.json"; \
@@ -483,20 +609,21 @@ pgo-build:
 		exit 1; \
 	fi; \
 	echo "[pgo-build] Stage 4: building profile-guided binary build/hydraulics-pgo"; \
-	$(if $(BLOOD_BUILD_ENV),$(BLOOD_BUILD_ENV) ,)BLOOD_CC="$$cc_bin" "$(BLOOD)" build --release --opt 3 --lto "$(BLOOD_LTO)" --pgo "use=$$pgo_dir/merged.profdata" hydraulics.main -o build/hydraulics-pgo; \
+	$(if $(BLOOD_BUILD_ENV),$(BLOOD_BUILD_ENV) ,)BLOOD_CC="$$cc_bin" "$(BLOOD)" build --release --opt 3 --lto "$(BLOOD_DIST_LTO)" --pgo "use=$$pgo_dir/merged.profdata" hydraulics.main -o build/hydraulics-pgo; \
 	./build/hydraulics-pgo --version >/dev/null; \
 	bin_bytes="$$(wc -c <build/hydraulics-pgo | tr -d ' ')"; \
 	echo "[pgo-build] built build/hydraulics-pgo ($${bin_bytes} bytes, $${profraw_count} profraw file(s))"
 
-install: build
-	@if [ ! -f "$(SERVER_JAR)" ]; then \
+install: build-dist
+	@set -euo pipefail; \
+	if [ ! -f "$(SERVER_JAR)" ]; then \
 		sdk_root="$${ANDROID_HOME:-$${ANDROID_SDK_ROOT:-$$HOME/Android/Sdk}}"; \
 		has_platform=0; has_d8=0; has_zipalign=0; has_ndk=0; \
-		for f in "$$sdk_root"/platforms/android-*/android.jar; do [ -f "$$f" ] && has_platform=1 && break; done; \
-		for f in "$$sdk_root"/build-tools/*/d8; do [ -x "$$f" ] && has_d8=1 && break; done; \
-		for f in "$$sdk_root"/build-tools/*/zipalign; do [ -x "$$f" ] && has_zipalign=1 && break; done; \
+		for f in "$$sdk_root"/platforms/android-*/android.jar; do if [ -f "$$f" ]; then has_platform=1; break; fi; done; \
+		for f in "$$sdk_root"/build-tools/*/d8; do if [ -x "$$f" ]; then has_d8=1; break; fi; done; \
+		for f in "$$sdk_root"/build-tools/*/zipalign; do if [ -x "$$f" ]; then has_zipalign=1; break; fi; done; \
 		if [ -n "$${ANDROID_NDK_HOME:-}" ] && [ -d "$${ANDROID_NDK_HOME}" ]; then has_ndk=1; fi; \
-		for d in "$$sdk_root"/ndk/*; do [ -d "$$d" ] && has_ndk=1 && break; done; \
+		for d in "$$sdk_root"/ndk/*; do if [ -d "$$d" ]; then has_ndk=1; break; fi; done; \
 		if [ "$(SERVER_JAR)" = "build/android/hydraulics-server.jar" ] && command -v javac >/dev/null 2>&1 && command -v zip >/dev/null 2>&1 && [ "$$has_platform" -eq 1 ] && [ "$$has_d8" -eq 1 ] && [ "$$has_zipalign" -eq 1 ] && [ "$$has_ndk" -eq 1 ]; then \
 			echo "[install] Building $(SERVER_JAR) via ./scripts/build-android-server.sh..."; \
 			./scripts/build-android-server.sh; \
@@ -504,18 +631,18 @@ install: build
 			echo "missing $(SERVER_JAR): run ./scripts/build-android-server.sh (requires JDK 17+, Android SDK platform-35/build-tools 35.0.0, NDK 29) or pass SERVER_JAR=/path/to/hydraulics-server.jar" >&2; \
 			exit 1; \
 		fi; \
-	fi
-	@if [ ! -f "$(SERVER_JAR)" ]; then \
+	fi; \
+	if [ ! -f "$(SERVER_JAR)" ]; then \
 		echo "missing $(SERVER_JAR): run ./scripts/build-android-server.sh (requires JDK 17+, Android SDK platform-35/build-tools 35.0.0, NDK 29) or pass SERVER_JAR=/path/to/hydraulics-server.jar" >&2; \
 		exit 1; \
-	fi
-	mkdir -p "$(PREFIX)" "$(SHARE_DIR)"
-	install -m 755 build/hydraulics "$(PREFIX)/hydraulics"
-	install -m 644 "$(SERVER_JAR)" "$(SHARE_DIR)/hydraulics-server.jar"
-	@if [ -f docs/assets/icon.png ]; then \
+	fi; \
+	mkdir -p "$(PREFIX)" "$(SHARE_DIR)"; \
+	install -m 755 build/hydraulics "$(PREFIX)/hydraulics"; \
+	install -m 644 "$(SERVER_JAR)" "$(SHARE_DIR)/hydraulics-server.jar"; \
+	if [ -f docs/assets/icon.png ]; then \
 		install -m 644 docs/assets/icon.png "$(SHARE_DIR)/icon.png"; \
-	fi
-	@if [ "$$(uname -s)" = "Linux" ]; then \
+	fi; \
+	if [ "$$(uname -s)" = "Linux" ]; then \
 		mkdir -p "$(HOME)/.local/share/icons/hicolor/scalable/apps" "$(HOME)/.local/share/icons/hicolor/256x256/apps" "$(HOME)/.local/share/applications"; \
 		if [ -f docs/assets/icon.svg ]; then \
 			install -m 644 docs/assets/icon.svg "$(HOME)/.local/share/icons/hicolor/scalable/apps/hydraulics.svg"; \
@@ -526,5 +653,17 @@ install: build
 		printf '[Desktop Entry]\nType=Application\nName=Hydraulics\nComment=Low-latency Android screen mirroring\nExec=%s/hydraulics\nIcon=hydraulics\nStartupWMClass=hydraulics\nCategories=Utility;\nNoDisplay=true\n' "$(PREFIX)" > "$(HOME)/.local/share/applications/hydraulics.desktop"; \
 	fi
 
+daemon-start:
+	"$(BLOOD)" daemon start
+
+daemon-stop:
+	"$(BLOOD)" daemon stop
+
+daemon-status:
+	"$(BLOOD)" daemon status
+
+pre-push: hygiene typecheck lint test-scripts check-non-blood test-release build-dist
+
 clean:
-	rm -f build/hydraulics build/hydraulics-pgo build/test_wl_csd build/test_png_encode build/test_vk_video_parse build/test_macos_metal build/test_macos_audio build/test_hyd_hyd1
+	rm -f build/hydraulics build/hydraulics-pgo build/test_wl_csd build/test_png_encode build/test_vk_video_parse build/test_vk_live build/test_macos_metal build/test_macos_audio build/test_hyd_hyd1
+	rm -rf "$(STAMP_DIR)"

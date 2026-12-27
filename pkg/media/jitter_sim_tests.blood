@@ -469,6 +469,9 @@ test "WAV header encoding and patching allocate zero heap bytes and validate lay
     assert patch_wav_result(mut hdr, WAV_MAX_DATA_BYTES.to_u64() + 4) is .Err(.PayloadTooLarge(_))
 }
 
+@tag("slow")
+@tag("uncached")
+@tag("sim")
 test "adaptive jitter simulation: Clean USB pins extra delay at zero with zero drops" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.tasks.Tasks.Deterministic } {
         let arrivals = simulate_link_trace(.CleanUsb, 101u64)?
@@ -526,12 +529,18 @@ priv fn assert_congested_burst_seed(seed: u64)
     assert s50.mean_buffer_us == 50_000
 }
 
+@tag("slow")
+@tag("uncached")
+@tag("sim")
 test "adaptive jitter simulation: Home Wi-Fi dominates Pareto frontier vs static 0ms and 50ms" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.tasks.Tasks.Deterministic } {
         assert_home_wifi_seed(202u64)?
     }
 }
 
+@tag("slow")
+@tag("uncached")
+@tag("sim")
 test "adaptive jitter simulation: Home Wi-Fi stays Pareto-dominant across seeds 203-204" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.tasks.Tasks.Deterministic } {
         assert_home_wifi_seed(203u64)?
@@ -539,6 +548,9 @@ test "adaptive jitter simulation: Home Wi-Fi stays Pareto-dominant across seeds 
     }
 }
 
+@tag("slow")
+@tag("uncached")
+@tag("sim")
 test "adaptive jitter simulation: Home Wi-Fi stays Pareto-dominant across seeds 205-206" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.tasks.Tasks.Deterministic } {
         assert_home_wifi_seed(205u64)?
@@ -546,12 +558,18 @@ test "adaptive jitter simulation: Home Wi-Fi stays Pareto-dominant across seeds 
     }
 }
 
+@tag("slow")
+@tag("uncached")
+@tag("sim")
 test "adaptive jitter simulation: Congested burst expands rapidly then recovers cleanly to zero" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.tasks.Tasks.Deterministic } {
         assert_congested_burst_seed(303u64)?
     }
 }
 
+@tag("slow")
+@tag("uncached")
+@tag("sim")
 test "adaptive jitter simulation: Congested burst recovers cleanly across seeds 304-305" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.tasks.Tasks.Deterministic } {
         assert_congested_burst_seed(304u64)?
@@ -559,6 +577,9 @@ test "adaptive jitter simulation: Congested burst recovers cleanly across seeds 
     }
 }
 
+@tag("slow")
+@tag("uncached")
+@tag("sim")
 test "adaptive jitter simulation: Congested burst recovers cleanly across seeds 306-307" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.tasks.Tasks.Deterministic } {
         assert_congested_burst_seed(306u64)?
@@ -566,6 +587,9 @@ test "adaptive jitter simulation: Congested burst recovers cleanly across seeds 
     }
 }
 
+@tag("slow")
+@tag("uncached")
+@tag("sim")
 test "adaptive jitter simulation: Clean USB pins extra delay at zero across seeds" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.tasks.Tasks.Deterministic } {
         for seed in 102u64..=105u64 {
@@ -623,6 +647,7 @@ test "AdaptiveJitter caps single stalls and tracks permanent baseline shifts and
     }
 }
 
+@tag("fuzz")
 test "AdaptiveJitter stays bounded and trap-free across extreme inter-arrival bursts" (seed: u64) {
     verify.property(verify.TrialOptions { name: "adaptive_jitter_bounds", seed, trials: 512 }) { mut t =>
         let floor_kind = t.uint_span(0, 3)

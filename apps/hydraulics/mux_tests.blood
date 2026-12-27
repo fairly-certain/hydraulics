@@ -255,10 +255,22 @@ priv fn mux_client_ttl_scenario(
         let _ = mux_send_raw_net(sock_path, hydraulics.client.encode_mux_request(.Shutdown))
         return .Err("expected fresh conn on r1")
     }
-    std.sys.Clock.sleep(std.time.millis(1_200))
-    let st_raw = mux_send_raw_net(sock_path, hydraulics.client.encode_mux_request(.Status))?
-    let st = hydraulics.client.decode_mux_status(st_raw)?
-    if !st.connections.is_empty() {
+    std.sys.Clock.sleep(std.time.millis(60))
+    let poll_dl = std.sys.Clock.now().saturating_add(500_000_000)
+    let evicted = false
+    loop {
+        let st_raw = mux_send_raw_net(sock_path, hydraulics.client.encode_mux_request(.Status))?
+        let st = hydraulics.client.decode_mux_status(st_raw)?
+        if st.connections.is_empty() {
+            evicted = true
+            break
+        }
+        if std.sys.Clock.now() >= poll_dl {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    if !evicted {
         let _ = mux_send_raw_net(sock_path, hydraulics.client.encode_mux_request(.Shutdown))
         return .Err("expected idle conn evicted")
     }
@@ -567,8 +579,8 @@ test "mux loopback evicts idle connection after TTL and reconnects cleanly" {
             }
             let rc = run_mux_serve_with_backend(
                 sock_path,
-                1_000,
-                1_000,
+                50,
+                50,
                 "",
                 no_sig,
                 .TcpLoopback { port: hyd_port, token_hex: tok_hex.clone(), jar_sha256: sha.clone() },
@@ -995,11 +1007,11 @@ test "B3 mux isolates pooled connections by adb_endpoint and invalidates JAR cac
         assert handshakes.load(.Acquire) == 2
         assert rpc_count.load(.Acquire) == 3
 
-        assert parse_mux_adb_endpoint("127.0.0.1:5037") == .Ok(hydraulics.adb.Endpoint { host: "127.0.0.1", port: 5037 })
-        assert parse_mux_adb_endpoint("[::1]:5038") == .Ok(hydraulics.adb.Endpoint { host: "::1", port: 5038 })
-        assert parse_mux_adb_endpoint("bad") is .Err(_)
-        assert parse_mux_adb_endpoint("127.0.0.1:0") is .Err(_)
-        assert parse_mux_adb_endpoint("127.0.0.1:70000") is .Err(_)
+        assert hydraulics.host.parse_mux_adb_endpoint("127.0.0.1:5037") == .Ok(hydraulics.adb.Endpoint { host: "127.0.0.1", port: 5037 })
+        assert hydraulics.host.parse_mux_adb_endpoint("[::1]:5038") == .Ok(hydraulics.adb.Endpoint { host: "::1", port: 5038 })
+        assert hydraulics.host.parse_mux_adb_endpoint("bad") is .Err(_)
+        assert hydraulics.host.parse_mux_adb_endpoint("127.0.0.1:0") is .Err(_)
+        assert hydraulics.host.parse_mux_adb_endpoint("127.0.0.1:70000") is .Err(_)
 
         let dex_v1: [u8; 4] = [0x64, 0x65, 0x78, 0x0a]
         let dex_v2: [u8; 10] = [0x64, 0x65, 0x78, 0x0a, 0x30, 0x33, 0x35, 0x00, 0x01, 0x02]
@@ -1059,7 +1071,7 @@ test "B3 mux isolates pooled connections by adb_endpoint and invalidates JAR cac
             }
         }
         assert sha1 != sha2
-        assert sha2 == full_sha256_hex(v2_bytes.view_of())
+        assert sha2 == hydraulics.host.full_sha256_hex(v2_bytes.view_of())
 
         let alt_jar_path = "$dir/alt-server.jar"
         defer {
@@ -1271,14 +1283,6 @@ test "mux loopback routes opcodes 16-18, reconnects pre-dispatch, and never repl
     }
 }
 
-test "M3 compute_mux_wait_ms bounds slack <= 3000ms and matches server cap" {
-    assert MUX_CONNECT_SLACK_MS <= 3_000
-    assert compute_mux_wait_ms(0, 0) == 10_000 + MUX_CONNECT_SLACK_MS
-    assert compute_mux_wait_ms(5_000, 10_000) == 10_000 + MUX_CONNECT_SLACK_MS
-    assert compute_mux_wait_ms(10_000, 15_000) == 15_000 + MUX_CONNECT_SLACK_MS
-    assert compute_mux_wait_ms(65_000, 70_000) == 70_000 + MUX_CONNECT_SLACK_MS
-    assert compute_mux_wait_ms(999_999, 999_999) == MUX_MAX_RPC_TIMEOUT_MS + MUX_CONNECT_SLACK_MS
-}
 
 priv fn fake_hyd1_hold_until_eof(
     listener: std.os.Fd,
@@ -1671,9 +1675,9 @@ priv fn hold_unix_conn_until_release(
 }
 
 test "B4 mux deadline wait never adds slack beyond caller absolute deadline" {
-    assert compute_mux_deadline_wait_ns(1_000_000_000, 1_100_000_000, 5_000, 10_000) == .Some(100_000_000)
-    assert compute_mux_deadline_wait_ns(1_000_000_000, 1_000_000_000, 5_000, 10_000) is .None
-    assert compute_mux_deadline_wait_ns(2_000_000_000, 1_100_000_000, 5_000, 10_000) is .None
+    assert hydraulics.host.compute_mux_deadline_wait_ns(1_000_000_000, 1_100_000_000, 5_000, 10_000) == .Some(100_000_000)
+    assert hydraulics.host.compute_mux_deadline_wait_ns(1_000_000_000, 1_000_000_000, 5_000, 10_000) is .None
+    assert hydraulics.host.compute_mux_deadline_wait_ns(2_000_000_000, 1_100_000_000, 5_000, 10_000) is .None
 
     provide { std.sys.Host, std.tasks.PoolTasks, hydraulics.media.native.IoSinkSys } {
         let pid = std.os.current_pid()
@@ -2501,13 +2505,13 @@ priv fn mock_mirror_inline_snap_server(
                 if s.contains("\"stats\"") {
                     "{\"ok\":true,\"width\":2,\"height\":2,\"adb_endpoint\":\"127.0.0.1:5037\",\"direct_usb\":false,\"display_id\":0,\"capture_source\":\"display\",\"cropped\":false,\"transformed\":false,\"native_width\":2,\"native_height\":2,\"last_frame_ms\":5000,\"frame_seq\":3,\"last_input_ms\":0}\n"
                 } else if s.contains("\"inline\":true") && s.contains("\"format\":\"png\"") {
-                    format_ipc_snapshot_inline_json(
+                    hydraulics.host.format_ipc_snapshot_inline_json(
                         2,
                         2,
                         "png",
                         png_len,
                         1,
-                        IpcSnapshotFlags { cropped: false, annotated: false },
+                        hydraulics.host.IpcSnapshotFlags { cropped: false, annotated: false },
                         png_b64,
                     )
                 } else {
@@ -2675,32 +2679,6 @@ test "phase 4 mux serves HYD1_RPC_SNAPSHOT from live mirror inline IPC with 0 An
     }
 }
 
-test "wave 4 B4 direct-USB pooling rejects ambiguity, sentinel serial, and forwards ANDROID_SERIAL" {
-    let opts_empty = hydraulics.core.Options.default()
-    assert resolve_caller_mux_serial(opts_empty, .Some("USB99")) == "USB99"
-    assert resolve_caller_mux_serial(opts_empty, .None) == ""
-    let opts_explicit = hydraulics.core.Options.default()
-    opts_explicit.serial = .Some("USB01")
-    assert resolve_caller_mux_serial(opts_explicit, .Some("USB99")) == "USB01"
-    let opts_usb_sel = hydraulics.core.Options.default()
-    opts_usb_sel.select_usb = true
-    assert resolve_caller_mux_serial(opts_usb_sel, .Some("USB99")) == ""
-    let opts_tcp_sel = hydraulics.core.Options.default()
-    opts_tcp_sel.select_tcpip = true
-    assert resolve_caller_mux_serial(opts_tcp_sel, .Some("USB99")) == ""
-
-    // >1 attached USB handset rejects unqualified reuse even when 1 bridge is already pooled.
-    assert check_direct_usb_pool_reuse_policy("", .Ok(2), ["USB1"]) is .Err(_)
-    assert check_direct_usb_pool_reuse_policy("", .Ok(0), ["USB1"]) is .Err(_)
-    assert check_direct_usb_pool_reuse_policy("", .Err("usb error"), ["USB1"]) is .Err(_)
-    assert check_direct_usb_pool_reuse_policy("", .Ok(1), ["direct-usb"]) is .Err(_)
-    assert check_direct_usb_pool_reuse_policy("", .Ok(1), ["USB1", "USB2"]) is .Err(_)
-    assert check_direct_usb_pool_reuse_policy("", .Ok(1), ["USB1"]) == .Ok(.Some("USB1"))
-    assert check_direct_usb_pool_reuse_policy("", .Ok(1), []) == .Ok(.None)
-    assert check_direct_usb_pool_reuse_policy("direct-usb", .Ok(1), ["direct-usb"]) is .Err(_)
-    assert check_direct_usb_pool_reuse_policy("USB2", .Ok(2), ["USB1"]) == .Ok(.None)
-    assert check_direct_usb_pool_reuse_policy("USB1", .Ok(2), ["USB1"]) == .Ok(.Some("USB1"))
-}
 
 test "wave 4 B5 close_hub_admission unblocks late AddSub and wait_hub_install_ack promptly" {
     provide { std.sys.Host } {
@@ -2948,8 +2926,8 @@ test "wave 4 B9 active leases block eviction and 1->0 release resets last_used_n
 test "wave 4 M3-host and N2 upstream union shrink carries dropped_base and pre-serialises eviction" {
     provide { std.sys.Host } {
         // N2: imminent eviction counted before JSON serialisation.
-        assert compute_outgoing_event_dropped(5, 2, false) == 7
-        assert compute_outgoing_event_dropped(5, 2, true) == 8
+        assert hydraulics.host.compute_outgoing_event_dropped(5, 2, false) == 7
+        assert hydraulics.host.compute_outgoing_event_dropped(5, 2, true) == 8
 
         let hub_poller = std.sys.Poll.open()?
         defer { let _ = try std.sys.Poll.close(mut hub_poller) }
@@ -3248,10 +3226,10 @@ test "wave 4 M7 open_event_upstream_hyd1 rejects mismatched stream_id on RPC_RES
 
 test "cradle M6 probe_mux_doctor_info_with_opt skips mux.sock when no_mux or HYDRAULICS_NO_MUX=1" {
     provide { std.sys.Host, hydraulics.media.native.IoSinkSys } {
-        assert !is_mux_disabled_opt(false, .None)
-        assert !is_mux_disabled_opt(false, .Some("0"))
-        assert is_mux_disabled_opt(true, .None)
-        assert is_mux_disabled_opt(false, .Some("1"))
+        assert !hydraulics.host.is_mux_disabled_opt(false, .None)
+        assert !hydraulics.host.is_mux_disabled_opt(false, .Some("0"))
+        assert hydraulics.host.is_mux_disabled_opt(true, .None)
+        assert hydraulics.host.is_mux_disabled_opt(false, .Some("1"))
 
         let pid = std.os.current_pid()
         let nonce = std.sys.Clock.now() & 0xffff_ffff

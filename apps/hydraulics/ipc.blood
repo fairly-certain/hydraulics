@@ -6,268 +6,15 @@ pub const TOK_IPC_REPLY_BASE: u64 = 100
 const MAX_PENDING_IPC_REPLIES: u64 = 8
 const IPC_BACKLOG: i32 = 8
 const IPC_MAX_CMD_BYTES: u64 = 65_536
-const IPC_MAX_SOM_BOXES: u64 = 256
-const IPC_MAX_SOM_LABEL_BYTES: u64 = 32
 pub const IPC_MAX_SUBSCRIBERS: u64 = 4
 pub const IPC_CLIENT_IDLE_TIMEOUT_NS: u64 = 500_000_000
 pub const IPC_CLIENT_TOTAL_TIMEOUT_NS: u64 = 2_000_000_000
-const MAX_ACTIVATION_TOKEN_BYTES: u64 = 256
-const IPC_MAX_PATH_BYTES: u64 = 4_096
-const IPC_MAX_URL_BYTES: u64 = 4_096
-const IPC_MAX_TIMELINE_EVENT_BYTES: u64 = 64
-const IPC_MAX_TIMELINE_DETAIL_BYTES: u64 = 256
-const IPC_MAX_TOP_LEVEL_KEYS: u64 = 32
-const IPC_MIN_BITRATE_BPS: u64 = 100_000
-const IPC_MAX_BITRATE_BPS: u64 = 100_000_000
 const IPC_MAX_DIM: u32 = 16_384
 const FOCUS_TIMEOUT_NS: u64 = 1_500_000_000
 const ASYNC_IPC_REPLY_TIMEOUT_NS: u64 = 500_000_000
 const TOK_FOCUS: u64 = 1
 const TOK_ASYNC_REPLY: u64 = 1
-const OPEN_URL_REASON_MAX_BYTES: u64 = 200
 
-/// Validates a compositor activation token (`XDG_ACTIVATION_TOKEN` / `DESKTOP_STARTUP_ID`):
-/// non-empty, at most 256 bytes, printable non-whitespace ASCII (`0x21..=0x7e`).
-pub fn is_valid_activation_token(tok: str) -> bool {
-    let n = tok.len()
-    if n == 0 || n > MAX_ACTIVATION_TOKEN_BYTES {
-        return false
-    }
-    for i in 0..n {
-        let b = tok.byte(i)
-        if b < 0x21 || b > 0x7e {
-            return false
-        }
-    }
-    true
-}
-
-priv fn has_no_nul(s: str) -> bool {
-    for i in 0..s.len() {
-        if s.byte(i) == 0 {
-            return false
-        }
-    }
-    true
-}
-
-priv fn has_no_ctrl_chars(s: str) -> bool {
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b < 0x20 || b == 0x7f {
-            return false
-        }
-    }
-    true
-}
-
-pub fn is_valid_ipc_url(url: str) -> bool {
-    let n = url.len()
-    n > 0 && n <= IPC_MAX_URL_BYTES && has_no_ctrl_chars(url)
-}
-
-/// Strips everything from the first `'?'` or `'#'` onward, appending `"?<redacted>"`
-/// or `"#<redacted>"` so query tokens, secrets, and fragments never appear in logs.
-pub fn redact_url_for_log(url: str) -> str {
-    for i in 0..url.len() {
-        let b = url.byte(i)
-        if b == '?' {
-            let prefix: view str = url[0..i]
-            return "${prefix}?<redacted>"
-        }
-        if b == '#' {
-            let prefix: view str = url[0..i]
-            return "${prefix}#<redacted>"
-        }
-    }
-    url.clone()
-}
-
-priv fn truncate_utf8(s: str, max_bytes: u64) -> str {
-    if s.len() <= max_bytes {
-        return s.clone()
-    }
-    let end = s.floor_char_boundary(max_bytes)
-    let prefix: view str = s[0..end]
-    prefix.to_owned()
-}
-
-/// Validates Android `am start` shell output for `open_url`.
-/// Requires an exact `EXIT:0` marker line and rejects known `am start` failure strings
-/// even when Android exits with status 0.
-/// Redacts query (`?...`) and fragment (`#...`) tails from any URI embedded inside
-/// diagnostic lines (e.g. Android `am start` Intent error output) so tokens/secrets
-/// echoed back by Android never leak into host logs or IPC error strings.
-pub fn redact_embedded_urls(text: str) -> str {
-    let n = text.len()
-    let out = std.bytes.Bytes.with_capacity(n)
-    let i: u64 = 0
-    while i < n {
-        if i + 2 < n && text.byte(i) == ':' && text.byte(i + 1) == '/' && text.byte(i + 2) == '/' {
-            out.push_bytes(b"://")
-            i += 3
-            while i < n {
-                let b = text.byte(i)
-                if b == ' ' || b == '\t' || b == '\r' || b == '\n'
-                    || b == '}' || b == '"' || b == '\''
-                {
-                    break
-                }
-                if b == '?' || b == '#' {
-                    out.push_byte(b)
-                    out.push_bytes(b"<redacted>")
-                    i += 1
-                    while i < n {
-                        let rb = text.byte(i)
-                        if rb == ' ' || rb == '\t' || rb == '\r' || rb == '\n'
-                            || rb == '}' || rb == '"' || rb == '\''
-                        {
-                            break
-                        }
-                        i += 1
-                    }
-                    break
-                }
-                out.push_byte(b)
-                i += 1
-            }
-        } else {
-            out.push_byte(text.byte(i))
-            i += 1
-        }
-    }
-    out.into_str_lossy()
-}
-
-pub fn open_url_output_ok(out: str) -> Result<(), str> {
-    let saw_exit_zero = false
-    let exit_line: Option<str> = .None
-    let failure_line: Option<str> = .None
-    for line in out.lines() {
-        let trimmed = line.trim()
-        if trimmed == "EXIT:0" {
-            saw_exit_zero = true
-        } else if trimmed.starts_with("EXIT:") {
-            if exit_line is .None {
-                exit_line = .Some(trimmed)
-            }
-        } else if failure_line is .None {
-            let is_benign_bring_to_front =
-                trimmed.starts_with("Warning: Activity not started, its current task has been brought to the front")
-                || trimmed.starts_with("Warning: Activity not started, intent has been delivered to currently running top-most instance")
-            if !is_benign_bring_to_front
-                && (trimmed.contains("Error:")
-                    || trimmed.contains("Error type")
-                    || trimmed.contains("Activity not started")
-                    || trimmed.contains("Exception")
-                    || trimmed.contains("SecurityException")
-                    || trimmed.contains("Permission Denial"))
-            {
-                failure_line = .Some(trimmed)
-            }
-        }
-    }
-    if failure_line is .Some(msg) {
-        return .Err(truncate_utf8(redact_embedded_urls(msg), OPEN_URL_REASON_MAX_BYTES))
-    }
-    if !saw_exit_zero {
-        if exit_line is .Some(ex) {
-            return .Err("am start exited with $ex")
-        }
-        return .Err("am start did not report EXIT:0")
-    }
-    .Ok(())
-}
-
-pub fn is_valid_ipc_path(path: str) -> bool {
-    let n = path.len()
-    if n == 0 || n > IPC_MAX_PATH_BYTES || !has_no_ctrl_chars(path) {
-        return false
-    }
-    path.byte(0) == '/' && path.byte(n - 1) != '/'
-}
-
-/// Validates a `dump_ring` destination path: absolute, no control bytes,
-/// no `.` or `..` segments, no empty duplicate trailing slash, and `.mp4` or `.mkv` extension.
-pub fn is_valid_dump_ring_path(path: str) -> bool {
-    if !is_valid_ipc_path(path) {
-        return false
-    }
-    let parts = path.split("/")
-    for seg in parts {
-        if seg == "." || seg == ".." {
-            return false
-        }
-    }
-    let lower = ascii_lower_str(path)
-    lower.ends_with(".mp4") || lower.ends_with(".mkv")
-}
-
-/// Computes downscaled dimensions preserving aspect ratio so `max(w, h) <= max_size`.
-pub fn compute_scaled_dims(src_w: u32, src_h: u32, max_size: u16) -> (u32, u32) {
-    if max_size == 0 || src_w == 0 || src_h == 0 {
-        return (src_w, src_h)
-    }
-    let ms = max_size.to_u64()
-    let sw = src_w.to_u64()
-    let sh = src_h.to_u64()
-    if sw <= ms && sh <= ms {
-        return (src_w, src_h)
-    }
-    if sw >= sh {
-        let h = std.num.max(1, (sh * ms) / sw).to_u32()
-        (max_size.to_u32(), h)
-    } else {
-        let w = std.num.max(1, (sw * ms) / sh).to_u32()
-        (w, max_size.to_u32())
-    }
-}
-
-priv fn ascii_lower_str(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b >= 'A' && b <= 'Z' {
-            out.push_byte(b + 32)
-        } else {
-            out.push_byte(b)
-        }
-    }
-    out.into_str_lossy()
-}
-
-priv fn normalize_snapshot_format_ext(fmt_opt: Option<str>, path: str, allow_rgba: bool) -> Result<str, str> {
-    match fmt_opt {
-        .Some(raw) => {
-            let trimmed = raw.trim()
-            if !trimmed.is_empty() {
-                let lower = ascii_lower_str(trimmed)
-                if lower == "png" {
-                    return .Ok("png")
-                }
-                if lower == "jpg" || lower == "jpeg" {
-                    return .Ok("jpeg")
-                }
-                if allow_rgba && lower == "rgba" {
-                    return .Ok("rgba")
-                }
-                return .Err("unsupported snapshot format '$raw'")
-            }
-        }
-        .None => ()
-    }
-    if !path.is_empty() {
-        let lower_path = ascii_lower_str(path)
-        if lower_path.ends_with(".jpg") || lower_path.ends_with(".jpeg") {
-            return .Ok("jpeg")
-        }
-    }
-    .Ok("png")
-}
-
-priv fn normalize_snapshot_format(fmt_opt: Option<str>, path: str) -> Result<str, str> {
-    normalize_snapshot_format_ext(fmt_opt, path, false)
-}
 
 /// Encodes an RGBA8 framebuffer (`w * h * 4` bytes) to PNG or JPEG (q=90) bytes using
 /// Blood's `pkg/image`.
@@ -285,7 +32,7 @@ pub fn encode_snapshot_bytes(
     if rgba.len() != expected {
         return .Err("snapshot buffer size mismatch: got ${rgba.len()}, expected $expected")
     }
-    let norm_fmt = normalize_snapshot_format(.Some(format.clone()), path)?
+    let norm_fmt = hydraulics.host.normalize_snapshot_format(.Some(format.clone()), path)?
     let img = image.Image { w, h, pixels: move rgba }
     let encoded: Vec<u8> = if norm_fmt == "jpeg" {
         image.jpeg_encode(img, 90) catch {
@@ -317,7 +64,7 @@ pub fn encode_snapshot_bytes_native_q(
     if rgba.len() != expected {
         return .Err("snapshot buffer size mismatch: got ${rgba.len()}, expected $expected")
     }
-    let norm_fmt = normalize_snapshot_format_ext(.Some(format.clone()), path, true)?
+    let norm_fmt = hydraulics.host.normalize_snapshot_format_ext(.Some(format.clone()), path, true)?
     if norm_fmt == "rgba" {
         return .Ok(move rgba)
     }
@@ -351,7 +98,7 @@ pub fn encode_snapshot_bytes_native(
     path: str,
     format: str,
 ) -> Result<Vec<u8>, str> needs { hydraulics.media.native.IoSinkSys } {
-    let _ = normalize_snapshot_format(.Some(format.clone()), path)?
+    let _ = hydraulics.host.normalize_snapshot_format(.Some(format.clone()), path)?
     encode_snapshot_bytes_native_q(move rgba, w, h, path, format, 90)
 }
 
@@ -365,10 +112,10 @@ pub fn encode_and_write_snapshot_q(
     format: str,
     quality: u32,
 ) -> Result<u64, str> needs { std.sys.Fs, hydraulics.media.native.IoSinkSys } {
-    if !is_valid_ipc_path(path) {
+    if !hydraulics.host.is_valid_ipc_path(path) {
         return .Err("invalid snapshot path")
     }
-    let norm_fmt = normalize_snapshot_format(.Some(format.clone()), path)?
+    let norm_fmt = hydraulics.host.normalize_snapshot_format(.Some(format.clone()), path)?
     match try std.path.parent(path) {
         .Ok(parent) => {
             if !parent.is_empty() && parent != "." {
@@ -402,102 +149,19 @@ pub fn encode_and_write_snapshot(
     encode_and_write_snapshot_q(move rgba, w, h, path, format, 90)
 }
 
-/// Snapshot of live session statistics shared between `stats` / `status` / `info` responses and push events.
-@derive(Eq, Show)
-pub struct IpcStats {
-    pub serial: str
-    pub peer: str
-    pub pid: u32
-    pub width: u32
-    pub height: u32
-    pub codec: str
-    pub backend: str
-    pub fps: u64
-    pub bitrate_bps: u32
-    pub decode_p50_us: u64
-    pub present_p50_us: u64
-    pub total_p50_us: u64
-    pub dropped: u64
-    pub suspended: bool
-    pub recording: bool
-    pub recording_muxer: str
-    pub audio: bool
-    pub ffmpeg_loaded: bool
-    pub video_ffmpeg_loaded: bool
-    pub audio_ffmpeg_loaded: bool
-    pub muxer_ffmpeg_loaded: bool
-    pub sdl3_loaded: bool
-    pub video_sdl3_loaded: bool
-    pub audio_sdl3_loaded: bool
-    pub adb_endpoint: str = ""
-    pub direct_usb: bool = false
-    pub display_id: u32 = 0
-    pub capture_source: str = "display"
-    pub cropped: bool = false
-    pub transformed: bool = false
-    pub native_width: u32 = 0
-    pub native_height: u32 = 0
-    pub last_frame_ms: u64 = 0
-    pub frame_seq: u64 = 0
-    pub last_input_ms: u64 = 0
-}
-
-/// Set-of-Mark box and label pill passed over local session IPC for fast overlay rendering.
-@derive(Eq, Show)
-pub struct IpcSomBox {
-    pub x: i32
-    pub y: i32
-    pub w: i32
-    pub h: i32
-    pub lx: i32
-    pub ly: i32
-    pub lw: i32
-    pub lh: i32
-    pub color: u32
-    pub label: str
-}
-
-/// Optional crop rectangle (`[x, y, w, h]`) for local session IPC snapshots.
-@derive(Copy, Eq, Show)
-pub struct IpcCropRect {
-    pub x: u32
-    pub y: u32
-    pub w: u32
-    pub h: u32
-}
-
-/// Converts pure `SomAnnotation` items into `IpcSomBox` descriptors.
-pub fn som_annotations_to_ipc_boxes(anns: [hydraulics.core.SomAnnotation]) -> Vec<IpcSomBox> {
-    let out: Vec<IpcSomBox> = Vec.with_capacity(anns.len())
-    for a in anns {
-        out.push(IpcSomBox {
-            x: a.box_x
-            y: a.box_y
-            w: a.box_w
-            h: a.box_h
-            lx: a.label_x
-            ly: a.label_y
-            lw: a.label_w
-            lh: a.label_h
-            color: a.color_rgba
-            label: a.label.clone()
-        })
-    }
-    out
-}
 
 /// Draws `boxes` directly onto tightly packed RGBA8 pixels using the zero-dependency C11 renderer.
 pub fn apply_som_boxes_to_rgba(
     mut rgba: [u8],
     w: u32,
     h: u32,
-    boxes: [IpcSomBox],
+    boxes: [hydraulics.host.IpcSomBox],
 ) -> Result<(), str> needs { hydraulics.media.native.IoSinkSys } {
     if boxes.is_empty() {
         return .Ok(())
     }
-    if boxes.len() > IPC_MAX_SOM_BOXES {
-        return .Err("too many SoM boxes (${boxes.len()}, max $IPC_MAX_SOM_BOXES)")
+    if boxes.len() > hydraulics.host.IPC_MAX_SOM_BOXES {
+        return .Err("too many SoM boxes (${boxes.len()}, max ${hydraulics.host.IPC_MAX_SOM_BOXES})")
     }
     let rects: Vec<i32> = Vec.with_capacity(boxes.len() * 8)
     let colors: Vec<u32> = Vec.with_capacity(boxes.len())
@@ -516,8 +180,8 @@ pub fn apply_som_boxes_to_rgba(
         colors.push(b.color)
         let off = labels_buf.len()
         let lbytes_len = b.label.len()
-        if lbytes_len > IPC_MAX_SOM_LABEL_BYTES {
-            return .Err("SoM label exceeds $IPC_MAX_SOM_LABEL_BYTES bytes")
+        if lbytes_len > hydraulics.host.IPC_MAX_SOM_LABEL_BYTES {
+            return .Err("SoM label exceeds ${hydraulics.host.IPC_MAX_SOM_LABEL_BYTES} bytes")
         }
         for j in 0..lbytes_len {
             labels_buf.push(b.label.byte(j))
@@ -540,839 +204,15 @@ pub fn apply_som_boxes_to_rgba(
     .Ok(())
 }
 
-/// Crops a tightly packed RGBA8 buffer (`w x h`) to `crop`, validating exact bounds.
-pub fn crop_rgba_buffer(
-    src: [u8],
-    w: u32,
-    h: u32,
-    crop: IpcCropRect,
-) -> Result<Vec<u8>, str> {
-    if crop.w == 0 || crop.h == 0 {
-        return .Err("crop width and height must be positive")
-    }
-    if crop.x.to_u64() + crop.w.to_u64() > w.to_u64()
-        || crop.y.to_u64() + crop.h.to_u64() > h.to_u64()
-    {
-        return .Err("crop rectangle (${crop.x},${crop.y}+${crop.w}x${crop.h}) exceeds frame ${w}x${h}")
-    }
-    let expected = w.to_u64() * h.to_u64() * 4
-    if src.len() < expected {
-        return .Err("source RGBA buffer truncated")
-    }
-    let src_stride = w.to_u64() * 4
-    let dst_row = crop.w.to_u64() * 4
-    let out = std.bytes.Bytes.with_capacity(dst_row * crop.h.to_u64())
-    for row in 0..crop.h.to_u64() {
-        let start = (crop.y.to_u64() + row) * src_stride + crop.x.to_u64() * 4
-        out.push_bytes(src[start..(start + dst_row)])
-    }
-    .Ok(std.bytes.Bytes.into_vec(move out))
-}
-
-/// Parsed command received over the local session IPC socket (v1 plain-text + v2 JSON-lines).
-@derive(Eq, Show)
-pub enum IpcCommand {
-    Focus { token: Option<str>, json_reply: bool }
-    Ping { json_reply: bool }
-    Quit
-    Stats
-    Snapshot { path: str, format: str, quality: u32 = 90, inline: bool = false, crop: Option<IpcCropRect>, max_size: u16, boxes: Vec<IpcSomBox> }
-    DumpRing { path: str }
-    TimelineEvent { event: str, detail: str }
-    OpenUrl { url: str }
-    InputKey { keycode: i32 }
-    InputTap { x: i32, y: i32 }
-    InputText { text: str }
-    Rotate
-    SetBitrate { bitrate_bps: u32 }
-    ToggleAudio
-    RecordStart { path: str }
-    RecordStop
-    Subscribe
-    Invalid { json_reply: bool, reason: str }
-}
-
-priv fn parse_ipc_crop_array(mut c: std.json.Cursor) -> Result<IpcCropRect, str> {
-    let k = c.kind() catch {
-        std.json.Bad { .. } => return .Err("crop must be a JSON array"),
-    }
-    if !(k is .Array) {
-        return .Err("crop must be a JSON array")
-    }
-    let vals: Vec<u32> = []
-    loop {
-        let eo = c.next_elem() catch {
-            std.json.Bad { .. } => return .Err("malformed crop array"),
-        }
-        let .Some(ec) = eo else { break }
-        if vals.len() >= 4 {
-            return .Err("crop array must have 4 integers")
-        }
-        let v = ec.as_u64() catch {
-            std.json.Bad { .. } => return .Err("crop entries must be non-negative integers"),
-        }
-        if v > 0x7FFF_FFFFu64 {
-            return .Err("crop coordinate out of range")
-        }
-        vals.push(v.to_u32())
-    }
-    if vals.len() != 4 {
-        return .Err("crop array must have 4 integers")
-    }
-    let x = vals[0]
-    let y = vals[1]
-    let w = vals[2]
-    let h = vals[3]
-    if w == 0 || h == 0 {
-        return .Err("crop width and height must be positive")
-    }
-    if x.to_u64() + w.to_u64() > 0x7FFF_FFFFu64 || y.to_u64() + h.to_u64() > 0x7FFF_FFFFu64 {
-        return .Err("crop bounds overflow 32-bit int")
-    }
-    .Ok(IpcCropRect { x, y, w, h })
-}
-
-priv fn check_ipc_i32(v: i64, name: str) -> Result<i32, str> {
-    if v < -2_147_483_648 || v > 2_147_483_647 {
-        return .Err("box field $name out of range")
-    }
-    .Ok(v.to_i32())
-}
-
-priv fn parse_ipc_som_boxes(mut c: std.json.Cursor) -> Result<Vec<IpcSomBox>, str> {
-    let k = c.kind() catch {
-        std.json.Bad { .. } => return .Err("boxes must be a JSON array"),
-    }
-    if !(k is .Array) {
-        return .Err("boxes must be a JSON array")
-    }
-    let out: Vec<IpcSomBox> = []
-    loop {
-        let eo = c.next_elem() catch {
-            std.json.Bad { .. } => return .Err("malformed boxes array"),
-        }
-        let .Some(bc) = eo else { break }
-        if out.len() >= IPC_MAX_SOM_BOXES {
-            return .Err("too many SoM boxes (max $IPC_MAX_SOM_BOXES)")
-        }
-        let bk = bc.kind() catch {
-            std.json.Bad { .. } => return .Err("box entry must be a JSON object"),
-        }
-        if !(bk is .Object) {
-            return .Err("box entry must be a JSON object")
-        }
-        let bseen: Vec<str> = []
-        let bx: i32 = 0
-        let by: i32 = 0
-        let bw: i32 = 0
-        let bh: i32 = 0
-        let lx: i32 = 0
-        let ly: i32 = 0
-        let lw: i32 = 0
-        let lh: i32 = 0
-        let col: u32 = 0
-        let lbl = ""
-        let got_x = false
-        let got_y = false
-        let got_w = false
-        let got_h = false
-        let got_lx = false
-        let got_ly = false
-        let got_lw = false
-        let got_lh = false
-        let got_col = false
-        let got_lbl = false
-        loop {
-            let bfo = bc.next_field() catch {
-                std.json.Bad { .. } => return .Err("malformed box object"),
-            }
-            let .Some(bf) = bfo else { break }
-            let bkey = bf.key_str() catch {
-                std.json.Bad { .. } => return .Err("malformed box key"),
-            }
-            for ex in bseen {
-                if ex == bkey {
-                    return .Err("duplicate key in box object")
-                }
-            }
-            if bseen.len() >= 16 {
-                return .Err("too many keys in box object")
-            }
-            bseen.push(bkey.clone())
-            match bkey {
-                "x" => {
-                    bx = check_ipc_i32(bf.value.as_i64() catch { std.json.Bad { .. } => return .Err("box.x must be integer") }, "x")?
-                    got_x = true
-                }
-                "y" => {
-                    by = check_ipc_i32(bf.value.as_i64() catch { std.json.Bad { .. } => return .Err("box.y must be integer") }, "y")?
-                    got_y = true
-                }
-                "w" => {
-                    bw = check_ipc_i32(bf.value.as_i64() catch { std.json.Bad { .. } => return .Err("box.w must be integer") }, "w")?
-                    got_w = true
-                }
-                "h" => {
-                    bh = check_ipc_i32(bf.value.as_i64() catch { std.json.Bad { .. } => return .Err("box.h must be integer") }, "h")?
-                    got_h = true
-                }
-                "lx" => {
-                    lx = check_ipc_i32(bf.value.as_i64() catch { std.json.Bad { .. } => return .Err("box.lx must be integer") }, "lx")?
-                    got_lx = true
-                }
-                "ly" => {
-                    ly = check_ipc_i32(bf.value.as_i64() catch { std.json.Bad { .. } => return .Err("box.ly must be integer") }, "ly")?
-                    got_ly = true
-                }
-                "lw" => {
-                    lw = check_ipc_i32(bf.value.as_i64() catch { std.json.Bad { .. } => return .Err("box.lw must be integer") }, "lw")?
-                    got_lw = true
-                }
-                "lh" => {
-                    lh = check_ipc_i32(bf.value.as_i64() catch { std.json.Bad { .. } => return .Err("box.lh must be integer") }, "lh")?
-                    got_lh = true
-                }
-                "color" => {
-                    let cv = bf.value.as_u64() catch { std.json.Bad { .. } => return .Err("box.color must be u32") }
-                    if cv > 0xFFFF_FFFFu64 {
-                        return .Err("box.color out of range")
-                    }
-                    col = cv.to_u32()
-                    got_col = true
-                }
-                "label" => {
-                    let s = bf.value.as_str() catch { std.json.Bad { .. } => return .Err("box.label must be string") }
-                    if s.len() > IPC_MAX_SOM_LABEL_BYTES || !has_no_ctrl_chars(s) {
-                        return .Err("invalid box.label")
-                    }
-                    lbl = s
-                    got_lbl = true
-                }
-                _ => return .Err("unknown box field '$bkey'"),
-            }
-        }
-        if !got_x || !got_y || !got_w || !got_h || !got_lx || !got_ly || !got_lw || !got_lh || !got_col || !got_lbl {
-            return .Err("box object missing required fields")
-        }
-        out.push(IpcSomBox {
-            x: bx, y: by, w: bw, h: bh,
-            lx, ly, lw, lh,
-            color: col,
-            label: lbl,
-        })
-    }
-    .Ok(move out)
-}
-
-priv fn parse_ipc_json_command(cmd: str) -> IpcCommand {
-    let c = std.json.Cursor.new(cmd)
-    let cmd_name = ""
-    let has_cmd = false
-    let token = ""
-    let has_token = false
-    let path = ""
-    let has_path = false
-    let format = ""
-    let has_format = false
-    let url = ""
-    let has_url = false
-    let kind = ""
-    let has_kind = false
-    let keycode_i64: i64 = 0
-    let has_keycode = false
-    let x_i64: i64 = 0
-    let has_x = false
-    let y_i64: i64 = 0
-    let has_y = false
-    let text = ""
-    let has_text = false
-    let bitrate_u64: u64 = 0
-    let has_bitrate = false
-    let event_name = ""
-    let has_event = false
-    let detail_str = ""
-    let has_detail = false
-    let crop_opt: Option<IpcCropRect> = .None
-    let max_size_u16: u16 = 0
-    let quality_u32: u32 = 90
-    let inline_flag = false
-    let boxes_opt: Option<Vec<IpcSomBox>> = .None
-
-    let obj_kind = c.kind() catch {
-        std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "malformed json" }
-    }
-    if !(obj_kind is .Object) {
-        return .Invalid { json_reply: true, reason: "expected json object" }
-    }
-    let seen_keys: Vec<str> = []
-    loop {
-        let field_opt = c.next_field() catch {
-            std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "malformed json" }
-        }
-        let .Some(f) = field_opt else { break }
-        let key = f.key_str() catch {
-            std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "malformed json" }
-        }
-        for existing in seen_keys {
-            if existing == key {
-                return .Invalid { json_reply: true, reason: "duplicate top-level json key" }
-            }
-        }
-        if seen_keys.len() >= IPC_MAX_TOP_LEVEL_KEYS {
-            return .Invalid { json_reply: true, reason: "too many json fields" }
-        }
-        seen_keys.push(key.clone())
-        if key == "op" {
-            cmd_name = f.value.as_str() catch {
-                std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "op must be a string" }
-            }
-            has_cmd = true
-        } else if key == "token" {
-            token = f.value.as_str() catch {
-                std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "token must be a string" }
-            }
-            has_token = true
-        } else if key == "path" {
-            path = f.value.as_str() catch {
-                std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "path must be a string" }
-            }
-            has_path = true
-        } else if key == "format" {
-            format = f.value.as_str() catch {
-                std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "format must be a string" }
-            }
-            has_format = true
-        } else if key == "url" {
-            url = f.value.as_str() catch {
-                std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "url must be a string" }
-            }
-            has_url = true
-        } else if key == "kind" {
-            kind = f.value.as_str() catch {
-                std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "kind must be a string" }
-            }
-            has_kind = true
-        } else if key == "keycode" {
-            keycode_i64 = f.value.as_i64() catch {
-                std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "keycode must be an integer" }
-            }
-            has_keycode = true
-        } else if key == "x" {
-            x_i64 = f.value.as_i64() catch {
-                std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "x must be an integer" }
-            }
-            has_x = true
-        } else if key == "y" {
-            y_i64 = f.value.as_i64() catch {
-                std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "y must be an integer" }
-            }
-            has_y = true
-        } else if key == "text" {
-            text = f.value.as_str() catch {
-                std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "text must be a string" }
-            }
-            has_text = true
-        } else if key == "bitrate_bps" {
-            bitrate_u64 = f.value.as_u64() catch {
-                std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "bitrate_bps must be a positive integer" }
-            }
-            has_bitrate = true
-        } else if key == "event" {
-            event_name = f.value.as_str() catch {
-                std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "event must be a string" }
-            }
-            has_event = true
-        } else if key == "detail" {
-            detail_str = f.value.as_str() catch {
-                std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "detail must be a string" }
-            }
-            has_detail = true
-        } else if key == "crop" {
-            let parsed_crop = match parse_ipc_crop_array(mut f.value) {
-                .Ok(cr) => cr
-                .Err(reason) => return .Invalid { json_reply: true, reason },
-            }
-            crop_opt = .Some(parsed_crop)
-        } else if key == "max_size" {
-            let mv = f.value.as_u64() catch {
-                std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "max_size must be a non-negative integer" }
-            }
-            if mv > 65_535 {
-                return .Invalid { json_reply: true, reason: "max_size out of range (0..=65535)" }
-            }
-            max_size_u16 = mv.to_u16()
-        } else if key == "quality" {
-            let qv = f.value.as_u64() catch {
-                std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "quality must be an integer in 1..=100" }
-            }
-            if qv < 1 || qv > 100 {
-                return .Invalid { json_reply: true, reason: "quality out of range (1..=100)" }
-            }
-            quality_u32 = qv.to_u32()
-        } else if key == "inline" {
-            inline_flag = f.value.as_bool() catch {
-                std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "inline must be a boolean" }
-            }
-        } else if key == "boxes" {
-            let parsed_boxes = match parse_ipc_som_boxes(mut f.value) {
-                .Ok(bs) => move bs
-                .Err(reason) => return .Invalid { json_reply: true, reason },
-            }
-            boxes_opt = .Some(move parsed_boxes)
-        } else {
-            f.value.skip_value() catch {
-                std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "malformed json" }
-            }
-        }
-    }
-    if !c.at_end() {
-        return .Invalid { json_reply: true, reason: "trailing data after json object" }
-    }
-    if !has_cmd || cmd_name.is_empty() {
-        return .Invalid { json_reply: true, reason: "missing op field" }
-    }
-    match cmd_name {
-        "focus" => {
-            if has_token {
-                if !is_valid_activation_token(token) {
-                    return .Invalid { json_reply: true, reason: "invalid activation token" }
-                }
-                .Focus { token: .Some(token), json_reply: true }
-            } else {
-                .Focus { token: .None, json_reply: true }
-            }
-        }
-        "ping" => .Ping { json_reply: true }
-        "quit" => .Quit
-        "stats" | "status" | "info" => .Stats
-        "snapshot" => {
-            if inline_flag {
-                if has_path && !path.is_empty() && !is_valid_ipc_path(path) {
-                    return .Invalid { json_reply: true, reason: "invalid snapshot path" }
-                }
-                let fmt_opt: Option<str> = if has_format { .Some(format) } else { .None }
-                let norm_fmt = match normalize_snapshot_format_ext(fmt_opt, "", true) {
-                    .Ok(f) => f
-                    .Err(reason) => return .Invalid { json_reply: true, reason }
-                }
-                let boxes = match move boxes_opt {
-                    .Some(bs) => move bs
-                    .None => []
-                }
-                .Snapshot {
-                    path: if has_path { path } else { "" }
-                    format: norm_fmt
-                    quality: quality_u32
-                    inline: true
-                    crop: crop_opt
-                    max_size: max_size_u16
-                    boxes
-                }
-            } else {
-                if !has_path || !is_valid_ipc_path(path) {
-                    return .Invalid { json_reply: true, reason: "invalid or missing snapshot path" }
-                }
-                let fmt_opt: Option<str> = if has_format { .Some(format) } else { .None }
-                let norm_fmt = match normalize_snapshot_format_ext(fmt_opt, path, false) {
-                    .Ok(f) => f
-                    .Err(reason) => return .Invalid { json_reply: true, reason }
-                }
-                let boxes = match move boxes_opt {
-                    .Some(bs) => move bs
-                    .None => []
-                }
-                .Snapshot {
-                    path
-                    format: norm_fmt
-                    quality: quality_u32
-                    inline: false
-                    crop: crop_opt
-                    max_size: max_size_u16
-                    boxes
-                }
-            }
-        }
-        "dump_ring" => {
-            if !has_path || !is_valid_dump_ring_path(path) {
-                return .Invalid { json_reply: true, reason: "invalid dump_ring path (must be absolute .mp4 or .mkv with no . or .. segments)" }
-            }
-            .DumpRing { path }
-        }
-        "timeline_event" => {
-            if !has_event
-                || event_name.is_empty()
-                || event_name.len() > IPC_MAX_TIMELINE_EVENT_BYTES
-                || !has_no_ctrl_chars(event_name)
-            {
-                return .Invalid { json_reply: true, reason: "invalid or missing timeline event" }
-            }
-            if has_detail
-                && (detail_str.len() > IPC_MAX_TIMELINE_DETAIL_BYTES || !has_no_ctrl_chars(detail_str))
-            {
-                return .Invalid { json_reply: true, reason: "invalid timeline detail" }
-            }
-            .TimelineEvent { event: event_name, detail: redact_embedded_urls(detail_str) }
-        }
-        "open_url" => {
-            if !has_url || !is_valid_ipc_url(url) {
-                return .Invalid { json_reply: true, reason: "invalid or missing url" }
-            }
-            .OpenUrl { url }
-        }
-        "input" => {
-            if !has_kind {
-                return .Invalid { json_reply: true, reason: "missing input kind" }
-            }
-            match kind {
-                "key" => {
-                    if !has_keycode {
-                        return .Invalid { json_reply: true, reason: "missing keycode" }
-                    }
-                    if keycode_i64 < 0 || keycode_i64 > 0x7fff_ffff {
-                        return .Invalid { json_reply: true, reason: "keycode out of range" }
-                    }
-                    .InputKey { keycode: keycode_i64.to_i32() }
-                }
-                "tap" => {
-                    if !has_x || !has_y {
-                        return .Invalid { json_reply: true, reason: "missing tap coordinates" }
-                    }
-                    if x_i64 < 0 || x_i64 > 0x7fff_ffff || y_i64 < 0 || y_i64 > 0x7fff_ffff {
-                        return .Invalid { json_reply: true, reason: "tap coordinates out of range" }
-                    }
-                    .InputTap { x: x_i64.to_i32(), y: y_i64.to_i32() }
-                }
-                "text" => {
-                    if !has_text || text.is_empty() || text.len() > hydraulics.proto.CONTROL_MSG_INJECT_TEXT_MAX_LEN || !has_no_nul(text) {
-                        return .Invalid { json_reply: true, reason: "invalid or missing input text" }
-                    }
-                    .InputText { text }
-                }
-                _ => .Invalid { json_reply: true, reason: "invalid input kind" }
-            }
-        }
-        "rotate" => .Rotate
-        "set_bitrate" => {
-            if !has_bitrate {
-                return .Invalid { json_reply: true, reason: "missing bitrate_bps" }
-            }
-            if bitrate_u64 < IPC_MIN_BITRATE_BPS || bitrate_u64 > IPC_MAX_BITRATE_BPS {
-                return .Invalid { json_reply: true, reason: "bitrate_bps out of range (100000..=100000000)" }
-            }
-            .SetBitrate { bitrate_bps: bitrate_u64.to_u32() }
-        }
-        "toggle_audio" => .ToggleAudio
-        "record_start" => {
-            if !has_path || !is_valid_ipc_path(path) {
-                return .Invalid { json_reply: true, reason: "invalid or missing recording path" }
-            }
-            .RecordStart { path }
-        }
-        "record_stop" => .RecordStop
-        "subscribe" => .Subscribe
-        _ => .Invalid { json_reply: true, reason: "unknown command" }
-    }
-}
-
-/// Parses a single trimmed IPC command line (legacy plain-text `"focus [token]"` / `"ping"`
-/// or JSON-lines IPC v2 object starting with `'{'`).
-pub fn parse_ipc_command(cmd: str) -> IpcCommand {
-    if cmd.starts_with("{") {
-        return parse_ipc_json_command(cmd)
-    }
-    if cmd == "focus" {
-        return .Focus { token: .None, json_reply: false }
-    }
-    if cmd.starts_with("focus ") {
-        let tok: view str = cmd[6..]
-        let tok_owned = tok.to_owned()
-        if is_valid_activation_token(tok_owned) {
-            return .Focus { token: .Some(tok_owned), json_reply: false }
-        }
-        return .Invalid { json_reply: false, reason: "invalid activation token" }
-    }
-    if cmd == "ping" {
-        return .Ping { json_reply: false }
-    }
-    .Invalid { json_reply: false, reason: "unknown command" }
-}
-
-pub fn format_ipc_ok_status_json(status: str) -> str {
-    let w = std.json.Writer.with_capacity(64)
-    w.begin_object()
-    w.field_bool("ok", true)
-    w.field_str("status", status)
-    w.end_object()
-    w.newline()
-    w.finish()
-}
-
-pub fn format_ipc_ok_json() -> str {
-    format_ipc_ok_status_json("ok")
-}
-
-pub fn format_ipc_err_json(reason: str) -> str {
-    let w = std.json.Writer.with_capacity(96)
-    w.begin_object()
-    w.field_bool("ok", false)
-    w.field_str("error", reason)
-    w.end_object()
-    w.newline()
-    w.finish()
-}
-
-/// Formats a structured newline-terminated JSON error reply for mutating IPC operations
-/// (`open_url`, `input`, etc.), always emitting explicit `code`, `dispatched`, and redacted `error`.
-pub fn format_ipc_err_code_json(code: str, dispatched: bool, reason: str) -> str {
-    let safe_reason = redact_url_for_log(reason)
-    let w = std.json.Writer.with_capacity(128 + safe_reason.len())
-    w.begin_object()
-    w.field_bool("ok", false)
-    w.field_str("code", code)
-    w.field_bool("dispatched", dispatched)
-    w.field_str("error", safe_reason)
-    w.end_object()
-    w.newline()
-    w.finish()
-}
-
-/// Maps an `IpcCommand.Invalid` reason string to its stable machine error code.
-pub fn classify_ipc_invalid_code(reason: str) -> str {
-    if reason == "unknown command" {
-        "unsupported_op"
-    } else {
-        "invalid_request"
-    }
-}
-
-pub fn format_ipc_audio_json(audio: bool) -> str {
-    let w = std.json.Writer.with_capacity(48)
-    w.begin_object()
-    w.field_bool("ok", true)
-    w.field_bool("audio", audio)
-    w.end_object()
-    w.newline()
-    w.finish()
-}
-
-pub fn format_ipc_record_json(recording: bool, path: str) -> str {
-    let w = std.json.Writer.with_capacity(96)
-    w.begin_object()
-    w.field_bool("ok", true)
-    w.field_bool("recording", recording)
-    w.field_str("path", path)
-    w.end_object()
-    w.newline()
-    w.finish()
-}
-
-pub fn format_ipc_subscribed_json(serial: str, peer: str, pid: u32) -> str {
-    let w = std.json.Writer.with_capacity(128)
-    w.begin_object()
-    w.field_bool("ok", true)
-    w.field_str("event", "subscribed")
-    w.field_str("serial", serial)
-    w.field_str("peer", peer)
-    w.field_u64("pid", pid.to_u64())
-    w.end_object()
-    w.newline()
-    w.finish()
-}
-
-priv fn write_stats_fields(mut w: std.json.Writer, st: IpcStats) {
-    w.field_str("serial", st.serial)
-    w.field_str("peer", st.peer)
-    w.field_u64("pid", st.pid.to_u64())
-    w.field_u64("width", st.width.to_u64())
-    w.field_u64("height", st.height.to_u64())
-    w.field_str("codec", st.codec)
-    w.field_str("backend", st.backend)
-    w.field_u64("fps", st.fps)
-    w.field_u64("bitrate_bps", st.bitrate_bps.to_u64())
-    w.field_u64("decode_p50_us", st.decode_p50_us)
-    w.field_u64("present_p50_us", st.present_p50_us)
-    w.field_u64("total_p50_us", st.total_p50_us)
-    w.field_u64("dropped", st.dropped)
-    w.field_bool("suspended", st.suspended)
-    w.field_bool("recording", st.recording)
-    w.field_str("recording_muxer", st.recording_muxer)
-    w.field_bool("audio", st.audio)
-    w.field_bool("ffmpeg_loaded", st.ffmpeg_loaded)
-    w.field_bool("video_ffmpeg_loaded", st.video_ffmpeg_loaded)
-    w.field_bool("audio_ffmpeg_loaded", st.audio_ffmpeg_loaded)
-    w.field_bool("muxer_ffmpeg_loaded", st.muxer_ffmpeg_loaded)
-    w.field_bool("sdl3_loaded", st.sdl3_loaded)
-    w.field_bool("video_sdl3_loaded", st.video_sdl3_loaded)
-    w.field_bool("audio_sdl3_loaded", st.audio_sdl3_loaded)
-    w.field_str("adb_endpoint", st.adb_endpoint)
-    w.field_bool("direct_usb", st.direct_usb)
-    w.field_u64("display_id", st.display_id.to_u64())
-    w.field_str("capture_source", st.capture_source)
-    w.field_bool("cropped", st.cropped)
-    w.field_bool("transformed", st.transformed)
-    w.field_u64("native_width", st.native_width.to_u64())
-    w.field_u64("native_height", st.native_height.to_u64())
-    w.field_u64("last_frame_ms", st.last_frame_ms)
-    w.field_u64("frame_seq", st.frame_seq)
-    w.field_u64("last_input_ms", st.last_input_ms)
-}
-
-pub fn format_ipc_stats_json(st: IpcStats) -> str {
-    let w = std.json.Writer.with_capacity(512)
-    w.begin_object()
-    w.field_bool("ok", true)
-    write_stats_fields(mut w, st)
-    w.end_object()
-    w.newline()
-    w.finish()
-}
-
-pub fn format_ipc_event_stats_json(st: IpcStats) -> str {
-    let w = std.json.Writer.with_capacity(512)
-    w.begin_object()
-    w.field_str("event", "stats")
-    write_stats_fields(mut w, st)
-    w.end_object()
-    w.newline()
-    w.finish()
-}
-
-pub fn format_ipc_event_closing_json(serial: str, peer: str, pid: u32) -> str {
-    let w = std.json.Writer.with_capacity(128)
-    w.begin_object()
-    w.field_str("event", "closing")
-    w.field_str("serial", serial)
-    w.field_str("peer", peer)
-    w.field_u64("pid", pid.to_u64())
-    w.end_object()
-    w.newline()
-    w.finish()
-}
-
-/// Flags acknowledging which post-processing steps the mirror applied to a snapshot.
-@derive(Copy, Eq, Show)
-pub struct IpcSnapshotFlags {
-    pub cropped: bool
-    pub annotated: bool
-}
-
-pub fn format_ipc_snapshot_json(
-    path: str,
-    width: u32,
-    height: u32,
-    bytes: u64,
-    elapsed_ms: u64,
-    flags: IpcSnapshotFlags,
-) -> str {
-    let w = std.json.Writer.with_capacity(224)
-    w.begin_object()
-    w.field_bool("ok", true)
-    w.field_str("path", path)
-    w.field_u64("width", width.to_u64())
-    w.field_u64("height", height.to_u64())
-    w.field_u64("bytes", bytes)
-    w.field_u64("elapsed_ms", elapsed_ms)
-    w.field_bool("cropped", flags.cropped)
-    w.field_bool("annotated", flags.annotated)
-    w.end_object()
-    w.newline()
-    w.finish()
-}
-
-pub fn format_ipc_snapshot_inline_json(
-    width: u32,
-    height: u32,
-    format: str,
-    bytes: u64,
-    elapsed_ms: u64,
-    flags: IpcSnapshotFlags,
-    payload_b64: str,
-) -> str {
-    let w = std.json.Writer.with_capacity(224 + payload_b64.len())
-    w.begin_object()
-    w.field_bool("ok", true)
-    w.field_u64("width", width.to_u64())
-    w.field_u64("height", height.to_u64())
-    w.field_str("format", format)
-    w.field_u64("bytes", bytes)
-    w.field_u64("elapsed_ms", elapsed_ms)
-    w.field_bool("cropped", flags.cropped)
-    w.field_bool("annotated", flags.annotated)
-    w.field_str("payload_b64", payload_b64)
-    w.end_object()
-    w.newline()
-    w.finish()
-}
-
-/// Formats a successful `dump_ring` JSON response with exported timeline entries.
-pub fn format_ipc_dump_ring_json(
-    path: str,
-    bytes: u64,
-    packets: u64,
-    duration_ms: u64,
-    elapsed_ms: u64,
-    timeline: [hydraulics.core.RingTimelineEntry],
-) -> str {
-    let w = std.json.Writer.with_capacity(256 + timeline.len() * 64)
-    w.begin_object()
-    w.field_bool("ok", true)
-    w.field_str("path", path)
-    w.field_u64("bytes", bytes)
-    w.field_u64("packets", packets)
-    w.field_u64("duration_ms", duration_ms)
-    w.field_u64("elapsed_ms", elapsed_ms)
-    w.key("timeline")
-    w.begin_array()
-    for entry in timeline {
-        w.begin_object()
-        w.field_u64("ts_us", entry.ts_us)
-        w.field_str("op", entry.op)
-        w.field_str("detail", entry.detail)
-        w.end_object()
-    }
-    w.end_array()
-    w.end_object()
-    w.newline()
-    w.finish()
-}
-
-/// Reads optional `HYDRAULICS_SESSION_PEER` (trimmed). Returns `""` when unset,
-/// empty, or containing any ASCII control character (`< 0x20` or `0x7f`).
-pub fn resolve_session_peer() -> str needs { std.sys.Env } {
-    let .Some(raw) = std.sys.Env.var_non_empty("HYDRAULICS_SESSION_PEER") else {
-        return ""
-    }
-    let trimmed = raw.trim()
-    if trimmed.is_empty() {
-        return ""
-    }
-    for i in 0..trimmed.len() {
-        let b = trimmed.byte(i)
-        if b < 0x20 || b == 0x7f {
-            return ""
-        }
-    }
-    trimmed
-}
-
-/// Resolves the expected peer for `hydraulics focus`, preferring an explicit CLI override
-/// over `HYDRAULICS_SESSION_PEER`.
-pub fn resolve_expected_focus_peer(peer_override: str) -> str needs { std.sys.Env } {
-    if !peer_override.is_empty() {
-        peer_override.clone()
-    } else {
-        resolve_session_peer()
-    }
-}
 
 priv fn resolve_focus_request() -> str needs { std.sys.Env } {
     if std.sys.Env.var_non_empty("XDG_ACTIVATION_TOKEN") is .Some(tok) {
-        if is_valid_activation_token(tok) {
+        if hydraulics.host.is_valid_activation_token(tok) {
             return "focus $tok\n"
         }
     }
     if std.sys.Env.var_non_empty("DESKTOP_STARTUP_ID") is .Some(tok) {
-        if is_valid_activation_token(tok) {
+        if hydraulics.host.is_valid_activation_token(tok) {
             return "focus $tok\n"
         }
     }
@@ -1585,7 +425,7 @@ pub fn SessionIpcServer.promote_to_subscriber(
     deregister_quiet(mut poller, cfd)
     let promoted = false
     if s.subscribers.len() >= IPC_MAX_SUBSCRIBERS {
-        let err_tx = std.text.into_bytes(format_ipc_err_json("too many subscribers"))
+        let err_tx = std.text.into_bytes(hydraulics.host.format_ipc_err_json("too many subscribers"))
         let _ = send_all_nonblocking(cfd, err_tx)
         std.sys.Net.close_quiet(move cfd)
     } else {
@@ -2115,7 +955,7 @@ pub fn SessionIpcServer.close(
     let SessionIpcServer { path, serial, peer, pid, listener, listener_registered, client, subscribers, pending_replies, next_reply_tok: _, cmd_buf: _, client_deadline_ns: _, client_total_deadline_ns: _ } = s
     pending_replies.drain_with({ move item => close_pending_ipc_reply_quiet(move item, mut poller) })
     if !subscribers.is_empty() {
-        let closing_tx = std.text.into_bytes(format_ipc_event_closing_json(serial, peer, pid))
+        let closing_tx = std.text.into_bytes(hydraulics.host.format_ipc_event_closing_json(serial, peer, pid))
         subscribers.drain_with({ move sfd =>
             let _ = send_all_nonblocking(sfd, closing_tx)
             std.sys.Net.close_quiet(move sfd)
@@ -2138,47 +978,6 @@ pub fn SessionIpcServer.close(
     remove_file_quiet(path)
 }
 
-/// Picks the newest live session matching both `serial` and `expected_peer`
-/// so local `hydraulics focus` never activates a remote peer session (or vice versa).
-pub fn pick_live_session_for_focus(
-    move records: Vec<hydraulics.client.SessionRecord>,
-    serial: str,
-    expected_peer: str,
-) -> Option<hydraulics.client.SessionRecord> {
-    let best: Option<hydraulics.client.SessionRecord> = .None
-    for rec in move records {
-        if rec.serial != serial || rec.peer != expected_peer {
-            continue
-        }
-        let replace = match best {
-            .None => true
-            .Some(cur) => {
-                rec.started_at_ms > cur.started_at_ms
-                    || (rec.started_at_ms == cur.started_at_ms && rec.pid > cur.pid)
-            }
-        }
-        if replace {
-            best = .Some(move rec)
-        }
-    }
-    best
-}
-
-/// Maps a focus IPC reply line to the `hydraulics focus` CLI exit code:
-/// `0` on `"ok"`, `3` on `"ok_fallback"`, `4` on explicit `"err"`,
-/// and `1` on empty/closed or unexpected replies.
-pub fn classify_focus_reply(text: str) -> u8 {
-    if text == "ok" {
-        return 0
-    }
-    if text == "ok_fallback" {
-        return 3
-    }
-    if text == "err" {
-        return 4
-    }
-    1
-}
 
 priv fn focus_emit_json_err(serial: str, peer: str, error: str) needs { std.sys.Stdio } {
     let w = std.json.Writer.with_capacity(160)
@@ -2233,7 +1032,7 @@ pub fn focus_serial_cmd(serial: str, peer_override: str, json_output: bool) -> u
     std.sys.Stdio,
 } {
     let sessions_dir = resolve_sessions_dir()
-    let expected_peer = resolve_expected_focus_peer(peer_override)
+    let expected_peer = hydraulics.host.resolve_expected_focus_peer(peer_override)
     if (try hydraulics.client.session_socket_path(sessions_dir, serial, 1)) is .Err(e) {
         let msg = "invalid session serial '$serial': ${e}"
         if json_output { focus_emit_json_err(serial, expected_peer, msg) } else { std.sys.Stdio.eprintln("[hydraulics] error: $msg") }
@@ -2249,7 +1048,7 @@ pub fn focus_serial_cmd(serial: str, peer_override: str, json_output: bool) -> u
             return 1
         }
     }
-    let found = pick_live_session_for_focus(move live, serial, expected_peer)
+    let found = hydraulics.host.pick_live_session_for_focus(move live, serial, expected_peer)
     let .Some(rec) = found else {
         let msg = "no live hydraulics session found for serial '$serial'"
         if json_output { focus_emit_json_err(serial, expected_peer, msg) } else { std.sys.Stdio.eprintln("[hydraulics] error: $msg") }
@@ -2395,7 +1194,7 @@ pub fn focus_serial_cmd(serial: str, peer_override: str, json_output: bool) -> u
             return 1
         }
     }
-    let code = classify_focus_reply(text)
+    let code = hydraulics.host.classify_focus_reply(text)
     if code == 0 {
         if json_output {
             focus_emit_json_status(serial, expected_peer, true, "ok", "")

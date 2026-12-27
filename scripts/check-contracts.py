@@ -11,6 +11,8 @@ Checks:
 
 from __future__ import annotations
 
+import argparse
+import hashlib
 import os
 import pathlib
 import re
@@ -751,7 +753,147 @@ def check_no_legacy_scrcpy_shim() -> list[str]:
     return errors
 
 
-def main() -> int:
+def compute_contract_fingerprint() -> str | None:
+    """Compute a sound SHA-256 fingerprint over every input scanned by check-contracts.py.
+
+    Uses NUL-delimited `git ls-files -z` (handling spaces/quotes/newlines and unstaged
+    deletions) plus complete recursive directory walks (including empty directories) over
+    all scanned trees. Returns None if Git metadata is unavailable so checks always run.
+    """
+    proc = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT, capture_output=True)
+    if proc.returncode != 0:
+        return None
+
+    h = hashlib.sha256()
+
+    def feed(tag: bytes, payload: bytes) -> None:
+        h.update(tag)
+        h.update(str(len(payload)).encode("ascii"))
+        h.update(b":")
+        h.update(payload)
+        h.update(b"\n")
+
+    feed(b"V", b"hydraulics-check-contracts-v1")
+    feed(b"P", sys.platform.encode("utf-8"))
+
+    # Compiler & system header probe state affecting check_header_hygiene().
+    if sys.platform.startswith("linux"):
+        compiler = shutil.which("gcc") or shutil.which("cc") or ""
+        feed(b"H", b"vk_sys" if pathlib.Path("/usr/include/vulkan/vulkan.h").is_file() else b"vk_sysroot")
+        feed(b"H", b"sysroot_yes" if (ROOT / "pkg/media_native/c/sysroot_inc").is_dir() else b"sysroot_no")
+    else:
+        compiler = shutil.which("clang") or shutil.which("cc") or ""
+        feed(b"H", b"hb_yes" if pathlib.Path("/opt/homebrew/include").is_dir() else b"hb_no")
+        feed(b"H", b"ul_yes" if pathlib.Path("/usr/local/include").is_dir() else b"ul_no")
+    feed(b"C", compiler.encode("utf-8", errors="surrogateescape"))
+    if compiler:
+        try:
+            cp = pathlib.Path(compiler).resolve()
+            st = cp.stat()
+            feed(b"CV", f"{cp}:{st.st_size}:{st.st_mtime_ns}".encode("utf-8", errors="surrogateescape"))
+        except OSError:
+            feed(b"CV", b"ERR")
+
+    # Script itself (even if untracked/modified outside git).
+    self_path = pathlib.Path(__file__).resolve()
+    feed(b"SELF", self_path.read_bytes())
+
+    # All tracked Git paths (NUL-delimited) with content or explicit MISSING marker.
+    tracked_raw = sorted(p for p in proc.stdout.split(b"\x00") if p)
+    for raw_rel in tracked_raw:
+        if raw_rel.startswith(b"upstream/"):
+            continue
+        feed(b"GP", raw_rel)
+        rel = raw_rel.decode("utf-8", errors="surrogateescape")
+        full = ROOT / rel
+        if full.is_symlink():
+            try:
+                feed(b"GL", os.readlink(full).encode("utf-8", errors="surrogateescape"))
+            except OSError:
+                feed(b"GL", b"ERR")
+        if full.is_file():
+            feed(b"GF", hashlib.sha256(full.read_bytes()).digest())
+        else:
+            feed(b"GM", b"MISSING")
+
+    # Complete recursive walk (directories INCLUDING empty dirs + all files) over scanned trees.
+    walk_roots = (
+        "android/java-shim",
+        "pkg/media_native/c",
+        "android/server/c",
+        "apps/hydraulics",
+    )
+    skip_dirs = {".git", "__pycache__"}
+    for rel_root in walk_roots:
+        base = ROOT / rel_root
+        feed(b"WR", rel_root.encode("utf-8"))
+        if not base.exists():
+            feed(b"WM", b"MISSING")
+            continue
+        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+            dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+            dp = pathlib.Path(dirpath)
+            rel_dir = dp.relative_to(ROOT).as_posix().encode("utf-8", errors="surrogateescape")
+            feed(b"WD", rel_dir)
+            for dname in dirnames:
+                dpath = dp / dname
+                if dpath.is_symlink():
+                    rel_dl = dpath.relative_to(ROOT).as_posix().encode("utf-8", errors="surrogateescape")
+                    feed(b"WDL", rel_dl)
+                    try:
+                        feed(b"WDLT", os.readlink(dpath).encode("utf-8", errors="surrogateescape"))
+                    except OSError:
+                        feed(b"WDLT", b"ERR")
+            for fname in sorted(filenames):
+                fp = dp / fname
+                rel_fp = fp.relative_to(ROOT).as_posix().encode("utf-8", errors="surrogateescape")
+                feed(b"WF", rel_fp)
+                if fp.is_symlink():
+                    try:
+                        feed(b"WFL", os.readlink(fp).encode("utf-8", errors="surrogateescape"))
+                    except OSError:
+                        feed(b"WFL", b"ERR")
+                if fp.is_file():
+                    feed(b"WFC", hashlib.sha256(fp.read_bytes()).digest())
+                else:
+                    feed(b"WFM", b"NONFILE")
+
+    return h.hexdigest()
+
+
+def _write_stamp_atomic(stamp_path: pathlib.Path, digest: str) -> None:
+    stamp_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = stamp_path.parent / f".{stamp_path.name}.tmp.{os.getpid()}"
+    try:
+        tmp_path.write_text(f"{digest}\n", encoding="utf-8")
+        os.replace(tmp_path, stamp_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Shift-left contract and hygiene guard for hydraulics.")
+    parser.add_argument(
+        "--stamp",
+        type=pathlib.Path,
+        default=None,
+        help="Optional content-hashed stamp file to skip re-running when all contract inputs are unchanged.",
+    )
+    args = parser.parse_args(argv)
+
+    stamp_path: pathlib.Path | None = args.stamp
+    fingerprint: str | None = None
+    if stamp_path is not None:
+        fingerprint = compute_contract_fingerprint()
+        if fingerprint is not None and stamp_path.is_file():
+            try:
+                if stamp_path.read_text(encoding="utf-8").strip() == fingerprint:
+                    return 0
+            except OSError:
+                pass
+        stamp_path.unlink(missing_ok=True)
+
     all_errors: list[str] = []
     all_errors.extend(check_jni_contract())
     all_errors.extend(check_hyd1_contract())
@@ -762,6 +904,8 @@ def main() -> int:
         for err in all_errors:
             print(f"[check-contracts] ERROR: {err}", file=sys.stderr)
         return 1
+    if stamp_path is not None and fingerprint is not None:
+        _write_stamp_atomic(stamp_path, fingerprint)
     return 0
 
 
