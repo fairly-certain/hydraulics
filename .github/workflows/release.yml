@@ -26,7 +26,7 @@ env:
 jobs:
   validate:
     name: Validate target ref and version grammar
-    runs-on: ubuntu-latest
+    runs-on: avrea-ubuntu-24.04-2-vcpu
     outputs:
       target_ref: ${{ steps.ref.outputs.target_ref }}
       tag: ${{ steps.ref.outputs.tag }}
@@ -82,7 +82,7 @@ jobs:
 
   android-server:
     name: Build multi-ABI hydraulics-server.jar
-    runs-on: ubuntu-latest
+    runs-on: avrea-ubuntu-24.04-4-vcpu
     needs: validate
     steps:
       - uses: actions/checkout@v5
@@ -129,7 +129,7 @@ jobs:
 
   build-linux:
     name: Package Linux x86_64 tarball
-    runs-on: ubuntu-latest
+    runs-on: avrea-ubuntu-24.04-4-vcpu
     needs: [validate, android-server]
     steps:
       - uses: actions/checkout@v5
@@ -245,7 +245,7 @@ jobs:
 
   build-linux-arm64:
     name: Package Linux arm64 tarball
-    runs-on: ubuntu-24.04-arm
+    runs-on: avrea-ubuntu-24.04-arm-4-vcpu-8gb
     needs: [validate, android-server]
     steps:
       - uses: actions/checkout@v5
@@ -361,7 +361,7 @@ jobs:
 
   build-macos:
     name: Package macOS arm64 tarball
-    runs-on: macos-15
+    runs-on: avrea-macos-26-8-vcpu
     needs: [validate, android-server]
     steps:
       - uses: actions/checkout@v5
@@ -463,7 +463,7 @@ jobs:
 
   publish:
     name: Generate checksums and publish GitHub Release
-    runs-on: ubuntu-latest
+    runs-on: avrea-ubuntu-24.04-2-vcpu
     needs: [validate, android-server, build-linux, build-linux-arm64, build-macos]
     permissions:
       contents: write
