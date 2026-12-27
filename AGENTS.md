@@ -1,6 +1,6 @@
 # Hydraulics Agent Guide
 
-`hydraulics` (v2, `HYD1` protocol v1) is a native **Blood** (`v0.0.23`) Android screen mirroring, resident daemon, and agent RPC runtime with zero `scrcpy-server` dependency, targeting **Vulkan Video + Wayland + PipeWire** as the primary Linux backend, **SDL3 + FFmpeg** as the cross-platform fallback, a hybrid `android-arm64` / `x86_64` native Blood server (`hydraulics-server.jar`), and integration with [`fairly-certain/cradle`](https://github.com/fairly-certain/cradle) (`../cradle`).
+`hydraulics` (v3, `HYD1` protocol v1) is a native **Blood** (`v0.0.25`) Android screen mirroring, resident daemon, and agent RPC runtime with zero `scrcpy-server` dependency, targeting **Vulkan Video + Wayland + PipeWire** as the primary Linux backend, **SDL3 + FFmpeg** as the cross-platform fallback, a hybrid `android-arm64` / `x86_64` native Blood server (`hydraulics-server.jar`), and integration with [`fairly-certain/cradle`](https://github.com/fairly-certain/cradle) (`../cradle`).
 
 ## Locked Repo & Licence Rules
 - Public repository: `fairly-certain/hydraulics` (Apache-2.0).

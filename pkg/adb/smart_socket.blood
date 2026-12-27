@@ -44,6 +44,7 @@ priv fn io_kind_label(kind: std.sys.IoKind) -> str {
         .BrokenPipe => "broken pipe",
         .UnexpectedEof => "unexpected eof",
         .WouldBlock => "would block",
+        .NotPermitted => "operation not permitted",
     }
 }
 

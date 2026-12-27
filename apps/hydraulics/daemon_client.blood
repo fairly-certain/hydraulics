@@ -2245,7 +2245,7 @@ pub fn ensure_daemon_running_until(
     )?
     if probe_opt is .Some(probe) {
         if probe.alive && !probe.state_incompatible && probe.state.jar_sha256 == jar_sha256 {
-            return .Ok((probe.state, true))
+            return .Ok((probe.state.clone(), true))
         }
     }
     let prep = prepare_server_jar_on_device_until(
