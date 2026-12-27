@@ -1,0 +1,873 @@
+namespace hydraulics.core
+
+/// Maximum number of steps allowed in one semantic flow document.
+pub const FLOW_MAX_STEPS: u64 = 64
+
+/// Maximum number of steps allowed when compiling a flow directly to `HYD1_RPC_BATCH`.
+pub const FLOW_MAX_BATCH_STEPS: u64 = 32
+
+/// Maximum byte length allowed for a semantic flow JSON document.
+pub const FLOW_MAX_JSON_BYTES: u64 = 131_072
+
+/// Maximum byte length allowed for `flow.name`.
+pub const FLOW_MAX_NAME_BYTES: u64 = 128
+
+/// Maximum byte length allowed for `fill` value strings.
+pub const FLOW_MAX_VALUE_BYTES: u64 = 4_096
+
+/// Maximum byte length allowed for `open` URLs.
+pub const FLOW_MAX_URL_BYTES: u64 = 4_096
+
+/// Maximum byte length allowed for selector string predicates.
+pub const FLOW_MAX_SELECTOR_BYTES: u64 = 4_096
+
+/// Maximum byte length allowed for `wait_for` activity names.
+pub const FLOW_MAX_ACTIVITY_BYTES: u64 = 256
+
+/// Normalized fallback coordinate ratio (`[0.0, 1.0] x [0.0, 1.0]`).
+@derive(Copy, Eq, Show)
+pub struct FlowFallbackRatio {
+    pub x: f64
+    pub y: f64
+}
+
+/// Pure semantic element selector used inside `SemanticFlowStep`.
+@derive(Eq, Show)
+pub struct FlowSelector {
+    pub resource_id: Option<str> = .None
+    pub text: Option<str> = .None
+    pub text_contains: Option<str> = .None
+    pub content_desc: Option<str> = .None
+    pub class_name: Option<str> = .None
+    pub role: Option<str> = .None
+    pub index: Option<u32> = .None
+    pub clickable: Option<bool> = .None
+    pub enabled: Option<bool> = .None
+}
+
+/// Reports whether at least one matching predicate field (excluding `index`) is set.
+pub fn FlowSelector.has_predicate(sel: FlowSelector) -> bool {
+    sel.resource_id is .Some(_)
+        || sel.text is .Some(_)
+        || sel.text_contains is .Some(_)
+        || sel.content_desc is .Some(_)
+        || sel.class_name is .Some(_)
+        || sel.role is .Some(_)
+        || sel.clickable is .Some(_)
+        || sel.enabled is .Some(_)
+}
+
+/// Supported operation tags in a version-1 semantic flow.
+@derive(Copy, Eq, Show)
+pub enum FlowOp {
+    Tap
+    LongPress
+    Fill
+    ScrollTo
+    Key
+    Open
+    Launch
+    WaitFor
+    WaitIdle
+    WaitChange
+    AssertPresent
+    AssertGone
+}
+
+/// Returns the canonical wire name for `op`.
+pub fn FlowOp.to_name(op: FlowOp) -> str {
+    match op {
+        .Tap => "tap"
+        .LongPress => "long_press"
+        .Fill => "fill"
+        .ScrollTo => "scroll_to"
+        .Key => "key"
+        .Open => "open"
+        .Launch => "launch"
+        .WaitFor => "wait_for"
+        .WaitIdle => "wait_idle"
+        .WaitChange => "wait_change"
+        .AssertPresent => "assert_present"
+        .AssertGone => "assert_gone"
+    }
+}
+
+/// Reports whether executing `op` can mutate device state.
+pub fn FlowOp.is_mutating(op: FlowOp) -> bool {
+    match op {
+        .Tap | .LongPress | .Fill | .ScrollTo | .Key | .Open | .Launch => true
+        .WaitFor | .WaitIdle | .WaitChange | .AssertPresent | .AssertGone => false
+    }
+}
+
+/// One validated step in a version-1 `SemanticFlow`.
+@derive(Eq, Show)
+pub struct SemanticFlowStep {
+    pub op: FlowOp
+    pub selector: Option<FlowSelector> = .None
+    pub fallback_ratio: Option<FlowFallbackRatio> = .None
+    pub value: Option<str> = .None
+    pub clear: bool = true
+    pub duration_ms: u32 = 600
+    pub direction: str = "down"
+    pub max_scrolls: u32 = 5
+    pub key: str = ""
+    pub keycode: i32 = 0
+    pub url: str = ""
+    pub package: str = ""
+    pub force_stop: bool = false
+    pub condition: str = "present"
+    pub activity: str = ""
+    pub quiet_ms: u32 = 150
+    pub timeout_ms: u32 = 5_000
+}
+
+/// Validated version-1 semantic flow document.
+@derive(Eq, Show)
+pub struct SemanticFlow {
+    pub version: u32
+    pub name: str
+    pub steps: Vec<SemanticFlowStep>
+}
+
+priv fn flow_has_no_ascii_ctrl(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7f {
+            return false
+        }
+    }
+    true
+}
+
+priv fn flow_has_no_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn flow_push_unique_key(mut seen: Vec<str>, key: str, ctx: str) -> Result<(), str> {
+    for existing in seen {
+        if existing == key {
+            return .Err("$ctx contains duplicate key '$key'")
+        }
+    }
+    seen.push(key.clone())
+    .Ok(())
+}
+
+priv fn parse_flow_fallback_ratio(mut c: std.json.Cursor, step_idx: u64) -> Result<FlowFallbackRatio, str> {
+    let k = c.kind() catch {
+        std.json.Bad { .. } => return .Err("flow step $step_idx fallback_ratio must be a 2-element array"),
+    }
+    if !(k is .Array) {
+        return .Err("flow step $step_idx fallback_ratio must be a 2-element array")
+    }
+    let vals: Vec<f64> = []
+    loop {
+        let eo = c.next_elem() catch {
+            std.json.Bad { .. } => return .Err("flow step $step_idx malformed fallback_ratio array"),
+        }
+        let .Some(ec) = eo else { break }
+        if vals.len() >= 2 {
+            return .Err("flow step $step_idx fallback_ratio must have exactly 2 numbers")
+        }
+        let v = ec.as_f64() catch {
+            std.json.Bad { .. } => return .Err("flow step $step_idx fallback_ratio entries must be numbers"),
+        }
+        if !(v >= 0.0 && v <= 1.0) {
+            return .Err("flow step $step_idx fallback_ratio values must be finite floats in [0.0, 1.0]")
+        }
+        vals.push(v)
+    }
+    if vals.len() != 2 {
+        return .Err("flow step $step_idx fallback_ratio must have exactly 2 numbers")
+    }
+    .Ok(FlowFallbackRatio { x: vals[0], y: vals[1] })
+}
+
+priv fn parse_flow_selector(mut c: std.json.Cursor, step_idx: u64) -> Result<FlowSelector, str> {
+    let k = c.kind() catch {
+        std.json.Bad { .. } => return .Err("flow step $step_idx selector must be a JSON object"),
+    }
+    if !(k is .Object) {
+        return .Err("flow step $step_idx selector must be a JSON object")
+    }
+    let seen: Vec<str> = []
+    let sel = FlowSelector {}
+    loop {
+        let fo = c.next_field() catch {
+            std.json.Bad { .. } => return .Err("flow step $step_idx malformed selector object"),
+        }
+        let .Some(f) = fo else { break }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .Err("flow step $step_idx malformed selector key"),
+        }
+        flow_push_unique_key(mut seen, key, "flow step $step_idx selector")?
+        match key {
+            "resource_id" => {
+                let s = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("flow step $step_idx selector.resource_id must be a string"),
+                }
+                if s.is_empty() || s.len() > FLOW_MAX_SELECTOR_BYTES || !flow_has_no_ascii_ctrl(s) {
+                    return .Err("flow step $step_idx selector.resource_id must be non-empty (<= $FLOW_MAX_SELECTOR_BYTES bytes) without control bytes")
+                }
+                sel.resource_id = .Some(s)
+            }
+            "text" => {
+                let s = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("flow step $step_idx selector.text must be a string"),
+                }
+                if s.len() > FLOW_MAX_SELECTOR_BYTES || !flow_has_no_ascii_ctrl(s) {
+                    return .Err("flow step $step_idx selector.text exceeds $FLOW_MAX_SELECTOR_BYTES bytes or contains control bytes")
+                }
+                sel.text = .Some(s)
+            }
+            "text_contains" => {
+                let s = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("flow step $step_idx selector.text_contains must be a string"),
+                }
+                if s.len() > FLOW_MAX_SELECTOR_BYTES || !flow_has_no_ascii_ctrl(s) {
+                    return .Err("flow step $step_idx selector.text_contains exceeds $FLOW_MAX_SELECTOR_BYTES bytes or contains control bytes")
+                }
+                sel.text_contains = .Some(s)
+            }
+            "content_desc" => {
+                let s = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("flow step $step_idx selector.content_desc must be a string"),
+                }
+                if s.len() > FLOW_MAX_SELECTOR_BYTES || !flow_has_no_ascii_ctrl(s) {
+                    return .Err("flow step $step_idx selector.content_desc exceeds $FLOW_MAX_SELECTOR_BYTES bytes or contains control bytes")
+                }
+                sel.content_desc = .Some(s)
+            }
+            "class_name" => {
+                let s = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("flow step $step_idx selector.class_name must be a string"),
+                }
+                if s.is_empty() || s.len() > FLOW_MAX_SELECTOR_BYTES || !flow_has_no_ascii_ctrl(s) {
+                    return .Err("flow step $step_idx selector.class_name must be non-empty (<= $FLOW_MAX_SELECTOR_BYTES bytes) without control bytes")
+                }
+                sel.class_name = .Some(s)
+            }
+            "role" => {
+                let s = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("flow step $step_idx selector.role must be a string"),
+                }
+                if s.trim().is_empty() || s.len() > FLOW_MAX_SELECTOR_BYTES || !flow_has_no_ascii_ctrl(s) {
+                    return .Err("flow step $step_idx selector.role must be non-empty (<= $FLOW_MAX_SELECTOR_BYTES bytes) without control bytes")
+                }
+                sel.role = .Some(s)
+            }
+            "index" => {
+                let iv = f.value.as_i64() catch {
+                    std.json.Bad { .. } => return .Err("flow step $step_idx selector.index must be an integer"),
+                }
+                if iv < 0 || iv > 10_000 {
+                    return .Err("flow step $step_idx selector.index must be in 0..=10000")
+                }
+                sel.index = .Some(iv.to_u32())
+            }
+            "clickable" => {
+                let bv = f.value.as_bool() catch {
+                    std.json.Bad { .. } => return .Err("flow step $step_idx selector.clickable must be a boolean"),
+                }
+                sel.clickable = .Some(bv)
+            }
+            "enabled" => {
+                let bv = f.value.as_bool() catch {
+                    std.json.Bad { .. } => return .Err("flow step $step_idx selector.enabled must be a boolean"),
+                }
+                sel.enabled = .Some(bv)
+            }
+            _ => return .Err("flow step $step_idx unknown selector field '$key'"),
+        }
+    }
+    .Ok(sel)
+}
+
+priv fn parse_flow_op(raw: str, step_idx: u64) -> Result<FlowOp, str> {
+    match raw {
+        "tap" => .Ok(.Tap)
+        "long_press" => .Ok(.LongPress)
+        "fill" => .Ok(.Fill)
+        "scroll_to" => .Ok(.ScrollTo)
+        "key" => .Ok(.Key)
+        "open" => .Ok(.Open)
+        "launch" => .Ok(.Launch)
+        "wait_for" => .Ok(.WaitFor)
+        "wait_idle" => .Ok(.WaitIdle)
+        "wait_change" => .Ok(.WaitChange)
+        "assert_present" => .Ok(.AssertPresent)
+        "assert_gone" => .Ok(.AssertGone)
+        _ => .Err("flow step $step_idx has unknown op '$raw'"),
+    }
+}
+
+priv fn parse_flow_step(mut c: std.json.Cursor, step_idx: u64) -> Result<SemanticFlowStep, str> {
+    let kind = c.kind() catch {
+        std.json.Bad { .. } => return .Err("flow step $step_idx must be a JSON object"),
+    }
+    if !(kind is .Object) {
+        return .Err("flow step $step_idx must be a JSON object")
+    }
+    let seen: Vec<str> = []
+    let op_str = ""
+    let has_op = false
+    let selector_opt: Option<FlowSelector> = .None
+    let fallback_opt: Option<FlowFallbackRatio> = .None
+    let value_opt: Option<str> = .None
+    let clear_val = true
+    let has_clear = false
+    let duration_ms: u32 = 600
+    let has_duration = false
+    let direction = "down"
+    let has_direction = false
+    let max_scrolls: u32 = 5
+    let has_max_scrolls = false
+    let key_str = ""
+    let has_key = false
+    let url_str = ""
+    let has_url = false
+    let pkg_str = ""
+    let has_pkg = false
+    let force_stop = false
+    let has_force_stop = false
+    let condition = "present"
+    let has_condition = false
+    let activity = ""
+    let has_activity = false
+    let quiet_ms: u32 = 150
+    let has_quiet = false
+    let timeout_ms: u32 = 5_000
+    let has_timeout = false
+
+    loop {
+        let fo = c.next_field() catch {
+            std.json.Bad { .. } => return .Err("flow step $step_idx malformed JSON object"),
+        }
+        let .Some(f) = fo else { break }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .Err("flow step $step_idx malformed JSON key"),
+        }
+        flow_push_unique_key(mut seen, key, "flow step $step_idx")?
+        match key {
+            "op" => {
+                op_str = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("flow step $step_idx field op must be a string"),
+                }
+                has_op = true
+            }
+            "selector" => {
+                selector_opt = .Some(parse_flow_selector(mut f.value, step_idx)?)
+            }
+            "fallback_ratio" => {
+                fallback_opt = .Some(parse_flow_fallback_ratio(mut f.value, step_idx)?)
+            }
+            "value" => {
+                let s = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("flow step $step_idx field value must be a string"),
+                }
+                if s.len() > FLOW_MAX_VALUE_BYTES || !flow_has_no_nul(s) {
+                    return .Err("flow step $step_idx field value exceeds $FLOW_MAX_VALUE_BYTES bytes or contains NUL")
+                }
+                value_opt = .Some(s)
+            }
+            "clear" => {
+                clear_val = f.value.as_bool() catch {
+                    std.json.Bad { .. } => return .Err("flow step $step_idx field clear must be a boolean"),
+                }
+                has_clear = true
+            }
+            "duration_ms" => {
+                let iv = f.value.as_i64() catch {
+                    std.json.Bad { .. } => return .Err("flow step $step_idx field duration_ms must be an integer"),
+                }
+                if iv < 100 || iv > 5_000 {
+                    return .Err("flow step $step_idx field duration_ms must be in 100..=5000")
+                }
+                duration_ms = iv.to_u32()
+                has_duration = true
+            }
+            "direction" => {
+                let d = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("flow step $step_idx field direction must be a string"),
+                }
+                if d != "down" && d != "up" && d != "left" && d != "right" {
+                    return .Err("flow step $step_idx field direction must be down, up, left, or right")
+                }
+                direction = d
+                has_direction = true
+            }
+            "max_scrolls" => {
+                let iv = f.value.as_i64() catch {
+                    std.json.Bad { .. } => return .Err("flow step $step_idx field max_scrolls must be an integer"),
+                }
+                if iv < 1 || iv > 20 {
+                    return .Err("flow step $step_idx field max_scrolls must be in 1..=20")
+                }
+                max_scrolls = iv.to_u32()
+                has_max_scrolls = true
+            }
+            "key" => {
+                let s = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("flow step $step_idx field key must be a string"),
+                }
+                if s.is_empty() || !flow_has_no_ascii_ctrl(s) {
+                    return .Err("flow step $step_idx field key must be non-empty without control bytes")
+                }
+                key_str = s
+                has_key = true
+            }
+            "url" => {
+                let s = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("flow step $step_idx field url must be a string"),
+                }
+                if s.is_empty() || s.len() > FLOW_MAX_URL_BYTES || !flow_has_no_ascii_ctrl(s) {
+                    return .Err("flow step $step_idx field url must be non-empty (<= $FLOW_MAX_URL_BYTES bytes, no control bytes)")
+                }
+                url_str = s
+                has_url = true
+            }
+            "package" => {
+                let s = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("flow step $step_idx field package must be a string"),
+                }
+                if !is_valid_package_name(s) {
+                    return .Err("flow step $step_idx has invalid Android package name '$s'")
+                }
+                pkg_str = s
+                has_pkg = true
+            }
+            "force_stop" => {
+                force_stop = f.value.as_bool() catch {
+                    std.json.Bad { .. } => return .Err("flow step $step_idx field force_stop must be a boolean"),
+                }
+                has_force_stop = true
+            }
+            "condition" => {
+                let s = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("flow step $step_idx field condition must be a string"),
+                }
+                if s != "present" && s != "gone" && s != "enabled" && s != "focused" {
+                    return .Err("flow step $step_idx field condition must be present, gone, enabled, or focused")
+                }
+                condition = s
+                has_condition = true
+            }
+            "activity" => {
+                let s = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("flow step $step_idx field activity must be a string"),
+                }
+                if s.is_empty() || s.len() > FLOW_MAX_ACTIVITY_BYTES || !flow_has_no_ascii_ctrl(s) {
+                    return .Err("flow step $step_idx field activity must be non-empty (<= $FLOW_MAX_ACTIVITY_BYTES bytes) without control bytes")
+                }
+                activity = s
+                has_activity = true
+            }
+            "quiet_ms" => {
+                let iv = f.value.as_i64() catch {
+                    std.json.Bad { .. } => return .Err("flow step $step_idx field quiet_ms must be an integer"),
+                }
+                if iv < 10 || iv > 10_000 {
+                    return .Err("flow step $step_idx field quiet_ms must be in 10..=10000")
+                }
+                quiet_ms = iv.to_u32()
+                has_quiet = true
+            }
+            "timeout_ms" => {
+                let iv = f.value.as_i64() catch {
+                    std.json.Bad { .. } => return .Err("flow step $step_idx field timeout_ms must be an integer"),
+                }
+                if iv < 1 || iv > 30_000 {
+                    return .Err("flow step $step_idx field timeout_ms must be in 1..=30000")
+                }
+                timeout_ms = iv.to_u32()
+                has_timeout = true
+            }
+            _ => return .Err("flow step $step_idx unknown field '$key'"),
+        }
+    }
+
+    if !has_op || op_str.is_empty() {
+        return .Err("flow step $step_idx missing required string field 'op'")
+    }
+    let op = parse_flow_op(op_str, step_idx)?
+
+    if fallback_opt is .Some(_) && !(op is .Tap) && !(op is .LongPress) {
+        return .Err("flow step $step_idx fallback_ratio is only allowed on tap and long_press")
+    }
+    if has_clear && !(op is .Fill) {
+        return .Err("flow step $step_idx field clear is only allowed on fill")
+    }
+    if has_duration && !(op is .LongPress) {
+        return .Err("flow step $step_idx field duration_ms is only allowed on long_press")
+    }
+    if (has_direction || has_max_scrolls) && !(op is .ScrollTo) {
+        return .Err("flow step $step_idx direction/max_scrolls are only allowed on scroll_to")
+    }
+    if has_force_stop && !(op is .Launch) {
+        return .Err("flow step $step_idx field force_stop is only allowed on launch")
+    }
+    if (has_condition || has_activity) && !(op is .WaitFor) {
+        return .Err("flow step $step_idx condition/activity are only allowed on wait_for")
+    }
+    if has_quiet && !(op is .WaitIdle) {
+        return .Err("flow step $step_idx field quiet_ms is only allowed on wait_idle")
+    }
+
+    let keycode: i32 = 0
+    match op {
+        .Tap | .LongPress => {
+            let .Some(sel) = selector_opt else {
+                return .Err("flow step $step_idx (${op.to_name()}) requires selector")
+            }
+            if !sel.has_predicate() {
+                return .Err("flow step $step_idx (${op.to_name()}) selector requires at least one predicate")
+            }
+            if value_opt is .Some(_) || has_key || has_url || has_pkg {
+                return .Err("flow step $step_idx (${op.to_name()}) has unexpected field")
+            }
+        }
+        .Fill => {
+            let .Some(sel) = selector_opt else {
+                return .Err("flow step $step_idx (fill) requires selector")
+            }
+            if !sel.has_predicate() {
+                return .Err("flow step $step_idx (fill) selector requires at least one predicate")
+            }
+            if value_opt is .None {
+                return .Err("flow step $step_idx (fill) requires string field 'value'")
+            }
+            if has_key || has_url || has_pkg {
+                return .Err("flow step $step_idx (fill) has unexpected field")
+            }
+        }
+        .ScrollTo => {
+            let .Some(sel) = selector_opt else {
+                return .Err("flow step $step_idx (scroll_to) requires selector")
+            }
+            if !sel.has_predicate() {
+                return .Err("flow step $step_idx (scroll_to) selector requires at least one predicate")
+            }
+            if value_opt is .Some(_) || has_key || has_url || has_pkg {
+                return .Err("flow step $step_idx (scroll_to) has unexpected field")
+            }
+        }
+        .Key => {
+            if !has_key {
+                return .Err("flow step $step_idx (key) requires string field 'key'")
+            }
+            let .Some(kc) = resolve_android_keycode(key_str) else {
+                return .Err("flow step $step_idx (key) invalid Android key '$key_str'")
+            }
+            keycode = kc
+            if selector_opt is .Some(_) || value_opt is .Some(_) || has_url || has_pkg {
+                return .Err("flow step $step_idx (key) has unexpected field")
+            }
+        }
+        .Open => {
+            if !has_url {
+                return .Err("flow step $step_idx (open) requires string field 'url'")
+            }
+            if selector_opt is .Some(_) || value_opt is .Some(_) || has_key || has_pkg {
+                return .Err("flow step $step_idx (open) has unexpected field")
+            }
+        }
+        .Launch => {
+            if !has_pkg {
+                return .Err("flow step $step_idx (launch) requires string field 'package'")
+            }
+            if selector_opt is .Some(_) || value_opt is .Some(_) || has_key || has_url {
+                return .Err("flow step $step_idx (launch) has unexpected field")
+            }
+        }
+        .WaitFor => {
+            if selector_opt is .Some(sel) {
+                if !sel.has_predicate() {
+                    return .Err("flow step $step_idx (wait_for) selector requires at least one predicate")
+                }
+            } else if !has_activity {
+                return .Err("flow step $step_idx (wait_for) requires selector or activity")
+            }
+            if value_opt is .Some(_) || has_key || has_url || has_pkg {
+                return .Err("flow step $step_idx (wait_for) has unexpected field")
+            }
+        }
+        .WaitIdle | .WaitChange => {
+            if selector_opt is .Some(_) || value_opt is .Some(_) || has_key || has_url || has_pkg {
+                return .Err("flow step $step_idx (${op.to_name()}) has unexpected field")
+            }
+        }
+        .AssertPresent | .AssertGone => {
+            let .Some(sel) = selector_opt else {
+                return .Err("flow step $step_idx (${op.to_name()}) requires selector")
+            }
+            if !sel.has_predicate() {
+                return .Err("flow step $step_idx (${op.to_name()}) selector requires at least one predicate")
+            }
+            if value_opt is .Some(_) || has_key || has_url || has_pkg {
+                return .Err("flow step $step_idx (${op.to_name()}) has unexpected field")
+            }
+            condition = if op is .AssertPresent { "present" } else { "gone" }
+        }
+    }
+
+    if has_timeout
+        && !(op is .WaitFor)
+        && !(op is .WaitIdle)
+        && !(op is .WaitChange)
+        && !(op is .AssertPresent)
+        && !(op is .AssertGone)
+    {
+        return .Err("flow step $step_idx field timeout_ms is only allowed on wait_for, wait_idle, wait_change, assert_present, and assert_gone")
+    }
+    .Ok(SemanticFlowStep {
+        op
+        selector: selector_opt
+        fallback_ratio: fallback_opt
+        value: value_opt
+        clear: clear_val
+        duration_ms
+        direction
+        max_scrolls
+        key: key_str
+        keycode
+        url: url_str
+        package: pkg_str
+        force_stop
+        condition
+        activity
+        quiet_ms
+        timeout_ms
+    })
+}
+
+/// Strictly parses and validates a version-1 semantic flow JSON document.
+pub fn parse_semantic_flow_json(raw_json: str) -> Result<SemanticFlow, str> {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() {
+        return .Err("flow JSON is empty")
+    }
+    if trimmed.len() > FLOW_MAX_JSON_BYTES {
+        return .Err("flow JSON exceeds $FLOW_MAX_JSON_BYTES bytes")
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let kind = c.kind() catch {
+        std.json.Bad { .. } => return .Err("malformed flow JSON"),
+    }
+    if !(kind is .Object) {
+        return .Err("flow document must be a JSON object")
+    }
+    let seen: Vec<str> = []
+    let has_version = false
+    let version: u32 = 0
+    let name = "flow"
+    let has_steps = false
+    let steps: Vec<SemanticFlowStep> = []
+
+    loop {
+        let fo = c.next_field() catch {
+            std.json.Bad { .. } => return .Err("malformed flow JSON object"),
+        }
+        let .Some(f) = fo else { break }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .Err("malformed flow JSON key"),
+        }
+        flow_push_unique_key(mut seen, key, "flow document")?
+        match key {
+            "version" => {
+                let v = f.value.as_i64() catch {
+                    std.json.Bad { .. } => return .Err("flow field version must be integer 1"),
+                }
+                if v != 1 {
+                    return .Err("unsupported flow version $v (expected 1)")
+                }
+                version = 1
+                has_version = true
+            }
+            "name" => {
+                let n = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("flow field name must be a string"),
+                }
+                if n.is_empty() || n.len() > FLOW_MAX_NAME_BYTES || !flow_has_no_ascii_ctrl(n) {
+                    return .Err("flow field name must be 1..=$FLOW_MAX_NAME_BYTES bytes without control bytes")
+                }
+                name = n
+            }
+            "steps" => {
+                let sk = f.value.kind() catch {
+                    std.json.Bad { .. } => return .Err("flow field steps must be a JSON array"),
+                }
+                if !(sk is .Array) {
+                    return .Err("flow field steps must be a JSON array")
+                }
+                has_steps = true
+                let idx: u64 = 0
+                loop {
+                    let eo = f.value.next_elem() catch {
+                        std.json.Bad { .. } => return .Err("malformed flow steps array"),
+                    }
+                    let .Some(ec) = eo else { break }
+                    if idx >= FLOW_MAX_STEPS {
+                        return .Err("flow exceeds maximum of $FLOW_MAX_STEPS steps")
+                    }
+                    steps.push(parse_flow_step(mut ec, idx)?)
+                    idx += 1
+                }
+            }
+            _ => return .Err("unknown top-level flow field '$key'"),
+        }
+    }
+    if !c.at_end() {
+        return .Err("trailing data after flow JSON object")
+    }
+    if !has_version {
+        return .Err("flow document missing required integer field 'version' (must be 1)")
+    }
+    if !has_steps || steps.is_empty() {
+        return .Err("flow document must contain 1..=$FLOW_MAX_STEPS steps")
+    }
+    .Ok(SemanticFlow { version, name, steps })
+}
+
+/// Returns `true` if any step in `flow` can mutate device state.
+pub fn flow_has_mutations(flow: SemanticFlow) -> bool {
+    for step in flow.steps {
+        if step.op.is_mutating() {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` when `flow` can be compiled cleanly to a single `HYD1_RPC_BATCH` call
+/// (`steps.len() <= 32` and no step requires client-side `fallback_ratio` healing).
+pub fn flow_is_batch_eligible(flow: SemanticFlow) -> bool {
+    flow_is_batch_eligible_with_options(flow, false)
+}
+
+/// Returns `true` when `flow` has `<= 32` steps and either `no_fallback_coords` is set
+/// or no step carries a `fallback_ratio`.
+pub fn flow_is_batch_eligible_with_options(flow: SemanticFlow, no_fallback_coords: bool) -> bool {
+    if flow.steps.is_empty() || flow.steps.len() > FLOW_MAX_BATCH_STEPS {
+        return false
+    }
+    if no_fallback_coords {
+        return true
+    }
+    for step in flow.steps {
+        if step.fallback_ratio is .Some(_) {
+            return false
+        }
+    }
+    true
+}
+
+/// Writes a `FlowSelector` as a JSON object field `"selector": { ... }`.
+pub fn write_flow_selector_json(mut w: std.json.Writer, sel: FlowSelector) {
+    w.key("selector")
+    w.begin_object()
+    if sel.resource_id is .Some(v) { w.field_str("resource_id", v) }
+    if sel.text is .Some(v) { w.field_str("text", v) }
+    if sel.text_contains is .Some(v) { w.field_str("text_contains", v) }
+    if sel.content_desc is .Some(v) { w.field_str("content_desc", v) }
+    if sel.class_name is .Some(v) { w.field_str("class_name", v) }
+    if sel.role is .Some(v) { w.field_str("role", v) }
+    if sel.index is .Some(v) { w.field_u64("index", v.to_u64()) }
+    if sel.clickable is .Some(v) { w.field_bool("clickable", v) }
+    if sel.enabled is .Some(v) { w.field_bool("enabled", v) }
+    w.end_object()
+}
+
+/// Compiles a validated `SemanticFlow` into a normalized `HYD1_RPC_BATCH` JSON steps array.
+pub fn compile_flow_to_batch_steps_json(flow: SemanticFlow) -> Result<str, str> {
+    if flow.steps.is_empty() || flow.steps.len() > FLOW_MAX_BATCH_STEPS {
+        return .Err("flow step count (${flow.steps.len()}) is outside batch limit 1..=$FLOW_MAX_BATCH_STEPS")
+    }
+    let w = std.json.Writer.with_capacity(128 + flow.steps.len() * 96)
+    w.begin_array()
+    for step in flow.steps {
+        w.begin_object()
+        match step.op {
+            .Tap => {
+                w.field_str("op", "semantic")
+                w.field_str("action", "tap")
+                if step.selector is .Some(sel) { write_flow_selector_json(mut w, sel) }
+            }
+            .LongPress => {
+                w.field_str("op", "semantic")
+                w.field_str("action", "long_press")
+                w.field_u64("duration_ms", step.duration_ms.to_u64())
+                if step.selector is .Some(sel) { write_flow_selector_json(mut w, sel) }
+            }
+            .Fill => {
+                w.field_str("op", "semantic")
+                w.field_str("action", "fill")
+                w.field_str("value", step.value.clone().unwrap_or(""))
+                w.field_bool("clear", step.clear)
+                if step.selector is .Some(sel) { write_flow_selector_json(mut w, sel) }
+            }
+            .ScrollTo => {
+                w.field_str("op", "semantic")
+                w.field_str("action", "scroll_to")
+                w.field_str("direction", step.direction)
+                w.field_u64("max_scrolls", step.max_scrolls.to_u64())
+                if step.selector is .Some(sel) { write_flow_selector_json(mut w, sel) }
+            }
+            .Key => {
+                w.field_str("op", "key")
+                w.field_u64("keycode", step.keycode.to_u64())
+            }
+            .Open => {
+                w.field_str("op", "open")
+                w.field_str("url", step.url)
+            }
+            .Launch => {
+                w.field_str("op", "launch")
+                w.field_str("package", step.package)
+                if step.force_stop { w.field_bool("force_stop", true) }
+            }
+            .WaitFor => {
+                w.field_str("op", "wait")
+                w.field_str("mode", "for")
+                w.field_str("condition", step.condition)
+                w.field_u64("timeout_ms", step.timeout_ms.to_u64())
+                if !step.activity.is_empty() { w.field_str("activity", step.activity) }
+                if step.selector is .Some(sel) { write_flow_selector_json(mut w, sel) }
+            }
+            .WaitIdle => {
+                w.field_str("op", "wait")
+                w.field_str("mode", "idle")
+                w.field_u64("quiet_ms", step.quiet_ms.to_u64())
+                w.field_u64("timeout_ms", step.timeout_ms.to_u64())
+            }
+            .WaitChange => {
+                w.field_str("op", "wait")
+                w.field_str("mode", "change")
+                w.field_u64("timeout_ms", step.timeout_ms.to_u64())
+            }
+            .AssertPresent => {
+                w.field_str("op", "wait")
+                w.field_str("mode", "for")
+                w.field_str("condition", "present")
+                w.field_u64("timeout_ms", step.timeout_ms.to_u64())
+                if step.selector is .Some(sel) { write_flow_selector_json(mut w, sel) }
+            }
+            .AssertGone => {
+                w.field_str("op", "wait")
+                w.field_str("mode", "for")
+                w.field_str("condition", "gone")
+                w.field_u64("timeout_ms", step.timeout_ms.to_u64())
+                if step.selector is .Some(sel) { write_flow_selector_json(mut w, sel) }
+            }
+        }
+        w.end_object()
+    }
+    w.end_array()
+    .Ok(w.finish())
+}

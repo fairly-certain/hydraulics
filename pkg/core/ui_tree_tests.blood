@@ -192,4 +192,18 @@ test "is_valid_ui_ref and validate_batch_steps_json enforce strict contracts" {
     }
     too_many.push_byte(']')
     assert validate_batch_steps_json(too_many.into_str_lossy()) is .Err(_)
+
+    // M4 + M5: reject whitespace-only role, >4096-byte role/selector strings, and >256-byte activity.
+    let s4097 = std.bytes.Bytes.with_capacity(4_097)
+    for _ in 0..4_097 { s4097.push_byte('r') }
+    let s4097_str = s4097.into_str_lossy()
+    let a257 = std.bytes.Bytes.with_capacity(257)
+    for _ in 0..257 { a257.push_byte('A') }
+    let a257_str = a257.into_str_lossy()
+    assert validate_batch_steps_json(r#"[{"op":"semantic","action":"tap","selector":{"role":"   "}}]"#) is .Err(_)
+    assert validate_batch_steps_json("[{\"op\":\"semantic\",\"action\":\"tap\",\"selector\":{\"role\":\"$s4097_str\"}}]") is .Err(_)
+    assert validate_batch_steps_json("[{\"op\":\"semantic\",\"action\":\"tap\",\"selector\":{\"text\":\"$s4097_str\"}}]") is .Err(_)
+    assert validate_batch_steps_json("[{\"op\":\"semantic\",\"action\":\"tap\",\"role\":\"   \"}]") is .Err(_)
+    assert validate_batch_steps_json("[{\"op\":\"semantic\",\"action\":\"tap\",\"role\":\"$s4097_str\"}]") is .Err(_)
+    assert validate_batch_steps_json("[{\"op\":\"wait\",\"mode\":\"for\",\"activity\":\"$a257_str\"}]") is .Err(_)
 }

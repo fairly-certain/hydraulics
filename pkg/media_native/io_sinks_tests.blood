@@ -526,3 +526,37 @@ test "som_draw_rgba and rgba_visual_diff draw overlays and measure tight boundin
         assert (try rgba_visual_diff([0, 0, 0], curr.view_of(), w, h, 0)) is .Err(.InvalidArg)
     }
 }
+
+test "rgba_downscale averages blocks accurately and rejects invalid dimensions" {
+    provide { IoSinkSys } {
+        let src: Vec<u8> = [
+            10, 20, 30, 255,   30, 40, 50, 255,
+            50, 60, 70, 255,   70, 80, 90, 255,
+        ]
+        let out = rgba_downscale(src.view_of(), 2, 2, 1, 1)?
+        assert out.len() == 4
+        assert out[0] == 40 && out[1] == 50 && out[2] == 60 && out[3] == 255
+        assert (try rgba_downscale(src.view_of(), 2, 2, 3, 2)) is .Err(.InvalidArg)
+        assert (try rgba_downscale([0, 0, 0], 1, 1, 1, 1)) is .Err(.InvalidArg)
+    }
+}
+
+test "ipc_create_private_file_0600 and ipc_publish_no_clobber prevent clobbering" {
+    provide { std.sys.Host } {
+        provide { IoSinkSys } {
+            let dir = std.r#test.TempDir.with_prefix("hyd_pub_blood_")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            ipc_harden_dir(dir.path())?
+            let src = dir.join("ring.tmp")?
+            let dst = dir.join("clip.mp4")?
+            assert !ipc_path_exists_nofollow(dst)?
+            assert ipc_create_private_file_0600(src)?
+            assert !(ipc_create_private_file_0600(src)?)
+            assert ipc_publish_no_clobber(src, dst)?
+            assert !ipc_path_exists_nofollow(src)?
+            assert ipc_path_exists_nofollow(dst)?
+            assert ipc_create_private_file_0600(src)?
+            assert !(ipc_publish_no_clobber(src, dst)?)
+        }
+    }
+}

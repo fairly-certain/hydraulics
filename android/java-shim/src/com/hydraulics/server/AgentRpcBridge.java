@@ -36,8 +36,10 @@ import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
@@ -53,6 +55,7 @@ import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 
@@ -82,6 +85,13 @@ final class AgentRpcBridge {
     private static final int BATTERY_PROP_STATUS = 6;
     private static final String SYSFS_BATTERY_CAPACITY = "/sys/class/power_supply/battery/capacity";
     private static final String SYSFS_BATTERY_STATUS = "/sys/class/power_supply/battery/status";
+    private static final String SYSFS_BATTERY_TEMP = "/sys/class/power_supply/battery/temp";
+    private static final int PROC_READ_POLL_SLICE_MS = 25;
+    private static final long PROC_JOIN_TIMEOUT_MS = 250L;
+    private static final int PIDOF_TIMEOUT_CAP_MS = 500;
+    private static final int PIDOF_MAX_BYTES = 1024;
+    private static final int DUMPSYS_BATTERY_MAX_BYTES = 16384;
+    private static final File DEV_NULL = new File("/dev/null");
 
     static final class RpcOutcome {
         final int status;
@@ -248,10 +258,16 @@ final class AgentRpcBridge {
     }
 
     RpcOutcome dispatch(int opcode, byte[] body, BooleanSupplier cancelled) {
-        boolean structuredOpcode = opcode == ShimLogic.HYD1_RPC_WAIT
+        boolean obsOpcode = opcode == ShimLogic.HYD1_RPC_LOGCAT
+                || opcode == ShimLogic.HYD1_RPC_APP_STATE;
+        boolean structuredOpcode = obsOpcode
+                || opcode == ShimLogic.HYD1_RPC_WAIT
                 || opcode == ShimLogic.HYD1_RPC_SEMANTIC_ACTION
                 || opcode == ShimLogic.HYD1_RPC_BATCH;
         if (isCancelled(cancelled)) {
+            if (obsOpcode) {
+                return RpcOutcome.okJson(obsErrorJson(cancelCode(), cancelMessage()));
+            }
             if (structuredOpcode) {
                 return RpcOutcome.okJson(structuredErrorJson(cancelCode(), false, 0L, cancelMessage()));
             }
@@ -278,10 +294,17 @@ final class AgentRpcBridge {
                     return handleSemanticAction(ShimLogic.parseSemanticActionReq(body), cancelled);
                 case ShimLogic.HYD1_RPC_BATCH:
                     return handleBatch(ShimLogic.parseBatchReq(body), cancelled);
+                case ShimLogic.HYD1_RPC_LOGCAT:
+                    return handleLogcat(ShimLogic.parseLogcatReq(body), cancelled);
+                case ShimLogic.HYD1_RPC_APP_STATE:
+                    return handleAppState(ShimLogic.parseAppStateReq(body), cancelled);
                 default:
                     return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, "unknown rpc opcode " + opcode);
             }
         } catch (IllegalArgumentException e) {
+            if (obsOpcode) {
+                return RpcOutcome.okJson(obsErrorJson("invalid_args", e.getMessage()));
+            }
             if (structuredOpcode) {
                 return RpcOutcome.okJson(structuredErrorJson("invalid_config", false, 0L, e.getMessage()));
             }
@@ -290,6 +313,9 @@ final class AgentRpcBridge {
             Log.w("AgentRpcBridge opcode=" + opcode + " failed", t);
             String msg = t.getMessage();
             String safe = (msg != null && !msg.isEmpty()) ? msg : t.getClass().getSimpleName();
+            if (obsOpcode) {
+                return RpcOutcome.okJson(obsErrorJson("rpc_failed", safe));
+            }
             if (structuredOpcode) {
                 boolean failClosedDispatched = opcode == ShimLogic.HYD1_RPC_SEMANTIC_ACTION
                         || opcode == ShimLogic.HYD1_RPC_BATCH;
@@ -297,6 +323,12 @@ final class AgentRpcBridge {
             }
             return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, safe);
         }
+    }
+
+    private static String obsErrorJson(String code, String error) {
+        String safe = (error != null && !error.isEmpty()) ? error : code;
+        return "{\"ok\":false,\"code\":\"" + ShimLogic.escapeJsonString(code)
+                + "\",\"dispatched\":false,\"error\":\"" + ShimLogic.escapeJsonString(safe) + "\"}";
     }
 
     private static String structuredErrorJson(String code, boolean dispatched, long elapsedMs, String error) {
@@ -3617,5 +3649,618 @@ final class AgentRpcBridge {
             }
         } catch (Throwable ignored) {}
         return null;
+    }
+
+    // ---------- Bounded subprocess runner (Wave 3 read-only observability) ----------
+
+    private static final class ProcessResult {
+        final boolean timedOut;
+        final boolean cancelled;
+        final boolean truncated;
+        final int exitCode;
+        final byte[] stdout;
+
+        ProcessResult(boolean timedOut, boolean cancelled, boolean truncated, int exitCode, byte[] stdout) {
+            this.timedOut = timedOut;
+            this.cancelled = cancelled;
+            this.truncated = truncated;
+            this.exitCode = exitCode;
+            this.stdout = stdout;
+        }
+    }
+
+    private ProcessResult runBoundedProcess(List<String> argv, int maxBytes,
+                                            long deadlineMs, BooleanSupplier cancelled) throws IOException {
+        if (isCancelled(cancelled)) {
+            return new ProcessResult(false, true, false, -1, new byte[0]);
+        }
+        if (SystemClock.elapsedRealtime() >= deadlineMs) {
+            return new ProcessResult(true, false, false, -1, new byte[0]);
+        }
+        ProcessBuilder pb = new ProcessBuilder(argv);
+        pb.redirectErrorStream(false);
+        pb.redirectError(ProcessBuilder.Redirect.to(DEV_NULL));
+        final Process proc = pb.start();
+        final ByteArrayOutputStream outBuf = new ByteArrayOutputStream(Math.min(maxBytes, 8192));
+        final AtomicBoolean truncated = new AtomicBoolean();
+        final InputStream stdout = proc.getInputStream();
+        Thread reader = new Thread(() -> {
+            byte[] chunk = new byte[4096];
+            int total = 0;
+            try {
+                while (total < maxBytes) {
+                    int want = Math.min(chunk.length, maxBytes - total);
+                    int n = stdout.read(chunk, 0, want);
+                    if (n < 0) {
+                        return;
+                    }
+                    if (n > 0) {
+                        synchronized (outBuf) {
+                            outBuf.write(chunk, 0, n);
+                        }
+                        total += n;
+                    }
+                }
+                if (stdout.read() >= 0) {
+                    truncated.set(true);
+                }
+            } catch (IOException ignored) {
+                // Expected if process is killed on timeout/cancel/cap.
+            }
+        }, "hyd-proc-read");
+        reader.setDaemon(true);
+        reader.start();
+
+        boolean timedOut = false;
+        boolean wasCancelled = false;
+        int exitCode = -1;
+        try {
+            while (reader.isAlive()) {
+                if (isCancelled(cancelled)) {
+                    wasCancelled = true;
+                    break;
+                }
+                long rem = deadlineMs - SystemClock.elapsedRealtime();
+                if (rem <= 0L) {
+                    timedOut = true;
+                    break;
+                }
+                try {
+                    reader.join(Math.min(rem, PROC_READ_POLL_SLICE_MS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    wasCancelled = true;
+                    break;
+                }
+            }
+            if (!wasCancelled && !timedOut && !truncated.get()) {
+                while (true) {
+                    if (isCancelled(cancelled)) {
+                        wasCancelled = true;
+                        break;
+                    }
+                    long rem = deadlineMs - SystemClock.elapsedRealtime();
+                    if (rem <= 0L) {
+                        timedOut = true;
+                        break;
+                    }
+                    try {
+                        if (proc.waitFor(Math.min(rem, PROC_READ_POLL_SLICE_MS), TimeUnit.MILLISECONDS)) {
+                            exitCode = proc.exitValue();
+                            break;
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        wasCancelled = true;
+                        break;
+                    }
+                }
+            }
+        } finally {
+            if (proc.isAlive()) {
+                proc.destroyForcibly();
+            }
+            try { stdout.close(); } catch (Throwable ignored) {}
+            try { proc.getOutputStream().close(); } catch (Throwable ignored) {}
+            try { proc.getErrorStream().close(); } catch (Throwable ignored) {}
+            if (reader.isAlive()) {
+                try {
+                    reader.join(PROC_JOIN_TIMEOUT_MS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+        byte[] collected;
+        synchronized (outBuf) {
+            collected = outBuf.toByteArray();
+        }
+        return new ProcessResult(timedOut, wasCancelled, truncated.get(), exitCode, collected);
+    }
+
+    // ---------- HYD1_RPC_LOGCAT (19) ----------
+
+    private static final class RedactedLogSlice {
+        final List<String> lines;
+        final int bytes;
+        final boolean truncated;
+
+        RedactedLogSlice(List<String> lines, int bytes, boolean truncated) {
+            this.lines = lines;
+            this.bytes = bytes;
+            this.truncated = truncated;
+        }
+    }
+
+    private static RedactedLogSlice redactAndCapLines(byte[] stdout, int maxLines, boolean streamTruncated) {
+        if (stdout == null || stdout.length == 0) {
+            return new RedactedLogSlice(new ArrayList<>(), 0, streamTruncated);
+        }
+        String raw = new String(stdout, StandardCharsets.UTF_8);
+        String[] split = raw.split("\\r?\\n");
+        int count = split.length;
+        if (count > 0 && split[count - 1].isEmpty()) {
+            count--;
+        }
+        boolean truncated = streamTruncated;
+        int start = 0;
+        if (count > maxLines) {
+            start = count - maxLines;
+            truncated = true;
+        }
+        int kept = count - start;
+        List<String> lines = new ArrayList<>(kept);
+        int totalBytes = 0;
+        for (int i = start; i < count; i++) {
+            String redacted = ShimLogic.redactLogLine(split[i]);
+            lines.add(redacted);
+            totalBytes += redacted.getBytes(StandardCharsets.UTF_8).length;
+            if (i + 1 < count) {
+                totalBytes += 1;
+            }
+        }
+        return new RedactedLogSlice(lines, totalBytes, truncated);
+    }
+
+    private static void appendJsonStringArray(StringBuilder sb, List<String> items) {
+        sb.append('[');
+        for (int i = 0; i < items.size(); i++) {
+            if (i > 0) {
+                sb.append(',');
+            }
+            sb.append('"').append(ShimLogic.escapeJsonString(items.get(i))).append('"');
+        }
+        sb.append(']');
+    }
+
+    private RpcOutcome handleLogcat(ShimLogic.LogcatReq req, BooleanSupplier cancelled) {
+        long deadlineMs = SystemClock.elapsedRealtime() + req.timeoutMs;
+        if (isCancelled(cancelled)) {
+            return RpcOutcome.okJson(obsErrorJson(cancelCode(), cancelMessage()));
+        }
+        int resolvedPid = req.pid;
+        if (resolvedPid <= 0 && req.packageName != null) {
+            resolvedPid = resolvePackagePid(req.packageName, deadlineMs, cancelled);
+            if (isCancelled(cancelled)) {
+                return RpcOutcome.okJson(obsErrorJson(cancelCode(), cancelMessage()));
+            }
+            if (SystemClock.elapsedRealtime() >= deadlineMs && resolvedPid <= 0) {
+                return RpcOutcome.okJson(obsErrorJson("timeout", "logcat pid lookup timed out"));
+            }
+            if (resolvedPid <= 0) {
+                return RpcOutcome.okJson(buildEmptyLogcatJson(req));
+            }
+        }
+        List<String> argv = ShimLogic.buildLogcatCommand(req, resolvedPid);
+        ProcessResult res;
+        try {
+            res = runBoundedProcess(argv, req.maxBytes, deadlineMs, cancelled);
+        } catch (IOException e) {
+            return RpcOutcome.okJson(obsErrorJson("rpc_failed", "logcat exec failed: " + e.getMessage()));
+        }
+        if (res.cancelled) {
+            return RpcOutcome.okJson(obsErrorJson(cancelCode(), cancelMessage()));
+        }
+        if (res.timedOut) {
+            return RpcOutcome.okJson(obsErrorJson("timeout", "logcat timed out after " + req.timeoutMs + "ms"));
+        }
+        if (!res.truncated && res.exitCode != 0) {
+            return RpcOutcome.okJson(obsErrorJson("rpc_failed", "logcat exited with code " + res.exitCode));
+        }
+        RedactedLogSlice slice = redactAndCapLines(res.stdout, req.lines, res.truncated);
+        List<String> crashLines = null;
+        if ("crash".equals(req.buffer)) {
+            crashLines = slice.lines;
+        } else if ("all".equals(req.buffer)) {
+            crashLines = fetchCrashSlice(req, resolvedPid, deadlineMs, cancelled);
+            if (isCancelled(cancelled)) {
+                return RpcOutcome.okJson(obsErrorJson(cancelCode(), cancelMessage()));
+            }
+        }
+
+        StringBuilder sb = new StringBuilder(256 + slice.bytes);
+        sb.append("{\"ok\":true,\"dispatched\":false,\"buffer\":\"").append(ShimLogic.escapeJsonString(req.buffer))
+          .append("\",\"level\":\"").append(ShimLogic.escapeJsonString(req.level))
+          .append("\",\"lines_count\":").append(slice.lines.size())
+          .append(",\"bytes\":").append(slice.bytes)
+          .append(",\"truncated\":").append(slice.truncated)
+          .append(",\"lines\":");
+        appendJsonStringArray(sb, slice.lines);
+        if (crashLines != null) {
+            sb.append(",\"crash_lines\":");
+            appendJsonStringArray(sb, crashLines);
+        }
+        sb.append('}');
+        return RpcOutcome.okJson(sb.toString());
+    }
+
+    private List<String> fetchCrashSlice(ShimLogic.LogcatReq req, int resolvedPid,
+                                         long deadlineMs, BooleanSupplier cancelled) {
+        long rem = deadlineMs - SystemClock.elapsedRealtime();
+        if (rem < ShimLogic.MIN_OBS_COLLECTOR_BUDGET_MS || isCancelled(cancelled)) {
+            return new ArrayList<>();
+        }
+        int crashLinesLimit = Math.min(req.lines, ShimLogic.LOGCAT_CRASH_SLICE_LINES);
+        int crashMaxBytes = Math.min(req.maxBytes, ShimLogic.LOGCAT_CRASH_SLICE_MAX_BYTES);
+        List<String> argv = ShimLogic.buildLogcatCommand(
+                "crash", crashLinesLimit, req.tag, req.level, req.sinceMs, resolvedPid);
+        try {
+            ProcessResult res = runBoundedProcess(argv, crashMaxBytes, deadlineMs, cancelled);
+            if (res.cancelled || res.timedOut) {
+                return new ArrayList<>();
+            }
+            return redactAndCapLines(res.stdout, crashLinesLimit, res.truncated).lines;
+        } catch (IOException ignored) {
+            return new ArrayList<>();
+        }
+    }
+
+    private static String buildEmptyLogcatJson(ShimLogic.LogcatReq req) {
+        StringBuilder sb = new StringBuilder(176);
+        sb.append("{\"ok\":true,\"dispatched\":false,\"buffer\":\"").append(ShimLogic.escapeJsonString(req.buffer))
+          .append("\",\"level\":\"").append(ShimLogic.escapeJsonString(req.level))
+          .append("\",\"lines_count\":0,\"bytes\":0,\"truncated\":false,\"lines\":[]");
+        if ("crash".equals(req.buffer) || "all".equals(req.buffer)) {
+            sb.append(",\"crash_lines\":[]");
+        }
+        sb.append('}');
+        return sb.toString();
+    }
+
+    private int resolvePackagePid(String pkg, long deadlineMs, BooleanSupplier cancelled) {
+        int binderPid = queryPackagePidBinder(pkg);
+        if (binderPid > 0) {
+            return binderPid;
+        }
+        long rem = deadlineMs - SystemClock.elapsedRealtime();
+        if (rem <= 0L || isCancelled(cancelled)) {
+            return 0;
+        }
+        long pidofDeadline = SystemClock.elapsedRealtime() + Math.min(rem, PIDOF_TIMEOUT_CAP_MS);
+        List<String> argv = new ArrayList<>(2);
+        argv.add("pidof");
+        argv.add(pkg);
+        try {
+            ProcessResult res = runBoundedProcess(argv, PIDOF_MAX_BYTES, pidofDeadline, cancelled);
+            if (res.cancelled || res.timedOut || res.stdout.length == 0) {
+                return 0;
+            }
+            return ShimLogic.parseFirstPid(new String(res.stdout, StandardCharsets.UTF_8));
+        } catch (IOException ignored) {
+            return 0;
+        }
+    }
+
+    private static int queryPackagePidBinder(String pkg) {
+        try {
+            Object am = Class.forName("android.app.ActivityManagerNative")
+                    .getDeclaredMethod("getDefault").invoke(null);
+            if (am == null) {
+                return 0;
+            }
+            Object procsObj = am.getClass().getMethod("getRunningAppProcesses").invoke(am);
+            if (!(procsObj instanceof List<?>)) {
+                return 0;
+            }
+            int fallbackPid = 0;
+            for (Object item : (List<?>) procsObj) {
+                if (item == null) {
+                    continue;
+                }
+                Class<?> cls = item.getClass();
+                int pid = cls.getField("pid").getInt(item);
+                if (pid <= 0) {
+                    continue;
+                }
+                Object procNameObj = cls.getField("processName").get(item);
+                if (pkg.equals(procNameObj)) {
+                    return pid;
+                }
+                if (fallbackPid == 0) {
+                    Object pkgListObj = cls.getField("pkgList").get(item);
+                    if (pkgListObj instanceof String[]) {
+                        for (String p : (String[]) pkgListObj) {
+                            if (pkg.equals(p)) {
+                                fallbackPid = pid;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            return fallbackPid;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    // ---------- HYD1_RPC_APP_STATE (20) ----------
+
+    private RpcOutcome handleAppState(ShimLogic.AppStateReq req, BooleanSupplier cancelled) {
+        long deadlineMs = SystemClock.elapsedRealtime() + req.timeoutMs;
+        if (isCancelled(cancelled)) {
+            return RpcOutcome.okJson(obsErrorJson(cancelCode(), cancelMessage()));
+        }
+
+        ComponentName fgCn = queryForegroundComponentName();
+        String fgPkg = (fgCn != null && fgCn.getPackageName() != null) ? fgCn.getPackageName() : "";
+        String fgActivity = "";
+        if (fgCn != null) {
+            String shortName = fgCn.flattenToShortString();
+            fgActivity = shortName != null ? shortName : "";
+        }
+
+        boolean screenOn = false;
+        try {
+            screenOn = BinderShim.powerManager().isScreenOn(0);
+        } catch (Throwable ignored) {}
+
+        boolean locked = queryScreenLocked();
+
+        int displayW = 0;
+        int displayH = 0;
+        int rotation = 0;
+        try {
+            BinderShim.DisplayInfo info = BinderShim.displayManager().getDisplayInfo(0);
+            if (info != null) {
+                displayW = info.width;
+                displayH = info.height;
+                rotation = info.rotation;
+            }
+        } catch (Throwable ignored) {}
+
+        if (isCancelled(cancelled)) {
+            return RpcOutcome.okJson(obsErrorJson(cancelCode(), cancelMessage()));
+        }
+        ShimLogic.BatteryInfo battery = readAppStateBattery(deadlineMs, cancelled);
+        if (isCancelled(cancelled)) {
+            return RpcOutcome.okJson(obsErrorJson(cancelCode(), cancelMessage()));
+        }
+        String thermalStatus = queryThermalStatus();
+
+        ShimLogic.GfxInfo gfx = null;
+        if (req.includeGfxinfo) {
+            String targetPkg = (req.packageName != null && !req.packageName.isEmpty())
+                    ? req.packageName : fgPkg;
+            gfx = queryGfxinfo(targetPkg, deadlineMs, cancelled);
+            if (isCancelled(cancelled)) {
+                return RpcOutcome.okJson(obsErrorJson(cancelCode(), cancelMessage()));
+            }
+        }
+
+        ShimLogic.NotificationsResult notifications = null;
+        if (req.includeNotifications) {
+            notifications = queryNotificationsSummary(deadlineMs, cancelled);
+            if (isCancelled(cancelled)) {
+                return RpcOutcome.okJson(obsErrorJson(cancelCode(), cancelMessage()));
+            }
+        }
+
+        double tempC = Double.isFinite(battery.temperatureC) ? battery.temperatureC : 0.0;
+        StringBuilder sb = new StringBuilder(512);
+        sb.append("{\"ok\":true,\"dispatched\":false")
+          .append(",\"foreground_package\":\"").append(ShimLogic.escapeJsonString(fgPkg))
+          .append("\",\"foreground_activity\":\"").append(ShimLogic.escapeJsonString(fgActivity))
+          .append("\",\"screen_on\":").append(screenOn)
+          .append(",\"locked\":").append(locked)
+          .append(",\"display_w\":").append(displayW)
+          .append(",\"display_h\":").append(displayH)
+          .append(",\"rotation\":").append(rotation)
+          .append(",\"battery\":{\"available\":").append(battery.available)
+          .append(",\"level\":").append(battery.level)
+          .append(",\"charging\":").append(battery.charging)
+          .append(",\"temperature_c\":").append(String.format(Locale.ROOT, "%.1f", tempC));
+        if (!battery.available && !battery.error.isEmpty()) {
+            sb.append(",\"error\":\"").append(ShimLogic.escapeJsonString(battery.error)).append('"');
+        }
+        sb.append("},\"thermal_status\":\"").append(ShimLogic.escapeJsonString(thermalStatus)).append('"');
+        if (gfx != null) {
+            sb.append(",\"gfxinfo\":{\"package\":\"").append(ShimLogic.escapeJsonString(gfx.packageName))
+              .append("\",\"available\":").append(gfx.available)
+              .append(",\"total_frames\":").append(gfx.totalFrames)
+              .append(",\"janky_frames\":").append(gfx.jankyFrames)
+              .append(",\"p50_ms\":").append(formatFiniteDouble(gfx.p50Ms))
+              .append(",\"p90_ms\":").append(formatFiniteDouble(gfx.p90Ms))
+              .append(",\"p95_ms\":").append(formatFiniteDouble(gfx.p95Ms))
+              .append(",\"p99_ms\":").append(formatFiniteDouble(gfx.p99Ms));
+            if (!gfx.available && !gfx.error.isEmpty()) {
+                sb.append(",\"error\":\"").append(ShimLogic.escapeJsonString(gfx.error)).append('"');
+            }
+            sb.append('}');
+        }
+        if (notifications != null) {
+            sb.append(",\"notifications_available\":").append(notifications.available);
+            if (!notifications.available && !notifications.error.isEmpty()) {
+                sb.append(",\"notifications_error\":\"")
+                  .append(ShimLogic.escapeJsonString(notifications.error)).append('"');
+            }
+            sb.append(",\"notifications\":[");
+            for (int i = 0; i < notifications.items.size(); i++) {
+                ShimLogic.NotificationSummary n = notifications.items.get(i);
+                if (i > 0) {
+                    sb.append(',');
+                }
+                sb.append("{\"package\":\"").append(ShimLogic.escapeJsonString(n.packageName))
+                  .append("\",\"tag\":\"").append(ShimLogic.escapeJsonString(n.tag))
+                  .append("\",\"id\":").append(n.id)
+                  .append(",\"post_time\":").append(n.postTime)
+                  .append('}');
+            }
+            sb.append(']');
+        }
+        sb.append('}');
+        return RpcOutcome.okJson(sb.toString());
+    }
+
+    private static String formatFiniteDouble(double v) {
+        return Double.isFinite(v) ? Double.toString(v) : "0.0";
+    }
+
+    private static boolean queryScreenLocked() {
+        try {
+            Method getSvc = Class.forName("android.os.ServiceManager").getDeclaredMethod("getService", String.class);
+            IBinder wmBinder = (IBinder) getSvc.invoke(null, "window");
+            if (wmBinder != null) {
+                Object wm = Class.forName("android.view.IWindowManager$Stub")
+                        .getMethod("asInterface", IBinder.class).invoke(null, wmBinder);
+                Object locked = wm.getClass().getMethod("isKeyguardLocked").invoke(wm);
+                if (locked instanceof Boolean) {
+                    return (Boolean) locked;
+                }
+            }
+        } catch (Throwable ignored) {}
+        try {
+            Object km = FakeContext.get().getSystemService("keyguard");
+            if (km != null) {
+                Object locked = km.getClass().getMethod("isKeyguardLocked").invoke(km);
+                if (locked instanceof Boolean) {
+                    return (Boolean) locked;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private static String ioErrorMessage(IOException e) {
+        String msg = e.getMessage();
+        return (msg != null && !msg.isEmpty()) ? ShimLogic.stripLogControlChars(msg) : e.getClass().getSimpleName();
+    }
+
+    private ShimLogic.BatteryInfo readAppStateBattery(long deadlineMs, BooleanSupplier cancelled) {
+        int[] fast = readBatteryInfo();
+        int level = fast[0];
+        boolean charging = fast[1] != 0;
+        boolean hasTemp = false;
+        double tempC = 0.0;
+        Integer rawTenths = ShimLogic.parseIntOrNull(readSmallFile(SYSFS_BATTERY_TEMP));
+        if (rawTenths != null) {
+            tempC = rawTenths.intValue() / 10.0;
+            hasTemp = true;
+        }
+        if (level >= 0 && hasTemp) {
+            return new ShimLogic.BatteryInfo(level, charging, tempC, true, "");
+        }
+        if (isCancelled(cancelled)) {
+            return ShimLogic.BatteryInfo.unavailable(level, charging, tempC, "dumpsys battery cancelled");
+        }
+        long rem = deadlineMs - SystemClock.elapsedRealtime();
+        if (rem < ShimLogic.MIN_OBS_COLLECTOR_BUDGET_MS) {
+            return ShimLogic.BatteryInfo.unavailable(
+                    level, charging, tempC, "dumpsys battery skipped: timeout budget exhausted");
+        }
+        List<String> argv = new ArrayList<>(2);
+        argv.add("dumpsys");
+        argv.add("battery");
+        try {
+            ProcessResult res = runBoundedProcess(argv, DUMPSYS_BATTERY_MAX_BYTES, deadlineMs, cancelled);
+            return ShimLogic.resolveBatteryFallback(level, charging, hasTemp, tempC,
+                    res.timedOut, res.cancelled, res.truncated, res.exitCode, res.stdout);
+        } catch (IOException e) {
+            return ShimLogic.BatteryInfo.unavailable(
+                    level, charging, tempC, "dumpsys battery exec failed: " + ioErrorMessage(e));
+        }
+    }
+
+    private static String queryThermalStatus() {
+        try {
+            Method getSvc = Class.forName("android.os.ServiceManager").getDeclaredMethod("getService", String.class);
+            IBinder binder = (IBinder) getSvc.invoke(null, "thermalservice");
+            if (binder != null) {
+                Object svc = Class.forName("android.os.IThermalService$Stub")
+                        .getMethod("asInterface", IBinder.class).invoke(null, binder);
+                Object status = svc.getClass().getMethod("getCurrentThermalStatus").invoke(svc);
+                if (status instanceof Integer) {
+                    return ShimLogic.thermalStatusName((Integer) status);
+                }
+            }
+        } catch (Throwable ignored) {}
+        if (Build.VERSION.SDK_INT >= 29) {
+            try {
+                Object pm = FakeContext.get().getSystemService("power");
+                if (pm != null) {
+                    Object status = pm.getClass().getMethod("getCurrentThermalStatus").invoke(pm);
+                    if (status instanceof Integer) {
+                        return ShimLogic.thermalStatusName((Integer) status);
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        return "none";
+    }
+
+    private ShimLogic.GfxInfo queryGfxinfo(String targetPkg, long deadlineMs, BooleanSupplier cancelled) {
+        if (targetPkg == null || targetPkg.isEmpty()) {
+            return ShimLogic.GfxInfo.unavailable("", "no target package");
+        }
+        String validated;
+        try {
+            validated = ShimLogic.validateStrictPackageName(targetPkg, "package");
+        } catch (IllegalArgumentException ignored) {
+            return ShimLogic.GfxInfo.unavailable(targetPkg, "invalid package name");
+        }
+        if (isCancelled(cancelled)) {
+            return ShimLogic.GfxInfo.unavailable(validated, "dumpsys gfxinfo cancelled");
+        }
+        long rem = deadlineMs - SystemClock.elapsedRealtime();
+        if (rem < ShimLogic.MIN_OBS_COLLECTOR_BUDGET_MS) {
+            return ShimLogic.GfxInfo.unavailable(validated, "dumpsys gfxinfo skipped: timeout budget exhausted");
+        }
+        List<String> argv = new ArrayList<>(3);
+        argv.add("dumpsys");
+        argv.add("gfxinfo");
+        argv.add(validated);
+        try {
+            ProcessResult res = runBoundedProcess(argv, ShimLogic.MAX_GFXINFO_BYTES, deadlineMs, cancelled);
+            return ShimLogic.resolveGfxinfoResult(validated,
+                    res.timedOut, res.cancelled, res.truncated, res.exitCode, res.stdout);
+        } catch (IOException e) {
+            return ShimLogic.GfxInfo.unavailable(validated, "dumpsys gfxinfo exec failed: " + ioErrorMessage(e));
+        }
+    }
+
+    private ShimLogic.NotificationsResult queryNotificationsSummary(long deadlineMs,
+                                                                    BooleanSupplier cancelled) {
+        if (isCancelled(cancelled)) {
+            return ShimLogic.NotificationsResult.unavailable("dumpsys notification cancelled");
+        }
+        long rem = deadlineMs - SystemClock.elapsedRealtime();
+        if (rem < ShimLogic.MIN_OBS_COLLECTOR_BUDGET_MS) {
+            return ShimLogic.NotificationsResult.unavailable(
+                    "dumpsys notification skipped: timeout budget exhausted");
+        }
+        // Privacy invariant: NEVER pass --noredact; parseNotificationsSummary keeps metadata only.
+        List<String> argv = new ArrayList<>(2);
+        argv.add("dumpsys");
+        argv.add("notification");
+        try {
+            ProcessResult res = runBoundedProcess(
+                    argv, ShimLogic.MAX_NOTIFICATIONS_BYTES, deadlineMs, cancelled);
+            return ShimLogic.resolveNotificationsResult(
+                    res.timedOut, res.cancelled, res.truncated, res.exitCode, res.stdout,
+                    ShimLogic.MAX_NOTIFICATIONS_SUMMARY);
+        } catch (IOException e) {
+            return ShimLogic.NotificationsResult.unavailable(
+                    "dumpsys notification exec failed: " + ioErrorMessage(e));
+        }
     }
 }

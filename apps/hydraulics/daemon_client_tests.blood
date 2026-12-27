@@ -2757,3 +2757,334 @@ test "M5 validate_shot_output_format rejects webp with annotate or diff-against"
     assert validate_shot_output_format("png", true, "/tmp/prev.png") is .Ok(())
     assert validate_shot_output_format("jpeg", true, "/tmp/prev.png") is .Ok(())
 }
+
+test "loop b1 geometry cache roundtrips with 0600 mode and rejects corrupt or oversized dims" {
+    provide { std.sys.Host } {
+        provide { hydraulics.media.native.IoSinkSys } {
+            let dir = std.r#test.TempDir.with_prefix("hyd_geom_")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let cache_dir = dir.join("cache")?
+            let gp = geom_cache_file_path(cache_dir, "emu-5554", "")
+            assert read_geom_cache_file(gp) is .None
+            assert write_geom_cache_file(cache_dir, gp, 1080, 2340) is .Ok(())
+            assert read_geom_cache_file(gp) == .Some(CachedGeometry { width: 1080, height: 2340 })
+            let st = std.sys.Fs.stat(gp)?
+            assert (st.mode & 0o7777u16) == 0o600u16
+
+            // Reject invalid dimensions on write and symlink / corrupt JSON on read.
+            assert write_geom_cache_file(cache_dir, gp, 0, 100) is .Err(_)
+            assert write_geom_cache_file(cache_dir, gp, 16_385, 100) is .Err(_)
+            std.sys.Fs.write(gp, b"{\"width\":99999,\"height\":100}")?
+            hydraulics.media.native.ipc_chmod_0600(gp)?
+            assert read_geom_cache_file(gp) is .None
+            std.sys.Fs.write(gp, b"{\"width\":100,\"width\":200,\"height\":300}")?
+            hydraulics.media.native.ipc_chmod_0600(gp)?
+            assert read_geom_cache_file(gp) is .None
+
+            let sym = dir.join("geom-link.json")?
+            std.sys.Fs.symlink(gp, sym)?
+            assert read_geom_cache_file(sym) is .None
+        }
+    }
+}
+
+test "wave 3 build_rpc_logcat_json and build_rpc_app_state_json encode filters cleanly" {
+    let lc_opts = hydraulics.core.Options.default()
+    lc_opts.rpc_logcat_package = "com.example.app"
+    lc_opts.rpc_logcat_pid = 4242
+    lc_opts.rpc_logcat_tag = "HydTag"
+    lc_opts.rpc_logcat_level = "E"
+    lc_opts.rpc_logcat_buffer = "crash"
+    lc_opts.rpc_logcat_lines = 50
+    lc_opts.rpc_logcat_max_bytes = 8192
+    lc_opts.rpc_logcat_since_ms_set = true
+    lc_opts.rpc_logcat_since_ms = 999
+    let lc_json = build_rpc_logcat_json(lc_opts)
+    assert lc_json.contains("\"package\":\"com.example.app\"")
+    assert lc_json.contains("\"pid\":4242")
+    assert lc_json.contains("\"tag\":\"HydTag\"")
+    assert lc_json.contains("\"level\":\"E\"")
+    assert lc_json.contains("\"buffer\":\"crash\"")
+    assert lc_json.contains("\"lines\":50")
+    assert lc_json.contains("\"max_bytes\":8192")
+    assert lc_json.contains("\"since_ms\":999")
+    assert lc_json.contains("\"timeout_ms\":3000")
+
+    let as_opts = hydraulics.core.Options.default()
+    as_opts.rpc_app_state_package = "com.example.app"
+    as_opts.rpc_app_state_gfxinfo = false
+    let as_json = build_rpc_app_state_json(as_opts)
+    assert as_json.contains("\"package\":\"com.example.app\"")
+    assert as_json.contains("\"include_gfxinfo\":false")
+    assert as_json.contains("\"include_notifications\":true")
+    assert as_json.contains("\"timeout_ms\":3000")
+
+    assert round_ratio_to_coord(0.5, 1080) == 540
+    assert round_ratio_to_coord(1.0, 1080) == 1079
+    assert round_ratio_to_coord(0.0, 1080) == 0
+}
+
+test "B1 B4 M1 M2 parse_device_info_display_dims, replay budgets, dispatched outcome, and ring i-frame-interval" {
+    // B1: Android displays[] schema selection + fallback rules.
+    let android_info = r#"{"model":"Pixel","displays":[{"id":2,"width":1920,"height":1080,"dpi":320},{"id":0,"width":1080,"height":2340,"dpi":420}]}"#
+    assert parse_device_info_display_dims(android_info, 0) == .Some((1080, 2340))
+    assert parse_device_info_display_dims(android_info, 2) == .Some((1920, 1080))
+    assert parse_device_info_display_dims(android_info, 9) is .None
+    let no_zero = r#"{"displays":[{"id":5,"width":800,"height":600}]}"#
+    assert parse_device_info_display_dims(no_zero, 0) == .Some((800, 600))
+    assert parse_device_info_display_dims(no_zero, 3) is .None
+    let legacy_top = r#"{"width":720,"height":1600}"#
+    assert parse_device_info_display_dims(legacy_top, 0) == .Some((720, 1600))
+    assert parse_device_info_display_dims(r#"{"displays":[{"id":0,"width":0,"height":2340}]}"#, 0) is .None
+
+    // B4: single replay deadline + bounded error diagnostic capture budget.
+    let dl = compute_replay_deadline_ns(1_000_000_000, 5_000)
+    assert dl == 16_000_000_000
+    assert replay_capture_budget_ns(dl, 1_000_000_000) == 3_000_000_000
+    assert replay_capture_budget_ns(dl, 14_500_000_000) == 1_500_000_000
+    assert replay_capture_budget_ns(dl, 16_000_000_000) == 0
+    assert replay_capture_budget_ns(dl, 17_000_000_000) == 0
+
+    // M1: exact dispatched flag preserved on ok:true replies; legacy omitted falls back to is_mutating.
+    let (ok1, d1, c1, _) = replay_step_rpc_outcome(b"{\"ok\":true,\"dispatched\":false}", true)
+    assert ok1 && !d1 && c1.is_empty()
+    let (ok2, d2, _, _) = replay_step_rpc_outcome(b"{\"ok\":true,\"dispatched\":true}", false)
+    assert ok2 && d2
+    let (ok3, d3, _, _) = replay_step_rpc_outcome(b"{\"ok\":true}", true)
+    assert ok3 && d3
+    let (ok4, d4, _, _) = replay_step_rpc_outcome(b"{\"ok\":true}", false)
+    assert ok4 && !d4
+
+    // M2: ring mode injects short i-frame-interval unless caller set one.
+    let ropts = hydraulics.core.Options.default()
+    ropts.record_ring_enabled = true
+    ropts.record_ring_secs = 2
+    assert effective_video_codec_options(ropts) == "i-frame-interval=1"
+    ropts.record_ring_secs = 10
+    assert effective_video_codec_options(ropts) == "i-frame-interval=2"
+    ropts.video_codec_options = .Some("bitrate-mode=2")
+    assert effective_video_codec_options(ropts) == "bitrate-mode=2,i-frame-interval=2"
+    ropts.video_codec_options = .Some("i-frame-interval=5")
+    assert effective_video_codec_options(ropts) == "i-frame-interval=5"
+    ropts.video_codec_options = .Some("i-frame-interval:int=4")
+    assert effective_video_codec_options(ropts) == "i-frame-interval:int=4"
+}
+
+priv fn fake_b1_replay_mux_server(
+    sock_path: str,
+    ready_ch: std.sync.Channel<bool>,
+    saw_healed_tap: std.sync.Atomic<bool>,
+    healed_x: std.sync.Atomic<i64>,
+    healed_y: std.sync.Atomic<i64>,
+) -> Result<(), str> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let listener = std.sys.Unix.listen_with_mode(sock_path, 4, 0o600) catch {
+        e => {
+            let _ = ready_ch.try_send(false)
+            return .Err("listen: ${e}")
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let _ = ready_ch.try_send(true)
+    let dl = std.sys.Clock.now().saturating_add(5_000_000_000)
+    let req_idx: u64 = 0
+    while req_idx < 3 && std.sys.Clock.now() < dl {
+        let cfd = match try std.sys.Net.accept(listener) {
+            .Ok(fd) => move fd
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                std.sys.Clock.sleep(std.time.millis(5))
+                continue
+            }
+            .Err(e) => return .Err("accept: ${e}"),
+        }
+        defer std.sys.Net.close_quiet(move cfd)
+        let _ = try std.sys.Net.set_nonblocking(cfd, true)
+        let line = recv_line_unix_deadline(cfd, hydraulics.client.MUX_MAX_REQ_BYTES, dl)?
+        let req = hydraulics.client.decode_mux_request_bytes(line.view_of())?
+        let reply = match req {
+            .Rpc { opcode, body_json, .. } => {
+                req_idx += 1
+                if opcode == hydraulics.proto.HYD1_RPC_SEMANTIC_ACTION {
+                    hydraulics.client.encode_mux_ok_bytes(
+                        b"{\"ok\":false,\"code\":\"not_found\",\"dispatched\":false,\"error\":\"missing\"}",
+                        hydraulics.client.MuxResponseMeta { warm: true, mux_hit: true, elapsed_ms: 1 },
+                    )
+                } else if opcode == hydraulics.proto.HYD1_RPC_DEVICE_INFO {
+                    hydraulics.client.encode_mux_ok_bytes(
+                        b"{\"model\":\"Pixel\",\"displays\":[{\"id\":0,\"width\":1080,\"height\":2340,\"dpi\":420,\"rotation\":0,\"name\":\"Built-in\"}]}",
+                        hydraulics.client.MuxResponseMeta { warm: true, mux_hit: true, elapsed_ms: 1 },
+                    )
+                } else if opcode == hydraulics.proto.HYD1_RPC_INPUT {
+                    if body_json.contains("\"x\":540") && body_json.contains("\"y\":1989") {
+                        saw_healed_tap.store(true, .Release)
+                        healed_x.store(540, .Release)
+                        healed_y.store(1989, .Release)
+                    }
+                    hydraulics.client.encode_mux_ok_bytes(
+                        b"{\"ok\":true,\"dispatched\":true}",
+                        hydraulics.client.MuxResponseMeta { warm: true, mux_hit: true, elapsed_ms: 1 },
+                    )
+                } else {
+                    return .Err("unexpected opcode $opcode")
+                }
+            }
+            _ => return .Err("unexpected mux req"),
+        }
+        let _ = send_all_unix_deadline(cfd, std.bytes.of_str(reply).view_of(), dl)?
+    }
+    if req_idx != 3 {
+        return .Err("expected 3 RPCs, got $req_idx")
+    }
+    .Ok(())
+}
+
+test "B1 end-to-end replay heals not_found tap using Android displays[] response" {
+    provide { std.sys.Host, std.tasks.PoolTasks, hydraulics.media.native.IoSinkSys } {
+        let pid = std.os.current_pid()
+        let nonce = std.sys.Clock.now() & 0xffff_ffff
+        let dir = "/tmp/hyd-b1-${pid}-${nonce}"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        let sock = "$dir/mux.sock"
+        defer {
+            let _ = try std.sys.Fs.remove(sock)
+            let _ = try std.sys.Fs.remove(dir)
+        }
+
+        let ready_ch: std.sync.Channel<bool> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move ready_ch)
+        let saw_tap = std.sync.Atomic.new<bool>(false)
+        let hx = std.sync.Atomic.new<i64>(0)
+        let hy = std.sync.Atomic.new<i64>(0)
+
+        let (rc, srv_res): (u8, Result<(), str>) = scope {
+            let st = fork { fake_b1_replay_mux_server(sock, ready_ch, saw_tap, hx, hy) }
+            let is_ready = ready_ch.recv() catch { std.sync.ChannelClosed { .. } => false }
+            assert is_ready
+            let opts = hydraulics.core.Options.default()
+            opts.mux_socket = sock.clone()
+            opts.display_id = 0
+            opts.json_output = true
+            opts.rpc_replay_timeout_ms = 5_000
+            opts.rpc_replay_flow = r#"{"version":1,"name":"heal_test","steps":[{"op":"tap","selector":{"text":"Pay"},"fallback_ratio":[0.5,0.85]}]}"#
+            let no_sig: Option<std.sys.SignalWatcher> = .None
+            defer if move no_sig is .Some(w) { let _ = try std.sys.Signals.close(move w) }
+            let r = run_rpc_replay(opts, no_sig)
+            let sr = std.tasks.Task.join_ok(move st)
+            (r, sr)
+        }
+        assert srv_res is .Ok(())
+        assert rc == 0
+        assert saw_tap.load(.Acquire)
+        assert hx.load(.Acquire) == 540
+        assert hy.load(.Acquire) == 1989
+    }
+}
+
+test "M3 load_daemon_jar_from_candidates_detailed_until binds path and stat_id to the valid candidate" {
+    provide { std.sys.Host, hydraulics.media.native.IoSinkSys } {
+        let dir = std.r#test.TempDir.with_prefix("hyd_m3_cand_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bad_jar = dir.join("01-invalid.jar")?
+        let good_jar = dir.join("02-valid.jar")?
+        std.sys.Fs.write(bad_jar, b"not-a-valid-zip-jar")?
+
+        let dex_bytes: [u8; 4] = [0x64, 0x65, 0x78, 0x0a]
+        let so_bytes: [u8; 4] = [0x7f, 0x45, 0x4c, 0x46]
+        let marker: [u8; 2] = [0x76, 0x32]
+        let good_bytes = build_test_zip([
+            ("classes.dex", dex_bytes),
+            ("META-INF/hydraulics-server-v2.marker", marker),
+            ("lib/arm64-v8a/libhydraulics_server.so", so_bytes),
+        ])
+        std.sys.Fs.write(good_jar, good_bytes)?
+        let expected_id = hydraulics.media.native.ipc_stat_file_id(good_jar)?
+        let expected_sha = full_sha256_hex(good_bytes.view_of())
+
+        let cands: [str; 2] = [bad_jar.clone(), good_jar.clone()]
+        let loaded = match load_daemon_jar_from_candidates_detailed_until(
+            hydraulics.adb.Endpoint { host: "127.0.0.1", port: 5037 },
+            "emu-m3",
+            cands,
+            false,
+            .Some(("arm64-v8a", 34)),
+            std.sys.Clock.now().saturating_add(2_000_000_000),
+        ) {
+            .Ok(j) => j
+            .Err(msg) => { dbg(msg); assert false; return }
+        }
+        assert loaded.path == good_jar
+        assert loaded.sha256 == expected_sha
+        assert loaded.stat_id == .Some(expected_id)
+
+        let cache_dir = dir.join("cache")?
+        let .Some(sid) = loaded.stat_id else { assert false; return }
+        assert store_local_jar_sha256_cached_if_unchanged(cache_dir, loaded.path, sid, loaded.sha256)
+        assert lookup_local_jar_sha256_cached(cache_dir, bad_jar) is .None
+        assert lookup_local_jar_sha256_cached(cache_dir, good_jar) == .Some(expected_sha)
+    }
+}
+
+priv fn hold_tcp_conn_until_release(
+    listener: std.os.Fd,
+    stop: std.sync.Atomic<bool>,
+    release_ch: std.sync.Channel<bool>,
+) needs { std.sys.Net, std.sys.Clock } {
+    let dl = std.sys.Clock.now().saturating_add(2_000_000_000)
+    while !stop.load(.Acquire) && std.sys.Clock.now() < dl {
+        match try std.sys.Net.accept(listener) {
+            .Ok(cfd) => {
+                let _ = release_ch.recv() catch { std.sync.ChannelClosed { .. } => false }
+                std.sys.Net.close_quiet(move cfd)
+                break
+            }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            .Err(_) => break,
+        }
+    }
+}
+
+test "B4 run_rpc_bytes_on_state_typed_until honours tight 100ms absolute deadline" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { reuse_addr: true, backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let stop = std.sync.Atomic.new<bool>(false)
+        let release_ch: std.sync.Channel<bool> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move release_ch)
+        let (elapsed_ms, outcome): (u64, Result<Hyd1RpcCallOutcome, DaemonConnectErr>) = scope {
+            let srv = fork {
+                hold_tcp_conn_until_release(listener, stop, release_ch)
+            }
+            let st = DaemonState {
+                version: 1
+                pid: 123
+                jar_sha256: make_test_hash64('a')
+                token_hex: make_test_tok32('b')
+                socket: "hydraulicsd"
+            }
+            let t0 = std.sys.Clock.now()
+            let res = run_rpc_bytes_on_state_typed_until(
+                hydraulics.adb.Endpoint { host: "127.0.0.1", port },
+                "emu-b4",
+                st,
+                true,
+                hydraulics.proto.HYD1_RPC_DEVICE_INFO,
+                b"{}",
+                t0.saturating_add(100_000_000),
+            )
+            let el = std.sys.Clock.now().saturating_sub(t0) / 1_000_000
+            stop.store(true, .Release)
+            let _ = release_ch.try_send(true)
+            std.tasks.Task.join_ok(move srv)
+            (el, res)
+        }
+        assert outcome is .Err(_)
+        assert elapsed_ms < 500
+    }
+}

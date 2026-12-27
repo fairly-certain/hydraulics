@@ -12,6 +12,8 @@ pub const IPC_CLIENT_TOTAL_TIMEOUT_NS: u64 = 2_000_000_000
 const MAX_ACTIVATION_TOKEN_BYTES: u64 = 256
 const IPC_MAX_PATH_BYTES: u64 = 4_096
 const IPC_MAX_URL_BYTES: u64 = 4_096
+const IPC_MAX_TIMELINE_EVENT_BYTES: u64 = 64
+const IPC_MAX_TIMELINE_DETAIL_BYTES: u64 = 256
 const IPC_MAX_TOP_LEVEL_KEYS: u64 = 32
 const IPC_MIN_BITRATE_BPS: u64 = 100_000
 const IPC_MAX_BITRATE_BPS: u64 = 100_000_000
@@ -181,6 +183,42 @@ pub fn is_valid_ipc_path(path: str) -> bool {
         return false
     }
     path.byte(0) == '/' && path.byte(n - 1) != '/'
+}
+
+/// Validates a `dump_ring` destination path: absolute, no control bytes,
+/// no `.` or `..` segments, no empty duplicate trailing slash, and `.mp4` or `.mkv` extension.
+pub fn is_valid_dump_ring_path(path: str) -> bool {
+    if !is_valid_ipc_path(path) {
+        return false
+    }
+    let parts = path.split("/")
+    for seg in parts {
+        if seg == "." || seg == ".." {
+            return false
+        }
+    }
+    let lower = ascii_lower_str(path)
+    lower.ends_with(".mp4") || lower.ends_with(".mkv")
+}
+
+/// Computes downscaled dimensions preserving aspect ratio so `max(w, h) <= max_size`.
+pub fn compute_scaled_dims(src_w: u32, src_h: u32, max_size: u16) -> (u32, u32) {
+    if max_size == 0 || src_w == 0 || src_h == 0 {
+        return (src_w, src_h)
+    }
+    let ms = max_size.to_u64()
+    let sw = src_w.to_u64()
+    let sh = src_h.to_u64()
+    if sw <= ms && sh <= ms {
+        return (src_w, src_h)
+    }
+    if sw >= sh {
+        let h = std.num.max(1, (sh * ms) / sw).to_u32()
+        (max_size.to_u32(), h)
+    } else {
+        let w = std.num.max(1, (sw * ms) / sh).to_u32()
+        (w, max_size.to_u32())
+    }
 }
 
 priv fn ascii_lower_str(s: str) -> str {
@@ -472,7 +510,9 @@ pub enum IpcCommand {
     Ping { json_reply: bool }
     Quit
     Stats
-    Snapshot { path: str, format: str, crop: Option<IpcCropRect>, boxes: Vec<IpcSomBox> }
+    Snapshot { path: str, format: str, crop: Option<IpcCropRect>, max_size: u16, boxes: Vec<IpcSomBox> }
+    DumpRing { path: str }
+    TimelineEvent { event: str, detail: str }
     OpenUrl { url: str }
     InputKey { keycode: i32 }
     InputTap { x: i32, y: i32 }
@@ -683,7 +723,12 @@ priv fn parse_ipc_json_command(cmd: str) -> IpcCommand {
     let has_text = false
     let bitrate_u64: u64 = 0
     let has_bitrate = false
+    let event_name = ""
+    let has_event = false
+    let detail_str = ""
+    let has_detail = false
     let crop_opt: Option<IpcCropRect> = .None
+    let max_size_u16: u16 = 0
     let boxes_opt: Option<Vec<IpcSomBox>> = .None
 
     let obj_kind = c.kind() catch {
@@ -765,12 +810,30 @@ priv fn parse_ipc_json_command(cmd: str) -> IpcCommand {
                 std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "bitrate_bps must be a positive integer" }
             }
             has_bitrate = true
+        } else if key == "event" {
+            event_name = f.value.as_str() catch {
+                std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "event must be a string" }
+            }
+            has_event = true
+        } else if key == "detail" {
+            detail_str = f.value.as_str() catch {
+                std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "detail must be a string" }
+            }
+            has_detail = true
         } else if key == "crop" {
             let parsed_crop = match parse_ipc_crop_array(mut f.value) {
                 .Ok(cr) => cr
                 .Err(reason) => return .Invalid { json_reply: true, reason },
             }
             crop_opt = .Some(parsed_crop)
+        } else if key == "max_size" {
+            let mv = f.value.as_u64() catch {
+                std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "max_size must be a non-negative integer" }
+            }
+            if mv > 65_535 {
+                return .Invalid { json_reply: true, reason: "max_size out of range (0..=65535)" }
+            }
+            max_size_u16 = mv.to_u16()
         } else if key == "boxes" {
             let parsed_boxes = match parse_ipc_som_boxes(mut f.value) {
                 .Ok(bs) => move bs
@@ -816,7 +879,28 @@ priv fn parse_ipc_json_command(cmd: str) -> IpcCommand {
                 .Some(bs) => move bs
                 .None => []
             }
-            .Snapshot { path, format: norm_fmt, crop: crop_opt, boxes }
+            .Snapshot { path, format: norm_fmt, crop: crop_opt, max_size: max_size_u16, boxes }
+        }
+        "dump_ring" => {
+            if !has_path || !is_valid_dump_ring_path(path) {
+                return .Invalid { json_reply: true, reason: "invalid dump_ring path (must be absolute .mp4 or .mkv with no . or .. segments)" }
+            }
+            .DumpRing { path }
+        }
+        "timeline_event" => {
+            if !has_event
+                || event_name.is_empty()
+                || event_name.len() > IPC_MAX_TIMELINE_EVENT_BYTES
+                || !has_no_ctrl_chars(event_name)
+            {
+                return .Invalid { json_reply: true, reason: "invalid or missing timeline event" }
+            }
+            if has_detail
+                && (detail_str.len() > IPC_MAX_TIMELINE_DETAIL_BYTES || !has_no_ctrl_chars(detail_str))
+            {
+                return .Invalid { json_reply: true, reason: "invalid timeline detail" }
+            }
+            .TimelineEvent { event: event_name, detail: redact_embedded_urls(detail_str) }
         }
         "open_url" => {
             if !has_url || !is_valid_ipc_url(url) {
@@ -1059,6 +1143,38 @@ pub fn format_ipc_snapshot_json(
     w.field_u64("elapsed_ms", elapsed_ms)
     w.field_bool("cropped", flags.cropped)
     w.field_bool("annotated", flags.annotated)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+/// Formats a successful `dump_ring` JSON response with exported timeline entries.
+pub fn format_ipc_dump_ring_json(
+    path: str,
+    bytes: u64,
+    packets: u64,
+    duration_ms: u64,
+    elapsed_ms: u64,
+    timeline: [hydraulics.core.RingTimelineEntry],
+) -> str {
+    let w = std.json.Writer.with_capacity(256 + timeline.len() * 64)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("path", path)
+    w.field_u64("bytes", bytes)
+    w.field_u64("packets", packets)
+    w.field_u64("duration_ms", duration_ms)
+    w.field_u64("elapsed_ms", elapsed_ms)
+    w.key("timeline")
+    w.begin_array()
+    for entry in timeline {
+        w.begin_object()
+        w.field_u64("ts_us", entry.ts_us)
+        w.field_str("op", entry.op)
+        w.field_str("detail", entry.detail)
+        w.end_object()
+    }
+    w.end_array()
     w.end_object()
     w.newline()
     w.finish()

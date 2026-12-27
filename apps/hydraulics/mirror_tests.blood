@@ -464,3 +464,225 @@ test "M3 direct mirror defers shell EOF termination until buffered 40-frame vide
         assert batches >= 10
     }
 }
+
+test "dump_ring_to_file handles disabled, empty, valid MP4/MKV mux, timeline, and no-clobber" {
+    provide { std.sys.Host } {
+        provide { hydraulics.media.native.IoSinkSys } {
+            let dir = std.r#test.TempDir.with_prefix("hyd_dump_ring_")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            hydraulics.media.native.ipc_harden_dir(dir.path())?
+
+            let mp4_path = dir.join("clip.mp4")?
+            let mkv_path = dir.join("clip.mkv")?
+
+            let disabled = MirrorRingState.disabled(42)
+            assert dump_ring_to_file(mut disabled, mp4_path).contains("\"code\":\"ring_disabled\"")
+
+            let opts = hydraulics.core.Options.default()
+            opts.record_ring_enabled = true
+            opts.record_ring_mib = 1
+            opts.record_ring_secs = 15
+            let state = MirrorRingState.from_options(opts, 42)
+            assert dump_ring_to_file(mut state, mp4_path).contains("\"code\":\"ring_empty\"")
+
+            // Genuine ffmpeg-encoded H.264 Annex-B 128x128 (pre-reset) and 256x256 (post-reset) frames.
+            let vcfg_128: Vec<u8> = [
+                0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x1e, 0xdc, 0x20, 0x46, 0xc0,
+                0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xc8, 0x3c,
+                0x58, 0xbe, 0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x0f, 0x2c, 0x80,
+            ]
+            let vidr_128: Vec<u8> = [
+                0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x04, 0xbc, 0x46, 0x28, 0x00,
+                0x0a, 0x8b, 0xc7, 0x00, 0x01, 0x28, 0xd8, 0xe0, 0x00, 0x2f, 0xad, 0x27,
+                0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+                0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+                0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+                0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+                0x80,
+            ]
+            let vcfg_256: Vec<u8> = [
+                0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x1e, 0xdc, 0x10, 0x08, 0x6c,
+                0x04, 0x40, 0x00, 0x00, 0x03, 0x00, 0x40, 0x00, 0x00, 0x0c, 0x83, 0xc5,
+                0x8b, 0xe0, 0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x0f, 0x2c, 0x80,
+            ]
+            let vidr_256: Vec<u8> = [
+                0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x04, 0xbc, 0x46, 0x28, 0x00,
+                0x0c, 0xc4, 0xc7, 0x00, 0x01, 0x7d, 0x68, 0xe0, 0x00, 0x22, 0x43, 0x27,
+                0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x27,
+                0x27, 0x27, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+                0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+                0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+                0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+                0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+                0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+                0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+                0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+                0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+                0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+                0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+                0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+                0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+                0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+                0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+                0x75, 0xd7, 0x80,
+            ]
+            if state.enabled {
+                state.ring.set_video_config(hydraulics.proto.VIDEO_CODEC_H264, 128, 128)
+                assert state.ring.set_video_extradata(vcfg_128.view_of())
+                assert state.ring.push_video_packet(vidr_128.view_of(), 1_000_000, true)
+                assert state.ring.push_video_packet(vidr_128.view_of(), 1_033_333, true)
+            }
+            state.first_pts_us = 1_000_000
+            state.first_host_us = 500_000
+            state.has_origin = true
+            state.record_action(510_000, "open_url", "https://example.com?<redacted>")
+
+            let ok_mp4 = dump_ring_to_file(mut state, mp4_path)
+            assert ok_mp4.contains("\"ok\":true")
+            assert ok_mp4.contains("\"packets\":2")
+            assert ok_mp4.contains("\"ts_us\":10000")
+            assert ok_mp4.contains("https://example.com?<redacted>")
+
+            // Refuses to overwrite existing file or symlink.
+            assert dump_ring_to_file(mut state, mp4_path).contains("\"code\":\"already_exists\"")
+            let sym_path = dir.join("sym.mp4")?
+            std.sys.Fs.symlink("/nonexistent-target", sym_path)?
+            assert dump_ring_to_file(mut state, sym_path).contains("\"code\":\"already_exists\"")
+
+            let ok_mkv = dump_ring_to_file(mut state, mkv_path)
+            assert ok_mkv.contains("\"ok\":true")
+            let mkv_bytes = std.sys.Fs.read(mkv_path)?
+            assert mkv_bytes.len() >= 16 && mkv_bytes[0] == 0x1a && mkv_bytes[1] == 0x45
+
+            // B7: session reset drops old 128x128 packets and dumps a genuine 256x256 MP4 segment.
+            state.reset_session(hydraulics.proto.VIDEO_CODEC_H264, 256, 256)
+            assert dump_ring_to_file(mut state, dir.join("empty_after_reset.mp4")?).contains("\"code\":\"ring_empty\"")
+            assert !state.ring.push_video_packet(vidr_256.view_of(), 2_000_000, true)
+            assert state.ring.set_video_extradata(vcfg_256.view_of())
+            assert state.ring.push_video_packet(vidr_256.view_of(), 2_033_333, true)
+            state.first_pts_us = 2_033_333
+            state.first_host_us = 900_000
+            state.has_origin = true
+            state.record_action(905_000, "win_key", "ok action=0 keycode=66")
+
+            let post_mp4_path = dir.join("post_reset.mp4")?
+            let post_mp4 = dump_ring_to_file(mut state, post_mp4_path)
+            assert post_mp4.contains("\"ok\":true")
+            assert post_mp4.contains("\"packets\":1")
+            assert post_mp4.contains("win_key")
+            assert !post_mp4.contains("open_url")
+            let post_bytes = std.sys.Fs.read(post_mp4_path)?
+            assert post_bytes.len() > 32
+            // Verify the dumped MP4's avcC SPS matches the 256x256 SPS bytes (not 128x128)
+            // and decodes to an exact 256x256 frame via VideoDecoder.
+            let found_sps_256 = false
+            let found_sps_128 = false
+            let sps_256_body: [u8] = vcfg_256[4..26]
+            let sps_128_body: [u8] = vcfg_128[4..26]
+            if post_bytes.len() >= 22 {
+                for off in 0..=(post_bytes.len() - 22) {
+                    if post_bytes[off..(off + 22)] == sps_256_body {
+                        found_sps_256 = true
+                    }
+                    if post_bytes[off..(off + 22)] == sps_128_body {
+                        found_sps_128 = true
+                    }
+                }
+            }
+            assert found_sps_256 && !found_sps_128
+            // Extract exact avcC SPS/PPS + avc1 sample from the dumped MP4 and decode via VideoDecoder.
+            let avcc_idx: Option<u64> = .None
+            for off in 0..=(post_bytes.len() - 4) {
+                if post_bytes[off] == 'a' && post_bytes[off + 1] == 'v' && post_bytes[off + 2] == 'c' && post_bytes[off + 3] == 'C' {
+                    avcc_idx = .Some(off)
+                    break
+                }
+            }
+            let .Some(ai) = avcc_idx else { assert false; return }
+            let sps_len = (post_bytes[ai + 10].to_u64() << 8) | post_bytes[ai + 11].to_u64()
+            let sps_start = ai + 12
+            let pps_len_off = sps_start + sps_len + 1
+            let pps_len = (post_bytes[pps_len_off].to_u64() << 8) | post_bytes[pps_len_off + 1].to_u64()
+            let pps_start = pps_len_off + 2
+            let mp4_extradata = std.bytes.Bytes.with_capacity(8 + sps_len + pps_len)
+            mp4_extradata.push_bytes(b"\x00\x00\x00\x01")
+            mp4_extradata.push_bytes(post_bytes[sps_start..(sps_start + sps_len)])
+            mp4_extradata.push_bytes(b"\x00\x00\x00\x01")
+            mp4_extradata.push_bytes(post_bytes[pps_start..(pps_start + pps_len)])
+            let mdat_idx: Option<u64> = .None
+            for off in 0..=(post_bytes.len() - 4) {
+                if post_bytes[off] == 'm' && post_bytes[off + 1] == 'd' && post_bytes[off + 2] == 'a' && post_bytes[off + 3] == 't' {
+                    mdat_idx = .Some(off)
+                    break
+                }
+            }
+            let .Some(mi) = mdat_idx else { assert false; return }
+            let mdat_size = (post_bytes[mi - 4].to_u64() << 24)
+                | (post_bytes[mi - 3].to_u64() << 16)
+                | (post_bytes[mi - 2].to_u64() << 8)
+                | post_bytes[mi - 1].to_u64()
+            let sample_start = mi + 4
+            let sample_end = (mi - 4) + mdat_size
+            let idr_annexb = std.bytes.Bytes.with_capacity((sample_end - sample_start) + 4)
+            let p = sample_start
+            while p + 4 <= sample_end {
+                let nal_len = (post_bytes[p].to_u64() << 24)
+                    | (post_bytes[p + 1].to_u64() << 16)
+                    | (post_bytes[p + 2].to_u64() << 8)
+                    | post_bytes[p + 3].to_u64()
+                p += 4
+                if nal_len == 0 || p + nal_len > sample_end { break }
+                idr_annexb.push_bytes(b"\x00\x00\x00\x01")
+                idr_annexb.push_bytes(post_bytes[p..(p + nal_len)])
+                p += nal_len
+            }
+            let combined_annexb = std.bytes.Bytes.with_capacity(mp4_extradata.len() + idr_annexb.len())
+            combined_annexb.push_bytes(mp4_extradata.view_of())
+            combined_annexb.push_bytes(idr_annexb.view_of())
+            provide { hydraulics.media.native.VkWlSys } {
+                let dec = hydraulics.media.native.VideoDecoder.open(hydraulics.proto.VIDEO_CODEC_H264, 0)?
+                defer dec.close()
+                let got = dec.decode_packet(combined_annexb.view_of(), 0, false)?
+                assert got.is_some()
+                let frame = dec.get_bgra()?
+                assert frame.width == 256 && frame.height == 256
+            }
+        }
+    }
+}
+
+test "M6 ring timeline records timeout eviction and direct open_url worker completion" {
+    provide { std.sys.Host, hydraulics.media.native.IoSinkSys } {
+        let opts = hydraulics.core.Options.default()
+        opts.record_ring_enabled = true
+        opts.record_ring_mib = 1
+        opts.record_ring_secs = 15
+        let state = MirrorRingState.from_options(opts, 99)
+
+        let pending: Vec<PendingMirrorRpc> = Vec.new_linear()
+        pending.push_linear(PendingMirrorRpc {
+            stream_id: 1
+            opcode: hydraulics.proto.HYD1_RPC_OPEN_URL
+            deadline_ns: 1_000_000
+            reply_fd: .None
+            safe_url: "https://example.com?<redacted>"
+        })
+        evict_expired_mirror_rpcs_with_ring(mut pending, 2_000_000, mut state)
+        assert pending.is_empty()
+        drain_pending_mirror_rpcs(move pending)
+
+        let drop_tl_ch = std.sync.Channel.new<hydraulics.core.RingTimelineEntry>(8)
+        defer std.sync.Channel.close_drain(move drop_tl_ch, { move _e => () })
+        assert drop_tl_ch.try_send(hydraulics.core.RingTimelineEntry {
+            ts_us: 3_000
+            op: "open_url"
+            detail: "ok https://example.com?<redacted>"
+        }) is .Ok(())
+        drain_drop_timeline(drop_tl_ch, mut state)
+
+        let entries = state.ring.timeline_entries()
+        assert entries.len() == 2
+        assert entries[0].op == "open_url" && entries[0].detail.contains("err:timeout")
+        assert entries[1].op == "open_url" && entries[1].detail.contains("ok https://example.com?<redacted>")
+    }
+}

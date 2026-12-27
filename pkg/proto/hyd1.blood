@@ -127,6 +127,8 @@ pub const HYD1_RPC_DEVICE_INFO: u16 = 15
 pub const HYD1_RPC_WAIT: u16 = 16
 pub const HYD1_RPC_SEMANTIC_ACTION: u16 = 17
 pub const HYD1_RPC_BATCH: u16 = 18
+pub const HYD1_RPC_LOGCAT: u16 = 19
+pub const HYD1_RPC_APP_STATE: u16 = 20
 
 // ---------------------------------------------------------------------------
 // TLV tags (u16 tag BE + u16 len BE + value)

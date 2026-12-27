@@ -1,0 +1,616 @@
+namespace hydraulics.core
+
+/// Default backing buffer size for the flight recorder ring buffer (8 MiB).
+pub const RING_DEFAULT_MAX_BYTES: u64 = 8_388_608
+
+/// Minimum configurable backing buffer size (1 MiB).
+pub const RING_MIN_BYTES: u64 = 1_048_576
+
+/// Maximum configurable backing buffer size (64 MiB).
+pub const RING_MAX_BYTES: u64 = 67_108_864
+
+/// Default duration cap for the flight recorder ring buffer (15 s).
+pub const RING_DEFAULT_MAX_DURATION_US: u64 = 15_000_000
+
+/// Minimum configurable duration cap in seconds.
+pub const RING_MIN_DURATION_SECS: u32 = 1
+
+/// Maximum configurable duration cap in seconds.
+pub const RING_MAX_DURATION_SECS: u32 = 60
+
+/// Default slot ring capacity (4096 compressed video/audio packets).
+pub const RING_DEFAULT_MAX_SLOTS: u64 = 4_096
+
+/// Pre-allocated video codec extradata capacity (bytes).
+pub const RING_VIDEO_EXTRADATA_CAP: u64 = 4_096
+
+/// Pre-allocated audio codec extradata capacity (bytes).
+pub const RING_AUDIO_EXTRADATA_CAP: u64 = 512
+
+/// Maximum retained timeline entries in the bounded action ring.
+pub const RING_MAX_TIMELINE_ENTRIES: u64 = 256
+
+/// Metadata descriptor for one contiguous compressed packet inside `RingRecorder.data`.
+@derive(Copy, Eq, Show)
+pub struct RingPacketSlot {
+    pub offset: u64
+    pub len: u64
+    pub pts_us: u64
+    pub is_keyframe: bool
+    pub is_audio: bool
+}
+
+/// One redacted IPC/user action recorded alongside the compressed media ring.
+@derive(Eq, Show)
+pub struct RingTimelineEntry {
+    pub ts_us: u64
+    pub op: str
+    pub detail: str
+}
+
+/// Pure, pre-allocated GOP-aligned circular ring buffer for compressed video and audio packets.
+///
+/// Provides zero-allocation steady-state packet insertion into preallocated ring storage
+/// with zero-copy packet slice views. Wrapping always jumps cleanly to offset `0` so every
+/// stored packet occupies one contiguous slice `data[offset..offset + len]`.
+pub struct RingRecorder {
+    priv data: buf<u8>
+    priv max_bytes: u64
+    priv max_duration_us: u64
+    priv slots: Vec<RingPacketSlot>
+    priv max_slots: u64
+    priv slot_head: u64
+    priv slot_count: u64
+    priv keyframe_count: u64
+    priv live_bytes: u64
+    priv read_pos: u64
+    priv write_pos: u64
+    priv wrap_high: u64
+    priv wrapped: bool
+    priv video_extradata: buf<u8>
+    priv video_extradata_len: u64
+    priv audio_extradata: buf<u8>
+    priv audio_extradata_len: u64
+    priv video_codec_id: u32
+    priv audio_codec_id: u32
+    priv width: u32
+    priv height: u32
+    priv timeline: Vec<RingTimelineEntry>
+    priv timeline_head: u64
+    priv timeline_count: u64
+    priv evicted_gops: u64
+    priv dropped_packets: u64
+    priv has_origin: bool
+    priv origin_pts_us: u64
+    priv needs_video_config: bool
+}
+
+priv fn empty_ring_slot() -> RingPacketSlot {
+    RingPacketSlot {
+        offset: 0
+        len: 0
+        pts_us: 0
+        is_keyframe: false
+        is_audio: false
+    }
+}
+
+priv fn empty_timeline_entry() -> RingTimelineEntry {
+    RingTimelineEntry { ts_us: 0, op: "", detail: "" }
+}
+
+/// Allocates a new `RingRecorder` with fixed byte, duration, and slot capacities.
+pub fn RingRecorder.new(max_bytes: u64, max_duration_us: u64, max_slots: u64) -> RingRecorder
+    requires max_bytes > 0 && max_slots > 0
+{
+    RingRecorder {
+        data: std.buf.filled<u8>(max_bytes, 0)
+        max_bytes
+        max_duration_us
+        slots: Vec.filled<RingPacketSlot>(max_slots, empty_ring_slot())
+        max_slots
+        slot_head: 0
+        slot_count: 0
+        keyframe_count: 0
+        live_bytes: 0
+        read_pos: 0
+        write_pos: 0
+        wrap_high: 0
+        wrapped: false
+        video_extradata: std.buf.filled<u8>(RING_VIDEO_EXTRADATA_CAP, 0)
+        video_extradata_len: 0
+        audio_extradata: std.buf.filled<u8>(RING_AUDIO_EXTRADATA_CAP, 0)
+        audio_extradata_len: 0
+        video_codec_id: 0
+        audio_codec_id: 0
+        width: 0
+        height: 0
+        timeline: Vec.filled<RingTimelineEntry>(RING_MAX_TIMELINE_ENTRIES, empty_timeline_entry())
+        timeline_head: 0
+        timeline_count: 0
+        evicted_gops: 0
+        dropped_packets: 0
+        has_origin: false
+        origin_pts_us: 0
+        needs_video_config: false
+    }
+}
+
+/// Allocates a `RingRecorder` with default capacities (8 MiB, 15 s, 4096 slots).
+pub fn RingRecorder.default() -> RingRecorder {
+    RingRecorder.new(RING_DEFAULT_MAX_BYTES, RING_DEFAULT_MAX_DURATION_US, RING_DEFAULT_MAX_SLOTS)
+}
+
+/// Returns the fixed byte capacity of the ring buffer.
+pub fn RingRecorder.max_bytes(r: RingRecorder) -> u64 {
+    r.max_bytes
+}
+
+/// Returns the configured duration cap in microseconds.
+pub fn RingRecorder.max_duration_us(r: RingRecorder) -> u64 {
+    r.max_duration_us
+}
+
+/// Returns the number of currently retained packet slots.
+pub fn RingRecorder.slot_count(r: RingRecorder) -> u64 {
+    r.slot_count
+}
+
+/// Returns `true` when no packets are currently retained.
+pub fn RingRecorder.is_empty(r: RingRecorder) -> bool {
+    r.slot_count == 0
+}
+
+/// Returns the total payload byte count currently retained in live slots.
+pub fn RingRecorder.byte_count(r: RingRecorder) -> u64 {
+    r.live_bytes
+}
+
+/// Returns the number of retained video IDR keyframes.
+pub fn RingRecorder.keyframe_count(r: RingRecorder) -> u64 {
+    r.keyframe_count
+}
+
+/// Returns the number of evicted GOPs since initialization or last `clear`.
+pub fn RingRecorder.evicted_gops(r: RingRecorder) -> u64 {
+    r.evicted_gops
+}
+
+/// Returns the number of dropped/rejected packets (e.g. oversized or pre-keyframe).
+pub fn RingRecorder.dropped_packets(r: RingRecorder) -> u64 {
+    r.dropped_packets
+}
+
+/// Returns `true` if the ring is empty or its oldest retained packet is a video keyframe.
+pub fn RingRecorder.oldest_is_keyframe(r: RingRecorder) -> bool {
+    if r.slot_count == 0 {
+        return true
+    }
+    let s = r.slots[r.slot_head]
+    !s.is_audio && s.is_keyframe
+}
+
+/// Returns the physical slot index for logical index `0 <= logical_idx < slot_count`.
+@inline(always)
+priv fn ring_slot_phys_idx(r: RingRecorder, logical_idx: u64) -> u64 {
+    let rem = r.max_slots - r.slot_head
+    if logical_idx < rem {
+        r.slot_head + logical_idx
+    } else {
+        logical_idx - rem
+    }
+}
+
+/// Returns the packet slot at logical index `logical_idx` (`0` = oldest).
+pub fn RingRecorder.slot_at(r: RingRecorder, logical_idx: u64) -> Option<RingPacketSlot> {
+    if logical_idx >= r.slot_count {
+        return .None
+    }
+    .Some(r.slots[ring_slot_phys_idx(r, logical_idx)])
+}
+
+/// Returns a zero-copy view of `slot`'s payload bytes inside `r.data`.
+/// Guards against overflow and out-of-bounds slots.
+pub fn RingRecorder.packet_bytes(r: RingRecorder, slot: RingPacketSlot) -> [u8] {
+    if slot.len == 0 || slot.offset > r.max_bytes || slot.len > r.max_bytes - slot.offset {
+        return []
+    }
+    std.buf.slice_u8(r.data, slot.offset, slot.offset + slot.len)
+}
+
+/// Returns the first retained video packet PTS in microseconds, if any.
+pub fn RingRecorder.first_video_pts_us(r: RingRecorder) -> Option<u64> {
+    for i in 0..r.slot_count {
+        let s = r.slots[ring_slot_phys_idx(r, i)]
+        if !s.is_audio {
+            return .Some(s.pts_us)
+        }
+    }
+    .None
+}
+
+/// Returns the retained duration span in microseconds (`newest.pts_us - oldest.pts_us`, clamped at `0`).
+pub fn RingRecorder.duration_us(r: RingRecorder) -> u64 {
+    if r.slot_count < 2 {
+        return 0
+    }
+    let first = r.slots[r.slot_head]
+    let last = r.slots[ring_slot_phys_idx(r, r.slot_count - 1)]
+    if last.pts_us > first.pts_us {
+        last.pts_us - first.pts_us
+    } else {
+        0
+    }
+}
+
+/// Returns the recorded video codec ID, width, and height.
+pub fn RingRecorder.video_codec_id(r: RingRecorder) -> u32 { r.video_codec_id }
+pub fn RingRecorder.video_width(r: RingRecorder) -> u32 { r.width }
+pub fn RingRecorder.video_height(r: RingRecorder) -> u32 { r.height }
+pub fn RingRecorder.audio_codec_id(r: RingRecorder) -> u32 { r.audio_codec_id }
+
+/// Stores video codec identity and dimensions without allocating.
+pub fn RingRecorder.set_video_config(mut r: RingRecorder, codec_id: u32, width: u32, height: u32) {
+    r.video_codec_id = codec_id
+    r.width = width
+    r.height = height
+}
+
+/// Stores audio codec identity without allocating.
+pub fn RingRecorder.set_audio_config(mut r: RingRecorder, codec_id: u32) {
+    r.audio_codec_id = codec_id
+}
+
+/// Copies video codec extradata into the fixed pre-allocated buffer (`<= 4096` bytes).
+/// Returns `false` if empty or larger than `RING_VIDEO_EXTRADATA_CAP` without modifying existing bytes.
+@budget(max_heap_allocs: 0)
+pub fn RingRecorder.set_video_extradata(mut r: RingRecorder, data: [u8]) -> bool {
+    let n = data.len()
+    if n == 0 || n > RING_VIDEO_EXTRADATA_CAP {
+        return false
+    }
+    std.buf.copy_from_slice(mut r.video_extradata, 0, data, 0, n)
+    r.video_extradata_len = n
+    r.needs_video_config = false
+    true
+}
+
+/// Copies audio codec extradata into the fixed pre-allocated buffer (`<= 512` bytes).
+/// Returns `false` if empty or larger than `RING_AUDIO_EXTRADATA_CAP` without modifying existing bytes.
+@budget(max_heap_allocs: 0)
+pub fn RingRecorder.set_audio_extradata(mut r: RingRecorder, data: [u8]) -> bool {
+    let n = data.len()
+    if n == 0 || n > RING_AUDIO_EXTRADATA_CAP {
+        return false
+    }
+    std.buf.copy_from_slice(mut r.audio_extradata, 0, data, 0, n)
+    r.audio_extradata_len = n
+    true
+}
+
+/// Returns a zero-copy slice of the stored video extradata.
+pub fn RingRecorder.video_extradata(r: RingRecorder) -> [u8] {
+    if r.video_extradata_len == 0 {
+        return []
+    }
+    std.buf.slice_u8(r.video_extradata, 0, r.video_extradata_len)
+}
+
+/// Returns a zero-copy slice of the stored audio extradata.
+pub fn RingRecorder.audio_extradata(r: RingRecorder) -> [u8] {
+    if r.audio_extradata_len == 0 {
+        return []
+    }
+    std.buf.slice_u8(r.audio_extradata, 0, r.audio_extradata_len)
+}
+
+/// Clears retained packets and counters while keeping pre-allocated backing memory and codec configs.
+pub fn RingRecorder.clear(mut r: RingRecorder) {
+    r.slot_head = 0
+    r.slot_count = 0
+    r.keyframe_count = 0
+    r.live_bytes = 0
+    r.read_pos = 0
+    r.write_pos = 0
+    r.wrap_high = 0
+    r.wrapped = false
+    r.has_origin = false
+    r.origin_pts_us = 0
+}
+
+/// Resets the ring buffer on a video session change (e.g. `HYD1_FLAG_SESSION_RESET`,
+/// resolution change, or codec config change). Invalidates all pre-reset packets, clears
+/// stale video/audio extradata and timeline entries, updates `(codec_id, width, height)`,
+/// and drops incoming packets until fresh video extradata (for H.264/H.265) and an IDR keyframe arrive.
+pub fn RingRecorder.reset_session(mut r: RingRecorder, codec_id: u32, width: u32, height: u32) {
+    r.clear()
+    r.video_extradata_len = 0
+    r.audio_extradata_len = 0
+    r.timeline_head = 0
+    r.timeline_count = 0
+    r.video_codec_id = codec_id
+    r.width = width
+    r.height = height
+    r.needs_video_config =
+        codec_id == hydraulics.proto.VIDEO_CODEC_H264
+        || codec_id == hydraulics.proto.VIDEO_CODEC_H265
+}
+
+@inline(always)
+priv fn pop_oldest_slot(mut r: RingRecorder) {
+    if r.slot_count == 0 {
+        return
+    }
+    let old = r.slots[r.slot_head]
+    if !old.is_audio && old.is_keyframe && r.keyframe_count > 0 {
+        r.keyframe_count -= 1
+    }
+    if r.live_bytes >= old.len {
+        r.live_bytes -= old.len
+    } else {
+        r.live_bytes = 0
+    }
+    let next_head = r.slot_head + 1
+    r.slot_head = if next_head >= r.max_slots { 0 } else { next_head }
+    r.slot_count -= 1
+    if r.slot_count == 0 {
+        r.read_pos = 0
+        r.write_pos = 0
+        r.wrap_high = 0
+        r.wrapped = false
+        r.has_origin = false
+        r.origin_pts_us = 0
+        return
+    }
+    let s0 = r.slots[r.slot_head]
+    if r.wrapped && s0.offset < r.read_pos {
+        r.wrapped = false
+        r.wrap_high = 0
+    }
+    r.read_pos = s0.offset
+    r.origin_pts_us = s0.pts_us
+}
+
+/// Evicts the oldest complete GOP and any intervening/leading audio up to the next video keyframe.
+/// Returns `true` if at least one slot was evicted.
+@inline
+priv fn evict_oldest_gop(mut r: RingRecorder) -> bool {
+    if r.slot_count == 0 {
+        return false
+    }
+    pop_oldest_slot(mut r)
+    while r.slot_count > 0 {
+        let s0 = r.slots[r.slot_head]
+        if !s0.is_audio && s0.is_keyframe {
+            break
+        }
+        pop_oldest_slot(mut r)
+    }
+    r.evicted_gops = r.evicted_gops.saturating_add(1)
+    true
+}
+
+/// Evicts oldest complete GOPs whenever the retained span exceeds `max_duration_us`,
+/// and clears an expired single-GOP span when no newer keyframe exists within `max_duration_us`.
+@inline
+priv fn enforce_duration_cap(mut r: RingRecorder, newest_pts_us: u64) {
+    while r.slot_count > 0 && r.keyframe_count >= 2 {
+        let s0 = r.slots[r.slot_head]
+        if newest_pts_us <= s0.pts_us {
+            break
+        }
+        if newest_pts_us - s0.pts_us <= r.max_duration_us {
+            break
+        }
+        if !evict_oldest_gop(mut r) {
+            break
+        }
+    }
+    if r.slot_count >= 2 && r.keyframe_count >= 2 {
+        let last = r.slots[ring_slot_phys_idx(r, r.slot_count - 1)]
+        while r.slot_count > 0 && r.keyframe_count >= 2 {
+            let s0 = r.slots[r.slot_head]
+            if last.pts_us <= s0.pts_us || last.pts_us - s0.pts_us <= r.max_duration_us {
+                break
+            }
+            if !evict_oldest_gop(mut r) {
+                break
+            }
+        }
+    }
+    // Strict duration cap even with a single retained keyframe: evict the expired GOP
+    // so interframes never stretch retained_duration_us past max_duration_us.
+    if r.slot_count > 0 {
+        let s0 = r.slots[r.slot_head]
+        if newest_pts_us > s0.pts_us && newest_pts_us - s0.pts_us > r.max_duration_us {
+            let _ = evict_oldest_gop(mut r)
+        } else if r.slot_count >= 2 {
+            let last = r.slots[ring_slot_phys_idx(r, r.slot_count - 1)]
+            if last.pts_us > s0.pts_us && last.pts_us - s0.pts_us > r.max_duration_us {
+                let _ = evict_oldest_gop(mut r)
+            }
+        }
+    }
+}
+
+/// Finds a contiguous destination offset for `len` bytes, evicting oldest complete GOPs as needed.
+/// Never overwrites live head/tail bytes before evicting.
+@inline
+priv fn reserve_contiguous_offset(mut r: RingRecorder, len: u64) -> Option<u64> {
+    if len == 0 || len > r.max_bytes {
+        return .None
+    }
+    loop {
+        if r.slot_count == 0 {
+            r.read_pos = 0
+            r.write_pos = 0
+            r.wrap_high = 0
+            r.wrapped = false
+            return .Some(0)
+        }
+        if !r.wrapped {
+            let tail_free = if r.max_bytes >= r.write_pos { r.max_bytes - r.write_pos } else { 0 }
+            if tail_free >= len {
+                return .Some(r.write_pos)
+            }
+            if r.read_pos >= len {
+                r.wrap_high = r.write_pos
+                r.write_pos = 0
+                r.wrapped = true
+                return .Some(0)
+            }
+            if !evict_oldest_gop(mut r) {
+                return .None
+            }
+        } else {
+            let gap = if r.read_pos >= r.write_pos { r.read_pos - r.write_pos } else { 0 }
+            if gap >= len {
+                return .Some(r.write_pos)
+            }
+            if !evict_oldest_gop(mut r) {
+                return .None
+            }
+        }
+    }
+}
+
+@inline
+priv fn push_packet_inner(
+    mut r: RingRecorder,
+    data: [u8],
+    pts_us: u64,
+    is_keyframe: bool,
+    is_audio: bool,
+) -> bool {
+    let len = data.len()
+    if len == 0 || len > r.max_bytes {
+        r.dropped_packets = r.dropped_packets.saturating_add(1)
+        return false
+    }
+    // After `reset_session`, wait until fresh video extradata is installed before storing packets.
+    if r.needs_video_config {
+        r.dropped_packets = r.dropped_packets.saturating_add(1)
+        return false
+    }
+    // Enforce GOP-aligned start: never store a P-frame or audio packet when no keyframe leads the ring.
+    if r.slot_count == 0 && (is_audio || !is_keyframe) {
+        r.dropped_packets = r.dropped_packets.saturating_add(1)
+        return false
+    }
+    // Enforce slot cap before inserting.
+    while r.slot_count >= r.max_slots {
+        if !evict_oldest_gop(mut r) {
+            break
+        }
+        if r.slot_count == 0 && (is_audio || !is_keyframe) {
+            r.dropped_packets = r.dropped_packets.saturating_add(1)
+            return false
+        }
+    }
+    let .Some(offset) = reserve_contiguous_offset(mut r, len) else {
+        r.dropped_packets = r.dropped_packets.saturating_add(1)
+        return false
+    }
+    // If reserving evicted the entire ring and this packet is not a video keyframe, do not insert it.
+    if r.slot_count == 0 && (is_audio || !is_keyframe) {
+        r.dropped_packets = r.dropped_packets.saturating_add(1)
+        return false
+    }
+    // Overflow guard on offset + len.
+    if offset > r.max_bytes || len > r.max_bytes - offset {
+        r.dropped_packets = r.dropped_packets.saturating_add(1)
+        return false
+    }
+    std.buf.copy_from_slice(mut r.data, offset, data, 0, len)
+    let write_idx = ring_slot_phys_idx(r, r.slot_count)
+    r.slots[write_idx] = RingPacketSlot {
+        offset
+        len
+        pts_us
+        is_keyframe: if is_audio { false } else { is_keyframe }
+        is_audio
+    }
+    r.write_pos = offset + len
+    r.slot_count += 1
+    r.live_bytes = r.live_bytes.saturating_add(len)
+    if !is_audio && is_keyframe {
+        r.keyframe_count += 1
+    }
+    if !r.has_origin {
+        r.has_origin = true
+        r.origin_pts_us = pts_us
+    }
+    enforce_duration_cap(mut r, pts_us)
+    true
+}
+
+/// Zero-allocation steady-state insertion of one compressed video packet into preallocated ring storage.
+/// Returns `false` if `data` is empty, exceeds `max_bytes`, awaits post-reset config, or arrives before the first keyframe.
+@budget(max_heap_allocs: 0)
+pub fn RingRecorder.push_video_packet(
+    mut r: RingRecorder,
+    data: [u8],
+    pts_us: u64,
+    key_frame: bool,
+) -> bool {
+    push_packet_inner(mut r, data, pts_us, key_frame, false)
+}
+
+/// Zero-allocation steady-state insertion of one compressed audio packet into preallocated ring storage.
+/// Returns `false` if `data` is empty, exceeds `max_bytes`, awaits post-reset config, or arrives before the first video keyframe.
+@budget(max_heap_allocs: 0)
+pub fn RingRecorder.push_audio_packet(
+    mut r: RingRecorder,
+    data: [u8],
+    pts_us: u64,
+) -> bool {
+    push_packet_inner(mut r, data, pts_us, false, true)
+}
+
+/// Records a redacted IPC or user-action entry in the bounded timeline ring (max 256 entries).
+pub fn RingRecorder.record_timeline(mut r: RingRecorder, ts_us: u64, op: str, detail: str) {
+    let entry = RingTimelineEntry {
+        ts_us
+        op: op.clone()
+        detail: detail.clone()
+    }
+    if r.timeline_count < RING_MAX_TIMELINE_ENTRIES {
+        let rem = RING_MAX_TIMELINE_ENTRIES - r.timeline_head
+        let idx = if r.timeline_count < rem {
+            r.timeline_head + r.timeline_count
+        } else {
+            r.timeline_count - rem
+        }
+        r.timeline[idx] = entry
+        r.timeline_count += 1
+    } else {
+        r.timeline[r.timeline_head] = entry
+        let next = r.timeline_head + 1
+        r.timeline_head = if next >= RING_MAX_TIMELINE_ENTRIES { 0 } else { next }
+    }
+}
+
+/// Returns the retained timeline entries in chronological insertion order.
+pub fn RingRecorder.timeline_entries(r: RingRecorder) -> Vec<RingTimelineEntry> {
+    let out: Vec<RingTimelineEntry> = Vec.with_capacity(r.timeline_count)
+    for i in 0..r.timeline_count {
+        let rem = RING_MAX_TIMELINE_ENTRIES - r.timeline_head
+        let idx = if i < rem {
+            r.timeline_head + i
+        } else {
+            i - rem
+        }
+        let e = r.timeline[idx]
+        out.push(RingTimelineEntry {
+            ts_us: e.ts_us
+            op: e.op.clone()
+            detail: e.detail.clone()
+        })
+    }
+    out
+}
+
+/// Returns the number of timeline entries currently stored.
+pub fn RingRecorder.timeline_count(r: RingRecorder) -> u64 {
+    r.timeline_count
+}

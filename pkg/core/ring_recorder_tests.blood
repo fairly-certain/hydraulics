@@ -1,0 +1,292 @@
+namespace hydraulics.core
+
+@budget(max_heap_allocs: 0)
+priv fn run_ring_recorder_zero_alloc(
+    mut r: RingRecorder,
+    vcfg: [u8],
+    acfg: [u8],
+    idr: [u8],
+    pframe: [u8],
+    apkt: [u8],
+) -> u64 {
+    let ok_vcfg = r.set_video_extradata(vcfg)
+    let ok_acfg = r.set_audio_extradata(acfg)
+    let pushed: u64 = 0
+    for i in 0..16 {
+        let base_pts = i * 1_000_000
+        if r.push_video_packet(idr, base_pts, true) {
+            pushed += 1
+        }
+        if r.push_audio_packet(apkt, base_pts + 10_000) {
+            pushed += 1
+        }
+        if r.push_video_packet(pframe, base_pts + 33_333, false) {
+            pushed += 1
+        }
+        if r.push_audio_packet(apkt, base_pts + 40_000) {
+            pushed += 1
+        }
+    }
+    let extra: u64 = if ok_vcfg && ok_acfg { 1 } else { 0 }
+    pushed + extra + r.slot_count()
+}
+
+test "ring_recorder hot path allocates zero heap memory after init" {
+    let r = RingRecorder.new(1_024, 5_000_000, 32)
+    let vcfg: [u8; 8] = [0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x0b]
+    let acfg: [u8; 4] = [0x4f, 0x70, 0x75, 0x73]
+    let idr = Vec.filled<u8>(120, 0x65)
+    let pframe = Vec.filled<u8>(80, 0x41)
+    let apkt = Vec.filled<u8>(24, 0xfc)
+    let score = run_ring_recorder_zero_alloc(
+        mut r,
+        vcfg,
+        acfg,
+        idr.view_of(),
+        pframe.view_of(),
+        apkt.view_of(),
+    )
+    assert score > 0
+    assert r.oldest_is_keyframe()
+    assert r.byte_count() <= r.max_bytes()
+    assert r.duration_us() <= r.max_duration_us()
+}
+
+test "ring_recorder drops pre-keyframe and oversized packets without corrupting state" {
+    let r = RingRecorder.new(256, 10_000_000, 16)
+    let small: [u8; 16] = [1; 16]
+    let huge = Vec.filled<u8>(300, 9)
+
+    assert !r.push_video_packet(small, 100, false)
+    assert !r.push_audio_packet(small, 120)
+    assert !r.push_video_packet([], 200, true)
+    assert !r.push_video_packet(huge.view_of(), 300, true)
+    assert r.is_empty()
+    assert r.dropped_packets() == 4
+
+    assert r.push_video_packet(small, 1_000, true)
+    assert r.slot_count() == 1
+    assert r.oldest_is_keyframe()
+
+    // Oversized packet after live data fails cleanly without evicting or corrupting existing data.
+    assert !r.push_video_packet(huge.view_of(), 2_000, true)
+    assert r.slot_count() == 1
+    assert r.byte_count() == 16
+    assert r.oldest_is_keyframe()
+}
+
+test "ring_recorder wraps cleanly to offset 0 with GOP-aligned eviction" {
+    let r = RingRecorder.new(200, 60_000_000, 32)
+    let k1 = Vec.filled<u8>(60, 0x11)
+    let p1 = Vec.filled<u8>(50, 0x12)
+    let a1 = Vec.filled<u8>(20, 0x13)
+    let k2 = Vec.filled<u8>(60, 0x21)
+    let p2 = Vec.filled<u8>(40, 0x22)
+    let k3 = Vec.filled<u8>(70, 0x31)
+    let p3 = Vec.filled<u8>(30, 0x32)
+
+    assert r.push_video_packet(k1.view_of(), 1_000_000, true)
+    assert r.push_audio_packet(a1.view_of(), 1_010_000)
+    assert r.push_video_packet(p1.view_of(), 1_033_000, false)
+    assert r.push_video_packet(k2.view_of(), 2_000_000, true)
+    assert r.byte_count() == 190
+    assert r.keyframe_count() == 2
+
+    // Pushing p2 (40B) does not fit in the remaining 10B tail, so it must evict GOP1 (k1, a1, p1)
+    // and wrap to offset 0 without clobbering k2.
+    assert r.push_video_packet(p2.view_of(), 2_033_000, false)
+    assert r.oldest_is_keyframe()
+    assert r.evicted_gops() == 1
+    assert r.slot_count() == 2
+    let .Some(s0) = r.slot_at(0) else { assert false; return }
+    let .Some(s1) = r.slot_at(1) else { assert false; return }
+    assert s0.pts_us == 2_000_000 && s0.is_keyframe && r.packet_bytes(s0)[0] == 0x21
+    assert s1.pts_us == 2_033_000 && !s1.is_keyframe && s1.offset == 0 && r.packet_bytes(s1)[0] == 0x22
+
+    // Push k3 (70B) and p3 (30B) to verify wrapped tail -> head transition.
+    assert r.push_video_packet(k3.view_of(), 3_000_000, true)
+    assert r.push_video_packet(p3.view_of(), 3_033_000, false)
+    assert r.oldest_is_keyframe()
+    assert r.byte_count() <= 200
+    for i in 0..r.slot_count() {
+        let .Some(sl) = r.slot_at(i) else { assert false; return }
+        let bs = r.packet_bytes(sl)
+        assert bs.len() == sl.len
+        assert bs[0] == bs[sl.len - 1]
+    }
+}
+
+test "ring_recorder enforces duration cap and slot cap cleanly" {
+    let r = RingRecorder.new(4_096, 5_000_000, 6)
+    let k = Vec.filled<u8>(16, 0xaa)
+    let p = Vec.filled<u8>(16, 0xbb)
+    let a = Vec.filled<u8>(8, 0xcc)
+
+    assert r.push_video_packet(k.view_of(), 1_000_000, true)
+    assert r.push_audio_packet(a.view_of(), 1_500_000)
+    assert r.push_video_packet(p.view_of(), 2_000_000, false)
+    assert r.push_video_packet(k.view_of(), 4_000_000, true)
+    assert r.push_video_packet(p.view_of(), 5_000_000, false)
+    assert r.push_video_packet(k.view_of(), 8_000_000, true)
+
+    // Duration 8s - 1s = 7s > 5s, so GOP starting at 1s must be evicted -> oldest is 4s.
+    assert r.oldest_is_keyframe()
+    let .Some(first) = r.slot_at(0) else { assert false; return }
+    assert first.pts_us == 4_000_000
+    assert r.duration_us() == 4_000_000
+    assert r.slot_count() <= 6
+
+    // Pushing a non-decreasing PTS near u64.MAX does not overflow.
+    assert r.push_video_packet(k.view_of(), std.u64.MAX - 10, true)
+    assert r.oldest_is_keyframe()
+
+    // Non-monotonic earlier PTS does not underflow or corrupt duration.
+    assert r.push_video_packet(p.view_of(), 100, false)
+    assert r.oldest_is_keyframe()
+}
+
+test "ring_recorder rejects oversized extradata and bounds timeline ring to 256 entries" {
+    let r = RingRecorder.new(1_024, 10_000_000, 16)
+    let good_v: [u8; 4] = [1, 2, 3, 4]
+    let bad_v = Vec.filled<u8>(RING_VIDEO_EXTRADATA_CAP + 1, 7)
+    let good_a: [u8; 3] = [5, 6, 7]
+    let bad_a = Vec.filled<u8>(RING_AUDIO_EXTRADATA_CAP + 1, 8)
+
+    assert r.set_video_extradata(good_v)
+    assert !r.set_video_extradata(bad_v.view_of())
+    assert !r.set_video_extradata([])
+    assert r.video_extradata().len() == 4
+
+    assert r.set_audio_extradata(good_a)
+    assert !r.set_audio_extradata(bad_a.view_of())
+    assert !r.set_audio_extradata([])
+    assert r.audio_extradata().len() == 3
+
+    for i in 0..300 {
+        r.record_timeline(i * 1_000, "tap", "$i")
+    }
+    assert r.timeline_count() == RING_MAX_TIMELINE_ENTRIES
+    let entries = r.timeline_entries()
+    assert entries.len() == RING_MAX_TIMELINE_ENTRIES
+    assert entries[0].ts_us == 44_000
+    assert entries[0].detail == "44"
+    assert entries[255].ts_us == 299_000
+    assert entries[255].detail == "299"
+}
+
+test "ring_recorder reset_session clears old packets, extradata, and timeline until new config and IDR" {
+    let r = RingRecorder.new(4_096, 10_000_000, 16)
+    let old_cfg: [u8; 4] = [0x01, 0x02, 0x03, 0x04]
+    let new_cfg: [u8; 4] = [0x0a, 0x0b, 0x0c, 0x0d]
+    let old_idr = Vec.filled<u8>(32, 0x11)
+    let stray_p = Vec.filled<u8>(24, 0x22)
+    let new_idr = Vec.filled<u8>(32, 0x33)
+    let new_p = Vec.filled<u8>(16, 0x44)
+    let aud = Vec.filled<u8>(8, 0x55)
+
+    r.set_video_config(hydraulics.proto.VIDEO_CODEC_H264, 720, 1280)
+    r.set_audio_config(hydraulics.proto.AUDIO_CODEC_OPUS)
+    assert r.set_video_extradata(old_cfg)
+    assert r.set_audio_extradata(old_cfg)
+    assert r.push_video_packet(old_idr.view_of(), 1_000_000, true)
+    r.record_timeline(1_000, "input_tap", "ok 10,20")
+    assert r.slot_count() == 1
+    assert r.timeline_count() == 1
+
+    r.reset_session(hydraulics.proto.VIDEO_CODEC_H264, 1080, 2340)
+    assert r.is_empty()
+    assert r.video_width() == 1080
+    assert r.video_height() == 2340
+    assert r.video_extradata().is_empty()
+    assert r.audio_extradata().is_empty()
+    assert r.timeline_count() == 0
+
+    // Pre-config IDR, P-frame, and audio after reset must all be dropped.
+    assert !r.push_video_packet(new_idr.view_of(), 2_000_000, true)
+    assert !r.push_video_packet(stray_p.view_of(), 2_016_000, false)
+    assert !r.push_audio_packet(aud.view_of(), 2_020_000)
+    assert r.is_empty()
+
+    // After fresh video extradata arrives, still drop P-frames until the first IDR keyframe.
+    assert r.set_video_extradata(new_cfg)
+    assert !r.push_video_packet(stray_p.view_of(), 2_033_000, false)
+    assert r.is_empty()
+
+    assert r.push_video_packet(new_idr.view_of(), 2_066_000, true)
+    assert r.push_video_packet(new_p.view_of(), 2_100_000, false)
+    assert r.slot_count() == 2
+    assert r.oldest_is_keyframe()
+    let .Some(s0) = r.slot_at(0) else { assert false; return }
+    assert s0.pts_us == 2_066_000
+    assert r.packet_bytes(s0)[0] == 0x33
+    assert r.video_extradata()[0] == 0x0a
+}
+
+test "ring_recorder advances eviction across multiple older GOPs for short duration caps" {
+    let r = RingRecorder.new(4_096, 2_000_000, 32)
+    let k = Vec.filled<u8>(16, 0xaa)
+    assert r.push_video_packet(k.view_of(), 0, true)
+    assert r.push_video_packet(k.view_of(), 1_000_000, true)
+    assert r.push_video_packet(k.view_of(), 2_000_000, true)
+    assert r.push_video_packet(k.view_of(), 4_500_000, true)
+    assert r.duration_us() <= 2_000_000
+    let .Some(s0) = r.slot_at(0) else { assert false; return }
+    assert s0.pts_us == 4_500_000
+    assert r.evicted_gops() == 3
+}
+
+test "B7 ring_recorder reset_session handles H265 config requirement and config-less VP8/VP9/AV1" {
+    let r = RingRecorder.new(4_096, 10_000_000, 16)
+    let cfg: [u8; 4] = [0x01, 0x02, 0x03, 0x04]
+    let idr = Vec.filled<u8>(32, 0x33)
+    let pframe = Vec.filled<u8>(16, 0x44)
+
+    // H.265 requires out-of-band video extradata after reset.
+    r.reset_session(hydraulics.proto.VIDEO_CODEC_H265, 1920, 1080)
+    assert !r.push_video_packet(idr.view_of(), 1_000_000, true)
+    assert r.is_empty()
+    assert r.set_video_extradata(cfg)
+    assert r.push_video_packet(idr.view_of(), 1_033_000, true)
+    assert r.slot_count() == 1
+
+    // VP8, VP9, and AV1 must start recording immediately on the first post-reset keyframe without extradata.
+    let codecs: [u32; 3] = [
+        hydraulics.proto.VIDEO_CODEC_VP8,
+        hydraulics.proto.VIDEO_CODEC_VP9,
+        hydraulics.proto.VIDEO_CODEC_AV1,
+    ]
+    for cid in codecs {
+        r.reset_session(cid, 1280, 720)
+        assert r.is_empty()
+        assert !r.push_video_packet(pframe.view_of(), 2_000_000, false)
+        assert r.is_empty()
+        assert r.push_video_packet(idr.view_of(), 2_033_000, true)
+        assert r.push_video_packet(pframe.view_of(), 2_066_000, false)
+        assert r.slot_count() == 2
+        assert r.oldest_is_keyframe()
+    }
+}
+
+test "M2 ring_recorder enforces strict duration cap even with a single retained keyframe" {
+    let r = RingRecorder.new(4_096, 1_000_000, 64)
+    let idr = Vec.filled<u8>(24, 0x65)
+    let pframe = Vec.filled<u8>(16, 0x41)
+
+    assert r.push_video_packet(idr.view_of(), 0, true)
+    assert r.push_video_packet(pframe.view_of(), 500_000, false)
+    assert r.push_video_packet(pframe.view_of(), 1_000_000, false)
+    assert r.duration_us() == 1_000_000
+
+    // Interframe at 1,500 ms exceeds the 1,000 ms cap with only 1 keyframe: evict the expired GOP.
+    let _ = r.push_video_packet(pframe.view_of(), 1_500_000, false)
+    assert r.duration_us() <= 1_000_000
+    assert r.is_empty()
+    assert r.evicted_gops() == 1
+
+    // Subsequent interframe stays dropped until a fresh IDR resumes recording.
+    assert !r.push_video_packet(pframe.view_of(), 1_600_000, false)
+    assert r.is_empty()
+    assert r.push_video_packet(idr.view_of(), 1_700_000, true)
+    assert r.slot_count() == 1
+    assert r.oldest_is_keyframe()
+}

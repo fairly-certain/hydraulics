@@ -16,6 +16,7 @@ extern "C" {
 #define HYD_IO_ERR_TIMEOUT        (-4)
 #define HYD_IO_ERR_DISCONNECTED   (-5)
 #define HYD_IO_ERR_FAILED         (-6)
+#define HYD_IO_ERR_EXISTS         (-7)
 
 /* Audio codec IDs matching scrcpy v5.2 wire protocol and pkg/proto. */
 #define HYD_CODEC_OPUS 0x6f707573u
@@ -206,6 +207,16 @@ int32_t hyd_ipc_probe_owned_socket(const char *path,
                                    uint64_t *out_dev,
                                    uint64_t *out_ino);
 
+/* Stats `path` (following symlinks, matching JAR path resolution) and writes
+ * (st_dev, st_ino, st_size, mtime_ns). Uses st_mtimespec on macOS and st_mtim
+ * on Linux. Returns 0, HYD_IO_ERR_UNAVAILABLE on ENOENT, HYD_IO_ERR_INVALID_ARG
+ * on NULL/empty path, or HYD_IO_ERR_FAILED otherwise. */
+int32_t hyd_ipc_stat_file_id(const char *path,
+                             uint64_t *out_dev,
+                             uint64_t *out_ino,
+                             uint64_t *out_size,
+                             int64_t *out_mtime_ns);
+
 /* Opens the parent directory of `path` with
  * O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, verifies `path` via
  * fstatat(AT_SYMLINK_NOFOLLOW) is a non-symlink Unix socket owned by geteuid()
@@ -265,6 +276,23 @@ int32_t hyd_ipc_verify_peer_euid(int32_t fd);
  * Returns bytes read (> 0) on success, or HYD_IO_ERR_* (<= 0) on rejection. */
 int32_t hyd_ipc_read_private_file_0600(const char *path, uint8_t *out_buf, uint32_t out_cap);
 
+/* Checks whether `path` already exists (without following a trailing symlink)
+ * inside a non-symlink directory owned by geteuid().
+ * Returns 1 if it exists, 0 if ENOENT, or HYD_IO_ERR_* on error. */
+int32_t hyd_ipc_path_exists_nofollow(const char *path);
+
+/* Atomically creates a new private regular file (`O_CREAT|O_EXCL|O_NOFOLLOW`,
+ * mode 0600) inside a verified non-symlink directory owned by geteuid().
+ * Returns 0 on success, HYD_IO_ERR_EXISTS on EEXIST, or HYD_IO_ERR_*. */
+int32_t hyd_ipc_create_private_file_0600(const char *path);
+
+/* Atomically publishes `src_path` to `dst_path` using linkat() + unlinkat()
+ * without overwriting any existing file or symlink (no-clobber). Both parent
+ * directories must be non-symlink directories owned by geteuid(), and
+ * `src_path` must be a non-symlink regular file owned by geteuid().
+ * Returns 0 on success, HYD_IO_ERR_EXISTS if `dst_path` exists, or HYD_IO_ERR_*. */
+int32_t hyd_ipc_publish_no_clobber(const char *src_path, const char *dst_path);
+
 /* Resolves the symlink-resolved directory containing the running executable
  * into `out_buf` (NUL-terminated; `out_cap` must include space for the NUL).
  * Returns byte length excluding NUL (> 0), or HYD_IO_ERR_* (<= 0) on error. */
@@ -317,6 +345,14 @@ int32_t hyd_rgba_visual_diff(const uint8_t *prev_rgba, uint64_t prev_len,
                              uint8_t channel_tolerance,
                              uint64_t *out_changed_pixels,
                              uint32_t out_bbox4[4]);
+
+/* Downscales tightly packed RGBA8 pixels from (src_w x src_h) to (dst_w x dst_h)
+ * using overflow-safe integer box averaging. Requires dimensions in 1..16384
+ * and dst_w <= src_w, dst_h <= src_h. Returns 0 or HYD_IO_ERR_INVALID_ARG. */
+int32_t hyd_rgba_downscale(const uint8_t *src, uint64_t src_len,
+                           uint32_t src_w, uint32_t src_h,
+                           uint8_t *dst, uint64_t dst_len,
+                           uint32_t dst_w, uint32_t dst_h);
 
 #ifdef __cplusplus
 }

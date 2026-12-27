@@ -9,6 +9,7 @@ const MAX_BATCH_JSON_DEPTH: u64 = 16
 const MAX_BATCH_URL_BYTES: u64 = 4_096
 const MAX_BATCH_TEXT_BYTES: u64 = 4_096
 const MAX_BATCH_PKG_BYTES: u64 = 255
+const MAX_BATCH_ACTIVITY_BYTES: u64 = 256
 
 /// Compacted representation of one meaningful Android accessibility UI element.
 @derive(Eq, Show)
@@ -874,8 +875,20 @@ priv fn validate_selector_object(mut c: std.json.Cursor, step_idx: u64) -> Resul
                 has_snapshot_id = true
             }
             "text" | "text_contains" | "resource_id" | "content_desc" | "class_name" => {
-                let _ = f.value.as_str() catch {
+                let sv = f.value.as_str() catch {
                     std.json.Bad { .. } => return .Err("batch step $step_idx selector.$key must be a string"),
+                }
+                if sv.len() > MAX_BATCH_TEXT_BYTES {
+                    return .Err("batch step $step_idx selector.$key exceeds $MAX_BATCH_TEXT_BYTES bytes")
+                }
+                count += 1
+            }
+            "role" => {
+                let rv = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx selector.role must be a string"),
+                }
+                if rv.trim().is_empty() || rv.len() > MAX_BATCH_TEXT_BYTES || !batch_has_no_ascii_ctrl(rv) {
+                    return .Err("batch step $step_idx selector.role must be non-empty (<= $MAX_BATCH_TEXT_BYTES bytes) without control bytes")
                 }
                 count += 1
             }
@@ -1078,8 +1091,11 @@ priv fn validate_batch_step(mut c: std.json.Cursor, step_idx: u64) -> Result<(bo
                 has_text = true
             }
             "text_contains" => {
-                let _ = f.value.as_str() catch {
+                let sv = f.value.as_str() catch {
                     std.json.Bad { .. } => return .Err("batch step $step_idx field text_contains must be a string"),
+                }
+                if sv.len() > MAX_BATCH_TEXT_BYTES {
+                    return .Err("batch step $step_idx field text_contains exceeds $MAX_BATCH_TEXT_BYTES bytes")
                 }
                 has_flat_selector = true
             }
@@ -1096,8 +1112,22 @@ priv fn validate_batch_step(mut c: std.json.Cursor, step_idx: u64) -> Result<(bo
                 has_pkg = true
             }
             "ref" | "snapshot_id" | "resource_id" | "content_desc" | "class_name" => {
-                let _ = f.value.as_str() catch {
+                let sv = f.value.as_str() catch {
                     std.json.Bad { .. } => return .Err("batch step $step_idx field $key must be a string"),
+                }
+                if (key == "resource_id" || key == "content_desc" || key == "class_name")
+                    && sv.len() > MAX_BATCH_TEXT_BYTES
+                {
+                    return .Err("batch step $step_idx field $key exceeds $MAX_BATCH_TEXT_BYTES bytes")
+                }
+                has_flat_selector = true
+            }
+            "role" => {
+                let rv = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("batch step $step_idx field role must be a string"),
+                }
+                if rv.trim().is_empty() || rv.len() > MAX_BATCH_TEXT_BYTES || !batch_has_no_ascii_ctrl(rv) {
+                    return .Err("batch step $step_idx field role must be non-empty (<= $MAX_BATCH_TEXT_BYTES bytes) without control bytes")
                 }
                 has_flat_selector = true
             }
@@ -1123,7 +1153,7 @@ priv fn validate_batch_step(mut c: std.json.Cursor, step_idx: u64) -> Result<(bo
                 let s = f.value.as_str() catch {
                     std.json.Bad { .. } => return .Err("batch step $step_idx field activity must be a string"),
                 }
-                if s.is_empty() || !batch_has_no_ascii_ctrl(s) {
+                if s.is_empty() || s.len() > MAX_BATCH_ACTIVITY_BYTES || !batch_has_no_ascii_ctrl(s) {
                     return .Err("batch step $step_idx has invalid activity")
                 }
                 has_activity = true

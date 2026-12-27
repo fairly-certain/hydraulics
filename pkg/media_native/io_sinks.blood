@@ -14,6 +14,7 @@ pub const IO_ERR_UNAVAILABLE: i32 = -3
 pub const IO_ERR_TIMEOUT: i32 = -4
 pub const IO_ERR_DISCONNECTED: i32 = -5
 pub const IO_ERR_FAILED: i32 = -6
+pub const IO_ERR_EXISTS: i32 = -7
 
 /// Negative connect status codes mirroring `HYD_IPC_CONNECT_*` in `c/hydraulics_io.h`.
 pub const IPC_CONNECT_OK: i32 = 0
@@ -28,6 +29,15 @@ pub const IPC_CONNECT_FAILED: i32 = -14
 pub struct SocketIdentity {
     pub dev: u64
     pub ino: u64
+}
+
+/// Device, inode, size, and nanosecond mtime returned by `ipc_stat_file_id`.
+@derive(Copy, Eq, Show)
+pub struct FileStatIdentity {
+    pub dev: u64
+    pub ino: u64
+    pub size: u64
+    pub mtime_ns: i64
 }
 
 /// Typed connect errors returned by `PrivateUnixConn.connect`.
@@ -135,7 +145,8 @@ pub fn IoSinkError.message(e: IoSinkError) -> str {
 }
 
 /// Foreign C shim for FFmpeg muxing, Linux V4L2 output, and IPC socket hardening.
-pub extern service IoSinkSys {
+/// All mutable globals in `c/hydraulics_io.c` are mutex-protected or `_Thread_local`.
+pub shareable extern service IoSinkSys {
     fn rec_open(
         path: std.ffi.CStr,
         format: u32,
@@ -169,6 +180,13 @@ pub extern service IoSinkSys {
     fn ipc_chmod_0600(path: std.ffi.CStr) -> i32 = "hyd_ipc_chmod_0600"
     fn ipc_verify_private_socket_0600(path: std.ffi.CStr, require_parent_0700: i32) -> i32 = "hyd_ipc_verify_private_socket_0600"
     fn ipc_probe_owned_socket(path: std.ffi.CStr, @ptr mut out_dev: [u64], @ptr mut out_ino: [u64]) -> i32 = "hyd_ipc_probe_owned_socket"
+    fn ipc_stat_file_id(
+        path: std.ffi.CStr,
+        @ptr mut out_dev: [u64],
+        @ptr mut out_ino: [u64],
+        @ptr mut out_size: [u64],
+        @ptr mut out_mtime_ns: [i64]
+    ) -> i32 = "hyd_ipc_stat_file_id"
     fn ipc_unlink_if_same_socket(path: std.ffi.CStr, expected_dev: u64, expected_ino: u64) -> i32 = "hyd_ipc_unlink_if_same_socket"
     fn ipc_lock_file_nb(lock_path: std.ffi.CStr) -> i32 = "hyd_ipc_lock_file_nb"
     fn ipc_unlock_file(lock_fd: i32) = "hyd_ipc_unlock_file"
@@ -178,6 +196,9 @@ pub extern service IoSinkSys {
     fn ipc_close_fd(fd: i32) = "hyd_ipc_close_fd"
     fn ipc_verify_peer_euid(fd: i32) -> i32 = "hyd_ipc_verify_peer_euid"
     fn ipc_read_private_file_0600(path: std.ffi.CStr, @ptr mut out_buf: [u8], out_cap: u32) -> i32 = "hyd_ipc_read_private_file_0600"
+    fn ipc_path_exists_nofollow(path: std.ffi.CStr) -> i32 = "hyd_ipc_path_exists_nofollow"
+    fn ipc_create_private_file_0600(path: std.ffi.CStr) -> i32 = "hyd_ipc_create_private_file_0600"
+    fn ipc_publish_no_clobber(src_path: std.ffi.CStr, dst_path: std.ffi.CStr) -> i32 = "hyd_ipc_publish_no_clobber"
     fn resolve_exe_dir(@ptr mut out_buf: [u8], out_cap: u32) -> i32 = "hyd_resolve_exe_dir"
     fn resolve_cwd(@ptr mut out_buf: [u8], out_cap: u32) -> i32 = "hyd_resolve_cwd"
     fn png_encode_bound(width: u32, height: u32) -> u64 = "hyd_png_encode_bound"
@@ -213,6 +234,16 @@ pub extern service IoSinkSys {
         @ptr mut out_changed_pixels: [u64],
         @ptr mut out_bbox4: [u32]
     ) -> i32 = "hyd_rgba_visual_diff"
+    fn rgba_downscale(
+        @ptr src: [u8],
+        src_len: u64,
+        src_w: u32,
+        src_h: u32,
+        @ptr mut dst: [u8],
+        dst_len: u64,
+        dst_w: u32,
+        dst_h: u32
+    ) -> i32 = "hyd_rgba_downscale"
 }
 
 /// Shareable foreign C shim for mutex-safe libusb ADB/AOA2 HID operations.
@@ -738,6 +769,31 @@ pub fn ipc_probe_owned_socket(path: str) -> SocketIdentity needs { IoSinkSys } f
     SocketIdentity { dev: dev[0], ino: ino[0] }
 }
 
+/// Stats regular file `path` and returns `(dev, ino, size, mtime_ns)`.
+/// Fails with `.Unavailable` on `ENOENT`.
+pub fn ipc_stat_file_id(path: str) -> FileStatIdentity needs { IoSinkSys } fails { IoSinkError } {
+    if path.is_empty() {
+        fail .InvalidArg
+    }
+    let dev: Vec<u64> = [0]
+    let ino: Vec<u64> = [0]
+    let size: Vec<u64> = [0]
+    let mtime_ns: Vec<i64> = [0]
+    let rc = provide { std.mem.Arena } {
+        let c_path = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => fail .InteriorNul
+        }
+        IoSinkSys.ipc_stat_file_id(c_path, mut dev, mut ino, mut size, mut mtime_ns)
+    }
+    check_io_status(rc)?
+    FileStatIdentity {
+        dev: dev[0]
+        ino: ino[0]
+        size: size[0]
+        mtime_ns: mtime_ns[0]
+    }
+}
+
 /// Unlinks `path` only if it is still a non-symlink Unix socket owned by the effective UID
 /// matching `expected`. Returns ok if already absent (`ENOENT`), fails on mismatch.
 pub fn ipc_unlink_if_same_socket(
@@ -1027,6 +1083,105 @@ pub fn som_draw_rgba(
         label_lens,
     )
     check_io_status(rc)?
+}
+
+/// Checks whether `path` already exists (without following a trailing symlink) inside
+/// a non-symlink directory owned by the effective UID.
+pub fn ipc_path_exists_nofollow(path: str) -> bool needs { IoSinkSys } fails { IoSinkError } {
+    if path.is_empty() {
+        fail .InvalidArg
+    }
+    let rc = provide { std.mem.Arena } {
+        let c_path = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => fail .InteriorNul
+        }
+        IoSinkSys.ipc_path_exists_nofollow(c_path)
+    }
+    if rc == 1 {
+        return true
+    }
+    if rc == 0 {
+        return false
+    }
+    check_io_status(rc)?
+    false
+}
+
+/// Atomically creates a private `0600` regular file (`O_CREAT|O_EXCL|O_NOFOLLOW`) inside
+/// a verified non-symlink directory owned by the effective UID.
+/// Returns `true` if created, `false` if the target already exists (`EEXIST`).
+pub fn ipc_create_private_file_0600(path: str) -> bool needs { IoSinkSys } fails { IoSinkError } {
+    if path.is_empty() {
+        fail .InvalidArg
+    }
+    let rc = provide { std.mem.Arena } {
+        let c_path = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => fail .InteriorNul
+        }
+        IoSinkSys.ipc_create_private_file_0600(c_path)
+    }
+    if rc == IO_ERR_EXISTS {
+        return false
+    }
+    check_io_status(rc)?
+    true
+}
+
+/// Atomically publishes `src_path` to `dst_path` using `linkat` + `unlinkat` (no-clobber).
+/// Returns `true` if published, `false` if `dst_path` already exists or is a symlink (`EEXIST`).
+pub fn ipc_publish_no_clobber(src_path: str, dst_path: str) -> bool needs { IoSinkSys } fails { IoSinkError } {
+    if src_path.is_empty() || dst_path.is_empty() {
+        fail .InvalidArg
+    }
+    let rc = provide { std.mem.Arena } {
+        let c_src = std.ffi.CStr.from_str(src_path) catch {
+            std.Malformed { .. } => fail .InteriorNul
+        }
+        let c_dst = std.ffi.CStr.from_str(dst_path) catch {
+            std.Malformed { .. } => fail .InteriorNul
+        }
+        IoSinkSys.ipc_publish_no_clobber(c_src, c_dst)
+    }
+    if rc == IO_ERR_EXISTS {
+        return false
+    }
+    check_io_status(rc)?
+    true
+}
+
+/// Downscales tightly packed RGBA8 pixels from `(src_w, src_h)` to `(dst_w, dst_h)` in C11.
+pub fn rgba_downscale(
+    src: [u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> needs { IoSinkSys } fails { IoSinkError } {
+    if !valid_io_dim(src_w, src_h) || !valid_io_dim(dst_w, dst_h) {
+        fail .InvalidArg
+    }
+    if dst_w > src_w || dst_h > src_h {
+        fail .InvalidArg
+    }
+    let src_expected = src_w.to_u64() * src_h.to_u64() * 4
+    let dst_expected = dst_w.to_u64() * dst_h.to_u64() * 4
+    if src.len() < src_expected {
+        fail .InvalidArg
+    }
+    let dst: Vec<u8> = Vec.filled(dst_expected, 0)
+    let dst_len = dst.len()
+    let rc = IoSinkSys.rgba_downscale(
+        src,
+        src.len(),
+        src_w,
+        src_h,
+        mut dst,
+        dst_len,
+        dst_w,
+        dst_h,
+    )
+    check_io_status(rc)?
+    dst
 }
 
 /// Computes changed pixel count and tight `[x, y, w, h]` bounding box between two RGBA8 frames.

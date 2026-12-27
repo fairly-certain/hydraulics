@@ -19,6 +19,7 @@ pub extern service Sdl3Sys {
     fn open(title: std.ffi.CStr, width: u32, height: u32, @ptr mut out_present_backend: [u32]) -> u64 = "hyd_sdl3_open"
     fn open_ex(title: std.ffi.CStr, width: u32, height: u32, borderless: u32, @ptr mut out_present_backend: [u32]) -> u64 = "hyd_sdl3_open_ex"
     fn prepare(borderless: u32, @ptr mut out_present_backend: [u32]) -> u64 = "hyd_sdl3_prepare"
+    fn prepare_sized(width: u32, height: u32, borderless: u32, @ptr mut out_present_backend: [u32]) -> u64 = "hyd_sdl3_prepare_sized"
     fn map(handle: u64, title: std.ffi.CStr, width: u32, height: u32) -> i32 = "hyd_sdl3_map"
     fn present_bgra(handle: u64, @ptr bgra: [u8], width: u32, height: u32, stride: u32, mut out_metrics: FrameMetrics) -> i32 = "hyd_sdl3_present_bgra"
     fn present_decoder_frame(handle: u64, vdec_handle: u64, mut out_metrics: FrameMetrics) -> i32 = "hyd_sdl3_present_decoder_frame"
@@ -128,9 +129,14 @@ pub fn Sdl3Window.open(title: str, width: u32, height: u32) -> Sdl3Window needs 
 /// (borderless when `borderless` is true) and its renderer so GPU/Metal setup
 /// overlaps startup. Call `.map()` before presenting or polling events.
 pub fn Sdl3Window.prepare(borderless: bool) -> Sdl3Window needs { Sdl3Sys } fails { Sdl3Error } {
+    Sdl3Window.prepare_sized(0, 0, borderless)?
+}
+
+/// Initializes SDL3 with a hidden placeholder window pre-sized to `(width, height)` when non-zero.
+pub fn Sdl3Window.prepare_sized(width: u32, height: u32, borderless: bool) -> Sdl3Window needs { Sdl3Sys } fails { Sdl3Error } {
     let backend: Vec<u32> = [PRESENT_NONE]
     let flag: u32 = if borderless { 1 } else { 0 }
-    let handle = Sdl3Sys.prepare(flag, mut backend)
+    let handle = Sdl3Sys.prepare_sized(width, height, flag, mut backend)
     if handle == 0 {
         fail .Unavailable
     }

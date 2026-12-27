@@ -779,6 +779,30 @@ priv fn apply_long_option(
         }
         "push-target" => { opts.push_target = .Some(take_value(args, mut idx, move eq_val, "--push-target")?) }
         "record" => { opts.record_filename = .Some(take_value(args, mut idx, move eq_val, "--record")?) }
+        "record-ring" => {
+            if eq_val is .Some(_) { return .Err("--record-ring does not take a value") }
+            opts.record_ring_enabled = true
+        }
+        "record-ring-secs" => {
+            opts.record_ring_secs = parse_integer_arg(
+                take_value(args, mut idx, move eq_val, "--record-ring-secs")?,
+                false,
+                1,
+                60,
+                "record-ring-secs",
+            )?.to_u32()
+            opts.record_ring_enabled = true
+        }
+        "record-ring-mib" => {
+            opts.record_ring_mib = parse_integer_arg(
+                take_value(args, mut idx, move eq_val, "--record-ring-mib")?,
+                false,
+                1,
+                64,
+                "record-ring-mib",
+            )?.to_u32()
+            opts.record_ring_enabled = true
+        }
         "record-format" => {
             let raw = take_value(args, mut idx, move eq_val, "--record-format")?
             let fmt = record_format_by_name(raw)
@@ -1040,7 +1064,7 @@ priv fn apply_short_group(
     .Ok(())
 }
 
-priv fn is_valid_package_name(s: str) -> bool {
+pub fn is_valid_package_name(s: str) -> bool {
     let n = s.len()
     if n == 0 || n > 255 {
         return false
@@ -1071,7 +1095,7 @@ priv fn is_valid_package_name(s: str) -> bool {
     true
 }
 
-priv fn has_no_ascii_ctrl(s: str) -> bool {
+pub fn has_no_ascii_ctrl(s: str) -> bool {
     for i in 0..s.len() {
         let b = s.byte(i)
         if b < 0x20 || b == 0x7f {
@@ -1177,8 +1201,31 @@ priv fn is_subcommand_name(s: str) -> bool {
         "mirror" | "sessions" | "focus" | "doctor" | "version"
         | "shot" | "ui" | "input" | "open" | "launch" | "device-info"
         | "act" | "wait" | "batch"
+        | "logcat" | "app-state" | "replay"
         | "daemon" | "serve" | "mux" => true
         _ => false
+    }
+}
+
+priv fn parse_logcat_level(s: str) -> Result<str, str> {
+    match ascii_lower_owned(s) {
+        "v" => .Ok("V")
+        "d" => .Ok("D")
+        "i" => .Ok("I")
+        "w" => .Ok("W")
+        "e" => .Ok("E")
+        "f" => .Ok("F")
+        _ => .Err("invalid --level '$s' (expected V, D, I, W, E, or F)")
+    }
+}
+
+priv fn parse_logcat_buffer(s: str) -> Result<str, str> {
+    match ascii_lower_owned(s) {
+        "main" => .Ok("main")
+        "system" => .Ok("system")
+        "crash" => .Ok("crash")
+        "all" => .Ok("all")
+        _ => .Err("invalid --buffer '$s' (expected main, system, crash, or all)")
     }
 }
 
@@ -1764,6 +1811,30 @@ priv fn apply_subcmd_long_option(
                     60_000,
                     "timeout-ms",
                 )?.to_u32()
+            } else if cmd == "logcat" {
+                opts.rpc_logcat_timeout_ms = parse_integer_arg(
+                    take_value(args, mut idx, move eq_val, "--timeout-ms")?,
+                    false,
+                    500,
+                    5_000,
+                    "timeout-ms",
+                )?.to_u32()
+            } else if cmd == "app-state" {
+                opts.rpc_app_state_timeout_ms = parse_integer_arg(
+                    take_value(args, mut idx, move eq_val, "--timeout-ms")?,
+                    false,
+                    500,
+                    5_000,
+                    "timeout-ms",
+                )?.to_u32()
+            } else if cmd == "replay" {
+                opts.rpc_replay_timeout_ms = parse_integer_arg(
+                    take_value(args, mut idx, move eq_val, "--timeout-ms")?,
+                    false,
+                    1,
+                    60_000,
+                    "timeout-ms",
+                )?.to_u32()
             } else {
                 return .Err("unknown option for $cmd: --timeout-ms")
             }
@@ -1791,14 +1862,147 @@ priv fn apply_subcmd_long_option(
             opts.rpc_wait_activity = act
         }
         "file" => {
-            if cmd != "batch" {
+            if cmd == "batch" {
+                let path = take_value(args, mut idx, move eq_val, "--file")?
+                if path.is_empty() || !has_no_ascii_ctrl(path) {
+                    return .Err("invalid --file path")
+                }
+                opts.rpc_batch_file = path
+            } else if cmd == "replay" {
+                let path = take_value(args, mut idx, move eq_val, "--file")?
+                if path.is_empty() || !has_no_ascii_ctrl(path) {
+                    return .Err("invalid --file path")
+                }
+                opts.rpc_replay_file = path
+            } else {
                 return .Err("unknown option for $cmd: --file")
             }
-            let path = take_value(args, mut idx, move eq_val, "--file")?
-            if path.is_empty() || !has_no_ascii_ctrl(path) {
-                return .Err("invalid --file path")
+        }
+        "flow" => {
+            if cmd != "replay" {
+                return .Err("unknown option for $cmd: --flow")
             }
-            opts.rpc_batch_file = path
+            let raw = take_value(args, mut idx, move eq_val, "--flow")?
+            if raw.is_empty() {
+                return .Err("invalid --flow JSON (empty)")
+            }
+            opts.rpc_replay_flow = raw
+        }
+        "no-fallback-coords" => {
+            if cmd != "replay" {
+                return .Err("unknown option for $cmd: --no-fallback-coords")
+            }
+            if eq_val is .Some(_) { return .Err("--no-fallback-coords does not take a value") }
+            opts.rpc_replay_no_fallback_coords = true
+        }
+        "package" => {
+            let pkg = take_value(args, mut idx, move eq_val, "--package")?
+            if !is_valid_package_name(pkg) {
+                return .Err("invalid Android package name: $pkg")
+            }
+            if cmd == "logcat" {
+                opts.rpc_logcat_package = pkg
+            } else if cmd == "app-state" {
+                opts.rpc_app_state_package = pkg
+            } else {
+                return .Err("unknown option for $cmd: --package")
+            }
+        }
+        "pid" => {
+            if cmd != "logcat" {
+                return .Err("unknown option for $cmd: --pid")
+            }
+            opts.rpc_logcat_pid = parse_integer_arg(
+                take_value(args, mut idx, move eq_val, "--pid")?,
+                false,
+                1,
+                0x7FFF_FFFF,
+                "pid",
+            )?.to_u32()
+        }
+        "tag" => {
+            if cmd != "logcat" {
+                return .Err("unknown option for $cmd: --tag")
+            }
+            let tag = take_value(args, mut idx, move eq_val, "--tag")?
+            if tag.is_empty() || tag.len() > 128 {
+                return .Err("invalid --tag value (must be 1..=128 printable non-whitespace ASCII chars)")
+            }
+            for i in 0..tag.len() {
+                let b = tag.byte(i)
+                if b < 0x21 || b > 0x7e
+                    || b == ':' || b == '*' || b == '/' || b == '\\'
+                    || b == '\'' || b == '"' || b == '`' || b == '$'
+                    || b == '|' || b == ';' || b == '&' || b == '<'
+                    || b == '>' || b == '(' || b == ')' || b == '{' || b == '}'
+                {
+                    return .Err("invalid --tag value (contains forbidden character)")
+                }
+            }
+            opts.rpc_logcat_tag = tag
+        }
+        "level" => {
+            if cmd != "logcat" {
+                return .Err("unknown option for $cmd: --level")
+            }
+            opts.rpc_logcat_level = parse_logcat_level(take_value(args, mut idx, move eq_val, "--level")?)?
+        }
+        "buffer" => {
+            if cmd != "logcat" {
+                return .Err("unknown option for $cmd: --buffer")
+            }
+            opts.rpc_logcat_buffer = parse_logcat_buffer(take_value(args, mut idx, move eq_val, "--buffer")?)?
+        }
+        "lines" => {
+            if cmd != "logcat" {
+                return .Err("unknown option for $cmd: --lines")
+            }
+            opts.rpc_logcat_lines = parse_integer_arg(
+                take_value(args, mut idx, move eq_val, "--lines")?,
+                false,
+                1,
+                2_000,
+                "lines",
+            )?.to_u32()
+        }
+        "max-bytes" => {
+            if cmd != "logcat" {
+                return .Err("unknown option for $cmd: --max-bytes")
+            }
+            opts.rpc_logcat_max_bytes = parse_integer_arg(
+                take_value(args, mut idx, move eq_val, "--max-bytes")?,
+                false,
+                1_024,
+                524_288,
+                "max-bytes",
+            )?.to_u32()
+        }
+        "since-ms" => {
+            if cmd != "logcat" {
+                return .Err("unknown option for $cmd: --since-ms")
+            }
+            opts.rpc_logcat_since_ms = parse_integer_arg(
+                take_value(args, mut idx, move eq_val, "--since-ms")?,
+                false,
+                0,
+                4_102_444_800_000,
+                "since-ms",
+            )?.to_u64()
+            opts.rpc_logcat_since_ms_set = true
+        }
+        "no-gfxinfo" => {
+            if cmd != "app-state" {
+                return .Err("unknown option for $cmd: --no-gfxinfo")
+            }
+            if eq_val is .Some(_) { return .Err("--no-gfxinfo does not take a value") }
+            opts.rpc_app_state_gfxinfo = false
+        }
+        "no-notifications" => {
+            if cmd != "app-state" {
+                return .Err("unknown option for $cmd: --no-notifications")
+            }
+            if eq_val is .Some(_) { return .Err("--no-notifications does not take a value") }
+            opts.rpc_app_state_notifications = false
         }
         "steps" => {
             if cmd != "batch" {
@@ -1811,11 +2015,15 @@ priv fn apply_subcmd_long_option(
             opts.rpc_batch_steps = raw
         }
         "capture-on-error" => {
-            if cmd != "batch" {
+            if cmd == "batch" {
+                if eq_val is .Some(_) { return .Err("--capture-on-error does not take a value") }
+                opts.rpc_batch_capture_on_error = true
+            } else if cmd == "replay" {
+                if eq_val is .Some(_) { return .Err("--capture-on-error does not take a value") }
+                opts.rpc_replay_capture_on_error = true
+            } else {
                 return .Err("unknown option for $cmd: --capture-on-error")
             }
-            if eq_val is .Some(_) { return .Err("--capture-on-error does not take a value") }
-            opts.rpc_batch_capture_on_error = true
         }
         "force-stop" => {
             if cmd != "launch" {
@@ -2010,7 +2218,7 @@ priv fn parse_subcommand_args(
     }
 
     match cmd {
-        "version" | "sessions" | "doctor" | "serve" | "shot" | "ui" | "device-info" | "batch" => {
+        "version" | "sessions" | "doctor" | "serve" | "shot" | "ui" | "device-info" | "batch" | "logcat" | "app-state" | "replay" => {
             if !positionals.is_empty() {
                 return .Err("unexpected argument for $cmd: ${positionals[0]}")
             }
@@ -2030,6 +2238,13 @@ priv fn parse_subcommand_args(
                 let has_steps = !opts.rpc_batch_steps.is_empty()
                 if has_file == has_steps {
                     return .Err("usage: hydraulics batch (--file <PATH> | --steps <JSON>)")
+                }
+            }
+            if cmd == "replay" {
+                let has_file = !opts.rpc_replay_file.is_empty()
+                let has_flow = !opts.rpc_replay_flow.is_empty()
+                if has_file == has_flow {
+                    return .Err("usage: hydraulics replay (--file <PATH> | --flow <JSON>)")
                 }
             }
         }
@@ -2715,6 +2930,47 @@ priv fn push_safe_param(mut out: Vec<str>, key: str, value: str) -> Result<(), s
     .Ok(())
 }
 
+priv fn core_has_codec_option_key(raw_opts: str, target_key: str) -> bool {
+    if raw_opts.is_empty() || target_key.is_empty() {
+        return false
+    }
+    for part in raw_opts.split(",") {
+        let trimmed = part.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let eq_idx = match try trimmed.find("=") {
+            .Ok(i) => i
+            .Err(_) => continue
+        }
+        let lhs = trimmed[0..eq_idx].trim()
+        let key = match try lhs.find(":") {
+            .Ok(ci) => lhs[0..ci].trim()
+            .Err(_) => lhs
+        }
+        if key == target_key {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns effective `video_codec_options` string, automatically injecting a short
+/// `i-frame-interval` (`min(2, max(1, record_ring_secs / 2))`) when `--record-ring`
+/// is enabled and the caller did not specify `i-frame-interval`.
+pub fn effective_video_codec_options(options: Options) -> str {
+    let base = options.video_codec_options.clone().unwrap_or("")
+    if !options.record_ring_enabled || core_has_codec_option_key(base, "i-frame-interval") {
+        return base
+    }
+    let interval_s: u32 = std.num.min(2, std.num.max(1, options.record_ring_secs / 2))
+    if base.trim().is_empty() {
+        "i-frame-interval=$interval_s"
+    } else {
+        "$base,i-frame-interval=$interval_s"
+    }
+}
+
 /// Builds the `hydraulics-server` argument vector (version token followed by `key=value` args),
 /// with `tunnel_forward` driven explicitly by `tunnel_mode` and bit 31 of `scid` masked for signed Java parsing.
 pub fn build_server_args(options: Options, scid: u32, tunnel_mode: TunnelMode) -> Result<Vec<str>, str> {
@@ -2810,8 +3066,9 @@ pub fn build_server_args(options: Options, scid: u32, tunnel_mode: TunnelMode) -
     if options.screen_off_timeout_ms != -1 {
         out.push("screen_off_timeout=${options.screen_off_timeout_ms}")
     }
-    if options.video_codec_options is .Some(v) {
-        push_safe_param(mut out, "video_codec_options", v)?
+    let eff_video_codec_opts = effective_video_codec_options(options)
+    if !eff_video_codec_opts.is_empty() {
+        push_safe_param(mut out, "video_codec_options", eff_video_codec_opts)?
     }
     if options.audio_codec_options is .Some(v) {
         push_safe_param(mut out, "audio_codec_options", v)?

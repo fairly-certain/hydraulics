@@ -18,6 +18,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Pure zero-Android-dependency production helpers shared by {@code Server},
@@ -103,6 +105,8 @@ public final class ShimLogic {
     public static final int HYD1_RPC_WAIT = 16;
     public static final int HYD1_RPC_SEMANTIC_ACTION = 17;
     public static final int HYD1_RPC_BATCH = 18;
+    public static final int HYD1_RPC_LOGCAT = 19;
+    public static final int HYD1_RPC_APP_STATE = 20;
 
     // Snapshot RPC response header constants
     public static final int HYD1_SNAP_HEADER_LEN = 12;
@@ -140,6 +144,25 @@ public final class ShimLogic {
     public static final long LOCK_WAIT_SLICE_MS = 50L;
     public static final long WAIT_CANCEL_POLL_SLICE_MS = 50L;
     public static final long DEFAULT_MUTATION_LOCK_TIMEOUT_MS = 30_000L;
+
+    // Wave 3 observability RPC limits
+    public static final int DEFAULT_LOGCAT_LINES = 200;
+    public static final int MAX_LOGCAT_LINES = 2000;
+    public static final int LOGCAT_CRASH_SLICE_LINES = 50;
+    public static final int LOGCAT_CRASH_SLICE_MAX_BYTES = 16384;
+    public static final int DEFAULT_LOGCAT_MAX_BYTES = 65536;
+    public static final int MIN_LOGCAT_MAX_BYTES = 1024;
+    public static final int MAX_LOGCAT_MAX_BYTES = 524288;
+    public static final int MAX_LOGCAT_TAG_BYTES = 128;
+    public static final long MAX_LOGCAT_SINCE_MS = 4102444800000L;
+    public static final int DEFAULT_OBS_TIMEOUT_MS = 3000;
+    public static final int MIN_OBS_TIMEOUT_MS = 500;
+    public static final int MAX_OBS_TIMEOUT_MS = 5000;
+    public static final int MAX_GFXINFO_BYTES = 131072;
+    public static final int MAX_NOTIFICATIONS_BYTES = 131072;
+    public static final int MAX_NOTIFICATIONS_SUMMARY = 16;
+    public static final int MAX_NOTIFICATION_TAG_CHARS = 64;
+    public static final int MIN_OBS_COLLECTOR_BUDGET_MS = 250;
 
     // TLV config tags (u16 tag + u16 len + value)
     public static final int HYD1_TLV_VIDEO = 0x0001;
@@ -1950,12 +1973,13 @@ public final class ShimLogic {
         public final String resourceId;
         public final String contentDesc;
         public final String className;
+        public final String role;
         public final int index;
         public final Boolean clickable;
         public final Boolean enabled;
 
         UiSelector(String ref, String snapshotId, String text, String textContains,
-                   String resourceId, String contentDesc, String className,
+                   String resourceId, String contentDesc, String className, String role,
                    int index, Boolean clickable, Boolean enabled) {
             this.ref = ref;
             this.snapshotId = snapshotId;
@@ -1964,6 +1988,7 @@ public final class ShimLogic {
             this.resourceId = resourceId;
             this.contentDesc = contentDesc;
             this.className = className;
+            this.role = role;
             this.index = index;
             this.clickable = clickable;
             this.enabled = enabled;
@@ -1984,6 +2009,7 @@ public final class ShimLogic {
                 case "resource_id":
                 case "content_desc":
                 case "class_name":
+                case "role":
                 case "index":
                 case "clickable":
                 case "enabled":
@@ -2010,6 +2036,10 @@ public final class ShimLogic {
         String resourceId = validateOptionalPredicateString(obj, "resource_id");
         String contentDesc = validateOptionalPredicateString(obj, "content_desc");
         String className = validateOptionalPredicateString(obj, "class_name");
+        String role = validateOptionalPredicateString(obj, "role");
+        if (role != null && role.trim().isEmpty()) {
+            throw new IllegalArgumentException("selector.role must not be empty");
+        }
         int index = getOptionalInt(obj, "index", 0);
         if (index < 0 || index > MAX_SELECTOR_INDEX) {
             throw new IllegalArgumentException("selector index must be in 0.." + MAX_SELECTOR_INDEX);
@@ -2026,26 +2056,146 @@ public final class ShimLogic {
                 || resourceId != null
                 || contentDesc != null
                 || className != null
+                || role != null
                 || clickable != null
                 || enabled != null;
         if (requirePredicate && !hasPredicate) {
             throw new IllegalArgumentException("selector must specify at least one predicate");
         }
         return new UiSelector(ref, snapshotId, text, textContains, resourceId, contentDesc,
-                className, index, clickable, enabled);
+                className, role, index, clickable, enabled);
     }
 
     private static String validateOptionalPredicateString(Map<String, Object> obj, String key) {
         String v = getOptionalNullableString(obj, key, "selector." + key);
         if (v != null) {
-            if (v.length() > MAX_RPC_TEXT_CHARS) {
-                throw new IllegalArgumentException("selector." + key + " exceeds " + MAX_RPC_TEXT_CHARS + " chars");
+            if (v.getBytes(StandardCharsets.UTF_8).length > MAX_RPC_TEXT_CHARS) {
+                throw new IllegalArgumentException("selector." + key + " exceeds " + MAX_RPC_TEXT_CHARS + " bytes");
             }
             if (v.indexOf('\0') >= 0) {
                 throw new IllegalArgumentException("selector." + key + " must not contain NUL bytes");
             }
         }
         return v;
+    }
+
+    /**
+     * Matches an Android node {@code className} against a canonical semantic {@code role}
+     * ({@code button}, {@code checkbox}, {@code edit_text}/{@code edittext}/{@code input}/{@code textbox},
+     * {@code text}/{@code textview}, {@code image}/{@code imageview}, {@code switch}, {@code toggle},
+     * {@code list}, {@code scroll}, {@code tab}, {@code radio}/{@code radiobutton},
+     * {@code seekbar}/{@code slider}, {@code webview}, {@code dialog}) using exact simple class-name
+     * matching (or exact case-insensitive class-name match when {@code role} contains {@code '.'}).
+     */
+    public static boolean matchesRole(String className, String role) {
+        if (className == null || role == null) {
+            return false;
+        }
+        String normRole = role.trim().toLowerCase(Locale.ROOT);
+        if (normRole.isEmpty()) {
+            return false;
+        }
+        String cls = className.trim();
+        if (cls.isEmpty()) {
+            return false;
+        }
+        int lastDot = cls.lastIndexOf('.');
+        String simple = lastDot >= 0 ? cls.substring(lastDot + 1) : cls;
+        String simpleLower = simple.toLowerCase(Locale.ROOT);
+        if (simpleLower.isEmpty()) {
+            return false;
+        }
+        switch (normRole) {
+            case "button":
+                return simpleLower.equals("button")
+                        || simpleLower.equals("imagebutton")
+                        || simpleLower.equals("materialbutton")
+                        || simpleLower.equals("appcompatbutton")
+                        || simpleLower.equals("appcompatimagebutton")
+                        || simpleLower.equals("floatingactionbutton")
+                        || simpleLower.equals("extendedfloatingactionbutton")
+                        || simpleLower.equals("compoundbutton");
+            case "checkbox":
+                return simpleLower.equals("checkbox")
+                        || simpleLower.equals("appcompatcheckbox")
+                        || simpleLower.equals("materialcheckbox");
+            case "edit_text":
+            case "edittext":
+            case "input":
+            case "textbox":
+                return simpleLower.equals("edittext")
+                        || simpleLower.equals("appcompatedittext")
+                        || simpleLower.equals("textinputedittext")
+                        || simpleLower.equals("autocompletetextview")
+                        || simpleLower.equals("appcompatautocompletetextview")
+                        || simpleLower.equals("multiautocompletetextview")
+                        || simpleLower.equals("appcompatmultiautocompletetextview")
+                        || simpleLower.equals("materialautocompletetextview");
+            case "text":
+            case "textview":
+                return simpleLower.equals("textview")
+                        || simpleLower.equals("appcompattextview")
+                        || simpleLower.equals("materialtextview")
+                        || simpleLower.equals("checkedtextview")
+                        || simpleLower.equals("appcompatcheckedtextview");
+            case "image":
+            case "imageview":
+                return simpleLower.equals("imageview")
+                        || simpleLower.equals("appcompatimageview")
+                        || simpleLower.equals("shapeableimageview");
+            case "switch":
+                return simpleLower.equals("switch")
+                        || simpleLower.equals("switchcompat")
+                        || simpleLower.equals("materialswitch")
+                        || simpleLower.equals("switchmaterial");
+            case "toggle":
+                return simpleLower.equals("togglebutton")
+                        || simpleLower.equals("appcompattogglebutton")
+                        || simpleLower.equals("switch")
+                        || simpleLower.equals("switchcompat")
+                        || simpleLower.equals("materialswitch")
+                        || simpleLower.equals("switchmaterial")
+                        || simpleLower.equals("compoundbutton");
+            case "list":
+                return simpleLower.equals("listview")
+                        || simpleLower.equals("recyclerview")
+                        || simpleLower.equals("expandablelistview")
+                        || simpleLower.equals("abslistview")
+                        || simpleLower.equals("gridview");
+            case "scroll":
+                return simpleLower.equals("scrollview")
+                        || simpleLower.equals("horizontalscrollview")
+                        || simpleLower.equals("nestedscrollview")
+                        || simpleLower.equals("viewpager")
+                        || simpleLower.equals("viewpager2");
+            case "tab":
+                return simpleLower.equals("tabwidget")
+                        || simpleLower.equals("tabview")
+                        || simpleLower.equals("tablayout$tabview")
+                        || simpleLower.equals("tabhost");
+            case "radio":
+            case "radiobutton":
+                return simpleLower.equals("radiobutton")
+                        || simpleLower.equals("appcompatradiobutton")
+                        || simpleLower.equals("materialradiobutton");
+            case "seekbar":
+            case "slider":
+                return simpleLower.equals("seekbar")
+                        || simpleLower.equals("appcompatseekbar")
+                        || simpleLower.equals("slider")
+                        || simpleLower.equals("rangeslider");
+            case "webview":
+                return simpleLower.equals("webview");
+            case "dialog":
+                return simpleLower.equals("dialog")
+                        || simpleLower.equals("alertdialog")
+                        || simpleLower.equals("appcompatdialog")
+                        || simpleLower.equals("materialalertdialog");
+            default:
+                return normRole.contains(".")
+                        ? cls.toLowerCase(Locale.ROOT).equals(normRole)
+                        : simpleLower.equals(normRole);
+        }
     }
 
     public static boolean matchesSelector(UiSelector sel, String className, String text,
@@ -2081,6 +2231,9 @@ public final class ShimLogic {
             if (!exact && !shortMatch) {
                 return false;
             }
+        }
+        if (sel.role != null && !matchesRole(nCls, sel.role)) {
+            return false;
         }
         if (sel.clickable != null && sel.clickable.booleanValue() != clickable) {
             return false;
@@ -2903,8 +3056,8 @@ public final class ShimLogic {
         }
         String activity = getOptionalNullableString(obj, "activity", "activity");
         if (activity != null) {
-            if (activity.length() > MAX_ACTIVITY_CHARS) {
-                throw new IllegalArgumentException("activity exceeds " + MAX_ACTIVITY_CHARS + " chars");
+            if (activity.getBytes(StandardCharsets.UTF_8).length > MAX_ACTIVITY_CHARS) {
+                throw new IllegalArgumentException("activity exceeds " + MAX_ACTIVITY_CHARS + " bytes");
             }
             if (hasControlChar(activity)) {
                 throw new IllegalArgumentException("activity must not contain control characters");
@@ -3335,6 +3488,742 @@ public final class ShimLogic {
         }
     }
 
+    // ---------- Wave 3: Observability RPCs (LOGCAT = 19, APP_STATE = 20) ----------
+
+    private static final String LOGCAT_FORBIDDEN_TAG_CHARS = ":*/\\'\"`$|;&<>(){}";
+    private static final Pattern URL_QUERY_PATTERN =
+            Pattern.compile("([A-Za-z][A-Za-z0-9+.-]*://[^\\s?#\"'<>]+)\\?[^\\s#\"'<>)]*");
+    private static final Pattern URL_FRAG_PATTERN =
+            Pattern.compile("([A-Za-z][A-Za-z0-9+.-]*://[^\\s#\"'<>]+)#[^\\s\"'<>)]*");
+    private static final Pattern BEARER_PATTERN =
+            Pattern.compile("(?i)\\b(bearer\\s++)[^\\s,;'\"}\\]]+");
+    private static final Pattern AUTH_HEADER_PATTERN =
+            Pattern.compile("(?i)(?<![A-Za-z0-9_-])(authorization[\"']?+\\s*+[:=]\\s*+[\"']?+)"
+                    + "(?!bearer\\s+<redacted>(?:$|[\\s,;'\"}\\]]))([^\\r\\n,;'\"}\\]]+)");
+    private static final Pattern COOKIE_HEADER_PATTERN =
+            Pattern.compile("(?i)(?<![A-Za-z0-9_-])(set-cookie|cookie)(\\s*+:\\s*+)([^\\r\\n\"'}]+)");
+    private static final Pattern SECRET_KV_PATTERN =
+            Pattern.compile("(?i)(?<![A-Za-z0-9_-])"
+                    + "(access_token|refresh_token|client_secret|session_id|api_key|apikey"
+                    + "|password|passwd|secret|token|cookie)"
+                    + "(\"\\s*:\\s*\"|'\\s*:\\s*'|=\\s*\"|=\\s*'|:\\s*\"|:\\s*'|=\\s*|:\\s+)"
+                    + "((?<=\")[^\"]*|(?<=')[^']*|[^\\s&,;\"'}\\]]+)");
+    private static final Pattern PID_TOKEN_PATTERN = Pattern.compile("\\b([1-9][0-9]{0,9})\\b");
+    private static final Pattern GFX_TOTAL_PATTERN = Pattern.compile("^Total frames rendered:\\s*(\\d+)$");
+    private static final Pattern GFX_JANKY_PATTERN = Pattern.compile("^Janky frames:\\s*(\\d+)\\b.*$");
+    private static final Pattern GFX_PCT_PATTERN =
+            Pattern.compile("^(50|90|95|99)th percentile:\\s*(\\d+(?:\\.\\d+)?)\\s*ms$");
+    private static final Pattern NOTIF_PKG_PATTERN = Pattern.compile("\\bpkg=([A-Za-z0-9._]+)\\b");
+    private static final Pattern NOTIF_ID_PATTERN = Pattern.compile("\\bid=(-?\\d+)\\b");
+    private static final Pattern NOTIF_TAG_PATTERN = Pattern.compile("\\btag=([^\\s)]+)");
+    private static final Pattern NOTIF_POST_TIME_PATTERN = Pattern.compile("\\bpostTime=(\\d+)\\b");
+    private static final Pattern BATT_KV_PATTERN = Pattern.compile("^([A-Za-z][A-Za-z ]*):\\s*(.*)$");
+
+    public static final class LogcatReq {
+        public final String packageName;
+        public final int pid;
+        public final String tag;
+        public final String level;
+        public final String buffer;
+        public final int lines;
+        public final int maxBytes;
+        public final long sinceMs;
+        public final int timeoutMs;
+
+        LogcatReq(String packageName, int pid, String tag, String level, String buffer,
+                  int lines, int maxBytes, long sinceMs, int timeoutMs) {
+            this.packageName = packageName;
+            this.pid = pid;
+            this.tag = tag;
+            this.level = level;
+            this.buffer = buffer;
+            this.lines = lines;
+            this.maxBytes = maxBytes;
+            this.sinceMs = sinceMs;
+            this.timeoutMs = timeoutMs;
+        }
+    }
+
+    public static final class AppStateReq {
+        public final String packageName;
+        public final boolean includeGfxinfo;
+        public final boolean includeNotifications;
+        public final int timeoutMs;
+
+        AppStateReq(String packageName, boolean includeGfxinfo,
+                    boolean includeNotifications, int timeoutMs) {
+            this.packageName = packageName;
+            this.includeGfxinfo = includeGfxinfo;
+            this.includeNotifications = includeNotifications;
+            this.timeoutMs = timeoutMs;
+        }
+    }
+
+    public static final class BatteryInfo {
+        public final int level;
+        public final boolean charging;
+        public final double temperatureC;
+        public final boolean available;
+        public final String error;
+
+        public BatteryInfo(int level, boolean charging, double temperatureC) {
+            this(level, charging, temperatureC, level >= 0, "");
+        }
+
+        public BatteryInfo(int level, boolean charging, double temperatureC,
+                           boolean available, String error) {
+            this.level = level;
+            this.charging = charging;
+            this.temperatureC = temperatureC;
+            this.available = available;
+            this.error = nullToEmpty(error);
+        }
+
+        public static BatteryInfo unavailable(int level, boolean charging, double temperatureC,
+                                              String error) {
+            return new BatteryInfo(level, charging, temperatureC, false, error);
+        }
+    }
+
+    public static final class GfxInfo {
+        public final String packageName;
+        public final boolean available;
+        public final long totalFrames;
+        public final long jankyFrames;
+        public final double p50Ms;
+        public final double p90Ms;
+        public final double p95Ms;
+        public final double p99Ms;
+        public final String error;
+
+        public GfxInfo(String packageName, boolean available, long totalFrames, long jankyFrames,
+                       double p50Ms, double p90Ms, double p95Ms, double p99Ms) {
+            this(packageName, available, totalFrames, jankyFrames, p50Ms, p90Ms, p95Ms, p99Ms, "");
+        }
+
+        public GfxInfo(String packageName, boolean available, long totalFrames, long jankyFrames,
+                       double p50Ms, double p90Ms, double p95Ms, double p99Ms, String error) {
+            this.packageName = nullToEmpty(packageName);
+            this.available = available;
+            this.totalFrames = totalFrames;
+            this.jankyFrames = jankyFrames;
+            this.p50Ms = p50Ms;
+            this.p90Ms = p90Ms;
+            this.p95Ms = p95Ms;
+            this.p99Ms = p99Ms;
+            this.error = nullToEmpty(error);
+        }
+
+        public static GfxInfo unavailable(String packageName) {
+            return unavailable(packageName, "");
+        }
+
+        public static GfxInfo unavailable(String packageName, String error) {
+            return new GfxInfo(packageName, false, 0L, 0L, 0.0, 0.0, 0.0, 0.0, error);
+        }
+    }
+
+    public static final class NotificationSummary {
+        public final String packageName;
+        public final String tag;
+        public final int id;
+        public final long postTime;
+
+        public NotificationSummary(String packageName, String tag, int id, long postTime) {
+            this.packageName = nullToEmpty(packageName);
+            this.tag = nullToEmpty(tag);
+            this.id = id;
+            this.postTime = postTime;
+        }
+    }
+
+    public static final class NotificationsResult {
+        public final boolean available;
+        public final String error;
+        public final List<NotificationSummary> items;
+
+        public NotificationsResult(boolean available, String error, List<NotificationSummary> items) {
+            this.available = available;
+            this.error = nullToEmpty(error);
+            this.items = items != null ? items : new ArrayList<>();
+        }
+
+        public static NotificationsResult of(List<NotificationSummary> items) {
+            return new NotificationsResult(true, "", items);
+        }
+
+        public static NotificationsResult unavailable(String error) {
+            return new NotificationsResult(false, error, new ArrayList<>());
+        }
+    }
+
+    /**
+     * Validates an optional {@code dumpsys} collector subprocess result before parsing stdout.
+     * Returns {@code null} when stdout is safe to parse, or a concise failure reason otherwise.
+     * When {@code allowTruncated} is true, {@code truncated && exitCode == -1} is accepted because
+     * {@code runBoundedProcess} kills the child after hitting the byte cap without calling {@code waitFor}.
+     */
+    public static String classifyDumpsysFailure(String collector, boolean timedOut, boolean cancelled,
+                                                boolean truncated, int exitCode, int stdoutLen,
+                                                boolean allowTruncated) {
+        String label = (collector == null || collector.isEmpty()) ? "dumpsys" : collector;
+        if (cancelled) {
+            return label + " cancelled";
+        }
+        if (timedOut) {
+            return label + " timed out";
+        }
+        if (truncated && !allowTruncated) {
+            return label + " output truncated";
+        }
+        if (exitCode != 0 && !(truncated && allowTruncated && exitCode == -1)) {
+            return label + " exited " + exitCode;
+        }
+        if (stdoutLen <= 0) {
+            return label + " produced no output";
+        }
+        return null;
+    }
+
+    /**
+     * Resolves a {@code dumpsys battery} fallback subprocess result, refusing to parse stdout on failure.
+     */
+    public static BatteryInfo resolveBatteryFallback(int fastLevel, boolean fastCharging,
+                                                     boolean hasTemp, double fastTempC,
+                                                     boolean timedOut, boolean cancelled,
+                                                     boolean truncated, int exitCode, byte[] stdout) {
+        int stdoutLen = stdout != null ? stdout.length : 0;
+        String err = classifyDumpsysFailure(
+                "dumpsys battery", timedOut, cancelled, truncated, exitCode, stdoutLen, false);
+        if (err != null) {
+            return BatteryInfo.unavailable(fastLevel, fastCharging, fastTempC, err);
+        }
+        BatteryInfo parsed = parseDumpsysBattery(new String(stdout, StandardCharsets.UTF_8));
+        int level = fastLevel < 0 ? parsed.level : fastLevel;
+        boolean charging = fastCharging || parsed.charging;
+        double tempC = hasTemp ? fastTempC : parsed.temperatureC;
+        if (level < 0) {
+            return BatteryInfo.unavailable(level, charging, tempC, "dumpsys battery missing level");
+        }
+        return new BatteryInfo(level, charging, tempC, true, "");
+    }
+
+    /**
+     * Resolves a {@code dumpsys gfxinfo} subprocess result, refusing to parse stdout on failure.
+     */
+    public static GfxInfo resolveGfxinfoResult(String pkg, boolean timedOut, boolean cancelled,
+                                               boolean truncated, int exitCode, byte[] stdout) {
+        int stdoutLen = stdout != null ? stdout.length : 0;
+        String err = classifyDumpsysFailure(
+                "dumpsys gfxinfo", timedOut, cancelled, truncated, exitCode, stdoutLen, true);
+        if (err != null) {
+            return GfxInfo.unavailable(pkg, err);
+        }
+        GfxInfo parsed = parseGfxinfo(new String(stdout, StandardCharsets.UTF_8), pkg);
+        if (!parsed.available) {
+            return GfxInfo.unavailable(pkg, "dumpsys gfxinfo had no frame stats");
+        }
+        return parsed;
+    }
+
+    /**
+     * Resolves a {@code dumpsys notification} subprocess result, refusing to parse stdout on failure.
+     */
+    public static NotificationsResult resolveNotificationsResult(boolean timedOut, boolean cancelled,
+                                                                 boolean truncated, int exitCode,
+                                                                 byte[] stdout, int maxEntries) {
+        int stdoutLen = stdout != null ? stdout.length : 0;
+        String err = classifyDumpsysFailure(
+                "dumpsys notification", timedOut, cancelled, truncated, exitCode, stdoutLen, true);
+        if (err != null) {
+            return NotificationsResult.unavailable(err);
+        }
+        return NotificationsResult.of(
+                parseNotificationsSummary(new String(stdout, StandardCharsets.UTF_8), maxEntries));
+    }
+
+    public static String validateStrictPackageName(String pkg, String fieldName) {
+        if (pkg == null || pkg.isEmpty()) {
+            throw new IllegalArgumentException(fieldName + " must not be empty");
+        }
+        int utf8Len = pkg.getBytes(StandardCharsets.UTF_8).length;
+        if (utf8Len > MAX_RPC_PACKAGE_BYTES) {
+            throw new IllegalArgumentException(fieldName + " exceeds " + MAX_RPC_PACKAGE_BYTES + " bytes");
+        }
+        if (pkg.charAt(0) == '.' || pkg.charAt(pkg.length() - 1) == '.' || pkg.contains("..")) {
+            throw new IllegalArgumentException("invalid " + fieldName + ": malformed dots");
+        }
+        for (int i = 0; i < pkg.length(); i++) {
+            char c = pkg.charAt(i);
+            boolean ok = (c >= 'A' && c <= 'Z')
+                    || (c >= 'a' && c <= 'z')
+                    || (c >= '0' && c <= '9')
+                    || c == '.'
+                    || c == '_';
+            if (!ok) {
+                throw new IllegalArgumentException("invalid character in " + fieldName);
+            }
+        }
+        return pkg;
+    }
+
+    private static String validateLogcatTag(String tag) {
+        if (tag == null || tag.isEmpty()) {
+            throw new IllegalArgumentException("tag must not be empty");
+        }
+        if (tag.length() > MAX_LOGCAT_TAG_BYTES) {
+            throw new IllegalArgumentException("tag exceeds " + MAX_LOGCAT_TAG_BYTES + " bytes");
+        }
+        for (int i = 0; i < tag.length(); i++) {
+            char c = tag.charAt(i);
+            if (c < 0x21 || c > 0x7E) {
+                throw new IllegalArgumentException("tag must be printable non-whitespace ASCII");
+            }
+            if (LOGCAT_FORBIDDEN_TAG_CHARS.indexOf(c) >= 0) {
+                throw new IllegalArgumentException("forbidden character in tag");
+            }
+        }
+        return tag;
+    }
+
+    public static LogcatReq parseLogcatReq(byte[] body) {
+        Map<String, Object> obj = parseJsonObject(body, true, MAX_RPC_JSON_BYTES);
+        requireAllowedKeys(obj, "logcat",
+                "package", "pid", "tag", "level", "buffer",
+                "lines", "max_bytes", "since_ms", "timeout_ms");
+        String pkg = getOptionalNullableString(obj, "package", "package");
+        if (pkg != null) {
+            pkg = validateStrictPackageName(pkg, "package");
+        }
+        int pid = 0;
+        if (obj.containsKey("pid") && obj.get("pid") != null) {
+            pid = getRequiredInt(obj, "pid");
+            if (pid < 1) {
+                throw new IllegalArgumentException("pid must be in 1..2147483647");
+            }
+        }
+        String tag = getOptionalNullableString(obj, "tag", "tag");
+        if (tag != null) {
+            tag = validateLogcatTag(tag);
+        }
+        String rawLevel = getOptionalString(obj, "level", "I");
+        if (rawLevel.length() != 1) {
+            throw new IllegalArgumentException("invalid logcat level: " + rawLevel);
+        }
+        String level = rawLevel.toUpperCase(Locale.ROOT);
+        if (!"V".equals(level) && !"D".equals(level) && !"I".equals(level)
+                && !"W".equals(level) && !"E".equals(level) && !"F".equals(level)) {
+            throw new IllegalArgumentException("invalid logcat level: " + rawLevel);
+        }
+        String buffer = getOptionalString(obj, "buffer", "main");
+        if (!"main".equals(buffer) && !"system".equals(buffer)
+                && !"crash".equals(buffer) && !"all".equals(buffer)) {
+            throw new IllegalArgumentException("invalid logcat buffer: " + buffer);
+        }
+        int lines = getOptionalInt(obj, "lines", DEFAULT_LOGCAT_LINES);
+        if (lines < 1 || lines > MAX_LOGCAT_LINES) {
+            throw new IllegalArgumentException("lines must be in 1.." + MAX_LOGCAT_LINES);
+        }
+        int maxBytes = getOptionalInt(obj, "max_bytes", DEFAULT_LOGCAT_MAX_BYTES);
+        if (maxBytes < MIN_LOGCAT_MAX_BYTES || maxBytes > MAX_LOGCAT_MAX_BYTES) {
+            throw new IllegalArgumentException(
+                    "max_bytes must be in " + MIN_LOGCAT_MAX_BYTES + ".." + MAX_LOGCAT_MAX_BYTES);
+        }
+        long sinceMs = getOptionalLong(obj, "since_ms", 0L);
+        if (sinceMs < 0L || sinceMs > MAX_LOGCAT_SINCE_MS) {
+            throw new IllegalArgumentException("since_ms must be in 0.." + MAX_LOGCAT_SINCE_MS);
+        }
+        int timeoutMs = getOptionalInt(obj, "timeout_ms", DEFAULT_OBS_TIMEOUT_MS);
+        if (timeoutMs < MIN_OBS_TIMEOUT_MS || timeoutMs > MAX_OBS_TIMEOUT_MS) {
+            throw new IllegalArgumentException(
+                    "timeout_ms must be in " + MIN_OBS_TIMEOUT_MS + ".." + MAX_OBS_TIMEOUT_MS);
+        }
+        return new LogcatReq(pkg, pid, tag, level, buffer, lines, maxBytes, sinceMs, timeoutMs);
+    }
+
+    public static List<String> buildLogcatCommand(LogcatReq req, int resolvedPid) {
+        if (req == null) {
+            throw new IllegalArgumentException("logcat request must not be null");
+        }
+        return buildLogcatCommand(req.buffer, req.lines, req.tag, req.level, req.sinceMs, resolvedPid);
+    }
+
+    public static List<String> buildLogcatCommand(String buffer, int lines, String tag,
+                                                  String level, long sinceMs, int resolvedPid) {
+        String bufArg;
+        if ("main".equals(buffer) || "system".equals(buffer) || "crash".equals(buffer)) {
+            bufArg = buffer;
+        } else if ("all".equals(buffer)) {
+            bufArg = "main,system,crash";
+        } else {
+            throw new IllegalArgumentException("invalid logcat buffer: " + buffer);
+        }
+        if (level == null || level.length() != 1
+                || "VDIWEF".indexOf(level.charAt(0)) < 0) {
+            throw new IllegalArgumentException("invalid logcat level: " + level);
+        }
+        if (lines < 1 || lines > MAX_LOGCAT_LINES) {
+            throw new IllegalArgumentException("lines must be in 1.." + MAX_LOGCAT_LINES);
+        }
+        if (sinceMs < 0L || sinceMs > MAX_LOGCAT_SINCE_MS) {
+            throw new IllegalArgumentException("since_ms out of bounds");
+        }
+        List<String> argv = new ArrayList<>(12);
+        argv.add("logcat");
+        argv.add("-d");
+        argv.add("-v");
+        argv.add("threadtime");
+        argv.add("-b");
+        argv.add(bufArg);
+        if (sinceMs > 0L) {
+            long sec = sinceMs / 1000L;
+            long ms = sinceMs % 1000L;
+            argv.add("-T");
+            argv.add(String.format(Locale.ROOT, "%d.%03d", sec, ms));
+        } else {
+            argv.add("-t");
+            argv.add(Integer.toString(lines));
+        }
+        if (resolvedPid > 0) {
+            argv.add("--pid=" + resolvedPid);
+        }
+        if (tag != null && !tag.isEmpty()) {
+            validateLogcatTag(tag);
+            argv.add(tag + ":" + level);
+            argv.add("*:S");
+        } else {
+            argv.add("*:" + level);
+        }
+        return argv;
+    }
+
+    public static int parseFirstPid(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return 0;
+        }
+        Matcher m = PID_TOKEN_PATTERN.matcher(raw);
+        while (m.find()) {
+            try {
+                long v = Long.parseLong(m.group(1));
+                if (v >= 1L && v <= Integer.MAX_VALUE) {
+                    return (int) v;
+                }
+            } catch (NumberFormatException ignored) {}
+        }
+        return 0;
+    }
+
+    public static String stripLogControlChars(String line) {
+        if (line == null || line.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = null;
+        for (int i = 0; i < line.length(); i++) {
+            char c = line.charAt(i);
+            boolean bad = (c < 0x20 && c != '\t') || c == 0x7F;
+            if (bad) {
+                if (sb == null) {
+                    sb = new StringBuilder(line.length());
+                    sb.append(line, 0, i);
+                }
+            } else if (sb != null) {
+                sb.append(c);
+            }
+        }
+        return sb != null ? sb.toString() : line;
+    }
+
+    /**
+     * Strips raw control characters (preserving tabs) and redacts Bearer tokens, Authorization
+     * headers, URL query/fragment secrets, cookies, and common secret key/value or JSON pairs.
+     */
+    public static String redactLogLine(String line) {
+        String s = stripLogControlChars(line);
+        if (s.isEmpty()) {
+            return s;
+        }
+        s = URL_FRAG_PATTERN.matcher(s).replaceAll("$1#<redacted>");
+        s = URL_QUERY_PATTERN.matcher(s).replaceAll("$1?<redacted>");
+        s = BEARER_PATTERN.matcher(s).replaceAll("$1<redacted>");
+        s = AUTH_HEADER_PATTERN.matcher(s).replaceAll("$1<redacted>");
+        s = COOKIE_HEADER_PATTERN.matcher(s).replaceAll("$1$2<redacted>");
+        s = replaceSecretKv(s);
+        return s;
+    }
+
+    private static String replaceSecretKv(String s) {
+        Matcher m = SECRET_KV_PATTERN.matcher(s);
+        if (!m.find()) {
+            return s;
+        }
+        StringBuffer sb = new StringBuffer(s.length() + 16);
+        do {
+            String key = m.group(1);
+            String sep = m.group(2);
+            String val = m.group(3);
+            if (val.isEmpty() || "<redacted>".equalsIgnoreCase(val)) {
+                m.appendReplacement(sb, Matcher.quoteReplacement(m.group(0)));
+            } else {
+                m.appendReplacement(sb, Matcher.quoteReplacement(key + sep + "<redacted>"));
+            }
+        } while (m.find());
+        m.appendTail(sb);
+        return sb.toString();
+    }
+
+    public static AppStateReq parseAppStateReq(byte[] body) {
+        Map<String, Object> obj = parseJsonObject(body, true, MAX_RPC_JSON_BYTES);
+        requireAllowedKeys(obj, "app_state",
+                "package", "include_gfxinfo", "include_notifications", "timeout_ms");
+        String pkg = getOptionalNullableString(obj, "package", "package");
+        if (pkg != null) {
+            pkg = validateStrictPackageName(pkg, "package");
+        }
+        boolean includeGfxinfo = getOptionalBool(obj, "include_gfxinfo", true);
+        boolean includeNotifications = getOptionalBool(obj, "include_notifications", true);
+        int timeoutMs = getOptionalInt(obj, "timeout_ms", DEFAULT_OBS_TIMEOUT_MS);
+        if (timeoutMs < MIN_OBS_TIMEOUT_MS || timeoutMs > MAX_OBS_TIMEOUT_MS) {
+            throw new IllegalArgumentException(
+                    "timeout_ms must be in " + MIN_OBS_TIMEOUT_MS + ".." + MAX_OBS_TIMEOUT_MS);
+        }
+        return new AppStateReq(pkg, includeGfxinfo, includeNotifications, timeoutMs);
+    }
+
+    public static String thermalStatusName(int status) {
+        switch (status) {
+            case 0: return "none";
+            case 1: return "light";
+            case 2: return "moderate";
+            case 3: return "severe";
+            case 4: return "critical";
+            case 5: return "emergency";
+            case 6: return "shutdown";
+            default: return "none";
+        }
+    }
+
+    public static BatteryInfo parseDumpsysBattery(String raw) {
+        int level = -1;
+        boolean charging = false;
+        double temperatureC = 0.0;
+        if (raw == null || raw.isEmpty()) {
+            return new BatteryInfo(level, charging, temperatureC);
+        }
+        String[] lines = raw.split("\\r?\\n");
+        for (String rawLine : lines) {
+            String line = rawLine.trim();
+            if (line.isEmpty()) {
+                continue;
+            }
+            Matcher m = BATT_KV_PATTERN.matcher(line);
+            if (!m.matches()) {
+                continue;
+            }
+            String k = m.group(1).trim().toLowerCase(Locale.ROOT);
+            String v = m.group(2).trim();
+            switch (k) {
+                case "level": {
+                    Integer parsed = parseIntOrNull(v);
+                    if (parsed != null && parsed >= 0 && parsed <= 100) {
+                        level = parsed;
+                    }
+                    break;
+                }
+                case "status": {
+                    Integer parsed = parseIntOrNull(v);
+                    if (parsed != null && (parsed == 2 || parsed == 5)) {
+                        charging = true;
+                    }
+                    break;
+                }
+                case "ac powered":
+                case "usb powered":
+                case "wireless powered":
+                case "dock powered":
+                    if ("true".equalsIgnoreCase(v)) {
+                        charging = true;
+                    }
+                    break;
+                case "temperature": {
+                    Integer tenths = parseIntOrNull(v);
+                    if (tenths != null) {
+                        temperatureC = tenths.intValue() / 10.0;
+                    }
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+        return new BatteryInfo(level, charging, temperatureC);
+    }
+
+    public static GfxInfo parseGfxinfo(String raw, String pkg) {
+        if (raw == null || raw.isEmpty()) {
+            return GfxInfo.unavailable(pkg);
+        }
+        boolean foundTotal = false;
+        long totalFrames = 0L;
+        long jankyFrames = 0L;
+        double p50 = 0.0;
+        double p90 = 0.0;
+        double p95 = 0.0;
+        double p99 = 0.0;
+        String[] lines = raw.split("\\r?\\n");
+        for (String rawLine : lines) {
+            String line = rawLine.trim();
+            if (line.isEmpty()) {
+                continue;
+            }
+            Matcher mt = GFX_TOTAL_PATTERN.matcher(line);
+            if (mt.matches()) {
+                try {
+                    totalFrames = Long.parseLong(mt.group(1));
+                    foundTotal = true;
+                } catch (NumberFormatException ignored) {}
+                continue;
+            }
+            Matcher mj = GFX_JANKY_PATTERN.matcher(line);
+            if (mj.matches()) {
+                try {
+                    jankyFrames = Long.parseLong(mj.group(1));
+                } catch (NumberFormatException ignored) {}
+                continue;
+            }
+            Matcher mp = GFX_PCT_PATTERN.matcher(line);
+            if (mp.matches()) {
+                double val;
+                try {
+                    val = Double.parseDouble(mp.group(2));
+                } catch (NumberFormatException ignored) {
+                    continue;
+                }
+                if (!Double.isFinite(val) || val < 0.0) {
+                    continue;
+                }
+                String pct = mp.group(1);
+                if ("50".equals(pct)) {
+                    p50 = val;
+                } else if ("90".equals(pct)) {
+                    p90 = val;
+                } else if ("95".equals(pct)) {
+                    p95 = val;
+                } else if ("99".equals(pct)) {
+                    p99 = val;
+                }
+            }
+        }
+        if (!foundTotal) {
+            return GfxInfo.unavailable(pkg);
+        }
+        return new GfxInfo(pkg, true, totalFrames, jankyFrames, p50, p90, p95, p99);
+    }
+
+    private static boolean isNotificationSectionEnd(String trimmed) {
+        return trimmed.startsWith("Snoozed notifications")
+                || trimmed.startsWith("Archived notifications")
+                || trimmed.startsWith("mArchive=")
+                || trimmed.startsWith("Ranking Config")
+                || trimmed.startsWith("Notification Preferences")
+                || trimmed.startsWith("Zen Mode")
+                || trimmed.startsWith("Usage Stats")
+                || trimmed.startsWith("AggregateStats");
+    }
+
+    private static String sanitizeNotificationTag(String rawTag) {
+        if (rawTag == null || rawTag.isEmpty() || "null".equals(rawTag)) {
+            return "";
+        }
+        String clean = redactLogLine(rawTag);
+        if (clean.length() > MAX_NOTIFICATION_TAG_CHARS) {
+            return clean.substring(0, MAX_NOTIFICATION_TAG_CHARS);
+        }
+        return clean;
+    }
+
+    /**
+     * Parses only {@code NotificationRecord(... pkg=... id=... tag=...)} header fields and
+     * {@code postTime=...} metadata lines, ignoring all title/text/extras/body fields.
+     */
+    public static List<NotificationSummary> parseNotificationsSummary(String raw, int maxEntries) {
+        List<NotificationSummary> out = new ArrayList<>();
+        if (raw == null || raw.isEmpty() || maxEntries <= 0) {
+            return out;
+        }
+        int cap = Math.min(maxEntries, MAX_NOTIFICATIONS_SUMMARY);
+        String curPkg = null;
+        String curTag = "";
+        int curId = 0;
+        long curPostTime = 0L;
+        boolean hasCurrent = false;
+
+        String[] lines = raw.split("\\r?\\n");
+        for (String rawLine : lines) {
+            String trimmed = rawLine.trim();
+            if (trimmed.isEmpty()) {
+                continue;
+            }
+            if (isNotificationSectionEnd(trimmed)) {
+                break;
+            }
+            int recIdx = trimmed.indexOf("NotificationRecord(");
+            if (recIdx >= 0) {
+                if (hasCurrent) {
+                    out.add(new NotificationSummary(curPkg, curTag, curId, curPostTime));
+                    hasCurrent = false;
+                    if (out.size() >= cap) {
+                        break;
+                    }
+                }
+                String header = trimmed.substring(recIdx);
+                int notifObjIdx = header.indexOf(": Notification(");
+                if (notifObjIdx >= 0) {
+                    header = header.substring(0, notifObjIdx);
+                }
+                int closeParen = header.indexOf(')');
+                if (closeParen >= 0) {
+                    header = header.substring(0, closeParen);
+                }
+                Matcher pkgM = NOTIF_PKG_PATTERN.matcher(header);
+                if (!pkgM.find()) {
+                    continue;
+                }
+                String pkg = pkgM.group(1);
+                int id = 0;
+                Matcher idM = NOTIF_ID_PATTERN.matcher(header);
+                if (idM.find()) {
+                    Integer parsedId = parseIntOrNull(idM.group(1));
+                    if (parsedId != null) {
+                        id = parsedId;
+                    }
+                }
+                String tag = "";
+                Matcher tagM = NOTIF_TAG_PATTERN.matcher(header);
+                if (tagM.find()) {
+                    tag = sanitizeNotificationTag(tagM.group(1));
+                }
+                curPkg = pkg;
+                curTag = tag;
+                curId = id;
+                curPostTime = 0L;
+                hasCurrent = true;
+                continue;
+            }
+            if (hasCurrent && curPostTime == 0L && trimmed.startsWith("postTime=")) {
+                Matcher ptM = NOTIF_POST_TIME_PATTERN.matcher(trimmed);
+                if (ptM.find()) {
+                    try {
+                        curPostTime = Long.parseLong(ptM.group(1));
+                    } catch (NumberFormatException ignored) {}
+                }
+            }
+        }
+        if (hasCurrent && out.size() < cap) {
+            out.add(new NotificationSummary(curPkg, curTag, curId, curPostTime));
+        }
+        return out;
+    }
+
     private static final char[] BASE64_ALPHABET =
             "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".toCharArray();
 
@@ -3453,6 +4342,17 @@ public final class ShimLogic {
             return defaultVal;
         }
         return getRequiredInt(obj, key);
+    }
+
+    private static long getOptionalLong(Map<String, Object> obj, String key, long defaultVal) {
+        if (!obj.containsKey(key) || obj.get(key) == null) {
+            return defaultVal;
+        }
+        Object v = obj.get(key);
+        if (!(v instanceof Long)) {
+            throw new IllegalArgumentException("field " + key + " must be an integer");
+        }
+        return (Long) v;
     }
 
     private static boolean getOptionalBool(Map<String, Object> obj, String key, boolean defaultVal) {

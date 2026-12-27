@@ -1025,10 +1025,23 @@ test "B3 mux isolates pooled connections by adb_endpoint and invalidates JAR cac
         defer {
             let _ = try std.sys.Fs.remove(jar_path)
         }
-        let pool = MuxPool.new(120_000, 300_000, jar_path)
-        defer pool.close_all()
+        let pool_s = std.sync.Shared.new_mutex(MuxPool.new(120_000, 300_000, jar_path))
+        defer std.sync.Shared.release_mutex_with(move pool_s, { move p => p.close_all() })
+        let test_env = MuxHostEnv {
+            home: .None
+            xdg_runtime_dir: .None
+            share_dir: .None
+            exe_dir: .None
+            adb_server_socket: .None
+            ssh_auth_sock: .None
+            path: .None
+            hydraulics_server_jar: .None
+            sessions_dir: dir.clone()
+            default_endpoint: hydraulics.adb.Endpoint { host: "127.0.0.1", port: 5037 }
+            ssh_bin: "ssh"
+        }
         std.sys.Fs.write(jar_path, v1_bytes)?
-        let (_, _, sha1) = match load_jar_cached_in_pool(mut pool, "") {
+        let (_, _, sha1) = match load_jar_cached_shared(pool_s, test_env, "") {
             .Ok(t) => t
             .Err(m) => {
                 dbg(m)
@@ -1037,7 +1050,7 @@ test "B3 mux isolates pooled connections by adb_endpoint and invalidates JAR cac
             }
         }
         std.sys.Fs.write(jar_path, v2_bytes)?
-        let (_, _, sha2) = match load_jar_cached_in_pool(mut pool, "") {
+        let (_, _, sha2) = match load_jar_cached_shared(pool_s, test_env, "") {
             .Ok(t) => t
             .Err(m) => {
                 dbg(m)
@@ -1053,7 +1066,7 @@ test "B3 mux isolates pooled connections by adb_endpoint and invalidates JAR cac
             let _ = try std.sys.Fs.remove(alt_jar_path)
         }
         std.sys.Fs.write(alt_jar_path, alt_bytes)?
-        let (_, _, sha_alt) = match load_jar_cached_in_pool(mut pool, alt_jar_path) {
+        let (_, _, sha_alt) = match load_jar_cached_shared(pool_s, test_env, alt_jar_path) {
             .Ok(t) => t
             .Err(m) => {
                 dbg(m)
@@ -1062,7 +1075,7 @@ test "B3 mux isolates pooled connections by adb_endpoint and invalidates JAR cac
             }
         }
         assert sha_alt != sha2
-        let (_, _, sha_def_again) = match load_jar_cached_in_pool(mut pool, "") {
+        let (_, _, sha_def_again) = match load_jar_cached_shared(pool_s, test_env, "") {
             .Ok(t) => t
             .Err(m) => {
                 dbg(m)
@@ -1415,9 +1428,11 @@ test "B6 mux closes pooled HYD1 socket promptly when client disconnects mid-RPC"
         defer std.sys.Net.close_quiet(move hyd_listener)
         let hyd_port = std.sys.Net.local_port(hyd_listener)?
 
-        let cases: [(u16, str); 2] = [
+        let cases: [(u16, str); 4] = [
             (hydraulics.proto.HYD1_RPC_WAIT, "{\"mode\":\"idle\",\"timeout_ms\":10000}"),
             (hydraulics.proto.HYD1_RPC_BATCH, "{\"steps\":[{\"op\":\"wait\"},{\"op\":\"tap\",\"x\":1,\"y\":1}]}"),
+            (hydraulics.proto.HYD1_RPC_LOGCAT, "{\"buffer\":\"main\",\"lines\":10,\"max_bytes\":4096}"),
+            (hydraulics.proto.HYD1_RPC_APP_STATE, "{\"gfxinfo\":true,\"notifications\":true}"),
         ]
         for (op, body_json) in cases {
             let sock = "$dir/b6-$op.sock"
@@ -1445,5 +1460,617 @@ test "B6 mux closes pooled HYD1 socket promptly when client disconnects mid-RPC"
             assert eof_seen.load(.Acquire)
             assert eof_elapsed_ms.load(.Acquire) < 500
         }
+    }
+}
+
+priv fn fake_hyd1_delayed_server(
+    listener: std.os.Fd,
+    sha: str,
+    delay_ms: u64,
+    tag: str,
+    entered: std.sync.Atomic<bool>,
+    entered_ch: std.sync.Channel<bool>,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let accept_dl = std.sys.Clock.now().saturating_add(4_000_000_000)
+    let cfd = loop {
+        if std.sys.Clock.now() >= accept_dl {
+            return .Err("timeout waiting for mux connect on $tag")
+        }
+        match try std.sys.Net.accept(listener) {
+            .Ok(fd) => break fd
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => std.sys.Clock.sleep(std.time.millis(5))
+            .Err(e) => return .Err("accept $tag: ${e}"),
+        }
+    }
+    defer std.sys.Net.close_quiet(move cfd)
+    let dl = std.sys.Clock.now().saturating_add(4_000_000_000)
+    let rx = std.bytes.Bytes.with_capacity(512)
+    let hdr = hydraulics.proto.Hyd1FrameHeader { frame_type: 0, flags: 0, stream_id: 0, payload_len: 0 }
+    let pay = std.bytes.Bytes.with_capacity(512)
+    hyd1_recv_frame(cfd, mut rx, mut hdr, mut pay, dl)?
+    let sh_buf = std.bytes.Bytes.with_capacity(128)
+    hydraulics.proto.encode_hyd1_server_hello(
+        hydraulics.proto.Hyd1ServerHello {
+            proto_ver: hydraulics.proto.HYD1_PROTO_VERSION
+            status: 0
+            server_caps: hydraulics.proto.HYD1_CAP_RPC_ONLY
+            device_sdk: 35
+            display_w: 0
+            display_h: 0
+            video_codec: 0
+            audio_codec: 0
+            model: "Mux-$tag"
+            abi: "arm64-v8a"
+            jar_hash: sha.clone()
+        },
+        mut sh_buf,
+    ) catch {
+        e => return .Err("encode sh $tag: ${e}"),
+    }
+    hyd1_send_frame(
+        cfd,
+        hydraulics.proto.HYD1_FRAME_SERVER_HELLO,
+        0,
+        hydraulics.proto.HYD1_STREAM_CTRL_ID,
+        sh_buf.view_of(),
+        dl,
+    )?
+    hyd1_recv_frame(cfd, mut rx, mut hdr, mut pay, dl)?
+    let rh = hydraulics.proto.decode_hyd1_rpc_header(pay.view_of()) catch {
+        e => return .Err("bad rpc hdr $tag: ${e}"),
+    }
+    entered.store(true, .Release)
+    let _ = entered_ch.try_send(true)
+    if delay_ms > 0 {
+        std.sys.Clock.sleep(std.time.millis(delay_ms.to_i64()))
+    }
+    let rbuf = std.bytes.Bytes.with_capacity(64)
+    hydraulics.proto.encode_hyd1_rpc_header(
+        hydraulics.proto.Hyd1RpcHeader { opcode: rh.opcode, status: 0 },
+        mut rbuf,
+    )
+    rbuf.push_str("{\"ok\":true,\"dev\":\"$tag\"}")
+    hyd1_send_frame(cfd, hydraulics.proto.HYD1_FRAME_RPC_RESP, 0, hdr.stream_id, rbuf.view_of(), dl)?
+    .Ok(())
+}
+
+test "B5 shared mux dispatches distinct devices in parallel without head-of-line blocking" {
+    provide { std.sys.Host, std.tasks.PoolTasks, hydraulics.media.native.IoSinkSys } {
+        let pid = std.os.current_pid()
+        let nonce = std.sys.Clock.now() & 0xffff_ffff
+        let dir = "/tmp/hyd-mb5-${pid}-${nonce}"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        let sock = "$dir/mux.sock"
+        defer {
+            let _ = try std.sys.Fs.remove(dir)
+        }
+        let sha = make_test_hash64('a')
+        let tok_hex = make_test_tok32('b')
+
+        let listener_a = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { reuse_addr: true, backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener_a)
+        let port_a = std.sys.Net.local_port(listener_a)?
+
+        let listener_b = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { reuse_addr: true, backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener_b)
+        let port_b = std.sys.Net.local_port(listener_b)?
+
+        let a_entered = std.sync.Atomic.new<bool>(false)
+        let b_entered = std.sync.Atomic.new<bool>(false)
+        let a_entered_ch: std.sync.Channel<bool> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move a_entered_ch)
+        let b_entered_ch: std.sync.Channel<bool> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move b_entered_ch)
+        let done_ch: std.sync.Channel<bool> = std.sync.Channel.new(2)
+        defer std.sync.Channel.release(move done_ch)
+        let a_done_ns = std.sync.Atomic.new<u64>(0)
+        let b_done_ns = std.sync.Atomic.new<u64>(0)
+        let b_elapsed_ms = std.sync.Atomic.new<u64>(0)
+        let no_sig: Option<std.sys.SignalWatcher> = .None
+        defer if move no_sig is .Some(w) { let _ = try std.sys.Signals.close(move w) }
+
+        let (mux_rc, srv_a_res, srv_b_res, cli_a_res, cli_b_res) = scope {
+            let sa = fork { fake_hyd1_delayed_server(listener_a, sha, 400, "A", a_entered, a_entered_ch) }
+            let sb = fork { fake_hyd1_delayed_server(listener_b, sha, 0, "B", b_entered, b_entered_ch) }
+            let ta = fork {
+                let res_a: Result<(), str> = if !mux_test_wait_ready_net(sock) {
+                    .Err("mux socket not ready for dev-a")
+                } else {
+                    let r = mux_rpc_net(sock, "dev-a", hydraulics.proto.HYD1_RPC_WAIT, "{\"mode\":\"idle\",\"timeout_ms\":2000}")
+                    a_done_ns.store(std.sys.Clock.now(), .Release)
+                    match r {
+                        .Ok(resp) => if resp.ok { .Ok(()) } else { .Err("dev-a rpc failed: ${resp.error}") }
+                        .Err(e) => .Err("dev-a err: $e"),
+                    }
+                }
+                let _ = a_entered_ch.try_send(false)
+                let _ = done_ch.try_send(true)
+                res_a
+            }
+            let tb = fork {
+                let res_b: Result<(), str> = if !mux_test_wait_ready_net(sock) {
+                    .Err("mux socket not ready for dev-b")
+                } else {
+                    // Wait until Device A is actively blocked inside its 400ms wait before sending Device B.
+                    let _ = a_entered_ch.recv() catch { std.sync.ChannelClosed { .. } => false }
+                    let tb_t0 = std.sys.Clock.now()
+                    let rb_inner: Result<(), str> = match mux_rpc_net(sock, "dev-b", hydraulics.proto.HYD1_RPC_DEVICE_INFO, "{}") {
+                        .Ok(resp) => if resp.ok { .Ok(()) } else { .Err("dev-b rpc failed: ${resp.error}") }
+                        .Err(e) => .Err("dev-b err: $e"),
+                    }
+                    let tb_t1 = std.sys.Clock.now()
+                    b_done_ns.store(tb_t1, .Release)
+                    b_elapsed_ms.store(tb_t1.saturating_sub(tb_t0) / 1_000_000, .Release)
+                    rb_inner
+                }
+                let _ = done_ch.try_send(true)
+                res_b
+            }
+            let shutdown_t = fork {
+                let _ = done_ch.recv() catch { std.sync.ChannelClosed { .. } => false }
+                let _ = done_ch.recv() catch { std.sync.ChannelClosed { .. } => false }
+                let _ = mux_send_raw_net(sock, hydraulics.client.encode_mux_request(.Shutdown))
+            }
+            let rc = run_mux_serve_with_backend(
+                sock, 120_000, 300_000, "", no_sig,
+                .TcpLoopbackPair {
+                    serial_a: "dev-a"
+                    port_a
+                    serial_b: "dev-b"
+                    port_b
+                    token_hex: tok_hex.clone()
+                    jar_sha256: sha.clone()
+                },
+                false,
+            )
+            std.tasks.Task.join_ok(move shutdown_t)
+            let ca = std.tasks.Task.join_ok(move ta)
+            let cb = std.tasks.Task.join_ok(move tb)
+            let ra = std.tasks.Task.join_ok(move sa)
+            let rb = std.tasks.Task.join_ok(move sb)
+            (rc, ra, rb, ca, cb)
+        }
+        assert mux_rc == 0
+        assert srv_a_res is .Ok(())
+        assert srv_b_res is .Ok(())
+        assert cli_a_res is .Ok(())
+        assert cli_b_res is .Ok(())
+        assert b_entered.load(.Acquire)
+        assert b_elapsed_ms.load(.Acquire) < 150
+        assert b_done_ns.load(.Acquire) < a_done_ns.load(.Acquire)
+    }
+}
+
+priv fn hold_unix_conn_until_release(
+    listener: std.os.Fd,
+    stop: std.sync.Atomic<bool>,
+    release_ch: std.sync.Channel<bool>,
+) needs { std.sys.Net, std.sys.Clock } {
+    let dl = std.sys.Clock.now().saturating_add(2_000_000_000)
+    while !stop.load(.Acquire) && std.sys.Clock.now() < dl {
+        match try std.sys.Net.accept(listener) {
+            .Ok(cfd) => {
+                // Hold connection open until caller times out and releases the channel.
+                let _ = release_ch.recv() catch { std.sync.ChannelClosed { .. } => false }
+                std.sys.Net.close_quiet(move cfd)
+                break
+            }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            .Err(_) => break,
+        }
+    }
+}
+
+test "B4 mux deadline wait never adds slack beyond caller absolute deadline" {
+    assert compute_mux_deadline_wait_ns(1_000_000_000, 1_100_000_000, 5_000, 10_000) == .Some(100_000_000)
+    assert compute_mux_deadline_wait_ns(1_000_000_000, 1_000_000_000, 5_000, 10_000) is .None
+    assert compute_mux_deadline_wait_ns(2_000_000_000, 1_100_000_000, 5_000, 10_000) is .None
+
+    provide { std.sys.Host, std.tasks.PoolTasks, hydraulics.media.native.IoSinkSys } {
+        let pid = std.os.current_pid()
+        let nonce = std.sys.Clock.now() & 0xffff_ffff
+        let dir = "/tmp/hyd-b4-${pid}-${nonce}"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        let sock = "$dir/mux.sock"
+        defer {
+            let _ = try std.sys.Fs.remove(sock)
+            let _ = try std.sys.Fs.remove(dir)
+        }
+        let listener = std.sys.Unix.listen_with_mode(sock, 4, 0o600)?
+        defer std.sys.Net.close_quiet(move listener)
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let stop = std.sync.Atomic.new<bool>(false)
+        let release_ch: std.sync.Channel<bool> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move release_ch)
+        let (elapsed_ms, call_res): (u64, MuxClientCallResult) = scope {
+            let srv = fork {
+                hold_unix_conn_until_release(listener, stop, release_ch)
+            }
+            let opts = hydraulics.core.Options.default()
+            opts.mux_socket = sock.clone()
+            let t0 = std.sys.Clock.now()
+            let res = try_run_rpc_via_mux_with_deadline(
+                opts,
+                hydraulics.proto.HYD1_RPC_DEVICE_INFO,
+                "{}",
+                t0.saturating_add(100_000_000),
+                5_000,
+                10_000,
+            )
+            let el = std.sys.Clock.now().saturating_sub(t0) / 1_000_000
+            stop.store(true, .Release)
+            let _ = release_ch.try_send(true)
+            std.tasks.Task.join_ok(move srv)
+            (el, res)
+        }
+        assert call_res is .RpcErr { code: "timeout", .. }
+        assert elapsed_ms < 500
+    }
+}
+
+priv fn b5_slow_peer_rpc(
+    sock: str,
+    slow_done: std.sync.Atomic<bool>,
+    slow_done_ch: std.sync.Channel<bool>,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let req = hydraulics.client.encode_mux_request(.Rpc {
+        opcode: hydraulics.proto.HYD1_RPC_DEVICE_INFO
+        body_json: "{}"
+        serial: "emu-remote"
+        peer: "slow-peer"
+        adb_endpoint: ""
+        select_usb: false
+        select_tcpip: false
+        timeout_ms: 2_000
+        cold_timeout_ms: 3_000
+        daemon_idle_ms: 120_000
+        server_jar: ""
+    })
+    let _ = mux_send_raw_net(sock, req)
+    slow_done.store(true, .Release)
+    let _ = slow_done_ch.try_send(true)
+}
+
+priv fn b5_client_scenario(
+    sock: str,
+    stop: std.sync.Atomic<bool>,
+    slow_done: std.sync.Atomic<bool>,
+    local_elapsed_ms: std.sync.Atomic<u64>,
+    local_returned_conn: std.sync.Atomic<bool>,
+    local_hit: std.sync.Atomic<bool>,
+    slow_finished_before_local: std.sync.Atomic<bool>,
+) -> Result<(), str> needs { std.tasks.Tasks, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    defer {
+        let _ = mux_send_raw_net(sock, hydraulics.client.encode_mux_request(.Shutdown))
+        stop.store(true, .Release)
+    }
+    if !mux_test_wait_ready_net(sock) {
+        return .Err("b5 mux socket not ready")
+    }
+    // Warm up the local device connection in MuxPool first.
+    let warm1 = mux_rpc_net(sock, "emu-local", hydraulics.proto.HYD1_RPC_DEVICE_INFO, "{}")?
+    if !warm1.ok {
+        return .Err("warm local setup rpc failed: ${warm1.error}")
+    }
+    let slow_done_ch: std.sync.Channel<bool> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move slow_done_ch)
+    scope {
+        let slow_t = fork {
+            b5_slow_peer_rpc(sock.clone(), slow_done, slow_done_ch)
+        }
+        // Give slow-peer worker time to enter the 400ms ssh stub.
+        std.sys.Clock.sleep(std.time.millis(60))
+        let t0 = std.sys.Clock.now()
+        let lr = mux_rpc_net(sock, "emu-local", hydraulics.proto.HYD1_RPC_DEVICE_INFO, "{}")
+        let sr = mux_send_raw_net(sock, hydraulics.client.encode_mux_request(.Status))
+        let t1 = std.sys.Clock.now()
+        let check_res: Result<(), str> = match (lr, sr) {
+            (.Err(e), _) => .Err("local rpc err: $e")
+            (_, .Err(e)) => .Err("status err: $e")
+            (.Ok(local_resp), .Ok(st_raw)) => {
+                match hydraulics.client.decode_mux_status(st_raw) {
+                    .Err(e) => .Err("decode status err: $e")
+                    .Ok(st) => {
+                        local_elapsed_ms.store(t1.saturating_sub(t0) / 1_000_000, .Release)
+                        local_hit.store(local_resp.ok && local_resp.mux_hit, .Release)
+                        local_returned_conn.store(st.ok && st.connections.len() == 1, .Release)
+                        slow_finished_before_local.store(slow_done.load(.Acquire), .Release)
+                        .Ok(())
+                    }
+                }
+            }
+        }
+        let _ = slow_done_ch.recv() catch { std.sync.ChannelClosed { .. } => false }
+        std.tasks.Task.join_ok(move slow_t)
+        check_res
+    }
+}
+
+test "B5 slow peer connection does not block unrelated warm local client" {
+    provide { std.sys.Host, std.tasks.PoolTasks, hydraulics.media.native.IoSinkSys } {
+        let pid = std.os.current_pid()
+        let nonce = std.sys.Clock.now() & 0xffff_ffff
+        let dir = "/tmp/hyd-b5-${pid}-${nonce}"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        let sock = "$dir/mux.sock"
+        let ssh_script = "$dir/slow-ssh.sh"
+        defer {
+            let _ = try std.sys.Fs.remove(ssh_script)
+            let _ = try std.sys.Fs.remove(sock)
+            let _ = try std.sys.Fs.remove(dir)
+        }
+        // Fake ssh: fail fast on `-O forward`, sleep 400ms on ControlMaster start so the slow peer
+        // worker stays busy outside MuxPool lock and off the accept loop.
+        std.sys.Fs.write(ssh_script, b"#!/bin/sh\ncase \"$*\" in\n  *\"-O forward\"*) exit 1 ;;\n  *) sleep 0.4; exit 1 ;;\nesac\n")?
+        let chmod_cmd = std.sys.command("chmod")
+        std.sys.arg(mut chmod_cmd, "755")
+        std.sys.arg(mut chmod_cmd, ssh_script)
+        let _ = std.sys.Process.run(chmod_cmd)?
+
+        let sha = make_test_hash64('c')
+        let tok_hex = make_test_tok32('d')
+        let hyd_listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { reuse_addr: true, backlog: 8 },
+        )?
+        defer std.sys.Net.close_quiet(move hyd_listener)
+        let hyd_port = std.sys.Net.local_port(hyd_listener)?
+
+        let stop = std.sync.Atomic.new<bool>(false)
+        let handshakes = std.sync.Atomic.new<u64>(0)
+        let rpc_count = std.sync.Atomic.new<u64>(0)
+        let slow_done = std.sync.Atomic.new<bool>(false)
+        let local_elapsed_ms = std.sync.Atomic.new<u64>(9_999)
+        let local_returned_conn = std.sync.Atomic.new<bool>(false)
+        let local_hit = std.sync.Atomic.new<bool>(false)
+        let slow_finished_before_local = std.sync.Atomic.new<bool>(true)
+        let host_env = MuxHostEnv {
+            home: .Some(dir.clone())
+            xdg_runtime_dir: .Some(dir.clone())
+            share_dir: .None
+            exe_dir: .None
+            adb_server_socket: .None
+            ssh_auth_sock: .None
+            path: std.sys.Env.var_non_empty("PATH")
+            hydraulics_server_jar: .None
+            sessions_dir: dir.clone()
+            default_endpoint: hydraulics.adb.Endpoint { host: "127.0.0.1", port: 5037 }
+            ssh_bin: ssh_script.clone()
+        }
+
+        let (mux_rc, srv_res, cli_res): (u8, Result<(), str>, Result<(), str>) = scope {
+            let srv = fork {
+                fake_hyd1_peer_loop(hyd_listener, stop, 0, sha.clone(), handshakes, rpc_count)
+            }
+            let cli = fork {
+                b5_client_scenario(
+                    sock.clone(),
+                    stop,
+                    slow_done,
+                    local_elapsed_ms,
+                    local_returned_conn,
+                    local_hit,
+                    slow_finished_before_local,
+                )
+            }
+            let no_sig: Option<std.sys.SignalWatcher> = .None
+            defer if move no_sig is .Some(sw) {
+                let _ = try std.sys.Signals.close(move sw)
+            }
+            let rc = run_mux_serve_with_backend_and_env(
+                sock, 120_000, 300_000, "", no_sig,
+                .TcpLoopback { port: hyd_port, token_hex: tok_hex.clone(), jar_sha256: sha.clone() },
+                host_env,
+                false,
+            )
+            let cr = std.tasks.Task.join_ok(move cli)
+            let sr = std.tasks.Task.join_ok(move srv)
+            (rc, sr, cr)
+        }
+        assert mux_rc == 0
+        assert srv_res is .Ok(())
+        assert cli_res is .Ok(())
+        assert local_hit.load(.Acquire)
+        assert local_returned_conn.load(.Acquire)
+        assert !slow_finished_before_local.load(.Acquire)
+        assert local_elapsed_ms.load(.Acquire) < 120
+    }
+}
+
+test "B4 SSH peer tunnel setup honours tight 100ms absolute deadline" {
+    provide { std.sys.Host } {
+        let pid = std.os.current_pid()
+        let nonce = std.sys.Clock.now() & 0xffff_ffff
+        let dir = "/tmp/hyd-b4ssh-${pid}-${nonce}"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        let ssh_script = "$dir/slow-ssh.sh"
+        defer {
+            let _ = try std.sys.Fs.remove(ssh_script)
+            let _ = try std.sys.Fs.remove("$dir/hydraulics-ssh")
+            let _ = try std.sys.Fs.remove(dir)
+        }
+        std.sys.Fs.write(ssh_script, b"#!/bin/sh\nsleep 2\nexit 1\n")?
+        let chmod_cmd = std.sys.command("chmod")
+        std.sys.arg(mut chmod_cmd, "755")
+        std.sys.arg(mut chmod_cmd, ssh_script)
+        let _ = std.sys.Process.run(chmod_cmd)?
+
+        let no_sig: Option<std.sys.SignalWatcher> = .None
+        defer if move no_sig is .Some(sw) {
+            let _ = try std.sys.Signals.close(move sw)
+        }
+        let cancelled_by: Option<std.sys.Signal> = .None
+        let t0 = std.sys.Clock.now()
+        let dl = t0.saturating_add(100_000_000)
+        let res = hydraulics.adb.SshPeerTunnel.open_with_ssh_bin_until(
+            "slow-peer",
+            ssh_script,
+            .Some(dir.clone()),
+            .Some(dir.clone()),
+            no_sig,
+            mut cancelled_by,
+            .Some(dl),
+        )
+        let elapsed_ms = std.sys.Clock.now().saturating_sub(t0) / 1_000_000
+        match move res {
+            .Ok(t) => {
+                let _ = t.close()
+                assert false
+            }
+            .Err(_) => ()
+        }
+        // Must terminate near the 100ms deadline, nowhere near the 5,000ms default SSH timeout.
+        assert elapsed_ms < 600
+    }
+}
+
+priv fn b5_evict_client_scenario(
+    sock: str,
+    cancel_marker: str,
+    stop: std.sync.Atomic<bool>,
+    ping_elapsed_ms: std.sync.Atomic<u64>,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    defer stop.store(true, .Release)
+    let ready = false
+    for _ in 0..100 {
+        if mux_send_raw_net(sock, hydraulics.client.encode_mux_request(.Ping)) is .Ok(_) {
+            ready = true
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    if !ready {
+        return .Err("mux never came up")
+    }
+    let peer_req = hydraulics.client.encode_mux_request(.Rpc {
+        opcode: hydraulics.proto.HYD1_RPC_DEVICE_INFO
+        body_json: "{}"
+        serial: "emu-peer"
+        peer: "evict-peer"
+        adb_endpoint: ""
+        select_usb: false
+        select_tcpip: false
+        timeout_ms: 2_000
+        cold_timeout_ms: 2_000
+        daemon_idle_ms: 60_000
+        server_jar: ""
+    })
+    match mux_send_raw_net(sock, peer_req) {
+        .Err(e) => return .Err("peer rpc err: $e")
+        .Ok(_) => ()
+    }
+    // Wait until the expired peer's `-O cancel` process has actually started its 400ms teardown.
+    let cancel_started = false
+    for _ in 0..200 {
+        if (try std.sys.Fs.exists(cancel_marker)) is .Ok(true) {
+            cancel_started = true
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    if !cancel_started {
+        let _ = mux_send_raw_net(sock, hydraulics.client.encode_mux_request(.Shutdown))
+        return .Err("expired peer teardown never started")
+    }
+    let t0 = std.sys.Clock.now()
+    let pr = mux_send_raw_net(sock, hydraulics.client.encode_mux_request(.Ping))
+    let sr = mux_send_raw_net(sock, hydraulics.client.encode_mux_request(.Status))
+    let dt = std.sys.Clock.now().saturating_sub(t0) / 1_000_000
+    let _ = mux_send_raw_net(sock, hydraulics.client.encode_mux_request(.Shutdown))
+    match (pr, sr) {
+        (.Ok(_), .Ok(_)) => {
+            ping_elapsed_ms.store(dt, .Release)
+            .Ok(())
+        }
+        _ => .Err("ping/status failed during peer eviction")
+    }
+}
+
+test "B5 expired peer tunnel teardown runs off accept loop and outside global MuxPool mutex" {
+    provide { std.sys.Host, std.tasks.PoolTasks, hydraulics.media.native.IoSinkSys } {
+        let nonce = std.sys.Clock.now() & 0xffff
+        let dir = "/tmp/hb5e-${nonce}"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        let sock = "$dir/m.sock"
+        let ssh_script = "$dir/evict-ssh.sh"
+        let cancel_marker = "$dir/cancel-started"
+        defer {
+            let _ = try std.sys.Fs.remove(cancel_marker)
+            let _ = try std.sys.Fs.remove(ssh_script)
+            let _ = try std.sys.Fs.remove("$dir/hydraulics-ssh")
+            let _ = try std.sys.Fs.remove(sock)
+            let _ = try std.sys.Fs.remove(dir)
+        }
+        // Fake ssh: succeed immediately on `-O forward`, touch marker and sleep 400ms on `-O cancel`/`-O exit`.
+        let script_body = "#!/bin/sh\ncase \"$*\" in\n  *\"-O cancel\"*|*\"-O exit\"*) touch \"$cancel_marker\"; sleep 0.4; exit 0 ;;\n  *) exit 0 ;;\nesac\n"
+        std.sys.write_text(ssh_script, script_body)?
+        let chmod_cmd = std.sys.command("chmod")
+        std.sys.arg(mut chmod_cmd, "755")
+        std.sys.arg(mut chmod_cmd, ssh_script)
+        let _ = std.sys.Process.run(chmod_cmd)?
+
+        let sha = make_test_hash64('e')
+        let tok_hex = make_test_tok32('f')
+        let hyd_listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { reuse_addr: true, backlog: 8 },
+        )?
+        defer std.sys.Net.close_quiet(move hyd_listener)
+        let hyd_port = std.sys.Net.local_port(hyd_listener)?
+
+        let stop = std.sync.Atomic.new<bool>(false)
+        let handshakes = std.sync.Atomic.new<u64>(0)
+        let rpc_count = std.sync.Atomic.new<u64>(0)
+        let ping_elapsed_ms = std.sync.Atomic.new<u64>(9_999)
+        let host_env = MuxHostEnv {
+            home: .Some(dir.clone())
+            xdg_runtime_dir: .Some(dir.clone())
+            share_dir: .None
+            exe_dir: .None
+            adb_server_socket: .None
+            ssh_auth_sock: .None
+            path: std.sys.Env.var_non_empty("PATH")
+            hydraulics_server_jar: .None
+            sessions_dir: dir.clone()
+            default_endpoint: hydraulics.adb.Endpoint { host: "127.0.0.1", port: 5037 }
+            ssh_bin: ssh_script.clone()
+        }
+
+        let (mux_rc, srv_res, cli_res): (u8, Result<(), str>, Result<(), str>) = scope {
+            let srv = fork {
+                fake_hyd1_peer_loop(hyd_listener, stop, 0, sha.clone(), handshakes, rpc_count)
+            }
+            let cli = fork {
+                b5_evict_client_scenario(sock.clone(), cancel_marker.clone(), stop, ping_elapsed_ms)
+            }
+            let no_sig: Option<std.sys.SignalWatcher> = .None
+            defer if move no_sig is .Some(sw) {
+                let _ = try std.sys.Signals.close(move sw)
+            }
+            // Very short idle_ttl=40ms and peer_ttl=60ms to trigger eviction immediately.
+            let rc = run_mux_serve_with_backend_and_env(
+                sock, 40, 60, "", no_sig,
+                .TcpLoopback { port: hyd_port, token_hex: tok_hex.clone(), jar_sha256: sha.clone() },
+                host_env,
+                false,
+            )
+            let cr = std.tasks.Task.join_ok(move cli)
+            let sr = std.tasks.Task.join_ok(move srv)
+            (rc, sr, cr)
+        }
+        assert mux_rc == 0
+        assert srv_res is .Ok(())
+        assert cli_res is .Ok(())
+        // Ping + Status must complete well below the 400ms SSH cancel teardown time!
+        assert ping_elapsed_ms.load(.Acquire) < 150
     }
 }

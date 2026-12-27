@@ -647,6 +647,47 @@ priv fn clone_hyd1_tlvs(tlvs: [hydraulics.proto.Hyd1TlvEntry]) -> Vec<hydraulics
     out
 }
 
+priv fn has_codec_option_key(raw_opts: str, target_key: str) -> bool {
+    if raw_opts.is_empty() || target_key.is_empty() {
+        return false
+    }
+    for part in raw_opts.split(",") {
+        let trimmed = part.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let eq_idx = match try trimmed.find("=") {
+            .Ok(i) => i
+            .Err(_) => continue
+        }
+        let lhs = trimmed[0..eq_idx].trim()
+        let key = match try lhs.find(":") {
+            .Ok(ci) => lhs[0..ci].trim()
+            .Err(_) => lhs
+        }
+        if key == target_key {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns effective `video_codec_opts` for a `HYD1` session, requesting a short
+/// `i-frame-interval` (`min(2, max(1, record_ring_secs / 2))`) when `--record-ring`
+/// is enabled and the caller did not specify `i-frame-interval`.
+pub fn effective_video_codec_options(options: hydraulics.core.Options) -> str {
+    let base = options.video_codec_options.clone().unwrap_or("")
+    if !options.record_ring_enabled || has_codec_option_key(base, "i-frame-interval") {
+        return base
+    }
+    let interval_s: u32 = std.num.min(2, std.num.max(1, options.record_ring_secs / 2))
+    if base.trim().is_empty() {
+        "i-frame-interval=$interval_s"
+    } else {
+        "$base,i-frame-interval=$interval_s"
+    }
+}
+
 /// Builds a `Hyd1SessionConfig` populated from CLI `Options`.
 pub fn build_hyd1_session_config(options: hydraulics.core.Options) -> hydraulics.proto.Hyd1SessionConfig {
     let max_fps_milli: u32 = match options.max_fps {
@@ -685,7 +726,7 @@ pub fn build_hyd1_session_config(options: hydraulics.core.Options) -> hydraulics
         has_new_display
         video_encoder: options.video_encoder.clone().unwrap_or("")
         audio_encoder: options.audio_encoder.clone().unwrap_or("")
-        video_codec_opts: options.video_codec_options.clone().unwrap_or("")
+        video_codec_opts: effective_video_codec_options(options)
         audio_codec_opts: options.audio_codec_options.clone().unwrap_or("")
         capture_orient: capture_orient_packed(options.capture_orientation)
         capture_angle_mdeg
@@ -1787,16 +1828,21 @@ pub fn compute_input_rpc_timeout_ns(kind: str, duration_ms: u32, cold: bool) -> 
     base.saturating_add(extra)
 }
 
-/// Sends one `HYD1_FRAME_RPC_REQ` and returns a pre-/post-dispatch classified outcome,
-/// aborting immediately with `.ClientDisconnected` if `cancel_fd` disconnects mid-send or mid-recv.
-/// Never claims `.PreDispatchErr` once `hyd1_send_frame_cancellable` has been entered for the request.
-pub fn hyd1_rpc_call_bytes_outcome_cancellable(
+/// Sends one `HYD1_FRAME_RPC_REQ` reusing caller-owned scratch buffers (`req`, `rx_buf`, `payload`)
+/// which are always cleared before use to prevent cross-request stale byte leaks.
+pub fn hyd1_rpc_call_bytes_outcome_cancellable_into(
     fd: std.os.Fd,
     opcode: u16,
     body: [u8],
     deadline_ns: u64,
     cancel_fd: Option<std.os.Fd>,
+    mut req: std.bytes.Bytes,
+    mut rx_buf: std.bytes.Bytes,
+    mut payload: std.bytes.Bytes,
 ) -> Hyd1RpcCallOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    req.clear()
+    rx_buf.clear()
+    payload.clear()
     let req_len = hydraulics.proto.HYD1_RPC_HEADER_LEN.saturating_add(body.len())
     if req_len > hydraulics.proto.HYD1_MAX_PAYLOAD_LEN.to_u64() {
         return .PreDispatchErr {
@@ -1816,7 +1862,7 @@ pub fn hyd1_rpc_call_bytes_outcome_cancellable(
             message: "hyd1 set_nonblocking failed: ${e}"
         }
     }
-    let req = std.bytes.Bytes.with_capacity(req_len)
+    req.reserve(req_len)
     hydraulics.proto.encode_hyd1_rpc_header(
         hydraulics.proto.Hyd1RpcHeader { opcode, status: 0 },
         mut req,
@@ -1842,9 +1888,7 @@ pub fn hyd1_rpc_call_bytes_outcome_cancellable(
             }
         }
     }
-    let rx_buf = std.bytes.Bytes.with_capacity(4_096)
     let hdr = hydraulics.proto.Hyd1FrameHeader { frame_type: 0, flags: 0, stream_id: 0, payload_len: 0 }
-    let payload = std.bytes.Bytes.with_capacity(4_096)
     match hyd1_recv_frame_cancellable(fd, mut rx_buf, mut hdr, mut payload, deadline_ns, cancel_fd) {
         .Ok(()) => ()
         .Err(.ClientDisconnected) => return .ClientDisconnected,
@@ -1895,6 +1939,25 @@ pub fn hyd1_rpc_call_bytes_outcome_cancellable(
         out.push_bytes(payload.view_range(hydraulics.proto.HYD1_RPC_HEADER_LEN, payload.len()))
     }
     .Ok { status: resp_hdr.status, body: std.bytes.Bytes.into_vec(move out) }
+}
+
+/// Sends one `HYD1_FRAME_RPC_REQ` and returns a pre-/post-dispatch classified outcome,
+/// aborting immediately with `.ClientDisconnected` if `cancel_fd` disconnects mid-send or mid-recv.
+/// Never claims `.PreDispatchErr` once `hyd1_send_frame_cancellable` has been entered for the request.
+pub fn hyd1_rpc_call_bytes_outcome_cancellable(
+    fd: std.os.Fd,
+    opcode: u16,
+    body: [u8],
+    deadline_ns: u64,
+    cancel_fd: Option<std.os.Fd>,
+) -> Hyd1RpcCallOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let req_len = hydraulics.proto.HYD1_RPC_HEADER_LEN.saturating_add(body.len())
+    let req = std.bytes.Bytes.with_capacity(if req_len > 0 && req_len <= 65_536 { req_len } else { 256 })
+    let rx_buf = std.bytes.Bytes.with_capacity(4_096)
+    let payload = std.bytes.Bytes.with_capacity(4_096)
+    hyd1_rpc_call_bytes_outcome_cancellable_into(
+        fd, opcode, body, deadline_ns, cancel_fd, mut req, mut rx_buf, mut payload,
+    )
 }
 
 /// Sends one `HYD1_FRAME_RPC_REQ` and returns a pre-/post-dispatch classified outcome.
@@ -2041,13 +2104,15 @@ priv fn send_daemon_rpc(
     hyd1_rpc_call(conn_fd, opcode, body, deadline_ns)
 }
 
-priv fn send_daemon_shutdown_rpc(
+priv fn send_daemon_shutdown_rpc_until(
     endpoint: hydraulics.adb.Endpoint,
     serial: str,
     state: DaemonState,
-    timeout_ns: u64,
+    deadline_ns: u64,
 ) -> Result<(u16, str), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let deadline_ns = std.sys.Clock.now().saturating_add(timeout_ns)
+    if std.sys.Clock.now() >= deadline_ns {
+        return .Err("deadline expired before daemon shutdown RPC")
+    }
     let fd = smart_open_localabstract_deadline(endpoint, serial, state.socket, deadline_ns)?
     defer std.sys.Net.close_quiet(move fd)
     let empty_tlvs: Vec<hydraulics.proto.Hyd1TlvEntry> = []
@@ -2062,30 +2127,56 @@ priv fn send_daemon_shutdown_rpc(
     hyd1_rpc_call(fd, hydraulics.proto.HYD1_RPC_SHUTDOWN, [], deadline_ns)
 }
 
+priv fn send_daemon_shutdown_rpc(
+    endpoint: hydraulics.adb.Endpoint,
+    serial: str,
+    state: DaemonState,
+    timeout_ns: u64,
+) -> Result<(u16, str), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    send_daemon_shutdown_rpc_until(
+        endpoint,
+        serial,
+        state,
+        std.sys.Clock.now().saturating_add(timeout_ns),
+    )
+}
+
 priv fn build_daemon_wait_exit_cmd(pid: u32) -> str {
     "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ ! -d \"/proc/$pid\" ] && echo EXITED && exit 0; sleep 0.05; done; echo ALIVE"
 }
 
-priv fn terminate_daemon_best_effort(
+priv fn terminate_daemon_best_effort_until(
     endpoint: hydraulics.adb.Endpoint,
     serial: str,
     state: DaemonState,
     state_incompatible: bool,
+    deadline_ns: u64,
 ) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let exited_cleanly = if !state_incompatible {
-        match send_daemon_shutdown_rpc(endpoint, serial, state, DAEMON_SHUTDOWN_TIMEOUT_NS) {
+        let now_s = std.sys.Clock.now()
+        if now_s >= deadline_ns {
+            return .Err("deadline expired before stopping stale hydraulicsd")
+        }
+        let shut_dl = std.num.min(deadline_ns, now_s.saturating_add(DAEMON_SHUTDOWN_TIMEOUT_NS))
+        match send_daemon_shutdown_rpc_until(endpoint, serial, state, shut_dl) {
             .Ok((0, _)) => {
-                // Wait up to 1s for the old daemon PID (and its listening abstract socket)
-                // to finish teardown before spawning a replacement.
-                match try hydraulics.adb.smart_shell_output_bounded(
-                    endpoint,
-                    serial,
-                    build_daemon_wait_exit_cmd(state.pid),
-                    64,
-                    2_000_000_000,
-                ) {
-                    .Ok(wait_out) => wait_out.trim() == "EXITED"
-                    .Err(_) => false
+                let now_w = std.sys.Clock.now()
+                if now_w >= deadline_ns {
+                    false
+                } else {
+                    let wait_ns = std.num.min(2_000_000_000, deadline_ns - now_w)
+                    // Wait up to 1s (bounded by deadline_ns) for the old daemon PID
+                    // and its listening abstract socket to finish teardown before spawning a replacement.
+                    match try hydraulics.adb.smart_shell_output_bounded(
+                        endpoint,
+                        serial,
+                        build_daemon_wait_exit_cmd(state.pid),
+                        64,
+                        wait_ns,
+                    ) {
+                        .Ok(wait_out) => wait_out.trim() == "EXITED"
+                        .Err(_) => false
+                    }
                 }
             }
             _ => false
@@ -2094,12 +2185,17 @@ priv fn terminate_daemon_best_effort(
         false
     }
     if !exited_cleanly {
+        let now_k = std.sys.Clock.now()
+        if now_k >= deadline_ns {
+            return .Err("deadline expired before killing stale hydraulicsd (pid=${state.pid})")
+        }
+        let kill_ns = std.num.min(DAEMON_RPC_TIMEOUT_NS, deadline_ns - now_k)
         let kill_out = hydraulics.adb.smart_shell_output_bounded(
             endpoint,
             serial,
             build_daemon_kill_stale_cmd(state.pid),
             DAEMON_PROBE_MAX_BYTES,
-            DAEMON_RPC_TIMEOUT_NS,
+            kill_ns,
         ) catch {
             e => return .Err("failed stopping stale hydraulicsd (pid=${state.pid}): ${e}"),
         }
@@ -2108,6 +2204,87 @@ priv fn terminate_daemon_best_effort(
         }
     }
     .Ok(())
+}
+
+priv fn terminate_daemon_best_effort(
+    endpoint: hydraulics.adb.Endpoint,
+    serial: str,
+    state: DaemonState,
+    state_incompatible: bool,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let dl = std.sys.Clock.now()
+        .saturating_add(DAEMON_SHUTDOWN_TIMEOUT_NS)
+        .saturating_add(2_000_000_000)
+        .saturating_add(DAEMON_RPC_TIMEOUT_NS)
+    terminate_daemon_best_effort_until(endpoint, serial, state, state_incompatible, dl)
+}
+
+/// Ensures the verified resident daemon matching `jar_sha256` is running and listening,
+/// strictly bounded across probe, JAR push/verify, stale stop, and cold start by `deadline_ns`.
+/// Returns `(state, warm_hit)`.
+pub fn ensure_daemon_running_until(
+    endpoint: hydraulics.adb.Endpoint,
+    serial: str,
+    jar_bytes: [u8],
+    jar_sha256: str,
+    idle_timeout_ms: u32,
+    deadline_ns: u64,
+) -> Result<(DaemonState, bool), str> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    let now_probe = std.sys.Clock.now()
+    if now_probe >= deadline_ns {
+        return .Err("deadline expired before probing hydraulicsd")
+    }
+    let probe_opt = probe_daemon_state(
+        endpoint,
+        serial,
+        std.num.min(DAEMON_RPC_TIMEOUT_NS, deadline_ns - now_probe),
+    )?
+    if probe_opt is .Some(probe) {
+        if probe.alive && !probe.state_incompatible && probe.state.jar_sha256 == jar_sha256 {
+            return .Ok((probe.state, true))
+        }
+    }
+    let prep = prepare_server_jar_on_device_until(
+        endpoint,
+        serial,
+        jar_bytes,
+        false,
+        deadline_ns,
+    )?
+    if probe_opt is .Some(stale) {
+        if stale.alive {
+            terminate_daemon_best_effort_until(endpoint, serial, stale.state, stale.state_incompatible, deadline_ns)?
+        }
+    }
+    let now_start = std.sys.Clock.now()
+    if now_start >= deadline_ns {
+        return .Err("deadline expired before starting hydraulicsd")
+    }
+    let start_cmd = build_daemon_start_cmd(prep.remote_path, jar_sha256, idle_timeout_ms)?
+    let raw_state = hydraulics.adb.smart_shell_output_bounded(
+        endpoint,
+        serial,
+        start_cmd,
+        DAEMON_START_MAX_BYTES,
+        std.num.min(DAEMON_START_TIMEOUT_NS, deadline_ns - now_start),
+    ) catch {
+        e => return .Err("failed starting hydraulicsd: ${e}"),
+    }
+    let trimmed = raw_state.trim()
+    if trimmed == "__TIMEOUT__" || trimmed.is_empty() {
+        return .Err("timed out waiting for hydraulicsd state file")
+    }
+    let .Some(new_state) = parse_daemon_state(trimmed) else {
+        return .Err("invalid daemon state returned by hydraulicsd (redacted)")
+    }
+    if new_state.jar_sha256 != jar_sha256 {
+        return .Err("started daemon jar_sha256 mismatch (expected $jar_sha256, got ${new_state.jar_sha256})")
+    }
+    .Ok((new_state, false))
 }
 
 /// Ensures the verified resident daemon matching `jar_sha256` is running and listening.
@@ -2123,45 +2300,13 @@ pub fn ensure_daemon_running(
     std.sys.Poll,
     std.sys.Clock,
 } {
-    let probe_opt = probe_daemon_state(endpoint, serial, DAEMON_RPC_TIMEOUT_NS)?
-    if probe_opt is .Some(probe) {
-        if probe.alive && !probe.state_incompatible && probe.state.jar_sha256 == jar_sha256 {
-            return .Ok((probe.state, true))
-        }
-    }
-    let prep = prepare_server_jar_on_device(
-        endpoint,
-        serial,
-        jar_bytes,
-        false,
-        SERVER_PUSH_TIMEOUT_NS,
-    )?
-    if probe_opt is .Some(stale) {
-        if stale.alive {
-            terminate_daemon_best_effort(endpoint, serial, stale.state, stale.state_incompatible)?
-        }
-    }
-    let start_cmd = build_daemon_start_cmd(prep.remote_path, jar_sha256, idle_timeout_ms)?
-    let raw_state = hydraulics.adb.smart_shell_output_bounded(
-        endpoint,
-        serial,
-        start_cmd,
-        DAEMON_START_MAX_BYTES,
-        DAEMON_START_TIMEOUT_NS,
-    ) catch {
-        e => return .Err("failed starting hydraulicsd: ${e}"),
-    }
-    let trimmed = raw_state.trim()
-    if trimmed == "__TIMEOUT__" || trimmed.is_empty() {
-        return .Err("timed out waiting for hydraulicsd state file")
-    }
-    let .Some(new_state) = parse_daemon_state(trimmed) else {
-        return .Err("invalid daemon state returned by hydraulicsd (redacted)")
-    }
-    if new_state.jar_sha256 != jar_sha256 {
-        return .Err("started daemon jar_sha256 mismatch (expected $jar_sha256, got ${new_state.jar_sha256})")
-    }
-    .Ok((new_state, false))
+    let dl = std.sys.Clock.now()
+        .saturating_add(DAEMON_RPC_TIMEOUT_NS)
+        .saturating_add(SERVER_VERIFY_TIMEOUT_NS)
+        .saturating_add(SERVER_PUSH_TIMEOUT_NS)
+        .saturating_add(SERVER_RENAME_TIMEOUT_NS)
+        .saturating_add(DAEMON_START_TIMEOUT_NS)
+    ensure_daemon_running_until(endpoint, serial, jar_bytes, jar_sha256, idle_timeout_ms, dl)
 }
 
 /// Active connected HYD1 daemon session returned by `hyd1_connect_mirror`.
@@ -2188,20 +2333,58 @@ pub linear enum Hyd1ConnectOutcome {
 }
 
 /// Worker-safe result from `hyd1_connect_mirror_from_candidates` carrying any
-/// newly probed `(abi, sdk)` tuple for main-thread cache persistence.
+/// newly probed `(abi, sdk)` tuple and the exact `(path, stat_id, sha256)` actually read.
 pub linear struct Hyd1MirrorConnectResult {
     pub outcome: Hyd1ConnectOutcome
     pub probed_abi_sdk: Option<(str, u32)>
     pub cache_tried: bool
     pub error_code: str
+    pub selected_jar_path: str
+    pub selected_jar_stat_id: Option<hydraulics.media.native.FileStatIdentity>
+    pub selected_jar_sha256: str
 }
 
 /// Closes any live session held inside `Hyd1MirrorConnectResult`.
 pub fn Hyd1MirrorConnectResult.close(move r: Hyd1MirrorConnectResult) needs { std.sys.Net } {
-    let Hyd1MirrorConnectResult { outcome, probed_abi_sdk: _, cache_tried: _, error_code: _ } = r
+    let Hyd1MirrorConnectResult {
+        outcome,
+        probed_abi_sdk: _,
+        cache_tried: _,
+        error_code: _,
+        selected_jar_path: _,
+        selected_jar_stat_id: _,
+        selected_jar_sha256: _,
+    } = r
     match move outcome {
         .Connected(s) => s.close()
         .Fallback(_) | .Error(_) => ()
+    }
+}
+
+/// Validated `hydraulics-server.jar` payload paired with the exact path and pre-read stat identity.
+pub struct LoadedDaemonJar {
+    pub path: str
+    pub stat_id: Option<hydraulics.media.native.FileStatIdentity>
+    pub bytes: Vec<u8>
+    pub sha256: str
+    pub probed_abi_sdk: Option<(str, u32)>
+}
+
+priv fn stat_file_identity_std(path: str) -> Option<hydraulics.media.native.FileStatIdentity> needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => {
+            if st.kind is .File {
+                .Some(hydraulics.media.native.FileStatIdentity {
+                    dev: st.dev
+                    ino: st.inode
+                    size: st.len
+                    mtime_ns: st.modified.ns
+                })
+            } else {
+                .None
+            }
+        }
+        .Err(_) => .None
     }
 }
 
@@ -2211,20 +2394,23 @@ priv fn daemon_cache_matches(cached: DaemonState, jar_sha256: str) -> bool {
 }
 
 /// Loads, validates (`META-INF/hydraulics-server-v2.marker` + ABI), and SHA-256 hashes
-/// `hydraulics-server.jar` in a single disk read without requiring `IoSinkSys` or `Env`.
-pub fn load_daemon_jar_from_candidates(
+/// `hydraulics-server.jar` in a single disk read, returning the exact candidate path and
+/// pre-read `(dev, ino, size, mtime_ns)` identity that produced `bytes` and `sha256`.
+pub fn load_daemon_jar_from_candidates_detailed_until(
     endpoint: hydraulics.adb.Endpoint,
     serial: str,
     candidates: [str],
     explicit_jar: bool,
     cached_abi_sdk: Option<(str, u32)>,
-) -> Result<(Vec<u8>, str, Option<(str, u32)>), str> needs {
+    deadline_ns: u64,
+) -> Result<LoadedDaemonJar, str> needs {
     std.sys.Net,
     std.sys.Poll,
     std.sys.Fs,
     std.sys.Clock,
 } {
     let selected_path = ""
+    let selected_stat_id: Option<hydraulics.media.native.FileStatIdentity> = .None
     let selected_bytes: Vec<u8> = []
     let found = false
     let first_invalid: Option<str> = .None
@@ -2237,11 +2423,13 @@ pub fn load_daemon_jar_from_candidates(
         if !exists {
             return .Err("hydraulics-server.jar not found at '$path'")
         }
+        let st_id = stat_file_identity_std(path)
         let raw = std.sys.Fs.read(path) catch {
             e => return .Err("failed reading hydraulics-server.jar at '$path': ${e}"),
         }
         validate_server_jar_bytes(path, raw, .None)?
         selected_path = path.clone()
+        selected_stat_id = st_id
         selected_bytes = raw
         found = true
     } else {
@@ -2249,6 +2437,7 @@ pub fn load_daemon_jar_from_candidates(
             if !probe_server_candidate(cand)? {
                 continue
             }
+            let st_id = stat_file_identity_std(cand)
             let raw = std.sys.Fs.read(cand) catch {
                 e => {
                     if first_invalid is .None {
@@ -2260,6 +2449,7 @@ pub fn load_daemon_jar_from_candidates(
             match validate_server_jar_bytes(cand, raw, .None) {
                 .Ok(()) => {
                     selected_path = cand.clone()
+                    selected_stat_id = st_id
                     selected_bytes = raw
                     found = true
                     break
@@ -2288,12 +2478,17 @@ pub fn load_daemon_jar_from_candidates(
     }
     let probed_abi_sdk: Option<(str, u32)> = .None
     if !abi_ok_from_cache {
+        let now_p = std.sys.Clock.now()
+        if now_p >= deadline_ns {
+            return .Err("deadline expired before device ABI/SDK probe for hydraulics-server.jar validation")
+        }
+        let probe_wait_ns = std.num.min(2_000_000_000, deadline_ns - now_p)
         let raw_opt: Option<str> = match try hydraulics.adb.smart_shell_output_bounded(
             endpoint,
             serial,
             "getprop ro.product.cpu.abi; getprop ro.build.version.sdk",
             256,
-            2_000_000_000,
+            probe_wait_ns,
         ) {
             .Ok(raw_info) => .Some(raw_info)
             .Err(_) => .None
@@ -2311,7 +2506,39 @@ pub fn load_daemon_jar_from_candidates(
         probed_abi_sdk = .Some((abi, sdk))
     }
     let sha = full_sha256_hex(selected_bytes)
-    .Ok((selected_bytes, sha, probed_abi_sdk))
+    .Ok(LoadedDaemonJar {
+        path: selected_path
+        stat_id: selected_stat_id
+        bytes: selected_bytes
+        sha256: sha
+        probed_abi_sdk
+    })
+}
+
+/// Loads, validates (`META-INF/hydraulics-server-v2.marker` + ABI), and SHA-256 hashes
+/// `hydraulics-server.jar` in a single disk read without requiring `IoSinkSys` or `Env`.
+pub fn load_daemon_jar_from_candidates(
+    endpoint: hydraulics.adb.Endpoint,
+    serial: str,
+    candidates: [str],
+    explicit_jar: bool,
+    cached_abi_sdk: Option<(str, u32)>,
+) -> Result<(Vec<u8>, str, Option<(str, u32)>), str> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let dl = std.sys.Clock.now().saturating_add(2_000_000_000)
+    let loaded = load_daemon_jar_from_candidates_detailed_until(
+        endpoint,
+        serial,
+        candidates,
+        explicit_jar,
+        cached_abi_sdk,
+        dl,
+    )?
+    .Ok((loaded.bytes, loaded.sha256, loaded.probed_abi_sdk))
 }
 
 /// Resolves and hashes the native `hydraulics-server.jar` from a pre-resolved lookup.
@@ -2369,6 +2596,36 @@ pub fn resolve_daemon_jar_from_lookup(
     }
 }
 
+priv fn resolve_daemon_jar_until(
+    endpoint: hydraulics.adb.Endpoint,
+    serial: str,
+    options: hydraulics.core.Options,
+    deadline_ns: u64,
+) -> Result<Option<(Vec<u8>, str)>, str> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+} {
+    let (candidates, explicit_jar) = collect_server_jar_candidates(options.server_jar)?
+    let cached_abi_sdk = lookup_cached_abi_sdk(options.peer, endpoint, serial)
+    let loaded = load_daemon_jar_from_candidates_detailed_until(
+        endpoint,
+        serial,
+        candidates,
+        explicit_jar,
+        cached_abi_sdk,
+        deadline_ns,
+    )?
+    if loaded.probed_abi_sdk is .Some((abi, sdk)) {
+        store_cached_abi_sdk(options.peer, endpoint, serial, abi, sdk)
+    }
+    .Ok(.Some((loaded.bytes, loaded.sha256)))
+}
+
 priv fn resolve_daemon_jar(
     endpoint: hydraulics.adb.Endpoint,
     serial: str,
@@ -2382,19 +2639,7 @@ priv fn resolve_daemon_jar(
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
 } {
-    let (candidates, explicit_jar) = collect_server_jar_candidates(options.server_jar)?
-    let cached_abi_sdk = lookup_cached_abi_sdk(options.peer, endpoint, serial)
-    let (jar_bytes, sha, probed_opt) = load_daemon_jar_from_candidates(
-        endpoint,
-        serial,
-        candidates,
-        explicit_jar,
-        cached_abi_sdk,
-    )?
-    if probed_opt is .Some((abi, sdk)) {
-        store_cached_abi_sdk(options.peer, endpoint, serial, abi, sdk)
-    }
-    .Ok(.Some((jar_bytes, sha)))
+    resolve_daemon_jar_until(endpoint, serial, options, std.sys.Clock.now().saturating_add(2_000_000_000))
 }
 
 priv fn connect_to_daemon_state_with_tlvs(
@@ -2547,8 +2792,9 @@ pub fn hyd1_connect_mirror_with_jar(
     }
 }
 
-/// Worker-safe variant loading, validating, and hashing `hydraulics-server.jar` once
-/// inside `fork` so window and decoder pre-warm run completely in parallel.
+/// Worker-safe variant checking a stat-keyed cached JAR SHA-256 on warm daemon attach
+/// before reading/validating/hashing `hydraulics-server.jar` so window and decoder pre-warm
+/// run completely in parallel and warm starts skip hashing the 730 KB JAR.
 pub fn hyd1_connect_mirror_from_candidates(
     endpoint: hydraulics.adb.Endpoint,
     serial: str,
@@ -2557,6 +2803,7 @@ pub fn hyd1_connect_mirror_from_candidates(
     explicit_jar: bool,
     cached_abi_sdk: Option<(str, u32)>,
     cached_state_opt: Option<DaemonState>,
+    cached_jar_sha_opt: Option<(str, str)>,
 ) -> Hyd1MirrorConnectResult needs {
     std.sys.Net,
     std.sys.Poll,
@@ -2564,38 +2811,88 @@ pub fn hyd1_connect_mirror_from_candidates(
     std.sys.Clock,
     std.sys.Stdio,
 } {
-    let (jar_bytes, jar_sha256, probed_abi_sdk) = match load_daemon_jar_from_candidates(
+    // Fast warm path: if stat-keyed JAR SHA matches cached daemon state and cached ABI/SDK is supported,
+    // attach directly to localabstract:<socket> without reading or hashing the 730 KB JAR.
+    if cached_state_opt is .Some(cached) {
+        if cached_jar_sha_opt is .Some((_cached_path, cached_sha)) {
+            if cached_abi_sdk is .Some((cabi, csdk)) {
+                if native_server_abi_sdk_supported(cabi, csdk) && daemon_cache_matches(cached, cached_sha) {
+                    if build_hyd1_session_tlvs(options) is .Ok(tlvs) {
+                        match connect_to_daemon_state_with_tlvs(
+                            endpoint,
+                            serial,
+                            cached,
+                            options,
+                            move tlvs,
+                            true,
+                            cached_sha,
+                            true,
+                        ) {
+                            .Ok(sess) => return Hyd1MirrorConnectResult {
+                                outcome: .Connected(move sess)
+                                probed_abi_sdk: .None
+                                cache_tried: true
+                                error_code: "daemon_unavailable"
+                                selected_jar_path: ""
+                                selected_jar_stat_id: .None
+                                selected_jar_sha256: ""
+                            },
+                            .Err(.LocalConfig(msg)) => return Hyd1MirrorConnectResult {
+                                outcome: .Error(msg)
+                                probed_abi_sdk: .None
+                                cache_tried: true
+                                error_code: "invalid_config"
+                                selected_jar_path: ""
+                                selected_jar_stat_id: .None
+                                selected_jar_sha256: ""
+                            },
+                            .Err(.StaleOrMismatch(_)) | .Err(.Other(_)) => (),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let dl = std.sys.Clock.now().saturating_add(2_000_000_000)
+    let loaded = match load_daemon_jar_from_candidates_detailed_until(
         endpoint,
         serial,
         candidates,
         explicit_jar,
         cached_abi_sdk,
+        dl,
     ) {
-        .Ok(triple) => triple
+        .Ok(j) => j
         .Err(msg) => return Hyd1MirrorConnectResult {
             outcome: .Error(msg)
             probed_abi_sdk: .None
             cache_tried: false
             error_code: "invalid_config"
+            selected_jar_path: ""
+            selected_jar_stat_id: .None
+            selected_jar_sha256: ""
         },
     }
     let cache_tried = match cached_state_opt {
-        .Some(cached) => daemon_cache_matches(cached, jar_sha256)
+        .Some(cached) => daemon_cache_matches(cached, loaded.sha256)
         .None => false
     }
     let outcome = hyd1_connect_mirror_with_jar(
         endpoint,
         serial,
         options,
-        jar_bytes,
-        jar_sha256,
+        loaded.bytes,
+        loaded.sha256,
         cached_state_opt,
     )
     Hyd1MirrorConnectResult {
         outcome: move outcome
-        probed_abi_sdk
+        probed_abi_sdk: loaded.probed_abi_sdk
         cache_tried
         error_code: "daemon_unavailable"
+        selected_jar_path: loaded.path
+        selected_jar_stat_id: loaded.stat_id
+        selected_jar_sha256: loaded.sha256
     }
 }
 
@@ -2740,6 +3037,129 @@ pub fn daemon_cache_file_path(cache_dir: str, serial: str, peer: str) -> str {
     let digest = full_sha256_hex(std.bytes.of_str(key_input).view_of())
     let short_key: view str = digest[0..32]
     std.path.join(cache_dir, "${short_key.to_owned()}.json")
+}
+
+/// Cached last-known display geometry for a `(serial, peer)` pair.
+@derive(Copy, Eq, Show)
+pub struct CachedGeometry {
+    pub width: u32
+    pub height: u32
+}
+
+/// Returns the collision-free geometry cache path `<cache_dir>/geom-<hash32>.json`.
+pub fn geom_cache_file_path(cache_dir: str, serial: str, peer: str) -> str {
+    let key_input = "${peer.len()}:$peer\0${serial.len()}:$serial"
+    let digest = full_sha256_hex(std.bytes.of_str(key_input).view_of())
+    let short_key: view str = digest[0..32]
+    std.path.join(cache_dir, "geom-${short_key.to_owned()}.json")
+}
+
+/// Reads and strictly validates a private `0600` geometry cache file.
+/// Rejects symlinks, wrong mode/ownership, duplicate keys, trailing bytes, or dimensions outside `1..=16384`.
+pub fn read_geom_cache_file(path: str) -> Option<CachedGeometry> needs { hydraulics.media.native.IoSinkSys } {
+    let .Some(raw) = hydraulics.media.native.ipc_read_private_file_0600(path, 256) else {
+        return .None
+    }
+    if raw.is_empty() || raw.len() > 256 {
+        return .None
+    }
+    let c = std.json.Cursor.new(raw.view_of())
+    let root_kind = c.kind() catch { std.json.Bad { .. } => return .None }
+    if !(root_kind is .Object) {
+        return .None
+    }
+    let has_w = false
+    let has_h = false
+    let width: u32 = 0
+    let height: u32 = 0
+    loop {
+        let fo = c.next_field() catch { std.json.Bad { .. } => return .None }
+        let .Some(f) = fo else { break }
+        if f.key_eq("width") {
+            if has_w { return .None }
+            let v = f.value.as_u64() catch { std.json.Bad { .. } => return .None }
+            if v == 0 || v > 16_384 { return .None }
+            width = v.to_u32()
+            has_w = true
+        } else if f.key_eq("height") {
+            if has_h { return .None }
+            let v = f.value.as_u64() catch { std.json.Bad { .. } => return .None }
+            if v == 0 || v > 16_384 { return .None }
+            height = v.to_u32()
+            has_h = true
+        } else {
+            return .None
+        }
+    }
+    if !c.at_end() || !has_w || !has_h {
+        return .None
+    }
+    .Some(CachedGeometry { width, height })
+}
+
+/// Atomically writes cached display `(width, height)` with strict `0600` mode inside a `0700` dir.
+pub fn write_geom_cache_file(
+    cache_dir: str,
+    path: str,
+    width: u32,
+    height: u32,
+) -> Result<(), str> needs { std.sys.Fs, hydraulics.media.native.IoSinkSys } {
+    if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
+        return .Err("invalid geometry cache dimensions ${width}x${height}")
+    }
+    ensure_private_sessions_dir(cache_dir)?
+    let w = std.json.Writer.with_capacity(64)
+    w.begin_object()
+    w.field_u64("width", width.to_u64())
+    w.field_u64("height", height.to_u64())
+    w.end_object()
+    let json = w.finish()
+    let af = std.sys.AtomicFile.create(path, 0o600) catch {
+        e => return .Err("failed creating geometry cache file: ${e}"),
+    }
+    let write_res: Result<(), std.sys.IoError> = try {
+        af.write_all(std.bytes.of_str(json).view_of())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    if write_res is .Err(e) {
+        af.abort()
+        return .Err("failed writing geometry cache file: ${e}")
+    }
+    af.commit() catch {
+        e => return .Err("failed committing geometry cache file: ${e}"),
+    }
+    if (try hydraulics.media.native.ipc_chmod_0600(path)) is .Err(e) {
+        return match try std.sys.Fs.remove(path) {
+            .Ok(()) => .Err("failed hardening geometry cache permissions: ${e}")
+            .Err(rm_err) => .Err("failed hardening geometry cache permissions: ${e} (cleanup failed: ${rm_err})")
+        }
+    }
+    .Ok(())
+}
+
+/// Walks `candidates` in strict priority order and stops at the FIRST existing regular JAR.
+/// Returns `.Some((jar_path, cached_sha256))` iff that highest-priority candidate matches the
+/// verified `(path, dev, ino, size, mtime_ns)` entry in `<cache_dir>/jar-sha256.json`.
+/// Never skips an uncached higher-priority candidate in favour of a cached lower-priority JAR.
+pub fn lookup_first_matching_jar_sha_cached(
+    cache_dir: str,
+    candidates: [str],
+) -> Option<(str, str)> needs { hydraulics.media.native.IoSinkSys } {
+    for cand in candidates {
+        match try hydraulics.media.native.ipc_stat_file_id(cand) {
+            .Err(.Unavailable) => continue
+            .Err(_) => return .None
+            .Ok(_) => {
+                return match lookup_local_jar_sha256_cached(cache_dir, cand) {
+                    .Some(sha) => .Some((cand.clone(), sha))
+                    .None => .None
+                }
+            }
+        }
+    }
+    .None
 }
 
 /// Reads and strictly validates a local `0600` daemon token cache JSON file.
@@ -3529,6 +3949,22 @@ priv fn hyd1_connect_and_rpc_on_fd_typed(
     }
 }
 
+pub fn run_rpc_bytes_on_state_typed_until(
+    endpoint: hydraulics.adb.Endpoint,
+    serial: str,
+    state: DaemonState,
+    warm_hit: bool,
+    opcode: u16,
+    req_bytes: [u8],
+    deadline_ns: u64,
+) -> Result<Hyd1RpcCallOutcome, DaemonConnectErr> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if std.sys.Clock.now() >= deadline_ns {
+        return .Err(.Other("daemon RPC deadline expired before connect"))
+    }
+    let fd = smart_open_localabstract_deadline_typed(endpoint, serial, state.socket, warm_hit, deadline_ns)?
+    hyd1_connect_and_rpc_on_fd_typed(move fd, state.token_hex, state.jar_sha256, warm_hit, opcode, req_bytes, deadline_ns)
+}
+
 priv fn run_rpc_bytes_on_state_typed(
     endpoint: hydraulics.adb.Endpoint,
     serial: str,
@@ -3539,8 +3975,7 @@ priv fn run_rpc_bytes_on_state_typed(
     timeout_ns: u64,
 ) -> Result<Hyd1RpcCallOutcome, DaemonConnectErr> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let deadline_ns = std.sys.Clock.now().saturating_add(timeout_ns)
-    let fd = smart_open_localabstract_deadline_typed(endpoint, serial, state.socket, warm_hit, deadline_ns)?
-    hyd1_connect_and_rpc_on_fd_typed(move fd, state.token_hex, state.jar_sha256, warm_hit, opcode, req_bytes, deadline_ns)
+    run_rpc_bytes_on_state_typed_until(endpoint, serial, state, warm_hit, opcode, req_bytes, deadline_ns)
 }
 
 priv fn finalize_rpc_call_outcome(
@@ -3574,14 +4009,13 @@ priv fn finalize_rpc_call_outcome(
     }
 }
 
-priv fn ensure_and_run_hyd1_rpc_on(
+priv fn ensure_and_run_hyd1_rpc_on_until(
     endpoint: hydraulics.adb.Endpoint,
     serial: str,
     options: hydraulics.core.Options,
     opcode: u16,
     req_json: str,
-    warm_timeout_ns: u64,
-    cold_timeout_ns: u64,
+    deadline_ns: u64,
 ) -> Hyd1RpcOutcome needs {
     std.sys.Net,
     std.sys.Poll,
@@ -3592,33 +4026,39 @@ priv fn ensure_and_run_hyd1_rpc_on(
     hydraulics.media.native.IoSinkSys,
 } {
     let t0 = std.sys.Clock.now()
-    let (jar_bytes, jar_sha256) = match resolve_daemon_jar(endpoint, serial, options) {
+    if t0 >= deadline_ns {
+        return .PreDispatchErr { code: "timeout", message: "daemon RPC deadline expired" }
+    }
+    let (jar_bytes, jar_sha256) = match resolve_daemon_jar_until(endpoint, serial, options, deadline_ns) {
         .Ok(.Some(pair)) => pair
         .Ok(.None) => return .PreDispatchErr {
             code: "daemon_unavailable"
             message: "no compatible native hydraulics-server.jar found"
         },
-        .Err(msg) => return .PreDispatchErr { code: "daemon_unavailable", message: msg },
+        .Err(msg) => return .PreDispatchErr {
+            code: if std.sys.Clock.now() >= deadline_ns { "timeout" } else { "daemon_unavailable" }
+            message: msg
+        },
     }
     let cache_dir = resolve_daemon_cache_dir_from(resolve_sessions_dir())
     let cache_path = daemon_cache_file_path(cache_dir, serial, options.peer)
     let req_bytes = std.bytes.of_str(req_json)
 
-    // Fast path: connect directly using local 0600 cached token (zero ADB shell).
+    // Fast path: connect directly using local 0600 cached token (zero ADB shell), strictly under deadline_ns.
     let cache_tried = false
     if read_daemon_cache_file(cache_path) is .Some(cached) {
         if cached.jar_sha256 == jar_sha256
             && cached.version == hydraulics.proto.HYD1_PROTO_VERSION.to_u32()
         {
             cache_tried = true
-            match run_rpc_bytes_on_state_typed(
+            match run_rpc_bytes_on_state_typed_until(
                 endpoint,
                 serial,
                 cached,
                 true,
                 opcode,
                 req_bytes.view_of(),
-                warm_timeout_ns,
+                deadline_ns,
             ) {
                 .Ok(cached_call) => {
                     return finalize_rpc_call_outcome(move cached_call, opcode, true, t0)
@@ -3626,36 +4066,43 @@ priv fn ensure_and_run_hyd1_rpc_on(
                 .Err(.LocalConfig(msg)) => {
                     return .PreDispatchErr { code: "invalid_config", message: msg }
                 }
-                .Err(.StaleOrMismatch(_)) | .Err(.Other(_)) => (),
+                .Err(.StaleOrMismatch(_)) | .Err(.Other(_)) => {
+                    if std.sys.Clock.now() >= deadline_ns {
+                        return .PreDispatchErr { code: "timeout", message: "daemon RPC deadline expired" }
+                    }
+                }
             }
         }
     }
 
-    // Cache miss or pre-dispatch connect failure: probe device state / cold-start daemon and refresh cache.
-    let (state, warm_hit) = match ensure_daemon_running(
+    // Cache miss or pre-dispatch connect failure: probe device state / cold-start daemon under deadline_ns.
+    let (state, warm_hit) = match ensure_daemon_running_until(
         endpoint,
         serial,
         jar_bytes,
         jar_sha256,
         options.daemon_idle_ms,
+        deadline_ns,
     ) {
         .Ok(pair) => pair
         .Err(msg) => {
             if cache_tried {
                 remove_daemon_cache_file(cache_path)
             }
-            return .PreDispatchErr { code: "daemon_unavailable", message: msg }
+            return .PreDispatchErr {
+                code: if std.sys.Clock.now() >= deadline_ns { "timeout" } else { "daemon_unavailable" }
+                message: msg
+            }
         }
     }
-    let attempt_timeout_ns = if warm_hit { warm_timeout_ns } else { cold_timeout_ns }
-    let first_err = match run_rpc_bytes_on_state_typed(
+    let first_err = match run_rpc_bytes_on_state_typed_until(
         endpoint,
         serial,
         state,
         warm_hit,
         opcode,
         req_bytes.view_of(),
-        attempt_timeout_ns,
+        deadline_ns,
     ) {
         .Ok(first_res) => {
             refresh_daemon_cache_quiet(cache_dir, cache_path, state)
@@ -3674,24 +4121,41 @@ priv fn ensure_and_run_hyd1_rpc_on(
         }
         return .PreDispatchErr { code: err_code, message: first_err.message() }
     }
-    // Strictly pre-dispatch stale/auth/mismatch failure: safe to replace daemon once.
-    std.sys.Stdio.eprintln("[hydraulics] warn: daemon RPC connect failed (${first_err.message()}); replacing daemon")
-    if terminate_daemon_best_effort(endpoint, serial, state, false) is .Err(msg) {
-        remove_daemon_cache_file(cache_path)
-        return .PreDispatchErr { code: "daemon_unavailable", message: "cannot replace hydraulicsd: $msg" }
+    if std.sys.Clock.now() >= deadline_ns {
+        if cache_tried {
+            remove_daemon_cache_file(cache_path)
+        }
+        return .PreDispatchErr { code: "timeout", message: first_err.message() }
     }
-    let prep = match prepare_server_jar_on_device(
+    // Strictly pre-dispatch stale/auth/mismatch failure: safe to replace daemon once within deadline_ns.
+    std.sys.Stdio.eprintln("[hydraulics] warn: daemon RPC connect failed (${first_err.message()}); replacing daemon")
+    if terminate_daemon_best_effort_until(endpoint, serial, state, false, deadline_ns) is .Err(msg) {
+        remove_daemon_cache_file(cache_path)
+        return .PreDispatchErr {
+            code: if std.sys.Clock.now() >= deadline_ns { "timeout" } else { "daemon_unavailable" }
+            message: "cannot replace hydraulicsd: $msg"
+        }
+    }
+    let prep = match prepare_server_jar_on_device_until(
         endpoint,
         serial,
         jar_bytes,
         false,
-        SERVER_PUSH_TIMEOUT_NS,
+        deadline_ns,
     ) {
         .Ok(p) => p
         .Err(msg) => {
             remove_daemon_cache_file(cache_path)
-            return .PreDispatchErr { code: "daemon_unavailable", message: msg }
+            return .PreDispatchErr {
+                code: if std.sys.Clock.now() >= deadline_ns { "timeout" } else { "daemon_unavailable" }
+                message: msg
+            }
         }
+    }
+    let now_rs = std.sys.Clock.now()
+    if now_rs >= deadline_ns {
+        remove_daemon_cache_file(cache_path)
+        return .PreDispatchErr { code: "timeout", message: "deadline expired before cold-starting hydraulicsd" }
     }
     let start_cmd = match build_daemon_start_cmd(prep.remote_path, jar_sha256, options.daemon_idle_ms) {
         .Ok(cmd) => cmd
@@ -3705,12 +4169,12 @@ priv fn ensure_and_run_hyd1_rpc_on(
         serial,
         start_cmd,
         DAEMON_START_MAX_BYTES,
-        DAEMON_START_TIMEOUT_NS,
+        std.num.min(DAEMON_START_TIMEOUT_NS, deadline_ns - now_rs),
     ) catch {
         e => {
             remove_daemon_cache_file(cache_path)
             return .PreDispatchErr {
-                code: "daemon_unavailable"
+                code: if std.sys.Clock.now() >= deadline_ns { "timeout" } else { "daemon_unavailable" }
                 message: "failed cold-starting hydraulicsd: ${e}"
             }
         },
@@ -3729,14 +4193,14 @@ priv fn ensure_and_run_hyd1_rpc_on(
             message: "daemon jar_sha256 mismatch after retry start"
         }
     }
-    match run_rpc_bytes_on_state_typed(
+    match run_rpc_bytes_on_state_typed_until(
         endpoint,
         serial,
         new_state,
         false,
         opcode,
         req_bytes.view_of(),
-        cold_timeout_ns,
+        deadline_ns,
     ) {
         .Ok(retry_res) => {
             if is_retryable_pre_dispatch_err(retry_res) {
@@ -3748,7 +4212,9 @@ priv fn ensure_and_run_hyd1_rpc_on(
         }
         .Err(err) => {
             remove_daemon_cache_file(cache_path)
-            let err_code = if err is .LocalConfig(_) {
+            let err_code = if std.sys.Clock.now() >= deadline_ns {
+                "timeout"
+            } else if err is .LocalConfig(_) {
                 "invalid_config"
             } else {
                 "daemon_unavailable"
@@ -3756,6 +4222,57 @@ priv fn ensure_and_run_hyd1_rpc_on(
             .PreDispatchErr { code: err_code, message: err.message() }
         }
     }
+}
+
+/// Runs one `HYD1` RPC strictly bounded by the single monotonic absolute `deadline_ns`
+/// across serial selection, JAR probe, token-cache connect, cold start, retry, and dispatch.
+pub fn ensure_and_run_hyd1_rpc_until(
+    options: hydraulics.core.Options,
+    opcode: u16,
+    req_json: str,
+    deadline_ns: u64,
+) -> Hyd1RpcOutcome needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+} {
+    if std.sys.Clock.now() >= deadline_ns {
+        return .PreDispatchErr { code: "timeout", message: "daemon RPC deadline expired" }
+    }
+    let endpoint = resolve_adb_endpoint_for(options)
+    let serial = match select_device_serial_deadline(endpoint, options, deadline_ns) {
+        .Ok(s) => s
+        .Err(msg) => return .PreDispatchErr {
+            code: if std.sys.Clock.now() >= deadline_ns { "timeout" } else { "daemon_unavailable" }
+            message: msg
+        },
+    }
+    ensure_and_run_hyd1_rpc_on_until(endpoint, serial, options, opcode, req_json, deadline_ns)
+}
+
+priv fn ensure_and_run_hyd1_rpc_on(
+    endpoint: hydraulics.adb.Endpoint,
+    serial: str,
+    options: hydraulics.core.Options,
+    opcode: u16,
+    req_json: str,
+    warm_timeout_ns: u64,
+    cold_timeout_ns: u64,
+) -> Hyd1RpcOutcome needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+} {
+    let dl = std.sys.Clock.now().saturating_add(std.num.max(warm_timeout_ns, cold_timeout_ns))
+    ensure_and_run_hyd1_rpc_on_until(endpoint, serial, options, opcode, req_json, dl)
 }
 
 /// Resolves the ADB endpoint and device serial, tries the local `0600` daemon token cache
@@ -3888,6 +4405,143 @@ pub fn run_rpc_with_mux_or_direct(
     ensure_and_run_hyd1_rpc(direct_opts, opcode, req_json, warm_timeout_ns, cold_timeout_ns)
 }
 
+/// Runs one `HYD1` RPC via `mux.sock` when available or directly against the daemon,
+/// strictly bounded by the single monotonic absolute `deadline_ns` (never adding slack beyond it).
+pub fn run_rpc_with_mux_or_direct_until(
+    options: hydraulics.core.Options,
+    opcode: u16,
+    req_json: str,
+    deadline_ns: u64,
+    warm_cap_ms: u64,
+    cold_cap_ms: u64,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
+) -> Hyd1RpcOutcome needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+} {
+    if std.sys.Clock.now() >= deadline_ns {
+        return .PreDispatchErr { code: "timeout", message: "RPC deadline expired" }
+    }
+    if should_try_mux(options) {
+        match try_run_rpc_via_mux_with_deadline(
+            options,
+            opcode,
+            req_json,
+            deadline_ns,
+            warm_cap_ms,
+            cold_cap_ms,
+        ) {
+            .Ok { payload, warm, mux_hit: _, elapsed_ms } => {
+                return .Ok { payload, warm, elapsed_ms }
+            }
+            .RpcErr { code, dispatched: true, message } => {
+                return .PostDispatchErr { code, message }
+            }
+            .RpcErr { code, dispatched: false, message } => {
+                return .PreDispatchErr { code, message }
+            }
+            .NotRunning => (),
+        }
+    }
+    let direct_opts = options.clone()
+    let tunnel_opt: Option<hydraulics.adb.SshPeerTunnel> = if !direct_opts.peer.is_empty() && direct_opts.peer_adb_port == 0 {
+        let cancelled_by: Option<std.sys.Signal> = .None
+        match hydraulics.adb.SshPeerTunnel.open_with_signals_until(
+            direct_opts.peer,
+            sig_watcher_opt,
+            mut cancelled_by,
+            deadline_ns,
+        ) {
+            .Ok(t) => {
+                direct_opts.peer_adb_port = t.port
+                .Some(move t)
+            }
+            .Err(msg) => {
+                let code = if std.sys.Clock.now() >= deadline_ns { "timeout" } else { "daemon_unavailable" }
+                return .PreDispatchErr { code, message: msg }
+            }
+        }
+    } else {
+        .None
+    }
+    defer close_mux_fallback_tunnel(move tunnel_opt)
+    ensure_and_run_hyd1_rpc_until(direct_opts, opcode, req_json, deadline_ns)
+}
+
+/// Emits a best-effort, non-blocking `timeline_event` IPC notification (50 ms budget)
+/// to a matching live mirror session when `--record-ring` may be active.
+priv fn emit_best_effort_timeline_event(
+    options: hydraulics.core.Options,
+    event: str,
+    detail: str,
+) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+} {
+    let sessions_dir = resolve_sessions_dir()
+    let live = match try hydraulics.client.list_live_sessions(
+        sessions_dir,
+        { pid => is_pid_alive(pid) },
+    ) {
+        .Ok(s) => s
+        .Err(_) => return,
+    }
+    if live.is_empty() {
+        return
+    }
+    let want_serial = options.serial.clone().unwrap_or("")
+    let target_opt: Option<hydraulics.client.SessionRecord> = .None
+    let peer_matches: u64 = 0
+    for rec in live {
+        if rec.peer != options.peer {
+            continue
+        }
+        if !want_serial.is_empty() {
+            if rec.serial == want_serial {
+                target_opt = .Some(rec.clone())
+                break
+            }
+        } else {
+            peer_matches += 1
+            if peer_matches == 1 {
+                target_opt = .Some(rec.clone())
+            } else {
+                target_opt = .None
+            }
+        }
+    }
+    let .Some(target) = target_opt else {
+        return
+    }
+    let sock_path = match try hydraulics.client.session_socket_path(sessions_dir, target.serial, target.pid) {
+        .Ok(p) => p
+        .Err(_) => return,
+    }
+    let conn = match try hydraulics.media.native.PrivateUnixConn.connect(sock_path, 50) {
+        .Ok(c) => c
+        .Err(_) => return,
+    }
+    defer conn.close()
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_str("op", "timeline_event")
+    w.field_str("event", event)
+    w.field_str("detail", redact_embedded_urls(detail))
+    w.end_object()
+    let line = "${w.finish()}\n"
+    let _ = conn.send_all(std.bytes.of_str(line).view_of(), 50)
+}
+
 priv fn fetch_compact_ui_tree_for_shot(
     options: hydraulics.core.Options,
     sig_watcher_opt: Option<std.sys.SignalWatcher>,
@@ -3966,6 +4620,7 @@ priv struct MirrorShotTarget {
     format: str
     display_w: u32
     display_h: u32
+    max_size: u16
     crop_set: bool
     crop_x: u32
     crop_y: u32
@@ -4128,7 +4783,7 @@ priv fn try_mirror_shot_ipc(
     if frame_w == 0 || frame_h == 0 {
         return .None
     }
-    let (img_w, img_h, eff_sw, eff_sh) = if target.crop_set {
+    let (base_w, base_h, eff_sw, eff_sh) = if target.crop_set {
         if target.display_w > 0 && target.display_h > 0
             && (frame_w != target.display_w || frame_h != target.display_h)
         {
@@ -4146,6 +4801,7 @@ priv fn try_mirror_shot_ipc(
         let sh = if src_h > 0 { src_h } else { frame_h }
         (frame_w, frame_h, sw, sh)
     }
+    let (img_w, img_h) = compute_scaled_dims(base_w, base_h, target.max_size)
     let anns = hydraulics.core.plan_som_layout(elements, eff_sw, eff_sh, img_w, img_h)
 
     let w = std.json.Writer.with_capacity(256 + anns.len() * 88)
@@ -4153,6 +4809,9 @@ priv fn try_mirror_shot_ipc(
     w.field_str("op", "snapshot")
     w.field_str("path", target.out_path)
     w.field_str("format", target.format)
+    if target.max_size > 0 {
+        w.field_u64("max_size", target.max_size.to_u64())
+    }
     if target.crop_set {
         w.key("crop")
         w.begin_array()
@@ -4492,9 +5151,8 @@ pub fn run_rpc_shot(
         options.rpc_out_path.clone()
     }
 
-    // Fast mirrored-session path for annotated PNG/JPEG without scaling or visual diff.
+    // Fast mirrored-session path for annotated PNG/JPEG (supporting --max-size via C11 downscale).
     if options.rpc_shot_annotate
-        && options.max_size == 0
         && options.rpc_shot_diff_path.is_empty()
         && options.display_id == 0
         && (out_fmt == "png" || out_fmt == "jpeg")
@@ -4508,6 +5166,7 @@ pub fn run_rpc_shot(
                 format: out_fmt.clone()
                 display_w
                 display_h
+                max_size: options.max_size
                 crop_set
                 crop_x
                 crop_y
@@ -5265,6 +5924,994 @@ pub fn run_rpc_device_info(
         .Err(msg) => return emit_rpc_error(options.json_output, "io_error", .PostDispatch, msg),
     }
     if write_out_line(json) { 0 } else { 1 }
+}
+
+/// Builds the `HYD1_RPC_LOGCAT` (19) JSON request payload.
+pub fn build_rpc_logcat_json(options: hydraulics.core.Options) -> str {
+    let w = std.json.Writer.with_capacity(224)
+    w.begin_object()
+    if !options.rpc_logcat_package.is_empty() { w.field_str("package", options.rpc_logcat_package) }
+    if options.rpc_logcat_pid > 0 { w.field_u64("pid", options.rpc_logcat_pid.to_u64()) }
+    if !options.rpc_logcat_tag.is_empty() { w.field_str("tag", options.rpc_logcat_tag) }
+    if !options.rpc_logcat_level.is_empty() { w.field_str("level", options.rpc_logcat_level) }
+    w.field_str("buffer", options.rpc_logcat_buffer)
+    w.field_u64("lines", options.rpc_logcat_lines.to_u64())
+    w.field_u64("max_bytes", options.rpc_logcat_max_bytes.to_u64())
+    if options.rpc_logcat_since_ms_set { w.field_u64("since_ms", options.rpc_logcat_since_ms) }
+    w.field_u64("timeout_ms", options.rpc_logcat_timeout_ms.to_u64())
+    w.end_object()
+    w.finish()
+}
+
+/// Implements `hydraulics logcat` (read-only; permitted with `--no-control`).
+pub fn run_rpc_logcat(
+    options: hydraulics.core.Options,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
+) -> u8 needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+} {
+    let req = build_rpc_logcat_json(options)
+    let warm_ns = compute_bounded_rpc_timeout_ns(options.rpc_logcat_timeout_ms, false)
+    let cold_ns = compute_bounded_rpc_timeout_ns(options.rpc_logcat_timeout_ms, true)
+    let (resp_bytes, _warm_hit, _elapsed_ms) = match run_rpc_with_mux_or_direct(
+        options,
+        hydraulics.proto.HYD1_RPC_LOGCAT,
+        req,
+        warm_ns,
+        cold_ns,
+        sig_watcher_opt,
+    ) {
+        .Ok { payload, warm, elapsed_ms } => (payload, warm, elapsed_ms)
+        .PreDispatchErr { code, message } => {
+            return emit_rpc_error(options.json_output, code, .PreDispatch, message)
+        }
+        .PostDispatchErr { code, message } => {
+            return emit_rpc_error(options.json_output, code, .PostDispatch, message)
+        }
+    }
+    let (ok_val, _code_val, json) = match validate_strict_rpc_result_json(resp_bytes.view_of()) {
+        .Ok(t) => t
+        .Err(msg) => return emit_rpc_error(options.json_output, "io_error", .PostDispatch, msg),
+    }
+    if options.json_output {
+        return if write_out_line(json) && ok_val { 0 } else { 1 }
+    }
+    if !ok_val {
+        let _ = write_out_line(json)
+        return 1
+    }
+    let bytes = std.bytes.of_str(json)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let printed_lines = false
+    loop {
+        let fo = c.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = fo else { break }
+        if f.key_eq("lines") {
+            let k = f.value.kind() catch { std.json.Bad { .. } => break }
+            if k is .Array {
+                loop {
+                    let eo = f.value.next_elem() catch { std.json.Bad { .. } => break }
+                    let .Some(ec) = eo else { break }
+                    if (try ec.as_str()) is .Ok(line) {
+                        if !write_out_line(line) { return 1 }
+                        printed_lines = true
+                    }
+                }
+            }
+        } else if f.key_eq("text") {
+            if (try f.value.as_str()) is .Ok(txt) {
+                if !txt.is_empty() && !write_out_line(txt) { return 1 }
+            printed_lines = true
+        }
+        } else {
+            f.value.skip_value() catch { std.json.Bad { .. } => break }
+        }
+    }
+    if !printed_lines {
+        return if write_out_line(json) { 0 } else { 1 }
+    }
+    0
+}
+
+/// Builds the `HYD1_RPC_APP_STATE` (20) JSON request payload.
+pub fn build_rpc_app_state_json(options: hydraulics.core.Options) -> str {
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    if !options.rpc_app_state_package.is_empty() { w.field_str("package", options.rpc_app_state_package) }
+    w.field_bool("include_gfxinfo", options.rpc_app_state_gfxinfo)
+    w.field_bool("include_notifications", options.rpc_app_state_notifications)
+    w.field_u64("timeout_ms", options.rpc_app_state_timeout_ms.to_u64())
+    w.end_object()
+    w.finish()
+}
+
+/// Implements `hydraulics app-state` (read-only; permitted with `--no-control`).
+pub fn run_rpc_app_state(
+    options: hydraulics.core.Options,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
+) -> u8 needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+} {
+    let req = build_rpc_app_state_json(options)
+    let warm_ns = compute_bounded_rpc_timeout_ns(options.rpc_app_state_timeout_ms, false)
+    let cold_ns = compute_bounded_rpc_timeout_ns(options.rpc_app_state_timeout_ms, true)
+    let (resp_bytes, _warm_hit, _elapsed_ms) = match run_rpc_with_mux_or_direct(
+        options,
+        hydraulics.proto.HYD1_RPC_APP_STATE,
+        req,
+        warm_ns,
+        cold_ns,
+        sig_watcher_opt,
+    ) {
+        .Ok { payload, warm, elapsed_ms } => (payload, warm, elapsed_ms)
+        .PreDispatchErr { code, message } => {
+            return emit_rpc_error(options.json_output, code, .PreDispatch, message)
+        }
+        .PostDispatchErr { code, message } => {
+            return emit_rpc_error(options.json_output, code, .PostDispatch, message)
+        }
+    }
+    let (ok_val, _code_val, json) = match validate_strict_rpc_result_json(resp_bytes.view_of()) {
+        .Ok(t) => t
+        .Err(msg) => return emit_rpc_error(options.json_output, "io_error", .PostDispatch, msg),
+    }
+    if !write_out_line(json) {
+        return 1
+    }
+    if ok_val { 0 } else { 1 }
+}
+
+priv struct ReplayStepRecord {
+    index: u64
+    op: str
+    ok: bool
+    elapsed_ms: u64
+    dispatched: bool
+    healed: bool
+}
+
+priv struct ReplayErrorCapture {
+    error_ui_raw: Option<str>
+    error_shot_b64: Option<str>
+}
+
+const REPLAY_CAPTURE_CAP_MS: u64 = 3_000
+
+/// Computes the single monotonic absolute deadline for `run_rpc_replay`, covering
+/// `timeout_ms` plus the cold/startup allowance (`DAEMON_AGENT_COLD_RPC_TIMEOUT_NS`).
+pub fn compute_replay_deadline_ns(start_ns: u64, timeout_ms: u32) -> u64 {
+    start_ns.saturating_add(compute_bounded_rpc_timeout_ns(timeout_ms, true))
+}
+
+/// Computes the bounded timeout (ns) for one `--capture-on-error` diagnostic RPC,
+/// capped at `min(remaining_ms, 3_000 ms)` (or `0` when the replay deadline expired).
+pub fn replay_capture_budget_ns(deadline_ns: u64, now_ns: u64) -> u64 {
+    if now_ns >= deadline_ns {
+        return 0
+    }
+    let rem_ms = (deadline_ns - now_ns) / 1_000_000
+    if rem_ms == 0 {
+        return 0
+    }
+    std.num.min(rem_ms, REPLAY_CAPTURE_CAP_MS).saturating_mul(1_000_000)
+}
+
+priv fn replay_remaining_ms(deadline_ns: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns {
+        0
+    } else {
+        (deadline_ns - now) / 1_000_000
+    }
+}
+
+/// Parses `(ok, dispatched, code, error)` from a replay step RPC JSON payload.
+/// Uses Android's exact `"dispatched"` field on both success and failure replies;
+/// falls back to `is_mutating` only when a legacy reply omits `"dispatched"`.
+pub fn replay_step_rpc_outcome(raw_bytes: [u8], is_mutating: bool) -> (bool, bool, str, str) {
+    match validate_strict_rpc_result_json(raw_bytes) {
+        .Err(msg) => (false, is_mutating, "io_error", msg)
+        .Ok((ok_val, code_val, json)) => {
+            let dispatched = is_mutating
+            let err_msg = if ok_val { "" } else { "step failed" }
+            let bytes = std.bytes.of_str(json)
+            let c = std.json.Cursor.new(bytes.view_of())
+            loop {
+                let fo = c.next_field() catch { std.json.Bad { .. } => break }
+                let .Some(f) = fo else { break }
+                if f.key_eq("dispatched") {
+                    dispatched = f.value.as_bool() catch { std.json.Bad { .. } => is_mutating }
+                } else if !ok_val && f.key_eq("error") {
+                    err_msg = f.value.as_str() catch { std.json.Bad { .. } => "step failed" }
+                } else {
+                    f.value.skip_value() catch { std.json.Bad { .. } => break }
+                }
+            }
+            if ok_val {
+                (true, dispatched, "", "")
+            } else {
+                (false, dispatched, code_val, err_msg)
+            }
+        }
+    }
+}
+
+priv fn build_flow_step_rpc(
+    step: hydraulics.core.SemanticFlowStep,
+    display_id: u32,
+) -> (u16, str) {
+    let w = std.json.Writer.with_capacity(192)
+    match step.op {
+        .Tap => {
+            w.begin_object()
+            w.field_str("action", "tap")
+            w.field_u64("display_id", display_id.to_u64())
+            if step.selector is .Some(sel) { hydraulics.core.write_flow_selector_json(mut w, sel) }
+            w.end_object()
+            (hydraulics.proto.HYD1_RPC_SEMANTIC_ACTION, w.finish())
+        }
+        .LongPress => {
+            w.begin_object()
+            w.field_str("action", "long_press")
+            w.field_u64("display_id", display_id.to_u64())
+            w.field_u64("duration_ms", step.duration_ms.to_u64())
+            if step.selector is .Some(sel) { hydraulics.core.write_flow_selector_json(mut w, sel) }
+            w.end_object()
+            (hydraulics.proto.HYD1_RPC_SEMANTIC_ACTION, w.finish())
+        }
+        .Fill => {
+            w.begin_object()
+            w.field_str("action", "fill")
+            w.field_u64("display_id", display_id.to_u64())
+            w.field_str("value", step.value.clone().unwrap_or(""))
+            w.field_bool("clear", step.clear)
+            if step.selector is .Some(sel) { hydraulics.core.write_flow_selector_json(mut w, sel) }
+            w.end_object()
+            (hydraulics.proto.HYD1_RPC_SEMANTIC_ACTION, w.finish())
+        }
+        .ScrollTo => {
+            w.begin_object()
+            w.field_str("action", "scroll_to")
+            w.field_u64("display_id", display_id.to_u64())
+            w.field_str("direction", step.direction)
+            w.field_u64("max_scrolls", step.max_scrolls.to_u64())
+            if step.selector is .Some(sel) { hydraulics.core.write_flow_selector_json(mut w, sel) }
+            w.end_object()
+            (hydraulics.proto.HYD1_RPC_SEMANTIC_ACTION, w.finish())
+        }
+        .Key => {
+            w.begin_object()
+            w.field_str("kind", "key")
+            w.field_u64("keycode", step.keycode.to_u64())
+            w.field_u64("display_id", display_id.to_u64())
+            w.end_object()
+            (hydraulics.proto.HYD1_RPC_INPUT, w.finish())
+        }
+        .Open => {
+            (hydraulics.proto.HYD1_RPC_OPEN_URL, build_rpc_open_url_json(step.url, display_id))
+        }
+        .Launch => {
+            (hydraulics.proto.HYD1_RPC_LAUNCH_APP, build_rpc_launch_app_json(step.package, step.force_stop, display_id))
+        }
+        .WaitFor => {
+            w.begin_object()
+            w.field_str("mode", "for")
+            w.field_str("condition", step.condition)
+            w.field_u64("display_id", display_id.to_u64())
+            w.field_u64("timeout_ms", step.timeout_ms.to_u64())
+            if !step.activity.is_empty() { w.field_str("activity", step.activity) }
+            if step.selector is .Some(sel) { hydraulics.core.write_flow_selector_json(mut w, sel) }
+            w.end_object()
+            (hydraulics.proto.HYD1_RPC_WAIT, w.finish())
+        }
+        .WaitIdle => {
+            w.begin_object()
+            w.field_str("mode", "idle")
+            w.field_u64("display_id", display_id.to_u64())
+            w.field_u64("quiet_ms", step.quiet_ms.to_u64())
+            w.field_u64("timeout_ms", step.timeout_ms.to_u64())
+            w.end_object()
+            (hydraulics.proto.HYD1_RPC_WAIT, w.finish())
+        }
+        .WaitChange => {
+            w.begin_object()
+            w.field_str("mode", "change")
+            w.field_u64("display_id", display_id.to_u64())
+            w.field_u64("timeout_ms", step.timeout_ms.to_u64())
+            w.end_object()
+            (hydraulics.proto.HYD1_RPC_WAIT, w.finish())
+        }
+        .AssertPresent => {
+            w.begin_object()
+            w.field_str("mode", "for")
+            w.field_str("condition", "present")
+            w.field_u64("display_id", display_id.to_u64())
+            w.field_u64("timeout_ms", step.timeout_ms.to_u64())
+            if step.selector is .Some(sel) { hydraulics.core.write_flow_selector_json(mut w, sel) }
+            w.end_object()
+            (hydraulics.proto.HYD1_RPC_WAIT, w.finish())
+        }
+        .AssertGone => {
+            w.begin_object()
+            w.field_str("mode", "for")
+            w.field_str("condition", "gone")
+            w.field_u64("display_id", display_id.to_u64())
+            w.field_u64("timeout_ms", step.timeout_ms.to_u64())
+            if step.selector is .Some(sel) { hydraulics.core.write_flow_selector_json(mut w, sel) }
+            w.end_object()
+            (hydraulics.proto.HYD1_RPC_WAIT, w.finish())
+        }
+    }
+}
+
+/// Parses `(width, height)` for `requested_display_id` from Android's `HYD1_RPC_DEVICE_INFO`
+/// JSON response. Selects the matching entry inside `displays[]` (defaulting to `id == 0` or
+/// the first valid entry only when `requested_display_id == 0`). Falls back to top-level
+/// `display_w`/`width` and `display_h`/`height` only when `displays[]` is absent.
+pub fn parse_device_info_display_dims(raw_json: str, requested_display_id: u32) -> Option<(u32, u32)> {
+    let bytes = std.bytes.of_str(raw_json)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let kind = c.kind() catch { std.json.Bad { .. } => return .None }
+    if !(kind is .Object) {
+        return .None
+    }
+    let saw_displays = false
+    let exact_match: Option<(u32, u32)> = .None
+    let zero_match: Option<(u32, u32)> = .None
+    let first_valid: Option<(u32, u32)> = .None
+    let top_w: u64 = 0
+    let top_h: u64 = 0
+    loop {
+        let fo = c.next_field() catch { std.json.Bad { .. } => return .None }
+        let .Some(f) = fo else { break }
+        if f.key_eq("displays") {
+            let dk = f.value.kind() catch { std.json.Bad { .. } => return .None }
+            if !(dk is .Array) {
+                return .None
+            }
+            saw_displays = true
+            loop {
+                let eo = f.value.next_elem() catch { std.json.Bad { .. } => return .None }
+                let .Some(ec) = eo else { break }
+                let ek = ec.kind() catch { std.json.Bad { .. } => return .None }
+                if !(ek is .Object) {
+                    ec.skip_value() catch { std.json.Bad { .. } => return .None }
+                    continue
+                }
+                let has_id = false
+                let did: u64 = 0
+                let dw: u64 = 0
+                let dh: u64 = 0
+                loop {
+                    let dfo = ec.next_field() catch { std.json.Bad { .. } => return .None }
+                    let .Some(df) = dfo else { break }
+                    if df.key_eq("id") {
+                        if (try df.value.as_u64()) is .Ok(v) {
+                            did = v
+                            has_id = true
+                        }
+                    } else if df.key_eq("width") {
+                        dw = df.value.as_u64() catch { std.json.Bad { .. } => 0 }
+                    } else if df.key_eq("height") {
+                        dh = df.value.as_u64() catch { std.json.Bad { .. } => 0 }
+                    } else {
+                        df.value.skip_value() catch { std.json.Bad { .. } => return .None }
+                    }
+                }
+                if dw > 0 && dh > 0 && dw <= 16_384 && dh <= 16_384 {
+                    let dims = (dw.to_u32(), dh.to_u32())
+                    if first_valid is .None {
+                        first_valid = .Some(dims)
+                    }
+                    if has_id && did == 0 && zero_match is .None {
+                        zero_match = .Some(dims)
+                    }
+                    if has_id && did == requested_display_id.to_u64() && exact_match is .None {
+                        exact_match = .Some(dims)
+                    }
+                }
+            }
+        } else if f.key_eq("display_w") || f.key_eq("width") {
+            top_w = f.value.as_u64() catch { std.json.Bad { .. } => 0 }
+        } else if f.key_eq("display_h") || f.key_eq("height") {
+            top_h = f.value.as_u64() catch { std.json.Bad { .. } => 0 }
+        } else {
+            f.value.skip_value() catch { std.json.Bad { .. } => return .None }
+        }
+    }
+    if saw_displays {
+        if exact_match is .Some(dims) {
+            return .Some(dims)
+        }
+        if requested_display_id == 0 {
+            if zero_match is .Some(dims) {
+                return .Some(dims)
+            }
+            return first_valid
+        }
+        return .None
+    }
+    if top_w > 0 && top_h > 0 && top_w <= 16_384 && top_h <= 16_384 {
+        .Some((top_w.to_u32(), top_h.to_u32()))
+    } else {
+        .None
+    }
+}
+
+priv fn fetch_display_size_for_replay(
+    options: hydraulics.core.Options,
+    deadline_ns: u64,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
+) -> Option<(u32, u32)> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+} {
+    let rem_ms = replay_remaining_ms(deadline_ns)
+    if rem_ms == 0 {
+        return .None
+    }
+    let cap_ns = std.num.min(rem_ms, 5_000).saturating_mul(1_000_000)
+    let call_dl = std.sys.Clock.now().saturating_add(cap_ns)
+    match run_rpc_with_mux_or_direct_until(
+        options,
+        hydraulics.proto.HYD1_RPC_DEVICE_INFO,
+        build_rpc_device_info_json(),
+        std.num.min(deadline_ns, call_dl),
+        5_000,
+        5_000,
+        sig_watcher_opt,
+    ) {
+        .Ok { payload, warm: _, elapsed_ms: _ } => {
+            let json = match validate_rpc_json_payload(payload.view_of()) {
+                .Ok(s) => s
+                .Err(_) => return .None
+            }
+            parse_device_info_display_dims(json, options.display_id)
+        }
+        .PreDispatchErr { .. } | .PostDispatchErr { .. } => .None
+    }
+}
+
+priv fn capture_replay_error_context(
+    options: hydraulics.core.Options,
+    deadline_ns: u64,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
+) -> ReplayErrorCapture needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+} {
+    let ui_raw: Option<str> = .None
+    let shot_b64: Option<str> = .None
+    let ui_budget_ns = replay_capture_budget_ns(deadline_ns, std.sys.Clock.now())
+    if ui_budget_ns == 0 {
+        return ReplayErrorCapture { error_ui_raw: .None, error_shot_b64: .None }
+    }
+    let ui_req = build_rpc_ui_tree_json_ex(UiTreeRpcArgs {
+        display_id: options.display_id
+        max_depth: 32
+        max_nodes: 500
+        include_invisible: false
+        compact: true
+    })
+    let ui_dl = std.num.min(deadline_ns, std.sys.Clock.now().saturating_add(ui_budget_ns))
+    match run_rpc_with_mux_or_direct_until(
+        options,
+        hydraulics.proto.HYD1_RPC_UI_TREE,
+        ui_req,
+        ui_dl,
+        REPLAY_CAPTURE_CAP_MS,
+        REPLAY_CAPTURE_CAP_MS,
+        sig_watcher_opt,
+    ) {
+        .Ok { payload, warm: _, elapsed_ms: _ } => {
+            if validate_rpc_json_payload(payload.view_of()) is .Ok(ujson) {
+                ui_raw = .Some(ujson)
+            }
+        }
+        .PreDispatchErr { .. } | .PostDispatchErr { .. } => ()
+    }
+    let shot_budget_ns = replay_capture_budget_ns(deadline_ns, std.sys.Clock.now())
+    if shot_budget_ns == 0 {
+        return ReplayErrorCapture { error_ui_raw: ui_raw, error_shot_b64: .None }
+    }
+    let shot_req = build_rpc_snapshot_json(options.display_id, "jpeg", 80, 720)
+    let shot_dl = std.num.min(deadline_ns, std.sys.Clock.now().saturating_add(shot_budget_ns))
+    match run_rpc_with_mux_or_direct_until(
+        options,
+        hydraulics.proto.HYD1_RPC_SNAPSHOT,
+        shot_req,
+        shot_dl,
+        REPLAY_CAPTURE_CAP_MS,
+        REPLAY_CAPTURE_CAP_MS,
+        sig_watcher_opt,
+    ) {
+        .Ok { payload, warm: _, elapsed_ms: _ } => {
+            if parse_snapshot_response(payload.view_of()) is .Ok(parsed) {
+                shot_b64 = .Some(std.enc.base64_str(parsed.image_bytes.view_of(), .Standard))
+            }
+        }
+        .PreDispatchErr { .. } | .PostDispatchErr { .. } => ()
+    }
+    ReplayErrorCapture { error_ui_raw: ui_raw, error_shot_b64: shot_b64 }
+}
+
+priv fn round_ratio_to_coord(ratio: f64, dim: u32) -> i32 {
+    if dim <= 1 {
+        return 0
+    }
+    let scaled = ratio * dim.to_f64() + 0.5
+    let rounded = scaled.to_i64()
+    std.num.clamp(rounded, 0, (dim - 1).to_i64()).to_i32()
+}
+
+priv fn emit_replay_result(
+    json_output: bool,
+    ok: bool,
+    flow_name: str,
+    steps_total: u64,
+    steps_completed: u64,
+    failed_step: Option<u64>,
+    code: str,
+    error_msg: str,
+    dispatched: bool,
+    elapsed_ms: u64,
+    steps: [ReplayStepRecord],
+    capture: ReplayErrorCapture,
+) -> u8 needs { std.sys.Stdio } {
+    if !json_output {
+        if ok {
+            return if write_out_line("replay '$flow_name' ok ($steps_completed/$steps_total steps, ${elapsed_ms}ms)") { 0 } else { 1 }
+        }
+        let fail_idx = match failed_step { .Some(i) => " step=$i", .None => "" }
+        let safe_err = redact_url_for_log(error_msg)
+        std.sys.Stdio.eprintln("[hydraulics] error: replay '$flow_name' failed$fail_idx ($code, dispatched=$dispatched): $safe_err")
+        return 1
+    }
+    let w = std.json.Writer.with_capacity(512 + steps.len() * 80)
+    w.begin_object()
+    w.field_bool("ok", ok)
+    w.field_str("flow", flow_name)
+    w.field_u64("steps_total", steps_total)
+    w.field_u64("steps_completed", steps_completed)
+    if failed_step is .Some(fi) { w.field_u64("failed_step", fi) }
+    if !ok {
+        w.field_str("code", if code.is_empty() { "rpc_failed" } else { code })
+        w.field_str("error", redact_url_for_log(error_msg))
+    }
+    w.field_bool("dispatched", dispatched)
+    w.field_u64("elapsed_ms", elapsed_ms)
+    w.key("steps")
+    w.begin_array()
+    for st in steps {
+        w.begin_object()
+        w.field_u64("index", st.index)
+        w.field_str("op", st.op)
+        w.field_bool("ok", st.ok)
+        w.field_u64("elapsed_ms", st.elapsed_ms)
+        w.field_bool("dispatched", st.dispatched)
+        w.field_bool("healed", st.healed)
+        w.end_object()
+    }
+    w.end_array()
+    if capture.error_ui_raw is .Some(ujson) {
+        w.field_raw("error_ui", ujson) catch {
+            std.json.Bad { .. } => std.sys.Stdio.eprintln("[hydraulics] warn: skipped malformed error_ui JSON"),
+        }
+    }
+    if capture.error_shot_b64 is .Some(b64) {
+        w.field_str("error_shot_b64", b64)
+    }
+    w.end_object()
+    if !write_out_line(w.finish()) {
+        return 1
+    }
+    if ok { 0 } else { 1 }
+}
+
+/// Implements `hydraulics replay (--file <path> | --flow <json>)` with single-round-trip
+/// `HYD1_RPC_BATCH` compilation, fail-closed semantics, optional `fallback_ratio` healing on
+/// pre-dispatch `not_found`, and `--capture-on-error` diagnostics.
+pub fn run_rpc_replay(
+    options: hydraulics.core.Options,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
+) -> u8 needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+} {
+    let raw_flow = if !options.rpc_replay_file.is_empty() {
+        std.sys.Fs.read_text(options.rpc_replay_file) catch {
+            std.sys.IoError { kind, path: ep } => return emit_rpc_error(
+                options.json_output,
+                "io_error",
+                .PreDispatch,
+                "failed reading flow file '$ep': ${kind.message()}",
+            ),
+            std.Malformed { .. } => return emit_rpc_error_exit(
+                options.json_output,
+                "invalid_config",
+                .PreDispatch,
+                "flow file '${options.rpc_replay_file}' is not valid UTF-8",
+                2,
+            ),
+        }
+    } else {
+        options.rpc_replay_flow.clone()
+    }
+    let flow = match hydraulics.core.parse_semantic_flow_json(raw_flow) {
+        .Ok(f) => f
+        .Err(msg) => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, msg, 2),
+    }
+    if options.no_control && hydraulics.core.flow_has_mutations(flow) {
+        return emit_rpc_error(
+            options.json_output,
+            "control_disabled",
+            .PreDispatch,
+            "--no-control cannot be combined with mutating flow '${flow.name}'",
+        )
+    }
+    let t0_ns = std.sys.Clock.now()
+    let replay_deadline_ns = compute_replay_deadline_ns(t0_ns, options.rpc_replay_timeout_ms)
+    let total_steps = flow.steps.len()
+
+    // Single round-trip fast path via HYD1_RPC_BATCH when eligible.
+    if hydraulics.core.flow_is_batch_eligible_with_options(flow, options.rpc_replay_no_fallback_coords) {
+        let compiled = match hydraulics.core.compile_flow_to_batch_steps_json(flow) {
+            .Ok(s) => s
+            .Err(msg) => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, msg, 2),
+        }
+        let req = match build_rpc_batch_json(
+            options.display_id,
+            options.rpc_replay_timeout_ms,
+            options.rpc_replay_capture_on_error,
+            compiled,
+        ) {
+            .Ok(s) => s
+            .Err(msg) => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, msg, 2),
+        }
+        let batch_rem_ms = replay_remaining_ms(replay_deadline_ns)
+        let warm_cap_ms = std.num.min(
+            compute_bounded_rpc_timeout_ns(options.rpc_replay_timeout_ms, false) / 1_000_000,
+            batch_rem_ms,
+        )
+        let cold_cap_ms = batch_rem_ms
+        let (resp_bytes, _warm_hit, _batch_elapsed_ms) = match run_rpc_with_mux_or_direct_until(
+            options,
+            hydraulics.proto.HYD1_RPC_BATCH,
+            req,
+            replay_deadline_ns,
+            warm_cap_ms,
+            cold_cap_ms,
+            sig_watcher_opt,
+        ) {
+            .Ok { payload, warm, elapsed_ms } => (payload, warm, elapsed_ms)
+            .PreDispatchErr { code, message } => {
+                let elapsed = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
+                return emit_replay_result(
+                    options.json_output, false, flow.name, total_steps, 0, .Some(0),
+                    code, message, false, elapsed, [],
+                    ReplayErrorCapture { error_ui_raw: .None, error_shot_b64: .None },
+                )
+            }
+            .PostDispatchErr { code, message } => {
+                emit_best_effort_timeline_event(
+                    options,
+                    "replay_batch",
+                    "err $code dispatched=true 0/$total_steps",
+                )
+                let cap = if options.rpc_replay_capture_on_error {
+                    capture_replay_error_context(options, replay_deadline_ns, sig_watcher_opt)
+                } else {
+                    ReplayErrorCapture { error_ui_raw: .None, error_shot_b64: .None }
+                }
+                let elapsed = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
+                return emit_replay_result(
+                    options.json_output, false, flow.name, total_steps, 0, .Some(0),
+                    code, message, true, elapsed, [], cap,
+                )
+            }
+        }
+        let (ok_val, code_val, json) = match validate_strict_rpc_result_json(resp_bytes.view_of()) {
+            .Ok(t) => t
+            .Err(msg) => {
+                emit_best_effort_timeline_event(
+                    options,
+                    "replay_batch",
+                    "err io_error dispatched=true 0/$total_steps",
+                )
+                let elapsed = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
+                return emit_replay_result(
+                    options.json_output, false, flow.name, total_steps, 0, .Some(0),
+                    "io_error", msg, true, elapsed, [],
+                    ReplayErrorCapture { error_ui_raw: .None, error_shot_b64: .None },
+                )
+            }
+        }
+        let records: Vec<ReplayStepRecord> = []
+        let completed: u64 = 0
+        let failed_step_opt: Option<u64> = .None
+        let err_msg = ""
+        let dispatched_any = false
+        let err_ui_raw: Option<str> = .None
+        let err_shot_b64: Option<str> = .None
+        let bytes = std.bytes.of_str(json)
+        let c = std.json.Cursor.new(bytes.view_of())
+        loop {
+            let fo = c.next_field() catch { std.json.Bad { .. } => break }
+            let .Some(f) = fo else { break }
+            if f.key_eq("dispatched") {
+                dispatched_any = f.value.as_bool() catch { std.json.Bad { .. } => dispatched_any }
+            } else if f.key_eq("error") {
+                err_msg = f.value.as_str() catch { std.json.Bad { .. } => "batch step error" }
+            } else if f.key_eq("failed_step") || f.key_eq("failed_index") {
+                if (try f.value.as_u64()) is .Ok(fi) {
+                    failed_step_opt = .Some(fi)
+                }
+            } else if f.key_eq("steps") {
+                let sk = f.value.kind() catch { std.json.Bad { .. } => continue }
+                if sk is .Array {
+                    let sidx: u64 = 0
+                    loop {
+                        let eo = f.value.next_elem() catch { std.json.Bad { .. } => break }
+                        let .Some(ec) = eo else { break }
+                        let s_ok = false
+                        let s_ms: u64 = 0
+                        let s_disp = false
+                        let s_op = if sidx < total_steps { flow.steps[sidx].op.to_name() } else { "unknown" }
+                        loop {
+                            let sfo = ec.next_field() catch { std.json.Bad { .. } => break }
+                            let .Some(sf) = sfo else { break }
+                            if sf.key_eq("ok") {
+                                s_ok = sf.value.as_bool() catch { std.json.Bad { .. } => false }
+                            } else if sf.key_eq("elapsed_ms") {
+                                s_ms = sf.value.as_u64() catch { std.json.Bad { .. } => 0 }
+                            } else if sf.key_eq("dispatched") {
+                                s_disp = sf.value.as_bool() catch { std.json.Bad { .. } => false }
+                            } else {
+                                sf.value.skip_value() catch { std.json.Bad { .. } => break }
+                            }
+                        }
+                        if s_ok { completed += 1 }
+                        if s_disp { dispatched_any = true }
+                        records.push(ReplayStepRecord {
+                            index: sidx
+                            op: s_op
+                            ok: s_ok
+                            elapsed_ms: s_ms
+                            dispatched: s_disp
+                            healed: false
+                        })
+                        sidx += 1
+                    }
+                }
+            } else if f.key_eq("error_ui") {
+                if (try f.value.raw()) is .Ok(rb) {
+                    if (try std.text.from_utf8_slice(rb)) is .Ok(rs) {
+                        err_ui_raw = .Some(rs)
+                    }
+                }
+            } else if f.key_eq("error_shot_b64") {
+                if (try f.value.as_str()) is .Ok(bs) {
+                    err_shot_b64 = .Some(bs)
+                }
+            } else {
+                f.value.skip_value() catch { std.json.Bad { .. } => break }
+            }
+        }
+        if ok_val && completed == 0 && records.is_empty() {
+            completed = total_steps
+        }
+        emit_best_effort_timeline_event(
+            options,
+            "replay_batch",
+            if ok_val { "ok $completed/$total_steps" } else { "err $code_val $completed/$total_steps" },
+        )
+        let cap = if !ok_val && options.rpc_replay_capture_on_error && err_ui_raw is .None && err_shot_b64 is .None {
+            capture_replay_error_context(options, replay_deadline_ns, sig_watcher_opt)
+        } else {
+            ReplayErrorCapture { error_ui_raw: err_ui_raw, error_shot_b64: err_shot_b64 }
+        }
+        let elapsed = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
+        return emit_replay_result(
+            options.json_output, ok_val, flow.name, total_steps, completed,
+            failed_step_opt, code_val, err_msg, dispatched_any, elapsed, records.view_of(), cap,
+        )
+    }
+
+    // Step-by-step execution (supports >32 steps and fallback_ratio self-healing).
+    let records: Vec<ReplayStepRecord> = []
+    let completed: u64 = 0
+    let any_dispatched = false
+    let display_size_opt: Option<(u32, u32)> = .None
+    for i in 0..total_steps {
+        let step = flow.steps[i]
+        let step_t0 = std.sys.Clock.now()
+        let rem_ms = replay_remaining_ms(replay_deadline_ns)
+        if rem_ms == 0 {
+            records.push(ReplayStepRecord {
+                index: i, op: step.op.to_name(), ok: false, elapsed_ms: 0, dispatched: false, healed: false,
+            })
+            let elapsed = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
+            return emit_replay_result(
+                options.json_output, false, flow.name, total_steps, completed, .Some(i),
+                "timeout", "replay deadline expired before step $i", any_dispatched, elapsed, records.view_of(),
+                ReplayErrorCapture { error_ui_raw: .None, error_shot_b64: .None },
+            )
+        }
+        let step_dl = std.num.min(replay_deadline_ns, step_t0.saturating_add(35_000_000_000))
+        let (opcode, req_json) = build_flow_step_rpc(step, options.display_id)
+        let step_ok = false
+        let step_disp = false
+        let step_healed = false
+        let step_code = ""
+        let step_err = ""
+        match run_rpc_with_mux_or_direct_until(
+            options, opcode, req_json, step_dl, 35_000, 35_000, sig_watcher_opt,
+        ) {
+            .Ok { payload, warm: _, elapsed_ms: _ } => {
+                let (ok_r, disp_r, code_r, err_r) = replay_step_rpc_outcome(payload.view_of(), step.op.is_mutating())
+                step_ok = ok_r
+                step_disp = disp_r
+                step_code = code_r
+                step_err = err_r
+            }
+            .PreDispatchErr { code, message } => {
+                step_ok = false
+                step_disp = false
+                step_code = code
+                step_err = message
+            }
+            .PostDispatchErr { code, message } => {
+                step_ok = false
+                step_disp = true
+                step_code = code
+                step_err = message
+            }
+        }
+        any_dispatched = any_dispatched || step_disp
+
+        // Self-healing fallback: strictly ONLY when !no_fallback_coords, step returned
+        // ok=false && dispatched=false && code=="not_found", and op is tap/long_press with fallback_ratio.
+        if !step_ok
+            && !step_disp
+            && step_code == "not_found"
+            && !options.rpc_replay_no_fallback_coords
+            && (step.op is .Tap || step.op is .LongPress)
+        {
+            if step.fallback_ratio is .Some(fr) {
+                if display_size_opt is .None {
+                    display_size_opt = fetch_display_size_for_replay(options, replay_deadline_ns, sig_watcher_opt)
+                }
+                if display_size_opt is .Some((dw, dh)) {
+                    let heal_rem_ms = replay_remaining_ms(replay_deadline_ns)
+                    if heal_rem_ms > 0 {
+                        let hx = round_ratio_to_coord(fr.x, dw)
+                        let hy = round_ratio_to_coord(fr.y, dh)
+                        let hw = std.json.Writer.with_capacity(128)
+                        hw.begin_object()
+                        if step.op is .Tap {
+                            hw.field_str("kind", "tap")
+                            hw.field_u64("x", hx.to_u64())
+                            hw.field_u64("y", hy.to_u64())
+                            hw.field_u64("display_id", options.display_id.to_u64())
+                        } else {
+                            hw.field_str("kind", "swipe")
+                            hw.field_u64("x1", hx.to_u64())
+                            hw.field_u64("y1", hy.to_u64())
+                            hw.field_u64("x2", hx.to_u64())
+                            hw.field_u64("y2", hy.to_u64())
+                            hw.field_u64("duration_ms", step.duration_ms.to_u64())
+                            hw.field_u64("display_id", options.display_id.to_u64())
+                        }
+                        hw.end_object()
+                        let h_dl = std.num.min(replay_deadline_ns, std.sys.Clock.now().saturating_add(10_000_000_000))
+                        match run_rpc_with_mux_or_direct_until(
+                            options,
+                            hydraulics.proto.HYD1_RPC_INPUT,
+                            hw.finish(),
+                            h_dl,
+                            10_000,
+                            10_000,
+                            sig_watcher_opt,
+                        ) {
+                            .Ok { payload, warm: _, elapsed_ms: _ } => {
+                                let (hok, hdisp, hcode, herr) = replay_step_rpc_outcome(payload.view_of(), true)
+                                step_ok = hok
+                                step_disp = hdisp
+                                step_healed = hok
+                                step_code = hcode
+                                step_err = herr
+                            }
+                            .PreDispatchErr { code, message } => {
+                                step_ok = false
+                                step_disp = false
+                                step_code = code
+                                step_err = message
+                            }
+                            .PostDispatchErr { code, message } => {
+                                step_ok = false
+                                step_disp = true
+                                step_code = code
+                                step_err = message
+                            }
+                        }
+                        any_dispatched = any_dispatched || step_disp
+                    }
+                }
+            }
+        }
+
+        let step_ms = std.sys.Clock.now().saturating_sub(step_t0) / 1_000_000
+        emit_best_effort_timeline_event(
+            options,
+            "replay_step",
+            "${if step_ok { "ok" } else { "err" }} i=$i op=${step.op.to_name()}${if step_healed { " healed" } else { "" }}",
+        )
+        records.push(ReplayStepRecord {
+            index: i
+            op: step.op.to_name()
+            ok: step_ok
+            elapsed_ms: step_ms
+            dispatched: step_disp
+            healed: step_healed
+        })
+        if step_ok {
+            completed += 1
+        } else {
+            let cap = if options.rpc_replay_capture_on_error {
+                capture_replay_error_context(options, replay_deadline_ns, sig_watcher_opt)
+            } else {
+                ReplayErrorCapture { error_ui_raw: .None, error_shot_b64: .None }
+            }
+            let elapsed = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
+            return emit_replay_result(
+                options.json_output, false, flow.name, total_steps, completed, .Some(i),
+                step_code, step_err, any_dispatched, elapsed, records.view_of(), cap,
+            )
+        }
+    }
+    let elapsed = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
+    emit_replay_result(
+        options.json_output, true, flow.name, total_steps, completed, .None,
+        "", "", any_dispatched, elapsed, records.view_of(),
+        ReplayErrorCapture { error_ui_raw: .None, error_shot_b64: .None },
+    )
 }
 
 /// Constructs an `AbrController` matching session options.

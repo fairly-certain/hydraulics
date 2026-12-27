@@ -471,15 +471,39 @@ priv fn create_isolated_ctl_dir() -> Result<str, str> needs { std.sys.Fs, std.sy
     }
 }
 
-/// Opens an OpenSSH local port-forward tunnel using the given `ssh_bin`, control directory
-/// env candidates, and optional `SignalWatcher` (polled during bounded SSH waits).
-pub fn SshPeerTunnel.open_with_ssh_bin(
+priv fn ssh_close_budget_ns(deadline_ns: Option<u64>) -> u64 needs { std.sys.Clock } {
+    match deadline_ns {
+        .None => SSH_CLOSE_TIMEOUT_NS
+        .Some(dl) => {
+            let now = std.sys.Clock.now()
+            if now >= dl { 0 } else { std.num.min(SSH_CLOSE_TIMEOUT_NS, dl - now) }
+        }
+    }
+}
+
+priv fn ssh_step_budget_ns(deadline_ns: Option<u64>) -> Result<u64, str> needs { std.sys.Clock } {
+    match deadline_ns {
+        .None => .Ok(SSH_OPEN_TIMEOUT_NS)
+        .Some(dl) => {
+            let now = std.sys.Clock.now()
+            if now >= dl {
+                return .Err("SSH tunnel open timed out before deadline")
+            }
+            .Ok(std.num.min(SSH_OPEN_TIMEOUT_NS, dl - now))
+        }
+    }
+}
+
+/// Opens an OpenSSH local port-forward tunnel using an explicit `ssh_bin` path and
+/// control-dir env values, optionally bounded by an absolute monotonic `deadline_ns`.
+pub fn SshPeerTunnel.open_with_ssh_bin_until(
     peer: str,
     ssh_bin: str,
     xdg_runtime: Option<str>,
     home: Option<str>,
     sig_watcher_opt: Option<std.sys.SignalWatcher>,
     mut cancelled_by: Option<std.sys.Signal>,
+    deadline_ns: Option<u64>,
 ) -> Result<SshPeerTunnel, str> needs {
     std.sys.Fs,
     std.sys.Net,
@@ -490,6 +514,7 @@ pub fn SshPeerTunnel.open_with_ssh_bin(
     if !hydraulics.core.is_valid_ssh_peer(peer) {
         return .Err("invalid SSH peer host: $peer")
     }
+    let _ = ssh_step_budget_ns(deadline_ns)?
     let ctl_dir_opt = select_ssh_control_dir(xdg_runtime, home)
     let usable_ctl_dir: Option<str> = match ctl_dir_opt {
         .Some(dir) => match ensure_private_dir(dir) {
@@ -503,9 +528,13 @@ pub fn SshPeerTunnel.open_with_ssh_bin(
         let last_err = "SSH mux forward failed"
         let started_mux = false
         for _attempt in 0..SSH_PORT_RETRY_LIMIT {
+            let fwd_budget = match ssh_step_budget_ns(deadline_ns) {
+                .Ok(b) => b
+                .Err(msg) => return .Err(msg),
+            }
             let port = allocate_ephemeral_port()?
             let fwd_args = build_ssh_mux_forward_args(peer, port, ctl_dir)
-            match run_ssh_bounded_with_signals(ssh_bin, fwd_args, SSH_OPEN_TIMEOUT_NS, sig_watcher_opt, mut cancelled_by) {
+            match run_ssh_bounded_with_signals(ssh_bin, fwd_args, fwd_budget, sig_watcher_opt, mut cancelled_by) {
                 .Ok((.Code { code: 0 }, _)) => {
                     return .Ok(SshPeerTunnel {
                         peer: peer.clone(),
@@ -523,23 +552,37 @@ pub fn SshPeerTunnel.open_with_ssh_bin(
                 .Err(msg) => {
                     if cancelled_by is .Some(_) {
                         // Compensate in case ssh master accepted the forward right as the signal arrived.
-                        let cancel_args = build_ssh_mux_cancel_args(peer, port, ctl_dir)
-                        let _comp = match run_ssh_bounded_no_sig(ssh_bin, cancel_args, SSH_CLOSE_TIMEOUT_NS) {
-                            .Ok(_) => true
-                            .Err(_) => false
+                        let cb = ssh_close_budget_ns(deadline_ns)
+                        if cb > 0 {
+                            let cancel_args = build_ssh_mux_cancel_args(peer, port, ctl_dir)
+                            let _comp = match run_ssh_bounded_no_sig(ssh_bin, cancel_args, cb) {
+                                .Ok(_) => true
+                                .Err(_) => false
+                            }
                         }
                         return .Err(msg)
                     }
                     last_err = msg
                 }
             }
+            if deadline_ns is .Some(dl) && std.sys.Clock.now() >= dl {
+                return .Err(last_err)
+            }
             if !started_mux {
                 started_mux = true
+                let start_budget = match ssh_step_budget_ns(deadline_ns) {
+                    .Ok(b) => b
+                    .Err(msg) => return .Err(msg),
+                }
                 let start_args = build_ssh_mux_start_args(peer, ctl_dir)
-                match run_ssh_bounded_with_signals(ssh_bin, start_args, SSH_OPEN_TIMEOUT_NS, sig_watcher_opt, mut cancelled_by) {
+                match run_ssh_bounded_with_signals(ssh_bin, start_args, start_budget, sig_watcher_opt, mut cancelled_by) {
                     .Ok((.Code { code: 0 }, _)) => {
+                        let retry_budget = match ssh_step_budget_ns(deadline_ns) {
+                            .Ok(b) => b
+                            .Err(msg) => return .Err(msg),
+                        }
                         let retry_args = build_ssh_mux_forward_args(peer, port, ctl_dir)
-                        match run_ssh_bounded_with_signals(ssh_bin, retry_args, SSH_OPEN_TIMEOUT_NS, sig_watcher_opt, mut cancelled_by) {
+                        match run_ssh_bounded_with_signals(ssh_bin, retry_args, retry_budget, sig_watcher_opt, mut cancelled_by) {
                             .Ok((.Code { code: 0 }, _)) => {
                                 return .Ok(SshPeerTunnel {
                                     peer: peer.clone(),
@@ -556,10 +599,13 @@ pub fn SshPeerTunnel.open_with_ssh_bin(
                             }
                             .Err(msg) => {
                                 if cancelled_by is .Some(_) {
-                                    let cancel_args = build_ssh_mux_cancel_args(peer, port, ctl_dir)
-                                    let _comp = match run_ssh_bounded_no_sig(ssh_bin, cancel_args, SSH_CLOSE_TIMEOUT_NS) {
-                                        .Ok(_) => true
-                                        .Err(_) => false
+                                    let cb = ssh_close_budget_ns(deadline_ns)
+                                    if cb > 0 {
+                                        let cancel_args = build_ssh_mux_cancel_args(peer, port, ctl_dir)
+                                        let _comp = match run_ssh_bounded_no_sig(ssh_bin, cancel_args, cb) {
+                                            .Ok(_) => true
+                                            .Err(_) => false
+                                        }
                                     }
                                     return .Err(msg)
                                 }
@@ -575,6 +621,9 @@ pub fn SshPeerTunnel.open_with_ssh_bin(
                     }
                 }
             }
+            if deadline_ns is .Some(dl) && std.sys.Clock.now() >= dl {
+                return .Err(last_err)
+            }
         }
         return .Err(last_err)
     }
@@ -583,6 +632,15 @@ pub fn SshPeerTunnel.open_with_ssh_bin(
     let ctl_sock = "$tmp_dir/s"
     let last_err = "SSH isolated forward failed"
     for _attempt in 0..SSH_PORT_RETRY_LIMIT {
+        let iso_budget = match ssh_step_budget_ns(deadline_ns) {
+            .Ok(b) => b
+            .Err(msg) => {
+                if remove_tree_best_effort(tmp_dir) is .Err(cleanup_err) {
+                    return .Err("$msg ($cleanup_err)")
+                }
+                return .Err(msg)
+            }
+        }
         let port = match allocate_ephemeral_port() {
             .Ok(p) => p
             .Err(msg) => {
@@ -593,7 +651,7 @@ pub fn SshPeerTunnel.open_with_ssh_bin(
             }
         }
         let iso_args = build_ssh_isolated_forward_args(peer, port, ctl_sock)
-        match run_ssh_bounded_with_signals(ssh_bin, iso_args, SSH_OPEN_TIMEOUT_NS, sig_watcher_opt, mut cancelled_by) {
+        match run_ssh_bounded_with_signals(ssh_bin, iso_args, iso_budget, sig_watcher_opt, mut cancelled_by) {
             .Ok((.Code { code: 0 }, _)) => {
                 return .Ok(SshPeerTunnel {
                     peer: peer.clone(),
@@ -611,10 +669,13 @@ pub fn SshPeerTunnel.open_with_ssh_bin(
             .Err(msg) => {
                 last_err = msg
                 if cancelled_by is .Some(_) {
-                    let exit_args = build_ssh_isolated_exit_args(peer, ctl_sock)
-                    let _comp = match run_ssh_bounded_no_sig(ssh_bin, exit_args, SSH_CLOSE_TIMEOUT_NS) {
-                        .Ok(_) => true
-                        .Err(_) => false
+                    let cb = ssh_close_budget_ns(deadline_ns)
+                    if cb > 0 {
+                        let exit_args = build_ssh_isolated_exit_args(peer, ctl_sock)
+                        let _comp = match run_ssh_bounded_no_sig(ssh_bin, exit_args, cb) {
+                            .Ok(_) => true
+                            .Err(_) => false
+                        }
                     }
                     if remove_tree_best_effort(tmp_dir) is .Err(cleanup_err) {
                         return .Err("$last_err ($cleanup_err)")
@@ -623,11 +684,66 @@ pub fn SshPeerTunnel.open_with_ssh_bin(
                 }
             }
         }
+        if deadline_ns is .Some(dl) && std.sys.Clock.now() >= dl {
+            break
+        }
     }
     if remove_tree_best_effort(tmp_dir) is .Err(cleanup_err) {
         return .Err("$last_err ($cleanup_err)")
     }
     .Err(last_err)
+}
+
+/// Opens an OpenSSH local port-forward tunnel using an explicit `ssh_bin` path and
+/// control-dir env values (used by `hydraulics-mux` workers and deterministic tests).
+pub fn SshPeerTunnel.open_with_ssh_bin(
+    peer: str,
+    ssh_bin: str,
+    xdg_runtime: Option<str>,
+    home: Option<str>,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
+    mut cancelled_by: Option<std.sys.Signal>,
+) -> Result<SshPeerTunnel, str> needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Signals,
+    std.sys.Clock,
+} {
+    SshPeerTunnel.open_with_ssh_bin_until(
+        peer,
+        ssh_bin,
+        xdg_runtime,
+        home,
+        sig_watcher_opt,
+        mut cancelled_by,
+        .None,
+    )
+}
+
+/// Opens an OpenSSH local port-forward tunnel bounded by an absolute monotonic `deadline_ns`.
+pub fn SshPeerTunnel.open_with_signals_until(
+    peer: str,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
+    mut cancelled_by: Option<std.sys.Signal>,
+    deadline_ns: u64,
+) -> Result<SshPeerTunnel, str> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Signals,
+    std.sys.Clock,
+} {
+    SshPeerTunnel.open_with_ssh_bin_until(
+        peer,
+        "ssh",
+        std.sys.Env.var_non_empty("XDG_RUNTIME_DIR"),
+        std.sys.Env.var_non_empty("HOME"),
+        sig_watcher_opt,
+        mut cancelled_by,
+        .Some(deadline_ns),
+    )
 }
 
 /// Opens an OpenSSH local port-forward tunnel (`127.0.0.1:<port> -> 127.0.0.1:5037`)

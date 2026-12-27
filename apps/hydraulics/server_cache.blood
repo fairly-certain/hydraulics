@@ -227,15 +227,44 @@ priv fn cleanup_remote_tmp(
     }
 }
 
-/// Resolves the content-addressed remote `hydraulics-server.jar` path, verifying cached
-/// JARs with a full SHA-256 digest check under the Android `shell` UID, and uploads missing,
-/// mismatched, or forced JARs atomically via a unique sibling temp file and `mv -f`.
-pub fn prepare_server_jar_on_device(
+priv fn cleanup_remote_tmp_until(
+    endpoint: hydraulics.adb.Endpoint,
+    serial: str,
+    tmp_path: str,
+    deadline_ns: u64,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    if std.tasks.scope_cancelled() || !is_valid_safe_tmp_path(tmp_path) {
+        return
+    }
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns {
+        return
+    }
+    let wait_ns = std.num.min(SERVER_CLEANUP_TIMEOUT_NS, deadline_ns - now)
+    match try hydraulics.adb.smart_shell_output_bounded(
+        endpoint,
+        serial,
+        "rm -f '$tmp_path'",
+        64,
+        wait_ns,
+    ) {
+        .Ok(_) => ()
+        .Err(_) => () // Best-effort cleanup of temp sibling after failed upload.
+    }
+}
+
+/// Resolves the content-addressed remote `hydraulics-server.jar` path, bounded by the single
+/// absolute monotonic `deadline_ns` across `sha256sum` verify, atomic upload, promote, and cleanup.
+pub fn prepare_server_jar_on_device_until(
     endpoint: hydraulics.adb.Endpoint,
     serial: str,
     jar_bytes: [u8],
     force_push: bool,
-    push_timeout_ns: u64,
+    deadline_ns: u64,
 ) -> Result<PreparedServerJar, str> needs {
     std.sys.Net,
     std.sys.Poll,
@@ -248,12 +277,17 @@ pub fn prepare_server_jar_on_device(
         return .Err("unsafe remote server path: $remote_path")
     }
     if !force_push {
+        let now_v = std.sys.Clock.now()
+        if now_v >= deadline_ns {
+            return .Err("deadline expired before adb sha256sum verify")
+        }
+        let verify_wait_ns = std.num.min(SERVER_VERIFY_TIMEOUT_NS, deadline_ns - now_v)
         match try hydraulics.adb.smart_shell_output_bounded(
             endpoint,
             serial,
             "sha256sum '$remote_path' 2>/dev/null",
             SERVER_VERIFY_MAX_BYTES,
-            SERVER_VERIFY_TIMEOUT_NS,
+            verify_wait_ns,
         ) {
             .Ok(raw_sum) => {
                 if sha256sum_matches_jar(raw_sum, expected_hex64) {
@@ -275,30 +309,41 @@ pub fn prepare_server_jar_on_device(
     if !is_valid_safe_tmp_path(tmp_path) {
         return .Err("unsafe remote staging path: $tmp_path")
     }
+    let now_p = std.sys.Clock.now()
+    if now_p >= deadline_ns {
+        return .Err("deadline expired before adb push")
+    }
+    let push_wait_ns = deadline_ns - now_p
     if (try hydraulics.adb.smart_push_bytes_with_timeout(
         endpoint,
         serial,
         tmp_path,
         SERVER_PUSH_MODE,
         jar_bytes,
-        push_timeout_ns,
+        push_wait_ns,
     )) is .Err(e) {
-        cleanup_remote_tmp(endpoint, serial, tmp_path)
+        cleanup_remote_tmp_until(endpoint, serial, tmp_path, deadline_ns)
         return .Err("adb push failed: ${e}")
     }
     let promote_cmd = match build_promote_server_cmd(tmp_path, remote_path, expected_hex64) {
         .Ok(cmd) => cmd
         .Err(msg) => {
-            cleanup_remote_tmp(endpoint, serial, tmp_path)
+            cleanup_remote_tmp_until(endpoint, serial, tmp_path, deadline_ns)
             return .Err(msg)
         }
     }
+    let now_r = std.sys.Clock.now()
+    if now_r >= deadline_ns {
+        cleanup_remote_tmp_until(endpoint, serial, tmp_path, deadline_ns)
+        return .Err("deadline expired before adb atomic rename")
+    }
+    let rename_wait_ns = std.num.min(SERVER_RENAME_TIMEOUT_NS, deadline_ns - now_r)
     match try hydraulics.adb.smart_shell_output_bounded(
         endpoint,
         serial,
         promote_cmd,
         64,
-        SERVER_RENAME_TIMEOUT_NS,
+        rename_wait_ns,
     ) {
         .Ok(out) => {
             let trimmed = out.trim()
@@ -306,14 +351,245 @@ pub fn prepare_server_jar_on_device(
                 return .Err("adb staged server sha256sum verification failed (MISMATCH); unverified staging file removed")
             }
             if trimmed != "OK" {
-                cleanup_remote_tmp(endpoint, serial, tmp_path)
+                cleanup_remote_tmp_until(endpoint, serial, tmp_path, deadline_ns)
                 return .Err("adb atomic rename failed: unexpected output '$trimmed'")
             }
         }
         .Err(e) => {
-            cleanup_remote_tmp(endpoint, serial, tmp_path)
+            cleanup_remote_tmp_until(endpoint, serial, tmp_path, deadline_ns)
             return .Err("adb atomic rename failed: ${e}")
         }
     }
     .Ok(PreparedServerJar { remote_path, was_cached: false })
+}
+
+/// Resolves the content-addressed remote `hydraulics-server.jar` path, verifying cached
+/// JARs with a full SHA-256 digest check under the Android `shell` UID, and uploads missing,
+/// mismatched, or forced JARs atomically via a unique sibling temp file and `mv -f`.
+pub fn prepare_server_jar_on_device(
+    endpoint: hydraulics.adb.Endpoint,
+    serial: str,
+    jar_bytes: [u8],
+    force_push: bool,
+    push_timeout_ns: u64,
+) -> Result<PreparedServerJar, str> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    let dl = std.sys.Clock.now()
+        .saturating_add(SERVER_VERIFY_TIMEOUT_NS)
+        .saturating_add(push_timeout_ns)
+        .saturating_add(SERVER_RENAME_TIMEOUT_NS)
+    prepare_server_jar_on_device_until(endpoint, serial, jar_bytes, force_push, dl)
+}
+
+const JAR_SHA_CACHE_MAX_BYTES: u64 = 4_096
+
+/// Stat- and inode-keyed local SHA-256 cache entry for `hydraulics-server.jar`.
+@derive(Eq, Show)
+pub struct JarShaCacheEntry {
+    pub path: str
+    pub dev: u64
+    pub ino: u64
+    pub size: u64
+    pub mtime_ns: i64
+    pub sha256: str
+}
+
+/// Returns `<cache_dir>/jar-sha256.json`.
+pub fn jar_sha256_cache_path(cache_dir: str) -> str {
+    std.path.join(cache_dir, "jar-sha256.json")
+}
+
+/// Reads and strictly validates the local `0600` stat-keyed JAR SHA-256 cache JSON file.
+pub fn read_jar_sha256_cache(path: str) -> Option<JarShaCacheEntry> needs { hydraulics.media.native.IoSinkSys } {
+    let .Some(raw) = hydraulics.media.native.ipc_read_private_file_0600(path, JAR_SHA_CACHE_MAX_BYTES) else {
+        return .None
+    }
+    if raw.is_empty() || raw.len() > JAR_SHA_CACHE_MAX_BYTES {
+        return .None
+    }
+    let c = std.json.Cursor.new(raw.view_of())
+    let kind = c.kind() catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if !(kind is .Object) {
+        return .None
+    }
+    let has_path = false
+    let has_dev = false
+    let has_ino = false
+    let has_size = false
+    let has_mtime = false
+    let has_sha = false
+    let jar_path = ""
+    let dev: u64 = 0
+    let ino: u64 = 0
+    let size: u64 = 0
+    let mtime_ns: i64 = 0
+    let sha256 = ""
+    loop {
+        let fo = c.next_field() catch {
+            std.json.Bad { .. } => return .None,
+        }
+        let .Some(f) = fo else { break }
+        if f.key_eq("path") {
+            if has_path { return .None }
+            let s = f.value.as_str() catch { std.json.Bad { .. } => return .None }
+            if s.is_empty() || s.len() > 2_048 { return .None }
+            jar_path = s
+            has_path = true
+        } else if f.key_eq("dev") {
+            if has_dev { return .None }
+            dev = f.value.as_u64() catch { std.json.Bad { .. } => return .None }
+            has_dev = true
+        } else if f.key_eq("ino") {
+            if has_ino { return .None }
+            ino = f.value.as_u64() catch { std.json.Bad { .. } => return .None }
+            has_ino = true
+        } else if f.key_eq("size") {
+            if has_size { return .None }
+            size = f.value.as_u64() catch { std.json.Bad { .. } => return .None }
+            has_size = true
+        } else if f.key_eq("mtime_ns") {
+            if has_mtime { return .None }
+            mtime_ns = f.value.as_i64() catch { std.json.Bad { .. } => return .None }
+            has_mtime = true
+        } else if f.key_eq("sha256") {
+            if has_sha { return .None }
+            let s = f.value.as_str() catch { std.json.Bad { .. } => return .None }
+            if !is_valid_lower_hex64(s) { return .None }
+            sha256 = s
+            has_sha = true
+        } else {
+            return .None
+        }
+    }
+    if !c.at_end() || !has_path || !has_dev || !has_ino || !has_size || !has_mtime || !has_sha {
+        return .None
+    }
+    .Some(JarShaCacheEntry { path: jar_path, dev, ino, size, mtime_ns, sha256 })
+}
+
+/// Atomically writes `entry` to `cache_path` inside a `0700` directory with exact mode `0600`.
+pub fn write_jar_sha256_cache(
+    cache_dir: str,
+    cache_path: str,
+    entry: JarShaCacheEntry,
+) -> Result<(), str> needs { std.sys.Fs, hydraulics.media.native.IoSinkSys } {
+    if entry.path.is_empty() || !is_valid_lower_hex64(entry.sha256) {
+        return .Err("invalid jar sha256 cache entry")
+    }
+    ensure_private_sessions_dir(cache_dir)?
+    let w = std.json.Writer.with_capacity(288 + entry.path.len())
+    w.begin_object()
+    w.field_str("path", entry.path)
+    w.field_u64("dev", entry.dev)
+    w.field_u64("ino", entry.ino)
+    w.field_u64("size", entry.size)
+    w.field_i64("mtime_ns", entry.mtime_ns)
+    w.field_str("sha256", entry.sha256)
+    w.end_object()
+    let json = w.finish()
+    let af = std.sys.AtomicFile.create(cache_path, 0o600) catch {
+        e => return .Err("failed creating jar sha256 cache file: ${e}"),
+    }
+    let write_res: Result<(), std.sys.IoError> = try {
+        af.write_all(std.bytes.of_str(json).view_of())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    if write_res is .Err(e) {
+        af.abort()
+        return .Err("failed writing jar sha256 cache file: ${e}")
+    }
+    af.commit() catch {
+        e => return .Err("failed committing jar sha256 cache file: ${e}"),
+    }
+    if (try hydraulics.media.native.ipc_chmod_0600(cache_path)) is .Err(e) {
+        return match try std.sys.Fs.remove(cache_path) {
+            .Ok(()) => .Err("failed hardening jar sha256 cache permissions: ${e}")
+            .Err(rm_err) => .Err("failed hardening jar sha256 cache permissions: ${e} (cleanup failed: ${rm_err})")
+        }
+    }
+    .Ok(())
+}
+
+/// Returns the cached lowercase hex SHA-256 for `jar_path` iff its current
+/// `(path, dev, ino, size, mtime_ns)` matches the verified `0600` cache file at
+/// `<cache_dir>/jar-sha256.json`.
+pub fn lookup_local_jar_sha256_cached(
+    cache_dir: str,
+    jar_path: str,
+) -> Option<str> needs { hydraulics.media.native.IoSinkSys } {
+    if cache_dir.is_empty() || jar_path.is_empty() {
+        return .None
+    }
+    let cache_path = jar_sha256_cache_path(cache_dir)
+    let .Some(entry) = read_jar_sha256_cache(cache_path) else {
+        return .None
+    }
+    if entry.path != jar_path {
+        return .None
+    }
+    let st = match try hydraulics.media.native.ipc_stat_file_id(jar_path) {
+        .Ok(s) => s
+        .Err(.Unavailable)
+        | .Err(.InvalidArg)
+        | .Err(.InvalidHandle)
+        | .Err(.InteriorNul)
+        | .Err(.Timeout)
+        | .Err(.Disconnected)
+        | .Err(.UsbOpen { .. })
+        | .Err(.Failed { .. }) => return .None,
+    }
+    if st.dev != entry.dev || st.ino != entry.ino || st.size != entry.size || st.mtime_ns != entry.mtime_ns {
+        return .None
+    }
+    .Some(entry.sha256)
+}
+
+/// Updates `<cache_dir>/jar-sha256.json` ONLY when `jar_path` still has the exact same
+/// `(dev, ino, size, mtime_ns)` identity observed immediately before the JAR bytes were read.
+/// Discards the cache update and returns `false` if the file changed or disappeared.
+pub fn store_local_jar_sha256_cached_if_unchanged(
+    cache_dir: str,
+    jar_path: str,
+    expected_id: hydraulics.media.native.FileStatIdentity,
+    sha256: str,
+) -> bool needs { std.sys.Fs, std.sys.Stdio, hydraulics.media.native.IoSinkSys } {
+    if cache_dir.is_empty() || jar_path.is_empty() || !is_valid_lower_hex64(sha256) {
+        return false
+    }
+    let st = hydraulics.media.native.ipc_stat_file_id(jar_path) catch {
+        err => {
+            if !(err is .Unavailable) {
+                std.sys.Stdio.eprintln("[hydraulics] warn: failed stat jar '$jar_path' for cache: ${err.message()}")
+            }
+            return false
+        }
+    }
+    if st.dev != expected_id.dev
+        || st.ino != expected_id.ino
+        || st.size != expected_id.size
+        || st.mtime_ns != expected_id.mtime_ns
+    {
+        return false
+    }
+    let cache_path = jar_sha256_cache_path(cache_dir)
+    let entry = JarShaCacheEntry {
+        path: jar_path.clone()
+        dev: expected_id.dev
+        ino: expected_id.ino
+        size: expected_id.size
+        mtime_ns: expected_id.mtime_ns
+        sha256: sha256.clone()
+    }
+    if write_jar_sha256_cache(cache_dir, cache_path, entry) is .Err(msg) {
+        std.sys.Stdio.eprintln("[hydraulics] warn: failed updating jar sha256 cache: $msg")
+        return false
+    }
+    true
 }

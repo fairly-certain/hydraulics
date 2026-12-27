@@ -29,6 +29,7 @@ public final class ShimUnitTests {
         testAgentRpcCodecsAndValidators();
         testWave2RefSnapshotSelectorsWaitSemanticBatch();
         testWave2ReviewExecutionRegressions();
+        testWave3ObservabilityRpcs();
         System.out.println("ShimUnitTests: " + passed + " checks passed");
     }
 
@@ -1086,13 +1087,14 @@ public final class ShimUnitTests {
 
         ShimLogic.UiSelector selFull = ShimLogic.parseUiSelector(utf8(
                 "{\"text\":\"Save\",\"text_contains\":\"av\",\"resource_id\":\"save_btn\","
-                        + "\"content_desc\":\"Save item\",\"class_name\":\"Button\",\"index\":2,"
+                        + "\"content_desc\":\"Save item\",\"class_name\":\"Button\",\"role\":\"button\",\"index\":2,"
                         + "\"clickable\":true,\"enabled\":false}"));
         assertEquals("Save", selFull.text, "sel text");
         assertEquals("av", selFull.textContains, "sel text_contains");
         assertEquals("save_btn", selFull.resourceId, "sel resource_id");
         assertEquals("Save item", selFull.contentDesc, "sel content_desc");
         assertEquals("Button", selFull.className, "sel class_name");
+        assertEquals("button", selFull.role, "sel role");
         assertEquals(2, selFull.index, "sel index");
         assertEquals(Boolean.TRUE, selFull.clickable, "sel clickable");
         assertEquals(Boolean.FALSE, selFull.enabled, "sel enabled");
@@ -1109,6 +1111,10 @@ public final class ShimUnitTests {
         expectThrows(() -> ShimLogic.parseUiSelector(utf8("{\"text\":\"a\",\"t\\u0065xt\":\"b\"}")), "escaped dup selector key rejected");
         expectThrows(() -> ShimLogic.parseUiSelector(utf8("{\"clickable\":\"true\"}")), "string clickable rejected");
         expectThrows(() -> ShimLogic.parseUiSelector(utf8("{\"text\":123}")), "int text rejected");
+        expectThrows(() -> ShimLogic.parseUiSelector(utf8("{\"role\":\"\"}")), "empty role rejected");
+        expectThrows(() -> ShimLogic.parseUiSelector(utf8("{\"role\":\"   \"}")), "blank role rejected");
+        expectThrows(() -> ShimLogic.parseUiSelector(utf8("{\"role\":123}")), "int role rejected");
+        expectThrows(() -> ShimLogic.parseUiSelector(utf8("{\"role\":\"button\",\"role\":\"text\"}")), "duplicate role key rejected");
 
         // matchesSelector
         assertTrue(ShimLogic.matchesSelector(
@@ -1141,6 +1147,60 @@ public final class ShimUnitTests {
         assertFalse(ShimLogic.matchesSelector(
                 ShimLogic.parseUiSelector(utf8("{\"content_desc\":\"Back\",\"enabled\":true}")),
                 "android.widget.ImageView", "", "Back", "", true, false), "enabled mismatch rejected");
+
+        // M5: role selector matching across canonical Android widget classes and fallbacks
+        assertTrue(ShimLogic.matchesSelector(
+                ShimLogic.parseUiSelector(utf8("{\"role\":\"button\"}")),
+                "android.widget.Button", "OK", "", "", true, true), "role button matches Button");
+        assertTrue(ShimLogic.matchesRole("android.widget.ImageButton", "button"), "role button matches ImageButton");
+        assertTrue(ShimLogic.matchesRole("com.google.android.material.button.MaterialButton", "Button"), "role Button case-insensitive MaterialButton");
+        assertTrue(ShimLogic.matchesRole("androidx.appcompat.widget.AppCompatButton", " button "), "role trimmed button matches AppCompatButton");
+        assertTrue(ShimLogic.matchesRole("com.google.android.material.floatingactionbutton.FloatingActionButton", "button"), "role button matches FAB");
+        assertFalse(ShimLogic.matchesRole("android.widget.RadioButton", "button"), "role button rejects RadioButton");
+        assertFalse(ShimLogic.matchesRole("android.widget.ButtonBar", "button"), "role button rejects ButtonBar substring");
+        assertTrue(ShimLogic.matchesRole("android.widget.CheckBox", "checkbox"), "role checkbox matches CheckBox");
+        assertTrue(ShimLogic.matchesRole("com.google.android.material.checkbox.MaterialCheckBox", "checkbox"), "role checkbox matches MaterialCheckBox");
+        assertTrue(ShimLogic.matchesRole("android.widget.EditText", "edit_text"), "role edit_text matches EditText");
+        assertTrue(ShimLogic.matchesRole("android.widget.AutoCompleteTextView", "input"), "role input matches AutoCompleteTextView");
+        assertTrue(ShimLogic.matchesRole("com.google.android.material.textfield.TextInputEditText", "textbox"), "role textbox matches TextInputEditText");
+        assertFalse(ShimLogic.matchesRole("android.widget.TextView", "edit_text"), "role edit_text rejects TextView");
+        assertTrue(ShimLogic.matchesRole("android.widget.TextView", "text"), "role text matches TextView");
+        assertTrue(ShimLogic.matchesRole("com.google.android.material.textview.MaterialTextView", "text"), "role text matches MaterialTextView");
+        assertFalse(ShimLogic.matchesRole("android.widget.Button", "text"), "role text rejects Button");
+        assertFalse(ShimLogic.matchesRole("android.widget.EditText", "text"), "role text rejects EditText");
+        assertTrue(ShimLogic.matchesRole("android.widget.ImageView", "image"), "role image matches ImageView");
+        assertFalse(ShimLogic.matchesRole("android.widget.ImageButton", "image"), "role image rejects ImageButton");
+        assertTrue(ShimLogic.matchesRole("android.widget.Switch", "switch"), "role switch matches Switch");
+        assertTrue(ShimLogic.matchesRole("androidx.appcompat.widget.SwitchCompat", "switch"), "role switch matches SwitchCompat");
+        assertTrue(ShimLogic.matchesRole("com.google.android.material.materialswitch.MaterialSwitch", "switch"), "role switch matches MaterialSwitch");
+        assertTrue(ShimLogic.matchesRole("android.widget.ToggleButton", "toggle"), "role toggle matches ToggleButton");
+        assertTrue(ShimLogic.matchesRole("androidx.appcompat.widget.SwitchCompat", "toggle"), "role toggle matches SwitchCompat");
+        assertTrue(ShimLogic.matchesRole("android.widget.ListView", "list"), "role list matches ListView");
+        assertTrue(ShimLogic.matchesRole("androidx.recyclerview.widget.RecyclerView", "list"), "role list matches RecyclerView");
+        assertTrue(ShimLogic.matchesRole("android.widget.ScrollView", "scroll"), "role scroll matches ScrollView");
+        assertTrue(ShimLogic.matchesRole("android.widget.HorizontalScrollView", "scroll"), "role scroll matches HorizontalScrollView");
+        assertTrue(ShimLogic.matchesRole("androidx.core.widget.NestedScrollView", "scroll"), "role scroll matches NestedScrollView");
+        assertTrue(ShimLogic.matchesRole("android.widget.TabWidget", "tab"), "role tab matches TabWidget");
+        assertTrue(ShimLogic.matchesRole("com.google.android.material.tabs.TabLayout$TabView", "tab"), "role tab matches TabLayout$TabView");
+        assertTrue(ShimLogic.matchesRole("android.widget.RadioButton", "radio"), "role radio matches RadioButton");
+        assertTrue(ShimLogic.matchesRole("android.widget.SeekBar", "seekbar"), "role seekbar matches SeekBar");
+        assertTrue(ShimLogic.matchesRole("com.google.android.material.slider.Slider", "slider"), "role slider matches Slider");
+        assertTrue(ShimLogic.matchesRole("android.webkit.WebView", "webview"), "role webview matches WebView");
+        assertTrue(ShimLogic.matchesRole("android.app.AlertDialog", "dialog"), "role dialog matches AlertDialog");
+        assertTrue(ShimLogic.matchesRole("android.widget.Spinner", "Spinner"), "role fallback exact simple class name");
+        assertFalse(ShimLogic.matchesRole("android.widget.Spinner", "Spin"), "role fallback rejects substring");
+        assertTrue(ShimLogic.matchesRole("android.widget.Spinner", "android.widget.Spinner"), "role fallback exact FQCN");
+        assertFalse(ShimLogic.matchesRole("com.other.Spinner", "android.widget.Spinner"), "role fallback FQCN rejects wrong pkg");
+        assertFalse(ShimLogic.matchesRole(null, "button"), "role rejects null className");
+        assertFalse(ShimLogic.matchesRole("android.widget.Button", null), "role rejects null role");
+        assertFalse(ShimLogic.matchesRole("android.widget.Button", "  "), "role rejects blank role");
+        assertFalse(ShimLogic.matchesRole("android.widget.", "button"), "role rejects trailing dot className");
+        assertFalse(ShimLogic.matchesSelector(
+                ShimLogic.parseUiSelector(utf8("{\"role\":\"button\",\"text\":\"Save\"}")),
+                "android.widget.TextView", "Save", "", "", true, true), "combined role+text rejects wrong role");
+        assertTrue(ShimLogic.matchesSelector(
+                ShimLogic.parseUiSelector(utf8("{\"role\":\"button\",\"text\":\"Save\"}")),
+                "com.google.android.material.button.MaterialButton", "Save", "", "", true, true), "combined role+text matches");
 
         // matchesCachedRefTarget + distance scoring
         ShimLogic.CachedRefTarget targetBtn = new ShimLogic.CachedRefTarget(
@@ -2063,6 +2123,408 @@ public final class ShimUnitTests {
         assertNull(cache.latestSnapshotId(15), "N1 evicted display 15 removed from latestByDisplay");
         assertTrue(cache.latestSnapshotId(16) != null, "N1 surviving display 16 retained");
         assertTrue(cache.latestSnapshotId(31) != null, "N1 surviving display 31 retained");
+    }
+
+    private static void testWave3ObservabilityRpcs() {
+        assertEquals(19, ShimLogic.HYD1_RPC_LOGCAT, "opcode logcat");
+        assertEquals(20, ShimLogic.HYD1_RPC_APP_STATE, "opcode app_state");
+
+        // parseLogcatReq defaults
+        ShimLogic.LogcatReq lcDef = ShimLogic.parseLogcatReq(new byte[0]);
+        assertNull(lcDef.packageName, "logcat default package null");
+        assertEquals(0, lcDef.pid, "logcat default pid 0");
+        assertNull(lcDef.tag, "logcat default tag null");
+        assertEquals("I", lcDef.level, "logcat default level I");
+        assertEquals("main", lcDef.buffer, "logcat default buffer main");
+        assertEquals(200, lcDef.lines, "logcat default lines 200");
+        assertEquals(65536, lcDef.maxBytes, "logcat default max_bytes 65536");
+        assertEquals(Long.valueOf(0L), Long.valueOf(lcDef.sinceMs), "logcat default since_ms 0");
+        assertEquals(3000, lcDef.timeoutMs, "logcat default timeout_ms 3000");
+
+        // parseLogcatReq valid explicit bounds + lowercase level normalization
+        ShimLogic.LogcatReq lcFull = ShimLogic.parseLogcatReq(utf8(
+                "{\"package\":\"com.example.app_1\",\"pid\":42,\"tag\":\"MyTag-1.0\","
+                        + "\"level\":\"w\",\"buffer\":\"all\",\"lines\":2000,\"max_bytes\":524288,"
+                        + "\"since_ms\":4102444800000,\"timeout_ms\":5000}"));
+        assertEquals("com.example.app_1", lcFull.packageName, "logcat package");
+        assertEquals(42, lcFull.pid, "logcat pid");
+        assertEquals("MyTag-1.0", lcFull.tag, "logcat tag");
+        assertEquals("W", lcFull.level, "logcat level normalized uppercase");
+        assertEquals("all", lcFull.buffer, "logcat buffer all");
+        assertEquals(2000, lcFull.lines, "logcat lines max");
+        assertEquals(524288, lcFull.maxBytes, "logcat max_bytes max");
+        assertEquals(Long.valueOf(4102444800000L), Long.valueOf(lcFull.sinceMs), "logcat since_ms max");
+        assertEquals(5000, lcFull.timeoutMs, "logcat timeout_ms max");
+
+        ShimLogic.LogcatReq lcMin = ShimLogic.parseLogcatReq(utf8(
+                "{\"package\":\"a\",\"pid\":1,\"level\":\"v\",\"buffer\":\"crash\","
+                        + "\"lines\":1,\"max_bytes\":1024,\"since_ms\":1,\"timeout_ms\":500}"));
+        assertEquals("a", lcMin.packageName, "logcat min 1-char package");
+        assertEquals("V", lcMin.level, "logcat min level V");
+        assertEquals("crash", lcMin.buffer, "logcat buffer crash");
+        assertEquals(1, lcMin.lines, "logcat min lines");
+        assertEquals(1024, lcMin.maxBytes, "logcat min max_bytes");
+        assertEquals(Long.valueOf(1L), Long.valueOf(lcMin.sinceMs), "logcat min since_ms");
+        assertEquals(500, lcMin.timeoutMs, "logcat min timeout_ms");
+
+        // Reject duplicate keys, unknown keys, trailing garbage, oversized JSON, invalid bounds
+        expectThrows(() -> ShimLogic.parseLogcatReq(utf8("{\"level\":\"I\",\"level\":\"D\"}")),
+                "logcat reject duplicate key");
+        expectThrows(() -> ShimLogic.parseLogcatReq(utf8("{\"unknown\":1}")),
+                "logcat reject unknown key");
+        expectThrows(() -> ShimLogic.parseLogcatReq(utf8("{} extra")),
+                "logcat reject trailing garbage");
+        StringBuilder oversized = new StringBuilder(ShimLogic.MAX_RPC_JSON_BYTES + 16);
+        oversized.append("{\"tag\":\"");
+        for (int i = 0; i < ShimLogic.MAX_RPC_JSON_BYTES; i++) {
+            oversized.append('a');
+        }
+        oversized.append("\"}");
+        expectThrows(() -> ShimLogic.parseLogcatReq(utf8(oversized.toString())),
+                "logcat reject oversized JSON");
+
+        // Reject invalid package names
+        expectThrows(() -> ShimLogic.parseLogcatReq(utf8("{\"package\":\"\"}")), "logcat reject empty package");
+        expectThrows(() -> ShimLogic.parseLogcatReq(utf8("{\"package\":\".com.a\"}")), "logcat reject leading dot");
+        expectThrows(() -> ShimLogic.parseLogcatReq(utf8("{\"package\":\"com.a.\"}")), "logcat reject trailing dot");
+        expectThrows(() -> ShimLogic.parseLogcatReq(utf8("{\"package\":\"com..a\"}")), "logcat reject double dot");
+        expectThrows(() -> ShimLogic.parseLogcatReq(utf8("{\"package\":\"com.a;id\"}")), "logcat reject shell metachar pkg");
+        expectThrows(() -> ShimLogic.parseLogcatReq(utf8("{\"package\":\"com.a\\nb\"}")), "logcat reject newline pkg");
+        StringBuilder longPkg = new StringBuilder(260);
+        for (int i = 0; i < 257; i++) { longPkg.append('a'); }
+        expectThrows(() -> ShimLogic.parseLogcatReq(utf8("{\"package\":\"" + longPkg + "\"}")),
+                "logcat reject 257-byte package");
+
+        // Reject invalid tags (whitespace, control bytes, forbidden chars, length > 128)
+        String[] badTags = new String[]{
+            "", "a b", "a\tb", "a\\u0007b", "a:E", "a*b", "a/b", "a\\\\b",
+            "a'b", "a\\\"b", "a`b", "a$b", "a|b", "a;b", "a&b", "a<b",
+            "a>b", "a(b", "a)b", "a{b", "a}b",
+        };
+        for (String bt : badTags) {
+            expectThrows(() -> ShimLogic.parseLogcatReq(utf8("{\"tag\":\"" + bt + "\"}")),
+                    "logcat reject bad tag: " + bt);
+        }
+        StringBuilder longTag = new StringBuilder(130);
+        for (int i = 0; i < 129; i++) { longTag.append('T'); }
+        expectThrows(() -> ShimLogic.parseLogcatReq(utf8("{\"tag\":\"" + longTag + "\"}")),
+                "logcat reject 129-byte tag");
+
+        // Reject invalid level, buffer, pid, lines, max_bytes, since_ms, timeout_ms
+        expectThrows(() -> ShimLogic.parseLogcatReq(utf8("{\"level\":\"S\"}")), "logcat reject level S");
+        expectThrows(() -> ShimLogic.parseLogcatReq(utf8("{\"level\":\"INFO\"}")), "logcat reject level INFO");
+        expectThrows(() -> ShimLogic.parseLogcatReq(utf8("{\"buffer\":\"events\"}")), "logcat reject buffer events");
+        expectThrows(() -> ShimLogic.parseLogcatReq(utf8("{\"buffer\":\"MAIN\"}")), "logcat reject uppercase MAIN");
+        expectThrows(() -> ShimLogic.parseLogcatReq(utf8("{\"pid\":0}")), "logcat reject pid 0");
+        expectThrows(() -> ShimLogic.parseLogcatReq(utf8("{\"pid\":-5}")), "logcat reject negative pid");
+        expectThrows(() -> ShimLogic.parseLogcatReq(utf8("{\"pid\":2147483648}")), "logcat reject pid overflow");
+        expectThrows(() -> ShimLogic.parseLogcatReq(utf8("{\"lines\":0}")), "logcat reject lines 0");
+        expectThrows(() -> ShimLogic.parseLogcatReq(utf8("{\"lines\":2001}")), "logcat reject lines 2001");
+        expectThrows(() -> ShimLogic.parseLogcatReq(utf8("{\"max_bytes\":1023}")), "logcat reject max_bytes 1023");
+        expectThrows(() -> ShimLogic.parseLogcatReq(utf8("{\"max_bytes\":524289}")), "logcat reject max_bytes 524289");
+        expectThrows(() -> ShimLogic.parseLogcatReq(utf8("{\"since_ms\":-1}")), "logcat reject negative since_ms");
+        expectThrows(() -> ShimLogic.parseLogcatReq(utf8("{\"since_ms\":4102444800001}")), "logcat reject since_ms > 2100");
+        expectThrows(() -> ShimLogic.parseLogcatReq(utf8("{\"since_ms\":12.5}")), "logcat reject float since_ms");
+        expectThrows(() -> ShimLogic.parseLogcatReq(utf8("{\"timeout_ms\":499}")), "logcat reject timeout_ms 499");
+        expectThrows(() -> ShimLogic.parseLogcatReq(utf8("{\"timeout_ms\":5001}")), "logcat reject timeout_ms 5001");
+
+        // buildLogcatCommand argv (no shell, pid, tag+level, buffer, since_ms)
+        java.util.List<String> cmdMain = ShimLogic.buildLogcatCommand(lcDef, 0);
+        assertEquals(
+                java.util.Arrays.asList("logcat", "-d", "-v", "threadtime", "-b", "main", "-t", "200", "*:I"),
+                cmdMain, "logcat default argv");
+        java.util.List<String> cmdScoped = ShimLogic.buildLogcatCommand(lcFull, 777);
+        assertEquals(
+                java.util.Arrays.asList("logcat", "-d", "-v", "threadtime", "-b", "main,system,crash",
+                        "-T", "4102444800.000", "--pid=777", "MyTag-1.0:W", "*:S"),
+                cmdScoped, "logcat full argv with since_ms, pid, tag");
+        assertEquals(777, ShimLogic.parseFirstPid("777 888\n"), "parseFirstPid returns first pid");
+        assertEquals(0, ShimLogic.parseFirstPid("  \n"), "parseFirstPid empty returns 0");
+
+        // redactLogLine
+        assertEquals("plain line\twith tab and frame=42",
+                ShimLogic.redactLogLine("plain line\twith tab and frame=42"),
+                "redact preserves non-secret line and tab");
+        assertEquals("clean text",
+                ShimLogic.redactLogLine("clean\u0007\u001b text\u007f"),
+                "redact strips control chars");
+        assertEquals("Authorization: Bearer <redacted>",
+                ShimLogic.redactLogLine("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig"),
+                "redact Bearer header");
+        assertEquals("{\"authorization\":\"Bearer <redacted>\"}",
+                ShimLogic.redactLogLine("{\"authorization\":\"Bearer tok123\"}"),
+                "redact JSON Bearer header");
+        assertEquals("using bearer <redacted> token",
+                ShimLogic.redactLogLine("using bearer abc123xyz token"),
+                "redact lowercase bearer");
+        assertEquals("Authorization: <redacted>",
+                ShimLogic.redactLogLine("Authorization: Basic dXNlcjpwYXNz"),
+                "redact non-bearer Authorization header");
+        assertEquals("GET https://api.example.com/v1/login?<redacted>#<redacted>",
+                ShimLogic.redactLogLine("GET https://api.example.com/v1/login?token=abc&x=1#frag123"),
+                "redact URL query and fragment");
+        assertEquals("GET https://api.example.com/v1/login#<redacted>",
+                ShimLogic.redactLogLine("GET https://api.example.com/v1/login#frag123"),
+                "redact URL fragment only");
+        assertEquals("GET https://api.example.com/v1/login?<redacted>",
+                ShimLogic.redactLogLine("GET https://api.example.com/v1/login?token=abc"),
+                "redact URL query only");
+        assertEquals("req api_key=<redacted> password=<redacted> ok",
+                ShimLogic.redactLogLine("req api_key=sk_live_123 password=hunter2 ok"),
+                "redact key=value secret pairs");
+        assertEquals("{\"access_token\":\"<redacted>\",\"refresh_token\":\"<redacted>\",\"client_secret\":\"<redacted>\",\"session_id\":\"<redacted>\",\"passwd\":\"<redacted>\",\"secret\":\"<redacted>\",\"apikey\":\"<redacted>\"}",
+                ShimLogic.redactLogLine("{\"access_token\":\"a1\",\"refresh_token\":\"r2\",\"client_secret\":\"cs3\",\"session_id\":\"sid4\",\"passwd\":\"pw5\",\"secret\":\"s6\",\"apikey\":\"k7\"}"),
+                "redact JSON secret pairs");
+        assertEquals("Set-Cookie: <redacted>",
+                ShimLogic.redactLogLine("Set-Cookie: sid=abc123; Path=/; HttpOnly"),
+                "redact Set-Cookie header");
+        assertEquals("cookie=<redacted>",
+                ShimLogic.redactLogLine("cookie=session_xyz"),
+                "redact cookie= pair");
+        assertEquals("max_tokens=1024",
+                ShimLogic.redactLogLine("max_tokens=1024"),
+                "redact does not corrupt non-secret max_tokens");
+
+        // parseAppStateReq
+        ShimLogic.AppStateReq asDef = ShimLogic.parseAppStateReq(new byte[0]);
+        assertNull(asDef.packageName, "app_state default package null");
+        assertTrue(asDef.includeGfxinfo, "app_state default include_gfxinfo true");
+        assertTrue(asDef.includeNotifications, "app_state default include_notifications true");
+        assertEquals(3000, asDef.timeoutMs, "app_state default timeout_ms 3000");
+
+        ShimLogic.AppStateReq asFull = ShimLogic.parseAppStateReq(utf8(
+                "{\"package\":\"com.example.demo\",\"include_gfxinfo\":false,"
+                        + "\"include_notifications\":true,\"timeout_ms\":1500}"));
+        assertEquals("com.example.demo", asFull.packageName, "app_state package");
+        assertFalse(asFull.includeGfxinfo, "app_state include_gfxinfo false");
+        assertTrue(asFull.includeNotifications, "app_state include_notifications true");
+        assertEquals(1500, asFull.timeoutMs, "app_state timeout_ms 1500");
+
+        expectThrows(() -> ShimLogic.parseAppStateReq(utf8("{\"timeout_ms\":1000,\"timeout_ms\":2000}")),
+                "app_state reject duplicate key");
+        expectThrows(() -> ShimLogic.parseAppStateReq(utf8("{\"package\":\"bad..pkg\"}")),
+                "app_state reject invalid package");
+        expectThrows(() -> ShimLogic.parseAppStateReq(utf8("{\"timeout_ms\":499}")),
+                "app_state reject timeout_ms < 500");
+        expectThrows(() -> ShimLogic.parseAppStateReq(utf8("{\"timeout_ms\":5001}")),
+                "app_state reject timeout_ms > 5000");
+        expectThrows(() -> ShimLogic.parseAppStateReq(utf8("{\"extra\":true}")),
+                "app_state reject unknown key");
+
+        // parseGfxinfo
+        String gfxSample = "Applications Graphics Acceleration Info:\n"
+                + "Stats since: 1000ms\n"
+                + "Total frames rendered: 120\n"
+                + "Janky frames: 8 (6.67%)\n"
+                + "50th percentile: 7.5ms\n"
+                + "90th percentile: 14ms\n"
+                + "95th percentile: 18.25ms\n"
+                + "99th percentile: 32ms\n"
+                + "50th gpu percentile: 99ms\n";
+        ShimLogic.GfxInfo gfx = ShimLogic.parseGfxinfo(gfxSample, "com.example.app");
+        assertTrue(gfx.available, "gfxinfo available");
+        assertEquals("com.example.app", gfx.packageName, "gfxinfo pkg");
+        assertEquals(Long.valueOf(120L), Long.valueOf(gfx.totalFrames), "gfxinfo totalFrames");
+        assertEquals(Long.valueOf(8L), Long.valueOf(gfx.jankyFrames), "gfxinfo jankyFrames");
+        assertNear(7.5, gfx.p50Ms, "gfxinfo p50_ms ignores gpu percentile");
+        assertNear(14.0, gfx.p90Ms, "gfxinfo p90_ms");
+        assertNear(18.25, gfx.p95Ms, "gfxinfo p95_ms");
+        assertNear(32.0, gfx.p99Ms, "gfxinfo p99_ms");
+
+        ShimLogic.GfxInfo gfxMissing = ShimLogic.parseGfxinfo("No process found for: com.none\n", "com.none");
+        assertFalse(gfxMissing.available, "gfxinfo missing -> available=false");
+        assertEquals(Long.valueOf(0L), Long.valueOf(gfxMissing.totalFrames), "gfxinfo missing totalFrames 0");
+
+        // parseDumpsysBattery
+        String battSample = "Current Battery Service state:\n"
+                + "  AC powered: false\n"
+                + "  USB powered: true\n"
+                + "  status: 2\n"
+                + "  level: 85\n"
+                + "  temperature: 295\n";
+        ShimLogic.BatteryInfo batt = ShimLogic.parseDumpsysBattery(battSample);
+        assertEquals(85, batt.level, "battery level");
+        assertTrue(batt.charging, "battery charging");
+        assertNear(29.5, batt.temperatureC, "battery temperature C");
+
+        ShimLogic.BatteryInfo battDischarging = ShimLogic.parseDumpsysBattery(
+                "  AC powered: false\n  USB powered: false\n  status: 3\n  level: 40\n  temperature: 310\n");
+        assertEquals(40, battDischarging.level, "battery discharging level");
+        assertFalse(battDischarging.charging, "battery discharging");
+        assertNear(31.0, battDischarging.temperatureC, "battery discharging temp");
+
+        // thermalStatusName
+        assertEquals("none", ShimLogic.thermalStatusName(0), "thermal 0");
+        assertEquals("light", ShimLogic.thermalStatusName(1), "thermal 1");
+        assertEquals("moderate", ShimLogic.thermalStatusName(2), "thermal 2");
+        assertEquals("severe", ShimLogic.thermalStatusName(3), "thermal 3");
+        assertEquals("critical", ShimLogic.thermalStatusName(4), "thermal 4");
+        assertEquals("emergency", ShimLogic.thermalStatusName(5), "thermal 5");
+        assertEquals("shutdown", ShimLogic.thermalStatusName(6), "thermal 6");
+        assertEquals("none", ShimLogic.thermalStatusName(-1), "thermal -1 fallback");
+        assertEquals("none", ShimLogic.thermalStatusName(99), "thermal 99 fallback");
+
+        // parseNotificationsSummary privacy invariant + cap at 16
+        StringBuilder notifRaw = new StringBuilder();
+        notifRaw.append("Current Notification Manager state:\n  Notification List:\n");
+        for (int i = 1; i <= 20; i++) {
+            notifRaw.append("    NotificationRecord(0xabc").append(i)
+                    .append(": pkg=com.chat.app user=UserHandle{0} id=").append(i)
+                    .append(" tag=").append(i == 1 ? "null" : (i == 2 ? "token=secret_tag_value" : ("msg-" + i)))
+                    .append(" importance=3 key=0|com.chat.app|").append(i)
+                    .append(": Notification(channel=dm pri=0 contentView=null tickerText=PRIVATE_TICKER_").append(i)
+                    .append("))\n")
+                    .append("      postTime=").append(1700000000000L + i).append('\n')
+                    .append("      extras={\n")
+                    .append("        android.title=String (TOP_SECRET_TITLE_").append(i).append(")\n")
+                    .append("        android.text=String (ONE_TIME_CODE_999999_").append(i).append(")\n")
+                    .append("        android.bigText=String (PRIVATE_BIG_TEXT_").append(i).append(")\n")
+                    .append("        android.subText=String (PRIVATE_SUB_TEXT_").append(i).append(")\n")
+                    .append("      }\n");
+        }
+        notifRaw.append("  Snoozed notifications:\n")
+                .append("    NotificationRecord(0xdead: pkg=com.snoozed id=99 tag=snoozed)\n")
+                .append("      postTime=1800000000000\n");
+
+        java.util.List<ShimLogic.NotificationSummary> notifs =
+                ShimLogic.parseNotificationsSummary(notifRaw.toString(), 32);
+        assertEquals(16, notifs.size(), "notifications capped at 16");
+        assertEquals("com.chat.app", notifs.get(0).packageName, "notif 0 pkg");
+        assertEquals("", notifs.get(0).tag, "notif 0 null tag -> empty");
+        assertEquals(1, notifs.get(0).id, "notif 0 id");
+        assertEquals(Long.valueOf(1700000000001L), Long.valueOf(notifs.get(0).postTime), "notif 0 postTime");
+        assertEquals("token=<redacted>", notifs.get(1).tag, "notif 1 tag redacted");
+        for (ShimLogic.NotificationSummary n : notifs) {
+            assertFalse(n.tag.contains("PRIVATE_") || n.tag.contains("SECRET")
+                    || n.tag.contains("ONE_TIME_CODE"), "notif privacy invariant holds");
+            assertTrue(n.tag.length() <= 64, "notif tag <= 64 chars");
+        }
+        // Long tag truncated to 64 chars
+        StringBuilder longNotifTag = new StringBuilder(90);
+        for (int i = 0; i < 90; i++) { longNotifTag.append('x'); }
+        java.util.List<ShimLogic.NotificationSummary> longTagList = ShimLogic.parseNotificationsSummary(
+                "NotificationRecord(0x1: pkg=com.test id=7 tag=" + longNotifTag + ")\n  postTime=123\n", 16);
+        assertEquals(1, longTagList.size(), "long tag notif parsed");
+        assertEquals(64, longTagList.get(0).tag.length(), "long tag capped at 64 chars");
+
+        // M10: optional app_state collectors fail closed on rc != 0 / timeout / cancel / empty / invalid truncation
+        assertNull(ShimLogic.classifyDumpsysFailure("dumpsys battery", false, false, false, 0, 12, false),
+                "classify ok rc=0");
+        assertEquals("dumpsys battery exited 1",
+                ShimLogic.classifyDumpsysFailure("dumpsys battery", false, false, false, 1, 128, false),
+                "classify rc=1 rejected");
+        assertEquals("dumpsys battery timed out",
+                ShimLogic.classifyDumpsysFailure("dumpsys battery", true, false, false, 0, 128, false),
+                "classify timeout rejected even if rc=0");
+        assertEquals("dumpsys battery cancelled",
+                ShimLogic.classifyDumpsysFailure("dumpsys battery", false, true, false, 0, 128, false),
+                "classify cancel rejected even if rc=0");
+        assertEquals("dumpsys battery output truncated",
+                ShimLogic.classifyDumpsysFailure("dumpsys battery", false, false, true, -1, 16384, false),
+                "classify battery truncation rejected");
+        assertNull(ShimLogic.classifyDumpsysFailure("dumpsys notification", false, false, true, -1, 131072, true),
+                "classify notification truncation accepted when runner stopped at cap (rc=-1)");
+        assertEquals("dumpsys notification exited 2",
+                ShimLogic.classifyDumpsysFailure("dumpsys notification", false, false, true, 2, 131072, true),
+                "classify notification truncation with nonzero rc=2 rejected");
+        assertEquals("dumpsys gfxinfo produced no output",
+                ShimLogic.classifyDumpsysFailure("dumpsys gfxinfo", false, false, false, 0, 0, true),
+                "classify empty stdout rejected");
+
+        // Battery fallback refuses partial stdout when dumpsys battery failed
+        assertTrue(batt.available, "parsed battery with level is available");
+        assertFalse(ShimLogic.parseDumpsysBattery("").available, "empty battery parse is unavailable");
+        ShimLogic.BatteryInfo battFailPartial = ShimLogic.resolveBatteryFallback(
+                -1, false, false, 0.0, false, false, false, 1, utf8(battSample));
+        assertFalse(battFailPartial.available, "battery rc=1 must NOT parse partial stdout");
+        assertEquals(-1, battFailPartial.level, "battery rc=1 keeps fast level -1");
+        assertEquals("dumpsys battery exited 1", battFailPartial.error, "battery rc=1 error message");
+        ShimLogic.BatteryInfo battFailWithFast = ShimLogic.resolveBatteryFallback(
+                72, true, false, 0.0, true, false, false, -1, utf8(battSample));
+        assertFalse(battFailWithFast.available, "battery timeout marks unavailable even with partial fast level");
+        assertEquals(72, battFailWithFast.level, "battery timeout preserves fast level");
+        assertEquals("dumpsys battery timed out", battFailWithFast.error, "battery timeout error message");
+        ShimLogic.BatteryInfo battOk = ShimLogic.resolveBatteryFallback(
+                -1, false, false, 0.0, false, false, false, 0, utf8(battSample));
+        assertTrue(battOk.available, "battery rc=0 available");
+        assertEquals(85, battOk.level, "battery rc=0 level");
+        assertTrue(battOk.charging, "battery rc=0 charging");
+        assertNear(29.5, battOk.temperatureC, "battery rc=0 temp");
+        assertEquals("", battOk.error, "battery rc=0 empty error");
+        ShimLogic.BatteryInfo battMissingLevel = ShimLogic.resolveBatteryFallback(
+                -1, false, false, 0.0, false, false, false, 0, utf8("  temperature: 300\n"));
+        assertFalse(battMissingLevel.available, "battery rc=0 without level unavailable");
+        assertEquals("dumpsys battery missing level", battMissingLevel.error, "battery missing level error");
+
+        // gfxinfo refuses partial stdout when dumpsys gfxinfo failed
+        ShimLogic.GfxInfo gfxFail = ShimLogic.resolveGfxinfoResult(
+                "com.example.app", false, false, false, 1, utf8(gfxSample));
+        assertFalse(gfxFail.available, "gfxinfo rc=1 must NOT parse partial stdout");
+        assertEquals(Long.valueOf(0L), Long.valueOf(gfxFail.totalFrames), "gfxinfo rc=1 totalFrames 0");
+        assertEquals("dumpsys gfxinfo exited 1", gfxFail.error, "gfxinfo rc=1 error");
+        ShimLogic.GfxInfo gfxTimeout = ShimLogic.resolveGfxinfoResult(
+                "com.example.app", true, false, false, -1, utf8(gfxSample));
+        assertFalse(gfxTimeout.available, "gfxinfo timeout unavailable");
+        assertEquals("dumpsys gfxinfo timed out", gfxTimeout.error, "gfxinfo timeout error");
+        ShimLogic.GfxInfo gfxNoStats = ShimLogic.resolveGfxinfoResult(
+                "com.none", false, false, false, 0, utf8("No process found for: com.none\n"));
+        assertFalse(gfxNoStats.available, "gfxinfo rc=0 without stats unavailable");
+        assertEquals("dumpsys gfxinfo had no frame stats", gfxNoStats.error, "gfxinfo no stats error");
+        ShimLogic.GfxInfo gfxOk = ShimLogic.resolveGfxinfoResult(
+                "com.example.app", false, false, false, 0, utf8(gfxSample));
+        assertTrue(gfxOk.available, "gfxinfo rc=0 available");
+        assertEquals(Long.valueOf(120L), Long.valueOf(gfxOk.totalFrames), "gfxinfo rc=0 totalFrames");
+        assertEquals("", gfxOk.error, "gfxinfo rc=0 empty error");
+        ShimLogic.GfxInfo gfxTruncOk = ShimLogic.resolveGfxinfoResult(
+                "com.example.app", false, false, true, -1, utf8(gfxSample));
+        assertTrue(gfxTruncOk.available, "gfxinfo truncated at cap (rc=-1) accepted");
+
+        // notifications refuses partial stdout on failure and distinguishes empty success from failure
+        ShimLogic.NotificationsResult notifFail = ShimLogic.resolveNotificationsResult(
+                false, false, false, 1, utf8(notifRaw.toString()), 16);
+        assertFalse(notifFail.available, "notifications rc=1 must NOT parse partial stdout");
+        assertEquals(0, notifFail.items.size(), "notifications rc=1 items empty");
+        assertEquals("dumpsys notification exited 1", notifFail.error, "notifications rc=1 error");
+        ShimLogic.NotificationsResult notifTimeout = ShimLogic.resolveNotificationsResult(
+                true, false, false, -1, utf8(notifRaw.toString()), 16);
+        assertFalse(notifTimeout.available, "notifications timeout unavailable");
+        assertEquals("dumpsys notification timed out", notifTimeout.error, "notifications timeout error");
+        ShimLogic.NotificationsResult notifEmptyOk = ShimLogic.resolveNotificationsResult(
+                false, false, false, 0, utf8("Current Notification Manager state:\n  Notification List:\n"), 16);
+        assertTrue(notifEmptyOk.available, "notifications rc=0 empty list is available");
+        assertEquals(0, notifEmptyOk.items.size(), "notifications rc=0 empty list has 0 items");
+        assertEquals("", notifEmptyOk.error, "notifications rc=0 empty error");
+        ShimLogic.NotificationsResult notifTruncOk = ShimLogic.resolveNotificationsResult(
+                false, false, true, -1, utf8(notifRaw.toString()), 16);
+        assertTrue(notifTruncOk.available, "notifications truncated at cap (rc=-1) accepted");
+        assertEquals(16, notifTruncOk.items.size(), "notifications truncated preserves capped items");
+
+        // M4: UTF-8 byte length parity (not UTF-16 units) for activity (256 B) and selector strings (4096 B).
+        String act256Utf8 = repeatChar('\u00e9', 128); // 128 * 2 = 256 UTF-8 bytes
+        String act258Utf8 = repeatChar('\u00e9', 129); // 129 * 2 = 258 UTF-8 bytes
+        ShimLogic.WaitReq okAct = ShimLogic.parseWaitReq(utf8("{\"mode\":\"for\",\"activity\":\"" + act256Utf8 + "\"}"));
+        assertEquals(act256Utf8, okAct.activity, "256-byte UTF-8 activity accepted");
+        expectThrows(() -> ShimLogic.parseWaitReq(utf8("{\"mode\":\"for\",\"activity\":\"" + act258Utf8 + "\"}")),
+                "258-byte UTF-8 activity rejected");
+
+        String sel4096Utf8 = repeatChar('\u00e9', 2048); // 2048 * 2 = 4096 UTF-8 bytes
+        String sel4098Utf8 = repeatChar('\u00e9', 2049); // 2049 * 2 = 4098 UTF-8 bytes
+        ShimLogic.UiSelector okRole = ShimLogic.parseUiSelector(utf8("{\"role\":\"" + sel4096Utf8 + "\"}"));
+        assertEquals(sel4096Utf8, okRole.role, "4096-byte UTF-8 role accepted");
+        ShimLogic.UiSelector okText = ShimLogic.parseUiSelector(utf8("{\"text\":\"" + sel4096Utf8 + "\"}"));
+        assertEquals(sel4096Utf8, okText.text, "4096-byte UTF-8 text accepted");
+        expectThrows(() -> ShimLogic.parseUiSelector(utf8("{\"role\":\"" + sel4098Utf8 + "\"}")),
+                "4098-byte UTF-8 role rejected");
+        expectThrows(() -> ShimLogic.parseUiSelector(utf8("{\"text\":\"" + sel4098Utf8 + "\"}")),
+                "4098-byte UTF-8 text rejected");
+    }
+
+    private static String repeatChar(char c, int count) {
+        StringBuilder sb = new StringBuilder(count);
+        for (int i = 0; i < count; i++) {
+            sb.append(c);
+        }
+        return sb.toString();
     }
 
     private static void expectThrows(Runnable r, String msg) {

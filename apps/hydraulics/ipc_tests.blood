@@ -35,11 +35,26 @@ test "ipc parse_ipc_command parses all JSON-lines v2 commands and rejects invali
     assert parse_ipc_command("{\"op\":\"ping\"}") == .Ping { json_reply: true }
     assert parse_ipc_command("{\"op\":\"quit\"}") == .Quit
     assert parse_ipc_command("{\"op\":\"stats\"}") == .Stats
-    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.png\"}") == .Snapshot { path: "/tmp/a.png", format: "png", crop: .None, boxes: [] }
-    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.jpg\"}") == .Snapshot { path: "/tmp/a.jpg", format: "jpeg", crop: .None, boxes: [] }
-    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.out\",\"format\":\"JPEG\"}") == .Snapshot { path: "/tmp/a.out", format: "jpeg", crop: .None, boxes: [] }
-    let snap_ext = parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.png\",\"crop\":[10,20,100,80],\"boxes\":[{\"x\":1,\"y\":2,\"w\":30,\"h\":20,\"lx\":1,\"ly\":2,\"lw\":24,\"lh\":11,\"color\":3869180159,\"label\":\"@e1\"}]}")
-    assert snap_ext is .Snapshot { path: "/tmp/a.png", format: "png", crop: .Some(IpcCropRect { x: 10, y: 20, w: 100, h: 80 }), .. }
+    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.png\"}") == .Snapshot { path: "/tmp/a.png", format: "png", crop: .None, max_size: 0, boxes: [] }
+    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.jpg\"}") == .Snapshot { path: "/tmp/a.jpg", format: "jpeg", crop: .None, max_size: 0, boxes: [] }
+    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.out\",\"format\":\"JPEG\"}") == .Snapshot { path: "/tmp/a.out", format: "jpeg", crop: .None, max_size: 0, boxes: [] }
+    let snap_ext = parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.png\",\"max_size\":720,\"crop\":[10,20,100,80],\"boxes\":[{\"x\":1,\"y\":2,\"w\":30,\"h\":20,\"lx\":1,\"ly\":2,\"lw\":24,\"lh\":11,\"color\":3869180159,\"label\":\"@e1\"}]}")
+    assert snap_ext is .Snapshot { path: "/tmp/a.png", format: "png", crop: .Some(IpcCropRect { x: 10, y: 20, w: 100, h: 80 }), max_size: 720, .. }
+    assert parse_ipc_command("{\"op\":\"dump_ring\",\"path\":\"/tmp/clip.mp4\"}") == .DumpRing { path: "/tmp/clip.mp4" }
+    assert parse_ipc_command("{\"op\":\"dump_ring\",\"path\":\"/tmp/clip.mkv\"}") == .DumpRing { path: "/tmp/clip.mkv" }
+    assert parse_ipc_command("{\"op\":\"dump_ring\",\"path\":\"relative.mp4\"}") is .Invalid { json_reply: true, .. }
+    assert parse_ipc_command("{\"op\":\"dump_ring\",\"path\":\"/tmp/../clip.mp4\"}") is .Invalid { json_reply: true, .. }
+    assert parse_ipc_command("{\"op\":\"dump_ring\",\"path\":\"/tmp/./clip.mp4\"}") is .Invalid { json_reply: true, .. }
+    assert parse_ipc_command("{\"op\":\"dump_ring\",\"path\":\"/tmp/clip.avi\"}") is .Invalid { json_reply: true, .. }
+    assert parse_ipc_command("{\"op\":\"timeline_event\",\"event\":\"replay_step\",\"detail\":\"ok step=0 https://example.com?token=secret\"}")
+        == .TimelineEvent { event: "replay_step", detail: "ok step=0 https://example.com?<redacted>" }
+    assert parse_ipc_command("{\"op\":\"timeline_event\",\"event\":\"replay_done\"}")
+        == .TimelineEvent { event: "replay_done", detail: "" }
+    assert parse_ipc_command("{\"op\":\"timeline_event\",\"event\":\"\"}") is .Invalid { json_reply: true, .. }
+    assert parse_ipc_command("{\"op\":\"timeline_event\",\"event\":\"bad\\nname\"}") is .Invalid { json_reply: true, .. }
+    assert compute_scaled_dims(1080, 2340, 720) == (332, 720)
+    assert compute_scaled_dims(640, 480, 720) == (640, 480)
+    assert compute_scaled_dims(1080, 2340, 0) == (1080, 2340)
     assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.png\",\"crop\":[1,2,0,4]}") is .Invalid { json_reply: true, .. }
     assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.png\",\"boxes\":[{\"x\":1,\"y\":2}]}") is .Invalid { json_reply: true, .. }
     assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.png\",\"boxes\":[{\"x\":1,\"x\":2,\"y\":2,\"w\":3,\"h\":4,\"lx\":1,\"ly\":2,\"lw\":3,\"lh\":4,\"color\":255,\"label\":\"@e1\"}]}") is .Invalid { json_reply: true, .. }

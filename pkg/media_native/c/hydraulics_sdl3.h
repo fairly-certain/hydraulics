@@ -33,6 +33,12 @@ uint64_t hyd_sdl3_open_ex(const char *title, uint32_t width, uint32_t height,
  * success, or 0 on failure. */
 uint64_t hyd_sdl3_prepare(uint32_t borderless, uint32_t *out_present_backend);
 
+/* Same as hyd_sdl3_prepare(), pre-sizing the hidden window to (width x height)
+ * when non-zero to avoid a Metal/GPU drawable resize on first map. */
+uint64_t hyd_sdl3_prepare_sized(uint32_t width, uint32_t height,
+                                uint32_t borderless,
+                                uint32_t *out_present_backend);
+
 /* Updates title and size on a prepared SDL3 window, shows and raises it,
  * starts text input, and marks it mapped so events are emitted.
  * Returns 0 on success, -1 for invalid handle, -2 for invalid args or already

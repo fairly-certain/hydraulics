@@ -1,0 +1,168 @@
+namespace hydraulics.core
+
+test "flow parses all supported ops and compiles cleanly to batch JSON" {
+    let raw = r#"{"version":1,"name":"login_flow","steps":[{"op":"launch","package":"com.example.app","force_stop":true},{"op":"wait_for","activity":"MainActivity","timeout_ms":3000},{"op":"wait_idle","quiet_ms":200},{"op":"wait_change","timeout_ms":1000},{"op":"fill","selector":{"resource_id":"com.example.app:id/user","enabled":true},"value":"alice","clear":false},{"op":"scroll_to","selector":{"text_contains":"Submit","clickable":true},"direction":"up","max_scrolls":3},{"op":"tap","selector":{"text":"OK","index":0}},{"op":"long_press","selector":{"content_desc":"Item"},"duration_ms":900},{"op":"key","key":"enter"},{"op":"open","url":"https://example.com/path"},{"op":"assert_present","selector":{"class_name":"android.widget.TextView"}},{"op":"assert_gone","selector":{"text":"Loading"}}]}"#
+    let flow = match parse_semantic_flow_json(raw) {
+        .Ok(f) => f
+        .Err(msg) => { dbg(msg); assert false; return }
+    }
+    assert flow.version == 1
+    assert flow.name == "login_flow"
+    assert flow.steps.len() == 12
+    assert flow_has_mutations(flow)
+    assert flow_is_batch_eligible(flow)
+    assert flow.steps[4].clear == false
+    assert flow.steps[5].direction == "up"
+    assert flow.steps[5].max_scrolls == 3
+    assert flow.steps[7].duration_ms == 900
+    assert flow.steps[8].keycode == 66
+
+    let batch_json = match compile_flow_to_batch_steps_json(flow) {
+        .Ok(s) => s
+        .Err(msg) => { dbg(msg); assert false; return }
+    }
+    let validated = match validate_batch_steps_json(batch_json) {
+        .Ok(v) => v
+        .Err(msg) => { dbg(msg); assert false; return }
+    }
+    assert validated.step_count == 12
+    assert validated.has_mutating
+}
+
+test "flow identifies read-only flows and fallback_ratio batch eligibility" {
+    let ro = r#"{"version":1,"steps":[{"op":"wait_idle"},{"op":"assert_present","selector":{"text":"Home"}},{"op":"assert_gone","selector":{"text":"Spinner"}}]}"#
+    let ro_flow = match parse_semantic_flow_json(ro) {
+        .Ok(f) => f
+        .Err(msg) => { dbg(msg); assert false; return }
+    }
+    assert ro_flow.name == "flow"
+    assert !flow_has_mutations(ro_flow)
+    assert flow_is_batch_eligible(ro_flow)
+
+    let healed = r#"{"version":1,"steps":[{"op":"tap","selector":{"text":"Pay"},"fallback_ratio":[0.5,0.85]}]}"#
+    let healed_flow = match parse_semantic_flow_json(healed) {
+        .Ok(f) => f
+        .Err(msg) => { dbg(msg); assert false; return }
+    }
+    assert flow_has_mutations(healed_flow)
+    assert !flow_is_batch_eligible(healed_flow)
+    assert flow_is_batch_eligible_with_options(healed_flow, true)
+    let .Some(fr) = healed_flow.steps[0].fallback_ratio else {
+        assert false
+        return
+    }
+    assert fr.x == 0.5 && fr.y == 0.85
+}
+
+test "flow rejects invalid versions, duplicate keys, trailing tokens, control bytes, and bad ops" {
+    let bad_cases: Vec<str> = [
+        "",
+        "[]",
+        r#"{"version":2,"steps":[{"op":"wait_idle"}]}"#,
+        r#"{"steps":[{"op":"wait_idle"}]}"#,
+        r#"{"version":1,"steps":[]}"#,
+        r#"{"version":1,"version":1,"steps":[{"op":"wait_idle"}]}"#,
+        r#"{"version":1,"steps":[{"op":"wait_idle","op":"wait_change"}]}"#,
+        r#"{"version":1,"steps":[{"op":"tap","selector":{"text":"a","text":"b"}}]}"#,
+        r#"{"version":1,"steps":[{"op":"wait_idle"}]} trailing"#,
+        r#"{"version":1,"name":"bad\nname","steps":[{"op":"wait_idle"}]}"#,
+        r#"{"version":1,"steps":[{"op":"unknown_op"}]}"#,
+        r#"{"version":1,"steps":[{"op":"tap","selector":{"index":0}}]}"#,
+        r#"{"version":1,"steps":[{"op":"tap","selector":{"text":"x"},"fallback_ratio":[1.2,0.5]}]}"#,
+        r#"{"version":1,"steps":[{"op":"tap","selector":{"text":"x"},"fallback_ratio":[0.5]}]}"#,
+        r#"{"version":1,"steps":[{"op":"wait_idle","fallback_ratio":[0.5,0.5]}]}"#,
+        r#"{"version":1,"steps":[{"op":"fill","selector":{"text":"x"}}]}"#,
+        r#"{"version":1,"steps":[{"op":"key","key":"not_a_real_key"}]}"#,
+        r#"{"version":1,"steps":[{"op":"launch","package":"bad package!"}]}"#,
+        r#"{"version":1,"steps":[{"op":"open","url":"https://ok.test/\u0007"}]}"#,
+        r#"{"version":1,"steps":[{"op":"long_press","selector":{"text":"x"},"duration_ms":50}]}"#,
+        r#"{"version":1,"steps":[{"op":"scroll_to","selector":{"text":"x"},"direction":"sideways"}]}"#,
+        r#"{"version":1,"steps":[{"op":"wait_for"}]}"#,
+        r#"{"version":1,"steps":[{"op":"wait_idle","quiet_ms":5}]}"#,
+        r#"{"version":1,"extra":1,"steps":[{"op":"wait_idle"}]}"#,
+    ]
+    for raw in bad_cases {
+        assert parse_semantic_flow_json(raw) is .Err(_)
+    }
+}
+
+test "flow rejects more than 64 steps and handles 33..64 non-batch steps" {
+    let w33 = std.json.Writer.with_capacity(2048)
+    w33.begin_object()
+    w33.field_u64("version", 1)
+    w33.key("steps")
+    w33.begin_array()
+    for _ in 0..33 {
+        w33.begin_object()
+        w33.field_str("op", "wait_idle")
+        w33.end_object()
+    }
+    w33.end_array()
+    w33.end_object()
+    let f33 = match parse_semantic_flow_json(w33.finish()) {
+        .Ok(f) => f
+        .Err(msg) => { dbg(msg); assert false; return }
+    }
+    assert f33.steps.len() == 33
+    assert !flow_is_batch_eligible(f33)
+    assert !flow_is_batch_eligible_with_options(f33, true)
+
+    let w65 = std.json.Writer.with_capacity(4096)
+    w65.begin_object()
+    w65.field_u64("version", 1)
+    w65.key("steps")
+    w65.begin_array()
+    for _ in 0..65 {
+        w65.begin_object()
+        w65.field_str("op", "wait_idle")
+        w65.end_object()
+    }
+    w65.end_array()
+    w65.end_object()
+    assert parse_semantic_flow_json(w65.finish()) is .Err(_)
+}
+
+test "flow accepts role selector, serializes it to batch JSON, and rejects timeout_ms on non-wait ops" {
+    let raw = r#"{"version":1,"steps":[{"op":"tap","selector":{"role":"button","text":"Continue"}},{"op":"wait_for","selector":{"role":"heading"},"timeout_ms":1500},{"op":"assert_present","selector":{"role":"dialog"},"timeout_ms":800},{"op":"assert_gone","selector":{"role":"progress"},"timeout_ms":900}]}"#
+    let flow = match parse_semantic_flow_json(raw) {
+        .Ok(f) => f
+        .Err(msg) => { dbg(msg); assert false; return }
+    }
+    let .Some(sel0) = flow.steps[0].selector else { assert false; return }
+    assert sel0.role == .Some("button")
+    let batch_json = match compile_flow_to_batch_steps_json(flow) {
+        .Ok(s) => s
+        .Err(msg) => { dbg(msg); assert false; return }
+    }
+    assert batch_json.contains("\"role\":\"button\"")
+    assert batch_json.contains("\"role\":\"heading\"")
+    assert batch_json.contains("\"role\":\"dialog\"")
+    assert batch_json.contains("\"role\":\"progress\"")
+
+    let bad_cases: Vec<str> = [
+        r#"{"version":1,"steps":[{"op":"tap","selector":{"role":""}}]}"#,
+        r#"{"version":1,"steps":[{"op":"tap","selector":{"role":"btn\n"}}]}"#,
+        r#"{"version":1,"steps":[{"op":"tap","selector":{"text":"OK"},"timeout_ms":1000}]}"#,
+        r#"{"version":1,"steps":[{"op":"long_press","selector":{"text":"OK"},"timeout_ms":1000}]}"#,
+        r#"{"version":1,"steps":[{"op":"fill","selector":{"text":"OK"},"value":"a","timeout_ms":1000}]}"#,
+        r#"{"version":1,"steps":[{"op":"scroll_to","selector":{"text":"OK"},"timeout_ms":1000}]}"#,
+        r#"{"version":1,"steps":[{"op":"key","key":"enter","timeout_ms":1000}]}"#,
+        r#"{"version":1,"steps":[{"op":"open","url":"https://example.com","timeout_ms":1000}]}"#,
+        r#"{"version":1,"steps":[{"op":"launch","package":"com.example.app","timeout_ms":1000}]}"#,
+    ]
+    for bad in bad_cases {
+        assert parse_semantic_flow_json(bad) is .Err(_)
+    }
+
+    // M4 + M5: reject whitespace-only role, >4096-byte role/selector predicates, and >256-byte activity.
+    let role_4097 = std.bytes.Bytes.with_capacity(4_097)
+    for _ in 0..4_097 { role_4097.push_byte('a') }
+    let role_4097_s = role_4097.into_str_lossy()
+    let act_257 = std.bytes.Bytes.with_capacity(257)
+    for _ in 0..257 { act_257.push_byte('A') }
+    let act_257_s = act_257.into_str_lossy()
+    assert parse_semantic_flow_json(r#"{"version":1,"steps":[{"op":"tap","selector":{"role":"   "}}]}"#) is .Err(_)
+    assert parse_semantic_flow_json("{\"version\":1,\"steps\":[{\"op\":\"tap\",\"selector\":{\"role\":\"$role_4097_s\"}}]}") is .Err(_)
+    assert parse_semantic_flow_json("{\"version\":1,\"steps\":[{\"op\":\"tap\",\"selector\":{\"text\":\"$role_4097_s\"}}]}") is .Err(_)
+    assert parse_semantic_flow_json("{\"version\":1,\"steps\":[{\"op\":\"wait_for\",\"activity\":\"$act_257_s\"}]}") is .Err(_)
+}

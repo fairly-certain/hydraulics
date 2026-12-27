@@ -524,6 +524,32 @@ pub struct Options {
     pub rpc_shot_node: str = ""
     pub rpc_shot_diff_path: str = ""
     pub rpc_shot_diff_threshold: f64 = 0.01
+
+    // Wave 3 flight recorder ring buffer options
+    pub record_ring_enabled: bool = false
+    pub record_ring_secs: u32 = 15
+    pub record_ring_mib: u32 = 8
+
+    // Wave 3 logcat, app-state, and semantic flow replay options
+    pub rpc_logcat_package: str = ""
+    pub rpc_logcat_pid: u32 = 0
+    pub rpc_logcat_tag: str = ""
+    pub rpc_logcat_level: str = ""
+    pub rpc_logcat_buffer: str = "main"
+    pub rpc_logcat_lines: u32 = 200
+    pub rpc_logcat_max_bytes: u32 = 65_536
+    pub rpc_logcat_since_ms_set: bool = false
+    pub rpc_logcat_since_ms: u64 = 0
+    pub rpc_logcat_timeout_ms: u32 = 3_000
+    pub rpc_app_state_package: str = ""
+    pub rpc_app_state_gfxinfo: bool = true
+    pub rpc_app_state_notifications: bool = true
+    pub rpc_app_state_timeout_ms: u32 = 3_000
+    pub rpc_replay_file: str = ""
+    pub rpc_replay_flow: str = ""
+    pub rpc_replay_capture_on_error: bool = false
+    pub rpc_replay_no_fallback_coords: bool = false
+    pub rpc_replay_timeout_ms: u32 = 30_000
 }
 
 /// Returns default scrcpy v5.2 + hydraulics options.

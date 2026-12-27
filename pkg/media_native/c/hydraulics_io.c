@@ -2340,6 +2340,100 @@ int32_t hyd_ipc_verify_dir_no_symlink(const char *path) {
     return 0;
 }
 
+int32_t hyd_ipc_path_exists_nofollow(const char *path) {
+    if (!path || path[0] == '\0') {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    int dir_fd = -1;
+    const char *base = NULL;
+    int32_t prc = hyd_ipc_open_parent_dir(path, &dir_fd, &base, NULL, NULL);
+    if (prc != 0) {
+        return prc;
+    }
+    struct stat st;
+    int rc = fstatat(dir_fd, base, &st, AT_SYMLINK_NOFOLLOW);
+    int stat_err = errno;
+    close(dir_fd);
+    if (rc == 0) {
+        return 1;
+    }
+    if (stat_err == ENOENT) {
+        return 0;
+    }
+    return HYD_IO_ERR_FAILED;
+}
+
+int32_t hyd_ipc_create_private_file_0600(const char *path) {
+    if (!path || path[0] == '\0') {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    int dir_fd = -1;
+    const char *base = NULL;
+    int32_t prc = hyd_ipc_open_parent_dir(path, &dir_fd, &base, NULL, NULL);
+    if (prc != 0) {
+        return prc;
+    }
+    int fd = openat(dir_fd, base, O_CREAT | O_EXCL | O_NOFOLLOW | O_WRONLY | O_CLOEXEC, 0600);
+    int open_err = errno;
+    if (fd < 0) {
+        close(dir_fd);
+        if (open_err == EEXIST) {
+            return HYD_IO_ERR_EXISTS;
+        }
+        return HYD_IO_ERR_FAILED;
+    }
+    int mode_rc = fchmod(fd, 0600);
+    close(fd);
+    if (mode_rc != 0) {
+        (void)unlinkat(dir_fd, base, 0);
+        close(dir_fd);
+        return HYD_IO_ERR_FAILED;
+    }
+    close(dir_fd);
+    return 0;
+}
+
+int32_t hyd_ipc_publish_no_clobber(const char *src_path, const char *dst_path) {
+    if (!src_path || src_path[0] == '\0' || !dst_path || dst_path[0] == '\0') {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    int src_dir = -1;
+    const char *src_base = NULL;
+    int32_t sprc = hyd_ipc_open_parent_dir(src_path, &src_dir, &src_base, NULL, NULL);
+    if (sprc != 0) {
+        return sprc;
+    }
+    struct stat sst;
+    if (fstatat(src_dir, src_base, &sst, AT_SYMLINK_NOFOLLOW) != 0 ||
+        S_ISLNK(sst.st_mode) || !S_ISREG(sst.st_mode) || sst.st_uid != geteuid()) {
+        close(src_dir);
+        return HYD_IO_ERR_FAILED;
+    }
+    int dst_dir = -1;
+    const char *dst_base = NULL;
+    int32_t dprc = hyd_ipc_open_parent_dir(dst_path, &dst_dir, &dst_base, NULL, NULL);
+    if (dprc != 0) {
+        close(src_dir);
+        return dprc;
+    }
+    if (linkat(src_dir, src_base, dst_dir, dst_base, 0) != 0) {
+        int link_err = errno;
+        close(dst_dir);
+        close(src_dir);
+        if (link_err == EEXIST) {
+            return HYD_IO_ERR_EXISTS;
+        }
+        return HYD_IO_ERR_FAILED;
+    }
+    int unlink_rc = unlinkat(src_dir, src_base, 0);
+    close(dst_dir);
+    close(src_dir);
+    if (unlink_rc != 0) {
+        return HYD_IO_ERR_FAILED;
+    }
+    return 0;
+}
+
 int32_t hyd_ipc_verify_private_socket_0600(const char *path,
                                            int32_t require_parent_0700) {
     int dir_fd = -1;
@@ -2405,6 +2499,76 @@ int32_t hyd_ipc_probe_owned_socket(const char *path,
     }
     if (out_ino) {
         *out_ino = (uint64_t)st.st_ino;
+    }
+    return 0;
+}
+
+static int32_t hyd_timespec_to_ns_checked(int64_t sec, int64_t nsec, int64_t *out_ns) {
+    static const int64_t k_ns_per_sec = 1000000000LL;
+    if (!out_ns || nsec < 0 || nsec >= k_ns_per_sec) {
+        return HYD_IO_ERR_FAILED;
+    }
+    if (sec > (INT64_MAX - nsec) / k_ns_per_sec) {
+        *out_ns = INT64_MAX;
+        return 0;
+    }
+    if (sec < INT64_MIN / k_ns_per_sec) {
+        *out_ns = INT64_MIN;
+        return 0;
+    }
+    *out_ns = sec * k_ns_per_sec + nsec;
+    return 0;
+}
+
+int32_t hyd_ipc_stat_file_id(const char *path,
+                             uint64_t *out_dev,
+                             uint64_t *out_ino,
+                             uint64_t *out_size,
+                             int64_t *out_mtime_ns) {
+    if (out_dev) {
+        *out_dev = 0u;
+    }
+    if (out_ino) {
+        *out_ino = 0u;
+    }
+    if (out_size) {
+        *out_size = 0u;
+    }
+    if (out_mtime_ns) {
+        *out_mtime_ns = 0;
+    }
+    if (!path || path[0] == '\0') {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        return (errno == ENOENT) ? HYD_IO_ERR_UNAVAILABLE : HYD_IO_ERR_FAILED;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size < 0) {
+        return HYD_IO_ERR_FAILED;
+    }
+#if defined(__APPLE__)
+    int64_t sec = (int64_t)st.st_mtimespec.tv_sec;
+    int64_t nsec = (int64_t)st.st_mtimespec.tv_nsec;
+#else
+    int64_t sec = (int64_t)st.st_mtim.tv_sec;
+    int64_t nsec = (int64_t)st.st_mtim.tv_nsec;
+#endif
+    int64_t mtime_ns = 0;
+    if (hyd_timespec_to_ns_checked(sec, nsec, &mtime_ns) != 0) {
+        return HYD_IO_ERR_FAILED;
+    }
+    if (out_dev) {
+        *out_dev = (uint64_t)st.st_dev;
+    }
+    if (out_ino) {
+        *out_ino = (uint64_t)st.st_ino;
+    }
+    if (out_size) {
+        *out_size = (uint64_t)st.st_size;
+    }
+    if (out_mtime_ns) {
+        *out_mtime_ns = mtime_ns;
     }
     return 0;
 }
@@ -3493,6 +3657,80 @@ int32_t hyd_rgba_visual_diff(const uint8_t *prev_rgba, uint64_t prev_len,
         out_bbox4[1] = min_y;
         out_bbox4[2] = max_x - min_x + 1u;
         out_bbox4[3] = max_y - min_y + 1u;
+    }
+    return 0;
+}
+
+int32_t hyd_rgba_downscale(const uint8_t *src, uint64_t src_len,
+                           uint32_t src_w, uint32_t src_h,
+                           uint8_t *dst, uint64_t dst_len,
+                           uint32_t dst_w, uint32_t dst_h) {
+    if (!src || !dst) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    if (src_w == 0u || src_h == 0u || src_w > HYD_IO_MAX_DIM || src_h > HYD_IO_MAX_DIM) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    if (dst_w == 0u || dst_h == 0u || dst_w > src_w || dst_h > src_h) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    if (dst_w > HYD_IO_MAX_DIM || dst_h > HYD_IO_MAX_DIM) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    uint64_t src_expected = (uint64_t)src_w * (uint64_t)src_h * 4u;
+    uint64_t dst_expected = (uint64_t)dst_w * (uint64_t)dst_h * 4u;
+    if (src_len < src_expected || dst_len < dst_expected) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    if (src_w == dst_w && src_h == dst_h) {
+        memmove(dst, src, (size_t)src_expected);
+        return 0;
+    }
+    /* Reject overlapping non-identical buffers cleanly using uintptr_t (defined in C11). */
+    uintptr_t sa = (uintptr_t)src;
+    uintptr_t da = (uintptr_t)dst;
+    if ((da >= sa && (uint64_t)(da - sa) < src_expected) ||
+        (sa >= da && (uint64_t)(sa - da) < dst_expected)) {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+
+    uint64_t src_stride = (uint64_t)src_w * 4u;
+    uint64_t dst_stride = (uint64_t)dst_w * 4u;
+    for (uint32_t dy = 0u; dy < dst_h; dy++) {
+        uint64_t y0 = ((uint64_t)dy * (uint64_t)src_h) / (uint64_t)dst_h;
+        uint64_t y1 = ((uint64_t)(dy + 1u) * (uint64_t)src_h) / (uint64_t)dst_h;
+        if (y1 <= y0) {
+            y1 = y0 + 1u;
+        }
+        uint8_t *dst_row = dst + (uint64_t)dy * dst_stride;
+        for (uint32_t dx = 0u; dx < dst_w; dx++) {
+            uint64_t x0 = ((uint64_t)dx * (uint64_t)src_w) / (uint64_t)dst_w;
+            uint64_t x1 = ((uint64_t)(dx + 1u) * (uint64_t)src_w) / (uint64_t)dst_w;
+            if (x1 <= x0) {
+                x1 = x0 + 1u;
+            }
+            uint64_t sum_r = 0u;
+            uint64_t sum_g = 0u;
+            uint64_t sum_b = 0u;
+            uint64_t sum_a = 0u;
+            uint64_t count = (y1 - y0) * (x1 - x0);
+            for (uint64_t sy = y0; sy < y1; sy++) {
+                const uint8_t *p = src + sy * src_stride + x0 * 4u;
+                for (uint64_t sx = x0; sx < x1; sx++) {
+                    sum_r += (uint64_t)p[0];
+                    sum_g += (uint64_t)p[1];
+                    sum_b += (uint64_t)p[2];
+                    sum_a += (uint64_t)p[3];
+                    p += 4u;
+                }
+            }
+            uint64_t half = count / 2u;
+            uint8_t *dp = dst_row + (uint64_t)dx * 4u;
+            dp[0] = (uint8_t)((sum_r + half) / count);
+            dp[1] = (uint8_t)((sum_g + half) / count);
+            dp[2] = (uint8_t)((sum_b + half) / count);
+            dp[3] = (uint8_t)((sum_a + half) / count);
+        }
     }
     return 0;
 }

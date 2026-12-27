@@ -989,3 +989,100 @@ test "cli wave 2 ui compact/diff, act, wait, batch, and shot flags" {
     assert expect_err(parse_argv(["wait", "for", "--text", "OK", "--snapshot-id", "s1"]))
     assert expect_err(parse_argv(["wait", "for", "--ref", "@e1", "--index", "2"]))
 }
+
+test "cli wave 3 record-ring, logcat, app-state, and replay flags" {
+    let ring_def = expect_ok(parse_argv(["--record-ring"]))?
+    assert ring_def.record_ring_enabled
+    assert ring_def.record_ring_secs == 15
+    assert ring_def.record_ring_mib == 8
+
+    let ring_custom = expect_ok(parse_argv(["mirror", "--record-ring-secs", "30", "--record-ring-mib=16"]))?
+    assert ring_custom.record_ring_enabled
+    assert ring_custom.record_ring_secs == 30
+    assert ring_custom.record_ring_mib == 16
+
+    assert expect_err(parse_argv(["--record-ring=true"]))
+    assert expect_err(parse_argv(["--record-ring-secs", "0"]))
+    assert expect_err(parse_argv(["--record-ring-secs", "61"]))
+    assert expect_err(parse_argv(["--record-ring-mib", "0"]))
+    assert expect_err(parse_argv(["--record-ring-mib", "65"]))
+
+    let lc = expect_ok(parse_argv([
+        "logcat", "--package", "com.example.app", "--pid", "1234", "--tag", "ActivityManager",
+        "--level", "w", "--buffer", "crash", "--lines", "50", "--max-bytes", "8192",
+        "--since-ms", "1000", "--timeout-ms", "4000", "-n", "--no-mux", "--json",
+    ]))?
+    assert lc.rpc_cmd == "logcat"
+    assert lc.rpc_logcat_package == "com.example.app"
+    assert lc.rpc_logcat_pid == 1234
+    assert lc.rpc_logcat_tag == "ActivityManager"
+    assert lc.rpc_logcat_level == "W"
+    assert lc.rpc_logcat_buffer == "crash"
+    assert lc.rpc_logcat_lines == 50
+    assert lc.rpc_logcat_max_bytes == 8192
+    assert lc.rpc_logcat_since_ms_set && lc.rpc_logcat_since_ms == 1000
+    assert lc.rpc_logcat_timeout_ms == 4000
+    assert lc.no_control && lc.no_mux && lc.json_output
+
+    assert expect_err(parse_argv(["logcat", "--level", "Z"]))
+    assert expect_err(parse_argv(["logcat", "--buffer", "kernel"]))
+    assert expect_err(parse_argv(["logcat", "--lines", "0"]))
+    assert expect_err(parse_argv(["logcat", "--lines", "2001"]))
+    assert expect_err(parse_argv(["logcat", "--max-bytes", "512"]))
+    assert expect_err(parse_argv(["logcat", "--max-bytes", "524289"]))
+    assert expect_err(parse_argv(["logcat", "--pid", "0"]))
+    assert expect_err(parse_argv(["logcat", "--package", "bad pkg"]))
+    assert expect_err(parse_argv(["logcat", "--tag", "bad:tag"]))
+    assert expect_err(parse_argv(["logcat", "--timeout-ms", "499"]))
+    assert expect_err(parse_argv(["logcat", "--timeout-ms", "5001"]))
+
+    let aps = expect_ok(parse_argv([
+        "app-state", "--package", "com.example.app", "--no-gfxinfo",
+        "--no-notifications", "--timeout-ms", "4500", "-n", "--json",
+    ]))?
+    assert aps.rpc_cmd == "app-state"
+    assert aps.rpc_app_state_package == "com.example.app"
+    assert !aps.rpc_app_state_gfxinfo
+    assert !aps.rpc_app_state_notifications
+    assert aps.rpc_app_state_timeout_ms == 4500
+    assert aps.no_control && aps.json_output
+    assert expect_err(parse_argv(["app-state", "--timeout-ms", "499"]))
+    assert expect_err(parse_argv(["app-state", "--timeout-ms", "5001"]))
+
+    let rp_file = expect_ok(parse_argv([
+        "replay", "--file", "/tmp/flow.json", "--capture-on-error",
+        "--no-fallback-coords", "--timeout-ms", "45000", "-n", "--json",
+    ]))?
+    assert rp_file.rpc_cmd == "replay"
+    assert rp_file.rpc_replay_file == "/tmp/flow.json"
+    assert rp_file.rpc_replay_capture_on_error
+    assert rp_file.rpc_replay_no_fallback_coords
+    assert rp_file.rpc_replay_timeout_ms == 45000
+    assert rp_file.no_control && rp_file.json_output
+
+    let rp_inline = expect_ok(parse_argv(["replay", "--flow", r#"{"version":1,"steps":[{"op":"wait_idle"}]}"#]))?
+    assert rp_inline.rpc_replay_timeout_ms == 30000
+    assert !rp_inline.rpc_replay_flow.is_empty()
+
+    assert expect_err(parse_argv(["replay"]))
+    assert expect_err(parse_argv(["replay", "--file", "/tmp/a.json", "--flow", "{}"]))
+    assert expect_err(parse_argv(["replay", "--flow", "{}", "--timeout-ms", "60001"]))
+
+    // M2: legacy/direct build_server_args injects short i-frame-interval when --record-ring is enabled.
+    match build_server_args(ring_custom, 1, .Forward) {
+        .Ok(ring_def_args) => assert ring_def_args.contains("video_codec_options=i-frame-interval=2")
+        .Err(_) => assert false,
+    }
+
+    let ring_short = expect_ok(parse_argv(["--record-ring", "--record-ring-secs", "2", "--video-codec-options", "bitrate-mode=2"]))?
+    match build_server_args(ring_short, 1, .Forward) {
+        .Ok(ring_short_args) => assert ring_short_args.contains("video_codec_options=bitrate-mode=2,i-frame-interval=1")
+        .Err(_) => assert false,
+    }
+
+    let ring_keep = expect_ok(parse_argv(["--record-ring", "--video-codec-options", "i-frame-interval=5"]))?
+    match build_server_args(ring_keep, 1, .Forward) {
+        .Ok(ring_keep_args) => assert ring_keep_args.contains("video_codec_options=i-frame-interval=5")
+        .Err(_) => assert false,
+    }
+}

@@ -467,6 +467,8 @@ typedef struct HydSdl3Ctx {
     uint32_t tex_cs;
     uint32_t tex_w;
     uint32_t tex_h;
+    uint32_t init_w;
+    uint32_t init_h;
     uint32_t orientation;
     SDL_InitFlags init_flags;
     bool mapped;
@@ -839,6 +841,8 @@ static uint64_t open_ctx_locked(const char *title, uint32_t width, uint32_t heig
         g_next_handle_id = 1u;
     }
     ctx->id = id;
+    ctx->init_w = width;
+    ctx->init_h = height;
     g_windows[slot] = ctx;
     g_open_windows++;
 
@@ -870,19 +874,27 @@ uint64_t hyd_sdl3_open(const char *title, uint32_t width, uint32_t height,
     return hyd_sdl3_open_ex(title, width, height, 0u, out_present_backend);
 }
 
-uint64_t hyd_sdl3_prepare(uint32_t borderless, uint32_t *out_present_backend) {
+uint64_t hyd_sdl3_prepare_sized(uint32_t width, uint32_t height,
+                                uint32_t borderless,
+                                uint32_t *out_present_backend) {
     if (out_present_backend != NULL) {
         *out_present_backend = HYD_PRESENT_NONE;
     }
+    uint32_t w = (width > 0u && width <= HYD_SDL3_MAX_DIM) ? width : 480u;
+    uint32_t h = (height > 0u && height <= HYD_SDL3_MAX_DIM) ? height : 854u;
     SDL_WindowFlags extra_flags = SDL_WINDOW_HIDDEN;
     if (borderless != 0u) {
         extra_flags |= SDL_WINDOW_BORDERLESS;
     }
 
     pthread_mutex_lock(&g_sdl_mu);
-    uint64_t id = open_ctx_locked("hydraulics", 480u, 854u, extra_flags, false, out_present_backend);
+    uint64_t id = open_ctx_locked("hydraulics", w, h, extra_flags, false, out_present_backend);
     pthread_mutex_unlock(&g_sdl_mu);
     return id;
+}
+
+uint64_t hyd_sdl3_prepare(uint32_t borderless, uint32_t *out_present_backend) {
+    return hyd_sdl3_prepare_sized(480u, 854u, borderless, out_present_backend);
 }
 
 int32_t hyd_sdl3_map(uint64_t handle, const char *title, uint32_t width, uint32_t height) {
@@ -901,12 +913,15 @@ int32_t hyd_sdl3_map(uint64_t handle, const char *title, uint32_t width, uint32_
         pthread_mutex_unlock(&g_sdl_mu);
         return -2;
     }
+    bool need_resize = (ctx->init_w != width || ctx->init_h != height);
     if (!g_sdl.set_window_title(ctx->window, title) ||
-        !g_sdl.set_window_size(ctx->window, (int)width, (int)height) ||
+        (need_resize && !g_sdl.set_window_size(ctx->window, (int)width, (int)height)) ||
         !g_sdl.show_window(ctx->window)) {
         pthread_mutex_unlock(&g_sdl_mu);
         return -3;
     }
+    ctx->init_w = width;
+    ctx->init_h = height;
     if (g_sdl.raise_window != NULL) {
         (void)g_sdl.raise_window(ctx->window);
     }

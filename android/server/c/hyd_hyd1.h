@@ -84,6 +84,8 @@ extern "C" {
 #define HYD1_RPC_WAIT            16u
 #define HYD1_RPC_SEMANTIC_ACTION 17u
 #define HYD1_RPC_BATCH           18u
+#define HYD1_RPC_LOGCAT          19u
+#define HYD1_RPC_APP_STATE       20u
 
 /* Snapshot RPC response header constants */
 #define HYD1_SNAP_HEADER_LEN 12u

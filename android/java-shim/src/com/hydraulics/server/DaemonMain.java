@@ -593,7 +593,9 @@ public final class DaemonMain {
             case ShimLogic.HYD1_RPC_DEVICE_INFO:
             case ShimLogic.HYD1_RPC_WAIT:
             case ShimLogic.HYD1_RPC_SEMANTIC_ACTION:
-            case ShimLogic.HYD1_RPC_BATCH: {
+            case ShimLogic.HYD1_RPC_BATCH:
+            case ShimLogic.HYD1_RPC_LOGCAT:
+            case ShimLogic.HYD1_RPC_APP_STATE: {
                 BooleanSupplier cancelled = () -> shutdownRequested.get()
                         || connCancelled.get()
                         || NativeBridge.isHyd1PeerDisconnected(conn);

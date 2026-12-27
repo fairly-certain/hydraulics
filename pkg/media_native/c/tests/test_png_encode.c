@@ -498,6 +498,135 @@ int main(void) {
     dlclose(z.lib);
     test_ipc_helpers();
     test_som_and_visual_diff();
+
+    /* No-clobber create & publish helpers. */
+    {
+        char dir_tmpl[] = "/tmp/hyd_pub_c_XXXXXX";
+        char *dir = mkdtemp(dir_tmpl);
+        assert(dir != NULL);
+        char src_p[PATH_MAX];
+        char dst_p[PATH_MAX];
+        char sym_p[PATH_MAX];
+        snprintf(src_p, sizeof(src_p), "%s/src.tmp", dir);
+        snprintf(dst_p, sizeof(dst_p), "%s/dst.mp4", dir);
+        snprintf(sym_p, sizeof(sym_p), "%s/sym.mp4", dir);
+        assert(hyd_ipc_path_exists_nofollow(dst_p) == 0);
+        assert(hyd_ipc_create_private_file_0600(src_p) == 0);
+        assert(hyd_ipc_create_private_file_0600(src_p) == HYD_IO_ERR_EXISTS);
+        assert(hyd_ipc_path_exists_nofollow(src_p) == 1);
+        struct stat st;
+        assert(lstat(src_p, &st) == 0 && (st.st_mode & 07777u) == 0600u);
+        assert(hyd_ipc_publish_no_clobber(src_p, dst_p) == 0);
+        assert(hyd_ipc_path_exists_nofollow(src_p) == 0);
+        assert(hyd_ipc_path_exists_nofollow(dst_p) == 1);
+        /* Publish refuses to overwrite existing file. */
+        assert(hyd_ipc_create_private_file_0600(src_p) == 0);
+        assert(hyd_ipc_publish_no_clobber(src_p, dst_p) == HYD_IO_ERR_EXISTS);
+        /* Publish refuses to overwrite symlink (even dangling). */
+        assert(symlink("/nonexistent-target", sym_p) == 0);
+        assert(hyd_ipc_path_exists_nofollow(sym_p) == 1);
+        assert(hyd_ipc_publish_no_clobber(src_p, sym_p) == HYD_IO_ERR_EXISTS);
+        assert(unlink(sym_p) == 0);
+        assert(unlink(src_p) == 0);
+        assert(unlink(dst_p) == 0);
+        assert(rmdir(dir) == 0);
+    }
+
+    /* File identity stat helper (M3): ENOENT, size, mtime_ns, and inode change on replace with identical mtime+size. */
+    {
+        char dir_tmpl[] = "/tmp/hyd_stat_id_XXXXXX";
+        char *dir = mkdtemp(dir_tmpl);
+        assert(dir != NULL);
+        char path_a[PATH_MAX];
+        char path_b[PATH_MAX];
+        assert(snprintf(path_a, sizeof(path_a), "%s/jar-a.jar", dir) > 0);
+        assert(snprintf(path_b, sizeof(path_b), "%s/jar-b.jar", dir) > 0);
+
+        uint64_t dev1 = 0u, ino1 = 0u, size1 = 0u;
+        int64_t mt1 = 0;
+        assert(hyd_ipc_stat_file_id("", &dev1, &ino1, &size1, &mt1) == HYD_IO_ERR_INVALID_ARG);
+        assert(hyd_ipc_stat_file_id(path_a, &dev1, &ino1, &size1, &mt1) == HYD_IO_ERR_UNAVAILABLE);
+
+        int fd_a = open(path_a, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+        assert(fd_a >= 0);
+        assert(write(fd_a, "abc", 3u) == 3);
+        struct timespec ts[2] = {
+            { .tv_sec = 1700000000, .tv_nsec = 123456789L },
+            { .tv_sec = 1700000000, .tv_nsec = 123456789L },
+        };
+        assert(futimens(fd_a, ts) == 0);
+        assert(close(fd_a) == 0);
+
+        assert(hyd_ipc_stat_file_id(path_a, &dev1, &ino1, &size1, &mt1) == 0);
+        assert(ino1 != 0u && size1 == 3u && mt1 == 1700000000123456789LL);
+
+        int fd_b = open(path_b, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+        assert(fd_b >= 0);
+        assert(write(fd_b, "xyz", 3u) == 3);
+        assert(futimens(fd_b, ts) == 0);
+        assert(close(fd_b) == 0);
+        assert(rename(path_b, path_a) == 0);
+
+        uint64_t dev2 = 0u, ino2 = 0u, size2 = 0u;
+        int64_t mt2 = 0;
+        assert(hyd_ipc_stat_file_id(path_a, &dev2, &ino2, &size2, &mt2) == 0);
+        assert(dev2 == dev1 && size2 == size1 && mt2 == mt1);
+        assert(ino2 != ino1);
+
+        assert(unlink(path_a) == 0);
+        assert(rmdir(dir) == 0);
+    }
+
+    /* Downscale tests: exact 2x2 average, 1x1, odd dims, invalid/overflow args. */
+    {
+        uint8_t src4x4[4 * 4 * 4];
+        memset(src4x4, 0, sizeof(src4x4));
+        /* Top-left 2x2: (10,20,30,255), (30,40,50,255), (50,60,70,255), (70,80,90,255) -> avg (40,50,60,255) */
+        const uint8_t tl[4][4] = {
+            {10u, 20u, 30u, 255u},
+            {30u, 40u, 50u, 255u},
+            {50u, 60u, 70u, 255u},
+            {70u, 80u, 90u, 255u},
+        };
+        memcpy(src4x4 + (0u * 4u + 0u) * 4u, tl[0], 4u);
+        memcpy(src4x4 + (0u * 4u + 1u) * 4u, tl[1], 4u);
+        memcpy(src4x4 + (1u * 4u + 0u) * 4u, tl[2], 4u);
+        memcpy(src4x4 + (1u * 4u + 1u) * 4u, tl[3], 4u);
+        uint8_t dst2x2[2 * 2 * 4] = {0};
+        assert(hyd_rgba_downscale(src4x4, sizeof(src4x4), 4u, 4u, dst2x2, sizeof(dst2x2), 2u, 2u) == 0);
+        assert(dst2x2[0] == 40u && dst2x2[1] == 50u && dst2x2[2] == 60u && dst2x2[3] == 255u);
+        assert(dst2x2[4] == 0u && dst2x2[8] == 0u && dst2x2[12] == 0u);
+
+        /* 1x1 copy & invalid/upscale/truncated args. */
+        uint8_t px[4] = {12u, 34u, 56u, 255u};
+        uint8_t px_out[4] = {0};
+        assert(hyd_rgba_downscale(px, 4u, 1u, 1u, px_out, 4u, 1u, 1u) == 0);
+        assert(memcmp(px, px_out, 4u) == 0);
+
+        /* Odd dimensions 7x5 -> 3x2 uniform colour preserved. */
+        uint8_t odd_src[7u * 5u * 4u];
+        uint8_t odd_dst[3u * 2u * 4u];
+        for (size_t i = 0u; i < 7u * 5u; i++) {
+            odd_src[i * 4u + 0u] = 101u;
+            odd_src[i * 4u + 1u] = 152u;
+            odd_src[i * 4u + 2u] = 203u;
+            odd_src[i * 4u + 3u] = 255u;
+        }
+        assert(hyd_rgba_downscale(odd_src, sizeof(odd_src), 7u, 5u, odd_dst, sizeof(odd_dst), 3u, 2u) == 0);
+        for (size_t i = 0u; i < 3u * 2u; i++) {
+            assert(odd_dst[i * 4u + 0u] == 101u && odd_dst[i * 4u + 1u] == 152u &&
+                   odd_dst[i * 4u + 2u] == 203u && odd_dst[i * 4u + 3u] == 255u);
+        }
+
+        assert(hyd_rgba_downscale(NULL, 4u, 1u, 1u, px_out, 4u, 1u, 1u) == HYD_IO_ERR_INVALID_ARG);
+        assert(hyd_rgba_downscale(px, 4u, 1u, 1u, NULL, 4u, 1u, 1u) == HYD_IO_ERR_INVALID_ARG);
+        assert(hyd_rgba_downscale(px, 4u, 0u, 1u, px_out, 4u, 0u, 1u) == HYD_IO_ERR_INVALID_ARG);
+        assert(hyd_rgba_downscale(px, 4u, 16385u, 1u, px_out, 4u, 1u, 1u) == HYD_IO_ERR_INVALID_ARG);
+        assert(hyd_rgba_downscale(px, 4u, 1u, 1u, dst2x2, sizeof(dst2x2), 2u, 2u) == HYD_IO_ERR_INVALID_ARG);
+        assert(hyd_rgba_downscale(src4x4, sizeof(src4x4) - 1u, 4u, 4u, dst2x2, sizeof(dst2x2), 2u, 2u) == HYD_IO_ERR_INVALID_ARG);
+        assert(hyd_rgba_downscale(src4x4, sizeof(src4x4), 4u, 4u, dst2x2, sizeof(dst2x2) - 1u, 2u, 2u) == HYD_IO_ERR_INVALID_ARG);
+    }
+
     printf("[test_png_encode] all tests passed\n");
     return 0;
 }
