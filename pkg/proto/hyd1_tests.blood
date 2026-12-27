@@ -219,6 +219,8 @@ test "hyd1 locked constants and TLV tag numbering match spec" {
     assert HYD1_TLV_VD_DESTROY == 0x0027
     assert HYD1_TLV_VD_SYSTEM_DEC == 0x0028
     assert HYD1_TLV_LOG_LEVEL == 0x0029
+    assert HYD1_TLV_WARM_ENCODER == 0x002A
+    assert HYD1_TLV_WARM_ENCODER_TTL_MS == 0x002B
 }
 
 // ---------------------------------------------------------------------------
@@ -1215,7 +1217,8 @@ priv fn hyd1_tlv_parse_step(raw: [u8], tlv_count: u16, h: u64) -> (u64, u64) {
             | HYD1_TLV_IGNORE_ENC_CON
             | HYD1_TLV_FLEX_DISPLAY
             | HYD1_TLV_VD_DESTROY
-            | HYD1_TLV_VD_SYSTEM_DEC => {
+            | HYD1_TLV_VD_SYSTEM_DEC
+            | HYD1_TLV_WARM_ENCODER => {
                 if (try decode_hyd1_tlv_bool(entry)) is .Ok(v) {
                     acc = hyd1_bench_fnv_u64(acc, if v { 1 } else { 0 })
                     typed_ok += 1
@@ -1240,7 +1243,8 @@ priv fn hyd1_tlv_parse_step(raw: [u8], tlv_count: u16, h: u64) -> (u64, u64) {
             | HYD1_TLV_AUDIO_BIT_RATE
             | HYD1_TLV_MAX_FPS_MILLI
             | HYD1_TLV_DISPLAY_ID
-            | HYD1_TLV_CAMERA_FPS => {
+            | HYD1_TLV_CAMERA_FPS
+            | HYD1_TLV_WARM_ENCODER_TTL_MS => {
                 if (try decode_hyd1_tlv_u32(entry)) is .Ok(v) {
                     acc = hyd1_bench_fnv_u64(acc, v.to_u64())
                     typed_ok += 1
@@ -1351,4 +1355,35 @@ test "hyd1 tlv codec stress test decodes all 41 TLV tags deterministically" {
     assert ok1 == 41 && ok2 == 41
     assert h1 != 0 && h1 != 0xcbf29ce484222325
     assert h1 == h2
+}
+
+test "hyd1 warm encoder TLV tags are omitted when disabled and round-trip when enabled" {
+    let default_buf = std.bytes.Bytes.with_capacity(128)
+    let default_count = encode_options_tlv_bytes(Hyd1SessionConfig {}, mut default_buf)?
+    let default_entries = decode_hyd1_tlvs(default_buf.view_of(), default_count)?
+    for entry in default_entries {
+        assert entry.tag != HYD1_TLV_WARM_ENCODER
+        assert entry.tag != HYD1_TLV_WARM_ENCODER_TTL_MS
+    }
+
+    let warm_cfg = Hyd1SessionConfig {
+        warm_encoder: true
+        warm_encoder_ttl_ms: 25_000
+    }
+    let warm_buf = std.bytes.Bytes.with_capacity(128)
+    let warm_count = encode_options_tlv_bytes(warm_cfg, mut warm_buf)?
+    assert warm_count == default_count + 2
+    let warm_entries = decode_hyd1_tlvs(warm_buf.view_of(), warm_count)?
+    let saw_warm = false
+    let saw_ttl = false
+    for entry in warm_entries {
+        if entry.tag == HYD1_TLV_WARM_ENCODER {
+            assert decode_hyd1_tlv_bool(entry)?
+            saw_warm = true
+        } else if entry.tag == HYD1_TLV_WARM_ENCODER_TTL_MS {
+            assert decode_hyd1_tlv_u32(entry)? == 25_000
+            saw_ttl = true
+        }
+    }
+    assert saw_warm && saw_ttl
 }

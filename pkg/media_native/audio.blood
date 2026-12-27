@@ -23,6 +23,7 @@ pub const AOUT_AUTO: u32 = 0
 pub const AOUT_PIPEWIRE: u32 = 1
 pub const AOUT_SDL3: u32 = 2
 pub const AOUT_NULL: u32 = 3
+pub const AOUT_COREAUDIO: u32 = 4
 
 /// Errors returned by `AudioDecoder` and `AudioOutput` operations.
 @derive(Copy, Eq, Show)
@@ -58,6 +59,7 @@ pub extern service AudioSys {
     fn audio_is_sdl3_loaded() -> i32 = "hyd_audio_is_sdl3_loaded"
 
     fn aout_probe_pipewire() -> i32 = "hyd_aout_probe_pipewire"
+    fn aout_probe_coreaudio() -> i32 = "hyd_aout_probe_coreaudio"
     fn aout_open(app_name: std.ffi.CStr, requested_backend: u32, target_buffer_ms: u32, @ptr mut out_active_backend: [u32]) -> u64 = "hyd_aout_open"
     fn aout_push_pcm(handle: u64, @ptr pcm: [i16], frames: u32) -> i32 = "hyd_aout_push_pcm"
     fn aout_queued_frames(handle: u64) -> i32 = "hyd_aout_queued_frames"
@@ -114,16 +116,46 @@ pub fn probe_pipewire() -> bool needs { AudioSys } {
     AudioSys.aout_probe_pipewire() == 1
 }
 
-/// Linear handle wrapping a native audio decoder outputting 48 kHz stereo S16LE PCM.
+/// Probes whether macOS CoreAudio has a default output device available.
+pub fn probe_coreaudio() -> bool needs { AudioSys } {
+    AudioSys.aout_probe_coreaudio() == 1
+}
+
+/// Linear handle wrapping an audio decoder outputting 48 kHz stereo S16LE PCM.
+/// Uses pure-Blood `FlacAudioDecoder` for FLAC (never loads FFmpeg), native
+/// `AudioToolbox` `AudioConverter` for AAC on macOS, `libopus` for Opus, and
+/// FFmpeg fallback only when needed.
 pub linear struct AudioDecoder {
     priv handle: u64
     priv codec_id: u32
+    priv flac_dec: Option<hydraulics.media.FlacAudioDecoder>
+    priv flac_scratch: Vec<i16>
 }
 
 /// Opens an audio decoder for `codec_id` (`AUDIO_CODEC_OPUS`, `AAC`, `FLAC`, or `RAW`).
 pub fn AudioDecoder.open(codec_id: u32, extradata: [u8]) -> AudioDecoder needs { AudioSys } fails { AudioError } {
     if codec_id != AUDIO_CODEC_OPUS && codec_id != AUDIO_CODEC_AAC && codec_id != AUDIO_CODEC_FLAC && codec_id != AUDIO_CODEC_RAW {
         fail .InvalidArg
+    }
+    if codec_id == AUDIO_CODEC_FLAC {
+        if extradata.is_empty() {
+            return AudioDecoder {
+                handle: 0
+                codec_id
+                flac_dec: .None
+                flac_scratch: []
+            }
+        }
+        let fd = hydraulics.media.FlacAudioDecoder.from_config(extradata) catch {
+            _ => fail .InvalidArg
+        }
+        let cap = fd.max_frame_bytes() / 2
+        return AudioDecoder {
+            handle: 0
+            codec_id
+            flac_dec: .Some(move fd)
+            flac_scratch: Vec.with_capacity<i16>(cap)
+        }
     }
     let handle = AudioSys.adec_open(codec_id, extradata)
     if handle == 0 {
@@ -132,12 +164,14 @@ pub fn AudioDecoder.open(codec_id: u32, extradata: [u8]) -> AudioDecoder needs {
     AudioDecoder {
         handle
         codec_id
+        flac_dec: .None
+        flac_scratch: []
     }
 }
 
-/// Returns whether this decoder still owns an open native handle.
+/// Returns whether this decoder still owns an open decoder state.
 pub fn AudioDecoder.is_open(d: AudioDecoder) -> bool {
-    d.handle != 0
+    d.codec_id == AUDIO_CODEC_FLAC || d.handle != 0
 }
 
 /// Returns the wire codec ID configured for this decoder.
@@ -145,8 +179,22 @@ pub fn AudioDecoder.codec_id(d: AudioDecoder) -> u32 {
     d.codec_id
 }
 
-/// Updates codec extradata and re-opens the underlying FFmpeg context for AAC/FLAC.
-pub fn AudioDecoder.set_extradata(d: AudioDecoder, extradata: [u8]) needs { AudioSys } fails { AudioError } {
+/// Updates codec extradata (reconfigures pure-Blood FLAC, AudioToolbox AAC, or FFmpeg).
+pub fn AudioDecoder.set_extradata(mut d: AudioDecoder, extradata: [u8]) needs { AudioSys } fails { AudioError } {
+    if d.codec_id == AUDIO_CODEC_FLAC {
+        if extradata.is_empty() {
+            d.flac_dec = .None
+            d.flac_scratch.clear()
+            return
+        }
+        let fd = hydraulics.media.FlacAudioDecoder.from_config(extradata) catch {
+            _ => fail .InvalidArg
+        }
+        let need = fd.max_frame_bytes() / 2
+        d.flac_scratch = Vec.with_capacity<i16>(need)
+        d.flac_dec = .Some(move fd)
+        return
+    }
     if d.handle == 0 {
         fail .InvalidHandle
     }
@@ -155,7 +203,35 @@ pub fn AudioDecoder.set_extradata(d: AudioDecoder, extradata: [u8]) needs { Audi
 }
 
 /// Decodes `data` into interleaved stereo S16LE samples in `pcm_out`, returning decoded frames.
-pub fn AudioDecoder.decode(d: AudioDecoder, data: [u8], mut pcm_out: [i16]) -> u32 needs { AudioSys } fails { AudioError } {
+pub fn AudioDecoder.decode(mut d: AudioDecoder, data: [u8], mut pcm_out: [i16]) -> u32 needs { AudioSys } fails { AudioError } {
+    if d.codec_id == AUDIO_CODEC_FLAC {
+        if data.is_empty() {
+            return 0
+        }
+        let max_frames_u64 = pcm_out.len() / 2
+        if max_frames_u64 == 0 {
+            fail .BufferTooSmall
+        }
+        match move std.mem.replace(mut d.flac_dec, .None) {
+            .None => fail .Unavailable
+            .Some(fd) => {
+                let res = try fd.decode_frame_i16_into(data, mut d.flac_scratch)
+                d.flac_dec = .Some(move fd)
+                let frames = match res {
+                    .Ok(n) => n
+                    .Err(_) => fail .Failed { code: -4 }
+                }
+                let sample_count = frames * 2
+                if frames > 0x3FFF_FFFF || sample_count > pcm_out.len() {
+                    fail .BufferTooSmall
+                }
+                for i in 0..sample_count {
+                    pcm_out[i] = d.flac_scratch[i]
+                }
+                return frames.to_u32()
+            }
+        }
+    }
     if d.handle == 0 {
         fail .InvalidHandle
     }
@@ -173,7 +249,7 @@ pub fn AudioDecoder.decode(d: AudioDecoder, data: [u8], mut pcm_out: [i16]) -> u
 
 /// Explicitly closes the audio decoder and frees native resources.
 pub fn AudioDecoder.close(move d: AudioDecoder) needs { AudioSys } {
-    let AudioDecoder { handle, codec_id: _ } = d
+    let AudioDecoder { handle, codec_id: _, flac_dec: _, flac_scratch: _ } = d
     if handle != 0 {
         AudioSys.adec_close(handle)
     }
@@ -185,9 +261,9 @@ pub linear struct AudioOutput {
     priv active_backend: u32
 }
 
-/// Opens a low-latency audio output stream (`AOUT_AUTO`, `AOUT_PIPEWIRE`, `AOUT_SDL3`, or `AOUT_NULL`).
+/// Opens a low-latency audio output stream (`AOUT_AUTO`, `AOUT_PIPEWIRE`, `AOUT_COREAUDIO`, `AOUT_SDL3`, or `AOUT_NULL`).
 pub fn AudioOutput.open(app_name: str, requested_backend: u32, target_buffer_ms: u32) -> AudioOutput needs { AudioSys } fails { AudioError } {
-    if requested_backend > AOUT_NULL {
+    if requested_backend > AOUT_COREAUDIO {
         fail .InvalidArg
     }
     let backend: Vec<u32> = [0]

@@ -270,6 +270,25 @@ static void test_conn_roundtrip_and_bounds(void) {
     assert(get_u64_be(buf) == 123456789ULL);
     assert(get_u64_be(buf + 8) == 987654321ULL);
 
+    /* TLV warm encoder tag numbering and round-trip. */
+    assert(HYD1_TLV_WARM_ENCODER == 0x002Au);
+    assert(HYD1_TLV_WARM_ENCODER_TTL_MS == 0x002Bu);
+    uint8_t warm_tlvs[13];
+    put_u16_be(warm_tlvs, HYD1_TLV_WARM_ENCODER);
+    put_u16_be(warm_tlvs + 2, 1u);
+    warm_tlvs[4] = 1u;
+    put_u16_be(warm_tlvs + 5, HYD1_TLV_WARM_ENCODER_TTL_MS);
+    put_u16_be(warm_tlvs + 7, 4u);
+    put_u32_be(warm_tlvs + 9, 25000u);
+    assert(hyd_hyd1_write_frame(tx, HYD1_FRAME_CLIENT_HELLO, 0u, HYD1_STREAM_CTRL, warm_tlvs, sizeof(warm_tlvs)) == 0);
+    assert(hyd_hyd1_read_frame(rx, &type, &flags, &stream_id, buf, sizeof(buf), &len, 1000) == 0);
+    assert(len == sizeof(warm_tlvs));
+    assert(memcmp(buf, warm_tlvs, sizeof(warm_tlvs)) == 0);
+
+    /* Host stub check for warm encoder detach contract. */
+    assert(HYD_VENC_STATUS_DETACHED == 4);
+    hyd_srv_venc_detach(0u);
+
     /* Write-side oversize rejection (-EMSGSIZE). */
     uint8_t dummy = 0u;
     assert(hyd_hyd1_write_frame(
@@ -761,6 +780,76 @@ static void test_peer_disconnected(void) {
     hyd_hyd1_conn_close(a);
 }
 
+static void test_venc_warm_reattach_early_eos(void) {
+    HydVencOutputStep step;
+
+    /* 1. Empty EOS before first reattached keyframe -> returns -EPIPE (cold-open recovery). */
+    bool waiting = true;
+    hyd_srv_venc_eval_output(&waiting, false, false, false, true, false, false, false, &step);
+    assert(waiting == true);
+    assert(step.emit_payload == false);
+    assert(step.end_loop == true);
+    assert(step.exit_rc == -EPIPE);
+
+    /* 2. CSD config + EOS before first reattached keyframe -> returns -EPIPE without emitting. */
+    waiting = true;
+    hyd_srv_venc_eval_output(&waiting, true, true, false, true, false, false, false, &step);
+    assert(waiting == true);
+    assert(step.emit_payload == false);
+    assert(step.end_loop == true);
+    assert(step.exit_rc == -EPIPE);
+
+    /* 3. Non-key P-frame + EOS before first reattached keyframe -> returns -EPIPE (cold-open recovery). */
+    waiting = true;
+    hyd_srv_venc_eval_output(&waiting, true, false, false, true, false, false, false, &step);
+    assert(waiting == true);
+    assert(step.emit_payload == false);
+    assert(step.retry_sync == true);
+    assert(step.end_loop == true);
+    assert(step.exit_rc == -EPIPE);
+
+    /* 4. Paused keyframe + EOS before first keyframe emitted -> returns -EPIPE. */
+    waiting = true;
+    hyd_srv_venc_eval_output(&waiting, true, false, true, true, true, false, false, &step);
+    assert(waiting == true);
+    assert(step.emit_payload == false);
+    assert(step.end_loop == true);
+    assert(step.exit_rc == -EPIPE);
+
+    /* 5. Normal reattach sequence: CSD -> dropped P-frame -> keyframe -> later EOS exits 0. */
+    waiting = true;
+    hyd_srv_venc_eval_output(&waiting, true, true, false, false, false, false, false, &step);
+    assert(waiting == true && step.emit_payload == true && step.end_loop == false);
+
+    hyd_srv_venc_eval_output(&waiting, true, false, false, false, false, false, false, &step);
+    assert(waiting == true && step.emit_payload == false && step.retry_sync == true && step.end_loop == false);
+
+    hyd_srv_venc_eval_output(&waiting, true, false, true, false, false, false, false, &step);
+    assert(waiting == false && step.emit_payload == true && step.end_loop == false);
+
+    hyd_srv_venc_eval_output(&waiting, false, false, false, true, false, false, false, &step);
+    assert(waiting == false && step.emit_payload == false && step.end_loop == true && step.exit_rc == 0);
+
+    /* 6. Keyframe + EOS in the same buffer emits keyframe and exits 0. */
+    waiting = true;
+    hyd_srv_venc_eval_output(&waiting, true, false, true, true, false, false, false, &step);
+    assert(waiting == false && step.emit_payload == true && step.end_loop == true && step.exit_rc == 0);
+
+    /* 7. Intentional stop or warm-detach EOS while waiting for keyframe exits 0 (not error). */
+    waiting = true;
+    hyd_srv_venc_eval_output(&waiting, false, false, false, true, false, true, false, &step);
+    assert(step.end_loop == true && step.exit_rc == 0);
+
+    waiting = true;
+    hyd_srv_venc_eval_output(&waiting, false, false, false, true, false, false, true, &step);
+    assert(step.end_loop == true && step.exit_rc == 0);
+
+    /* 8. Cold open (waiting == false) empty EOS exits 0. */
+    waiting = false;
+    hyd_srv_venc_eval_output(&waiting, false, false, false, true, false, false, false, &step);
+    assert(step.end_loop == true && step.exit_rc == 0);
+}
+
 int main(void) {
     test_consttime_eq();
     test_random_bytes_and_helpers();
@@ -768,6 +857,7 @@ int main(void) {
     test_conn_refcount_and_cached_read();
     test_peer_disconnected();
     test_png_encode();
+    test_venc_warm_reattach_early_eos();
 #if defined(__linux__)
     test_linux_daemon_lifecycle();
 #endif

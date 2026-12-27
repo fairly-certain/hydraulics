@@ -30,6 +30,7 @@ public final class ShimUnitTests {
         testWave2RefSnapshotSelectorsWaitSemanticBatch();
         testWave2ReviewExecutionRegressions();
         testWave3ObservabilityRpcs();
+        testWarmEncoderAndCodecRegistry();
         System.out.println("ShimUnitTests: " + passed + " checks passed");
     }
 
@@ -2517,6 +2518,528 @@ public final class ShimUnitTests {
                 "4098-byte UTF-8 role rejected");
         expectThrows(() -> ShimLogic.parseUiSelector(utf8("{\"text\":\"" + sel4098Utf8 + "\"}")),
                 "4098-byte UTF-8 text rejected");
+    }
+
+    private static void testWarmEncoderAndCodecRegistry() {
+        // Locked TLV tags and defaults.
+        assertEquals(0x002A, ShimLogic.HYD1_TLV_WARM_ENCODER, "warm encoder TLV tag");
+        assertEquals(0x002B, ShimLogic.HYD1_TLV_WARM_ENCODER_TTL_MS, "warm encoder ttl TLV tag");
+        assertEquals(15_000, ShimLogic.DEFAULT_WARM_ENCODER_TTL_MS, "default warm encoder ttl");
+        assertEquals(1_000, ShimLogic.MIN_WARM_ENCODER_TTL_MS, "min warm encoder ttl");
+        assertEquals(60_000, ShimLogic.MAX_WARM_ENCODER_TTL_MS, "max warm encoder ttl");
+
+        ShimLogic.TlvConfig defCfg = ShimLogic.parseTlvConfig(new byte[0], 0, 0, 0);
+        assertFalse(defCfg.warmEncoder, "warmEncoder defaults false");
+        assertEquals(15_000, defCfg.warmEncoderTtlMs, "warmEncoderTtlMs defaults 15000");
+
+        java.io.ByteArrayOutputStream warmBuf = new java.io.ByteArrayOutputStream();
+        putTlvBool(warmBuf, ShimLogic.HYD1_TLV_WARM_ENCODER, true);
+        putTlvI32(warmBuf, ShimLogic.HYD1_TLV_WARM_ENCODER_TTL_MS, 25_000);
+        byte[] warmRaw = warmBuf.toByteArray();
+        ShimLogic.TlvConfig warmCfg = ShimLogic.parseTlvConfig(warmRaw, 0, warmRaw.length, 2);
+        assertTrue(warmCfg.warmEncoder, "warmEncoder parsed true");
+        assertEquals(25_000, warmCfg.warmEncoderTtlMs, "warmEncoderTtlMs parsed 25000");
+
+        // Boundary TTL values accepted.
+        java.io.ByteArrayOutputStream minBuf = new java.io.ByteArrayOutputStream();
+        putTlvI32(minBuf, ShimLogic.HYD1_TLV_WARM_ENCODER_TTL_MS, 1_000);
+        assertEquals(1_000, ShimLogic.parseTlvConfig(minBuf.toByteArray(), 0, 8, 1).warmEncoderTtlMs, "ttl min 1000");
+        java.io.ByteArrayOutputStream maxBuf = new java.io.ByteArrayOutputStream();
+        putTlvI32(maxBuf, ShimLogic.HYD1_TLV_WARM_ENCODER_TTL_MS, 60_000);
+        assertEquals(60_000, ShimLogic.parseTlvConfig(maxBuf.toByteArray(), 0, 8, 1).warmEncoderTtlMs, "ttl max 60000");
+
+        // Out-of-range and malformed warm TLVs rejected.
+        java.io.ByteArrayOutputStream lowBuf = new java.io.ByteArrayOutputStream();
+        putTlvI32(lowBuf, ShimLogic.HYD1_TLV_WARM_ENCODER_TTL_MS, 999);
+        byte[] lowRaw = lowBuf.toByteArray();
+        expectThrows(() -> ShimLogic.parseTlvConfig(lowRaw, 0, lowRaw.length, 1), "ttl 999 rejected");
+
+        java.io.ByteArrayOutputStream highBuf = new java.io.ByteArrayOutputStream();
+        putTlvI32(highBuf, ShimLogic.HYD1_TLV_WARM_ENCODER_TTL_MS, 60_001);
+        byte[] highRaw = highBuf.toByteArray();
+        expectThrows(() -> ShimLogic.parseTlvConfig(highRaw, 0, highRaw.length, 1), "ttl 60001 rejected");
+
+        java.io.ByteArrayOutputStream negBuf = new java.io.ByteArrayOutputStream();
+        putTlvI32(negBuf, ShimLogic.HYD1_TLV_WARM_ENCODER_TTL_MS, -1);
+        byte[] negRaw = negBuf.toByteArray();
+        expectThrows(() -> ShimLogic.parseTlvConfig(negRaw, 0, negRaw.length, 1), "ttl -1 rejected");
+
+        expectThrows(() -> ShimLogic.parseTlvConfig(new byte[]{0x00, 0x2A, 0x00, 0x01, 0x02}, 0, 5, 1),
+                "warmEncoder bool byte=2 rejected");
+        expectThrows(() -> ShimLogic.parseTlvConfig(new byte[]{0x00, 0x2B, 0x00, 0x02, 0x03, (byte) 0xE8}, 0, 6, 1),
+                "warmEncoderTtlMs len=2 rejected");
+
+        // CodecAlignmentRegistry: 1-time probe across sessions, transient failure non-poisoning,
+        // distinct (mime, encoderName) keys, and per-session overrides.
+        ShimLogic.CodecAlignmentRegistry reg = new ShimLogic.CodecAlignmentRegistry();
+        int[] avcProbes = new int[1];
+        assertEquals(8, reg.resolve("video/avc", null, 1, false, () -> {
+            avcProbes[0]++;
+            throw new RuntimeException("transient Binder failure");
+        }), "registry exception returns uncached fallback");
+        assertEquals(0, reg.cachedCount(), "registry exception must not poison cache");
+        assertEquals(1, avcProbes[0], "registry exception invoked probe");
+
+        assertEquals(8, reg.resolve("video/avc", "", 2, false, () -> {
+            avcProbes[0]++;
+            return null;
+        }), "registry null returns uncached fallback");
+        assertEquals(0, reg.cachedCount(), "registry null must not poison cache");
+        assertEquals(2, avcProbes[0], "registry null invoked probe");
+
+        assertEquals(16, reg.resolve("video/avc", "", 1, false, () -> {
+            avcProbes[0]++;
+            return 16;
+        }), "registry retry caches real 16px");
+        assertEquals(1, reg.cachedCount(), "registry has 1 cached entry");
+        assertEquals(3, avcProbes[0], "registry retry invoked probe");
+
+        // Second session hits cache (even with null vs "").
+        assertEquals(16, reg.resolve("video/avc", null, 1, false, () -> {
+            throw new AssertionError("probe must not be re-invoked for cached key");
+        }), "registry reuses cached alignment across sessions");
+
+        // Per-session minSizeAlignment overrides without mutating cached codec alignment.
+        assertEquals(32, reg.resolve("video/avc", "", 32, false, () -> {
+            throw new AssertionError("probe must not run on minSizeAlignment override");
+        }), "per-session minSizeAlignment wins");
+        assertEquals(Integer.valueOf(16), reg.getCachedCodecAlignment("video/avc", ""),
+                "cached codec alignment stays unmutated at 16");
+
+        // Per-session ignoreVideoEncoderConstraints bypasses probe and cache.
+        assertEquals(4, reg.resolve("video/hevc", "c2.vendor.hevc", 4, true, () -> {
+            throw new AssertionError("probe must not run when constraints ignored");
+        }), "ignoreVideoEncoderConstraints bypasses probe");
+        assertEquals(1, reg.cachedCount(), "ignored constraints do not populate cache");
+
+        // Distinct (mime, encoderName) keys probe independently.
+        int[] hevcProbes = new int[1];
+        assertEquals(8, reg.resolve("video/hevc", "", 1, false, () -> { hevcProbes[0]++; return 8; }),
+                "hevc default key cached");
+        assertEquals(32, reg.resolve("video/hevc", "c2.vendor.hevc", 1, false, () -> { hevcProbes[0]++; return 32; }),
+                "hevc explicit encoder key cached separately");
+        assertEquals(2, hevcProbes[0], "distinct keys each probed once");
+        assertEquals(3, reg.cachedCount(), "three distinct keys cached");
+
+        // WarmEncoderKey equality & hashCode.
+        ShimLogic.WarmEncoderKey base = new ShimLogic.WarmEncoderKey(
+                0, 0x68323634, 1080, 2400, 8_000_000, 60_000, null, null, 1080, 2400, 0);
+        ShimLogic.WarmEncoderKey same = new ShimLogic.WarmEncoderKey(
+                0, 0x68323634, 1080, 2400, 8_000_000, 60_000, "", "", 1080, 2400, 0);
+        assertEquals(base, same, "warm key normalizes null strings to empty");
+        assertEquals(base.hashCode(), same.hashCode(), "warm key equal hashCode");
+        assertFalse(base.equals(new ShimLogic.WarmEncoderKey(
+                1, 0x68323634, 1080, 2400, 8_000_000, 60_000, "", "", 1080, 2400, 0)), "warm key diff displayId");
+        assertFalse(base.equals(new ShimLogic.WarmEncoderKey(
+                0, 0x68323635, 1080, 2400, 8_000_000, 60_000, "", "", 1080, 2400, 0)), "warm key diff codecId");
+        assertFalse(base.equals(new ShimLogic.WarmEncoderKey(
+                0, 0x68323634, 720, 2400, 8_000_000, 60_000, "", "", 1080, 2400, 0)), "warm key diff encW");
+        assertFalse(base.equals(new ShimLogic.WarmEncoderKey(
+                0, 0x68323634, 1080, 1600, 8_000_000, 60_000, "", "", 1080, 2400, 0)), "warm key diff encH");
+        assertFalse(base.equals(new ShimLogic.WarmEncoderKey(
+                0, 0x68323634, 1080, 2400, 4_000_000, 60_000, "", "", 1080, 2400, 0)), "warm key diff bitRate");
+        assertFalse(base.equals(new ShimLogic.WarmEncoderKey(
+                0, 0x68323634, 1080, 2400, 8_000_000, 30_000, "", "", 1080, 2400, 0)), "warm key diff maxFpsMilli");
+        assertFalse(base.equals(new ShimLogic.WarmEncoderKey(
+                0, 0x68323634, 1080, 2400, 8_000_000, 60_000, "c2.qti.avc", "", 1080, 2400, 0)), "warm key diff encoderName");
+        assertFalse(base.equals(new ShimLogic.WarmEncoderKey(
+                0, 0x68323634, 1080, 2400, 8_000_000, 60_000, "", "i-frame-interval=1", 1080, 2400, 0)), "warm key diff codecOptions");
+        assertFalse(base.equals(new ShimLogic.WarmEncoderKey(
+                0, 0x68323634, 1080, 2400, 8_000_000, 60_000, "", "", 1440, 2400, 0)), "warm key diff displayWidth");
+        assertFalse(base.equals(new ShimLogic.WarmEncoderKey(
+                0, 0x68323634, 1080, 2400, 8_000_000, 60_000, "", "", 1080, 2560, 0)), "warm key diff displayHeight");
+        assertFalse(base.equals(new ShimLogic.WarmEncoderKey(
+                0, 0x68323634, 1080, 2400, 8_000_000, 60_000, "", "", 1080, 2400, 1)), "warm key diff displayRotation");
+
+        // WarmEncoderPolicy helpers.
+        assertEquals(1_000, ShimLogic.WarmEncoderPolicy.clampWarmEncoderTtlMs(0), "clamp below min");
+        assertEquals(1_000, ShimLogic.WarmEncoderPolicy.clampWarmEncoderTtlMs(999), "clamp 999");
+        assertEquals(15_000, ShimLogic.WarmEncoderPolicy.clampWarmEncoderTtlMs(15_000), "clamp in range");
+        assertEquals(60_000, ShimLogic.WarmEncoderPolicy.clampWarmEncoderTtlMs(60_001), "clamp above max");
+
+        assertTrue(ShimLogic.WarmEncoderPolicy.isEligibleForWarmEncoder(true, false, false, false, 0), "eligible main display");
+        assertFalse(ShimLogic.WarmEncoderPolicy.isEligibleForWarmEncoder(false, false, false, false, 0), "ineligible when not requested");
+        assertFalse(ShimLogic.WarmEncoderPolicy.isEligibleForWarmEncoder(true, true, false, false, 0), "ineligible camera");
+        assertFalse(ShimLogic.WarmEncoderPolicy.isEligibleForWarmEncoder(true, false, true, false, 0), "ineligible new display");
+        assertFalse(ShimLogic.WarmEncoderPolicy.isEligibleForWarmEncoder(true, false, false, true, 0), "ineligible needsGl");
+        assertFalse(ShimLogic.WarmEncoderPolicy.isEligibleForWarmEncoder(true, false, false, false, -1), "ineligible negative displayId");
+
+        assertTrue(ShimLogic.WarmEncoderPolicy.shouldReuseWarmSlot(base, same, true, true), "reuse when matching and screen on");
+        assertFalse(ShimLogic.WarmEncoderPolicy.shouldReuseWarmSlot(base, same, false, true), "no reuse when ineligible");
+        assertFalse(ShimLogic.WarmEncoderPolicy.shouldReuseWarmSlot(base, same, true, false), "no reuse when screen off");
+        assertFalse(ShimLogic.WarmEncoderPolicy.shouldReuseWarmSlot(null, same, true, true), "no reuse when null slot");
+
+        assertTrue(ShimLogic.WarmEncoderPolicy.shouldParkWarmSlot(true, true, false, false, false, true), "park when clean warm detach");
+        assertFalse(ShimLogic.WarmEncoderPolicy.shouldParkWarmSlot(false, true, false, false, false, true), "no park ineligible");
+        assertFalse(ShimLogic.WarmEncoderPolicy.shouldParkWarmSlot(true, false, false, false, false, true), "no park not cleanly detached");
+        assertFalse(ShimLogic.WarmEncoderPolicy.shouldParkWarmSlot(true, true, true, false, false, true), "no park encoder errored");
+        assertFalse(ShimLogic.WarmEncoderPolicy.shouldParkWarmSlot(true, true, false, true, false, true), "no park reset requested");
+        assertFalse(ShimLogic.WarmEncoderPolicy.shouldParkWarmSlot(true, true, false, false, true, true), "no park daemon shutting down");
+        assertFalse(ShimLogic.WarmEncoderPolicy.shouldParkWarmSlot(true, true, false, false, false, false), "no park screen off");
+
+        // M1: Monotonic WarmSlotExpiry enforces expiry even when main looper timer lags.
+        long[] fakeClockNs = new long[]{1_000_000_000L};
+        ShimLogic.WarmSlotExpiry<String> expiry = new ShimLogic.WarmSlotExpiry<>(() -> fakeClockNs[0]);
+        expiry.installAt("slot-A", fakeClockNs[0], 5_000);
+        assertEquals(6_000_000_000L, expiry.expiresAtNs(), "expiry deadline uses 5000ms monotonic TTL");
+        assertNull(expiry.evictIfExpired(), "not expired at t=0");
+        assertEquals("slot-A", expiry.peekRaw(), "slot remains parked at t=0");
+        fakeClockNs[0] = 5_999_999_999L;
+        assertNull(expiry.evictIfExpired(), "not expired 1ns before deadline");
+        assertTrue(ShimLogic.WarmEncoderPolicy.shouldReuseWarmSlot(
+                base, same, true, true, fakeClockNs[0], expiry.expiresAtNs()), "reuse allowed 1ns before deadline");
+        fakeClockNs[0] = 6_000_000_000L;
+        assertFalse(ShimLogic.WarmEncoderPolicy.shouldReuseWarmSlot(
+                base, same, true, true, fakeClockNs[0], expiry.expiresAtNs()), "reuse denied at exact deadline");
+        assertEquals("slot-A", expiry.evictIfExpired(), "evictIfExpired removes slot at deadline without looper timer");
+        assertNull(expiry.peekRaw(), "slot cleared after lazy expiry eviction");
+        // Wrap-around safe comparison across Long.MAX_VALUE.
+        long wrapStart = Long.MAX_VALUE - 500_000_000L;
+        long wrapDeadline = ShimLogic.WarmEncoderPolicy.computeExpiresAtNs(wrapStart, 1_000);
+        assertFalse(ShimLogic.WarmEncoderPolicy.isExpiredNs(wrapStart + 999_999_999L, wrapDeadline), "wrap-safe before deadline");
+        assertTrue(ShimLogic.WarmEncoderPolicy.isExpiredNs(wrapDeadline, wrapDeadline), "wrap-safe at deadline");
+        assertTrue(ShimLogic.WarmEncoderPolicy.isExpiredNs(wrapDeadline + 1L, wrapDeadline), "wrap-safe past deadline");
+        // TTL clamping enforced on computeExpiresAtNs.
+        assertEquals(1_000_000_000L, ShimLogic.WarmEncoderPolicy.computeExpiresAtNs(0L, 10), "computeExpiresAtNs clamps min 1000ms");
+        assertEquals(60_000_000_000L, ShimLogic.WarmEncoderPolicy.computeExpiresAtNs(0L, 120_000), "computeExpiresAtNs clamps max 60000ms");
+
+        // M2: Adaptive bitrate restoration on warm reuse.
+        int[] restoredTo = new int[1];
+        int[] restoreCalls = new int[1];
+        // (a) 8 Mbps -> 2 Mbps -> warm reuse by 8 Mbps restores to 8 Mbps.
+        assertTrue(ShimLogic.WarmEncoderPolicy.ensureWarmBitRate(2_000_000, 8_000_000, bps -> {
+            restoreCalls[0]++;
+            restoredTo[0] = bps;
+            return true;
+        }), "bitrate lowered 8M->2M restores to 8M");
+        assertEquals(1, restoreCalls[0], "restore invoked once on mismatch");
+        assertEquals(8_000_000, restoredTo[0], "restore requested exact 8 Mbps");
+        // (b) Restore failure returns false so caller evicts slot and cold-opens.
+        assertFalse(ShimLogic.WarmEncoderPolicy.ensureWarmBitRate(2_000_000, 8_000_000, bps -> false),
+                "bitrate restore failure triggers eviction");
+        // (c) Matching bitrate skips redundant restore.
+        restoreCalls[0] = 0;
+        assertTrue(ShimLogic.WarmEncoderPolicy.ensureWarmBitRate(8_000_000, 8_000_000, bps -> {
+            restoreCalls[0]++;
+            return true;
+        }), "matching bitrate succeeds without restore");
+        assertEquals(0, restoreCalls[0], "matching bitrate skips redundant restore");
+        assertFalse(ShimLogic.WarmEncoderPolicy.ensureWarmBitRate(8_000_000, 0, bps -> true),
+                "non-positive expected bitrate rejected");
+        assertFalse(ShimLogic.WarmEncoderPolicy.ensureWarmBitRate(2_000_000, 8_000_000, null),
+                "null restore callback rejected on mismatch");
+
+        // M3: Warm parking requires VirtualDisplay AND successful setSurface(null).
+        assertTrue(ShimLogic.WarmEncoderPolicy.canParkAfterSurfaceDetach(true, true), "park allowed after VD detach");
+        assertFalse(ShimLogic.WarmEncoderPolicy.canParkAfterSurfaceDetach(false, false), "abort park when vd==null");
+        assertFalse(ShimLogic.WarmEncoderPolicy.canParkAfterSurfaceDetach(false, true), "abort park when vd==null even if flag true");
+        assertFalse(ShimLogic.WarmEncoderPolicy.canParkAfterSurfaceDetach(true, false), "abort park when setSurface(null) threw");
+
+        // M4: Java reattach keyframe timeout aligns with native 500ms + clean cold-open recovery.
+        assertEquals(500, ShimLogic.WarmEncoderPolicy.REATTACH_KEYFRAME_TIMEOUT_MS,
+                "reattach keyframe timeout matches native 500ms");
+        assertTrue(ShimLogic.WarmEncoderPolicy.shouldRecoverReattachToColdOpen(true, false, false, false, false),
+                "recover reattach failure before first frame");
+        assertFalse(ShimLogic.WarmEncoderPolicy.shouldRecoverReattachToColdOpen(false, false, false, false, false),
+                "do not recover non-reattach cold open");
+        assertFalse(ShimLogic.WarmEncoderPolicy.shouldRecoverReattachToColdOpen(true, true, false, false, false),
+                "do not recover reattach after first frame sent");
+        assertFalse(ShimLogic.WarmEncoderPolicy.shouldRecoverReattachToColdOpen(true, false, true, false, false),
+                "do not recover reattach when reset requested");
+        assertFalse(ShimLogic.WarmEncoderPolicy.shouldRecoverReattachToColdOpen(true, false, false, true, false),
+                "do not recover reattach when stopped");
+        assertFalse(ShimLogic.WarmEncoderPolicy.shouldRecoverReattachToColdOpen(true, false, false, false, true),
+                "do not recover reattach when warm detach requested");
+
+        // M4: Early EOS before first reattached keyframe signals reattach failure -> cold-open recovery.
+        assertTrue(ShimLogic.WarmEncoderPolicy.isUnexpectedEarlyReattachEos(true, false, false, false),
+                "early EOS while awaiting first warm keyframe is unexpected reattach failure");
+        assertFalse(ShimLogic.WarmEncoderPolicy.isUnexpectedEarlyReattachEos(false, false, false, false),
+                "EOS after first warm keyframe (or cold open) exits cleanly");
+        assertFalse(ShimLogic.WarmEncoderPolicy.isUnexpectedEarlyReattachEos(true, true, false, false),
+                "EOS during explicit stop is not reattach failure");
+        assertFalse(ShimLogic.WarmEncoderPolicy.isUnexpectedEarlyReattachEos(true, false, true, false),
+                "EOS during explicit reset is not reattach failure");
+        assertFalse(ShimLogic.WarmEncoderPolicy.isUnexpectedEarlyReattachEos(true, false, false, true),
+                "EOS during warm detach is not reattach failure");
+        testWarmReattachEarlyEosRecovery();
+
+        // B5: AudioCaptureGuard stops audio on warm disconnect without setting video stopped,
+        // exits zero-byte read loops promptly, and stops/releases late registrations exactly once.
+        testAudioCaptureGuardWarmDisconnect();
+
+        // B5: Two-phase warm slot parking blocks arriving takeOrEvict() until audio worker exits
+        // and commitPark() runs, and releases cleanly without publishing if abortPark() runs.
+        testTwoPhaseWarmParkWaitsForAudioWorker();
+    }
+
+    private static void testWarmReattachEarlyEosRecovery() {
+        // Simulate drainFallbackEncoderHyd1() + runDisplayVideo() cold-open recovery loop:
+        // attempt 1 uses warm reattach (waitingKey=true) and receives CSD + P-frame + early EOS
+        // without ever emitting a keyframe -> must signal reattach failure and fall back to cold open!
+        boolean triedWarm = false;
+        boolean coldOpenSucceeded = false;
+        int attempts = 0;
+        while (attempts < 4) {
+            attempts++;
+            boolean usingReused = !triedWarm;
+            triedWarm = true;
+            boolean waitingKey = usingReused;
+            boolean frameSentThisAttempt = false;
+            boolean reattachFailed = false;
+
+            if (usingReused) {
+                // Buffer 0: CSD config (does not satisfy waitingKey).
+                boolean isCfg0 = true, isKey0 = false, isEos0 = false;
+                if (waitingKey && !isCfg0 && isKey0) { waitingKey = false; frameSentThisAttempt = true; }
+                assertFalse(isEos0, "buffer 0 is not EOS");
+                // Buffer 1: non-key P-frame + early EOS (no keyframe emitted!).
+                boolean isCfg1 = false, isKey1 = false, isEos1 = true;
+                if (waitingKey && !isCfg1 && isKey1) { waitingKey = false; frameSentThisAttempt = true; }
+                if (isEos1 && ShimLogic.WarmEncoderPolicy.isUnexpectedEarlyReattachEos(
+                        waitingKey, false, false, false)) {
+                    reattachFailed = true;
+                }
+            } else {
+                // Cold-open attempt emits keyframe and succeeds.
+                frameSentThisAttempt = true;
+                coldOpenSucceeded = true;
+            }
+
+            if (reattachFailed) {
+                assertTrue(ShimLogic.WarmEncoderPolicy.shouldRecoverReattachToColdOpen(
+                        usingReused, frameSentThisAttempt, false, false, false),
+                        "early EOS before first warm keyframe must recover to cold open");
+                continue;
+            }
+            break;
+        }
+        assertEquals(2, attempts, "early EOS triggers exactly one cold-open retry");
+        assertTrue(coldOpenSucceeded, "cold-open recovery succeeded after warm early EOS");
+
+        // Contrast: when first keyframe IS emitted before EOS, no reattach failure occurs.
+        boolean waitingAfterKey = true;
+        waitingAfterKey = false; // keyframe emitted
+        assertFalse(ShimLogic.WarmEncoderPolicy.isUnexpectedEarlyReattachEos(
+                waitingAfterKey, false, false, false),
+                "EOS after first reattached keyframe exits cleanly without cold-open retry");
+    }
+
+    private static void testTwoPhaseWarmParkWaitsForAudioWorker() {
+        // Case 1: videoWorker has detached and staged a private pendingWarmSlot while audioWorker
+        // is still alive. Arriving client calling takeOrEvict() MUST block until audioWorker exits
+        // and DaemonMain calls commitPark(), then acquire the committed slot.
+        ShimLogic.WarmSlotCoordinator<String> pool =
+                new ShimLogic.WarmSlotCoordinator<>(System::nanoTime, 2_000L);
+        java.util.concurrent.CountDownLatch audioEntered = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch allowAudioExit = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch clientStarted = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch clientFinished = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicReference<String> pendingWarmSlot =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicReference<String> clientAcquired =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicInteger releasedCount =
+                new java.util.concurrent.atomic.AtomicInteger();
+
+        Thread audioWorker = new Thread(() -> {
+            audioEntered.countDown();
+            try {
+                allowAudioExit.await(2, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }, "test-b5-audio-worker");
+
+        Thread videoWorker = new Thread(() -> {
+            // Phase 1: video worker detaches and holds slot privately (NOT published into pool).
+            pendingWarmSlot.set("warm-slot-1");
+        }, "test-b5-video-worker");
+
+        try {
+            audioWorker.start();
+            assertTrue(audioEntered.await(1, java.util.concurrent.TimeUnit.SECONDS),
+                    "audioWorker started");
+
+            // Disconnect initiates Phase 1: beginPark() before workers detach.
+            pool.beginPark();
+            assertEquals(1, pool.pendingParks(), "pendingParks incremented in Phase 1");
+            videoWorker.start();
+            videoWorker.join(1_000L);
+            assertFalse(videoWorker.isAlive(), "videoWorker detached and exited");
+            assertEquals("warm-slot-1", pendingWarmSlot.get(), "slot staged privately on bridge");
+            assertTrue(audioWorker.isAlive(), "audioWorker still alive after videoWorker detached");
+
+            // Arriving client calls takeOrEvict() while audioWorker is still alive.
+            Thread arrivingClient = new Thread(() -> {
+                clientStarted.countDown();
+                String taken = pool.takeOrEvict(null);
+                clientAcquired.set(taken);
+                clientFinished.countDown();
+            }, "test-b5-arriving-client");
+            arrivingClient.start();
+            assertTrue(clientStarted.await(1, java.util.concurrent.TimeUnit.SECONDS),
+                    "arriving client entered takeOrEvict");
+
+            // Client MUST NOT acquire slot while audioWorker is still alive!
+            assertFalse(clientFinished.await(60, java.util.concurrent.TimeUnit.MILLISECONDS),
+                    "arriving client blocked while audioWorker still alive and pendingParks > 0");
+            assertNull(clientAcquired.get(), "slot not acquired before audioWorker exits");
+            assertTrue(audioWorker.isAlive(), "audioWorker still alive during block check");
+
+            // Now allow audioWorker to terminate, confirm !isAlive(), and run Phase 2 commitPark().
+            allowAudioExit.countDown();
+            audioWorker.join(1_000L);
+            assertFalse(audioWorker.isAlive(), "audioWorker confirmed !isAlive() before commitPark");
+
+            String staged = pendingWarmSlot.getAndSet(null);
+            boolean published = pool.commitPark(staged, pool.nowNs(), 15_000,
+                    null, null, s -> releasedCount.incrementAndGet());
+            assertTrue(published, "commitPark published slot after audioWorker exited");
+            assertEquals(0, pool.pendingParks(), "pendingParks decremented atomically on commitPark");
+
+            assertTrue(clientFinished.await(1, java.util.concurrent.TimeUnit.SECONDS),
+                    "arriving client unblocked promptly after commitPark");
+            arrivingClient.join(1_000L);
+            assertEquals("warm-slot-1", clientAcquired.get(),
+                    "arriving client acquired committed slot after audioWorker exited");
+            assertEquals(0, releasedCount.get(), "committed slot was not prematurely released");
+
+            // Case 2: If audioWorker fails to exit cleanly -> abortPark(slot) releases slot cleanly,
+            // never publishes it, decrements pendingParks, and arriving client gets null.
+            java.util.concurrent.CountDownLatch client2Started = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.CountDownLatch client2Finished = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.atomic.AtomicReference<String> client2Acquired =
+                    new java.util.concurrent.atomic.AtomicReference<>("sentinel");
+            java.util.concurrent.atomic.AtomicInteger abortReleased =
+                    new java.util.concurrent.atomic.AtomicInteger();
+
+            pool.beginPark();
+            String stagedAbort = "warm-slot-abort";
+            Thread arrivingClient2 = new Thread(() -> {
+                client2Started.countDown();
+                client2Acquired.set(pool.takeOrEvict(null));
+                client2Finished.countDown();
+            }, "test-b5-arriving-client-abort");
+            arrivingClient2.start();
+            assertTrue(client2Started.await(1, java.util.concurrent.TimeUnit.SECONDS),
+                    "second arriving client entered takeOrEvict");
+            assertFalse(client2Finished.await(40, java.util.concurrent.TimeUnit.MILLISECONDS),
+                    "second arriving client blocked while pendingParks > 0");
+
+            pool.abortPark(stagedAbort, s -> abortReleased.incrementAndGet());
+            assertEquals(0, pool.pendingParks(), "pendingParks decremented on abortPark");
+            assertEquals(1, abortReleased.get(), "aborted slot released cleanly once");
+
+            assertTrue(client2Finished.await(1, java.util.concurrent.TimeUnit.SECONDS),
+                    "second arriving client unblocked promptly after abortPark");
+            arrivingClient2.join(1_000L);
+            assertNull(client2Acquired.get(), "arriving client gets null after abortPark");
+            assertNull(pool.peekRawLocked(), "pool holds no slot after abortPark");
+
+            // Case 3: takeOrEvict() waits unconditionally while pendingParks > 0 even when a
+            // pre-existing slot is already present, and never steals it if wait times out.
+            ShimLogic.WarmSlotCoordinator<String> shortPool =
+                    new ShimLogic.WarmSlotCoordinator<>(System::nanoTime, 30L);
+            java.util.concurrent.atomic.AtomicInteger displacedCount =
+                    new java.util.concurrent.atomic.AtomicInteger();
+            shortPool.beginPark();
+            assertTrue(shortPool.commitPark("stale-slot", shortPool.nowNs(), 15_000,
+                    null, null, s -> displacedCount.incrementAndGet()), "install pre-existing slot");
+            shortPool.beginPark(); // pendingParks == 1 while slot != null!
+            long t0 = System.nanoTime();
+            String stolen = shortPool.takeOrEvict(null);
+            long elapsedMs = (System.nanoTime() - t0) / ShimLogic.WarmEncoderPolicy.NS_PER_MS;
+            assertNull(stolen, "takeOrEvict must NEVER steal pre-existing slot while pendingParks > 0");
+            assertTrue(elapsedMs >= 20L, "takeOrEvict waited unconditionally even though slot != null");
+            assertTrue(shortPool.commitPark("fresh-slot", shortPool.nowNs(), 15_000,
+                    null, null, s -> displacedCount.incrementAndGet()), "commit fresh slot");
+            assertEquals(1, displacedCount.get(), "old slot displaced and released once on commitPark");
+            assertEquals("fresh-slot", shortPool.takeOrEvict(null), "subsequent takeOrEvict gets fresh slot");
+
+            // Case 4 (B5 delayed-detach race): DaemonMain times out waiting for videoThread and calls
+            // takeAndFinalize() before the delayed video worker stages its candidate. The late stage()
+            // must reject and immediately release the candidate with zero stranded slots.
+            ShimLogic.WarmSlotStaging<String> staging = new ShimLogic.WarmSlotStaging<>();
+            java.util.concurrent.atomic.AtomicInteger lateReleased =
+                    new java.util.concurrent.atomic.AtomicInteger();
+            assertNull(staging.takeAndFinalize(), "finalize before stage yields null");
+            assertTrue(staging.isFinalized(), "staging is finalized");
+            assertTrue(!staging.stage("late-candidate", s -> lateReleased.incrementAndGet()),
+                    "late candidate rejected after finalize");
+            assertEquals(1, lateReleased.get(), "late candidate released immediately once");
+            assertNull(staging.takeAndFinalize(), "subsequent finalize still yields null");
+
+            // Also verify normal staging: replacement releases previous candidate once,
+            // takeAndFinalize returns latest candidate and blocks subsequent stages.
+            ShimLogic.WarmSlotStaging<String> normalStaging = new ShimLogic.WarmSlotStaging<>();
+            java.util.concurrent.atomic.AtomicInteger replacedReleased =
+                    new java.util.concurrent.atomic.AtomicInteger();
+            assertTrue(normalStaging.stage("cand-1", s -> replacedReleased.incrementAndGet()), "stage cand-1");
+            assertTrue(normalStaging.stage("cand-2", s -> replacedReleased.incrementAndGet()), "replace with cand-2");
+            assertEquals(1, replacedReleased.get(), "replaced cand-1 released once");
+            assertEquals("cand-2", normalStaging.takeAndFinalize(), "takeAndFinalize returns cand-2");
+            assertTrue(!normalStaging.stage("cand-3", s -> replacedReleased.incrementAndGet()), "post-finalize rejected");
+            assertEquals(2, replacedReleased.get(), "post-finalize cand-3 released immediately once");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("Interrupted during B5 two-phase park regression test", e);
+        }
+    }
+
+    private static void testAudioCaptureGuardWarmDisconnect() {
+        java.util.concurrent.atomic.AtomicBoolean videoStopped = new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.util.concurrent.atomic.AtomicInteger stopAndReleaseCount = new java.util.concurrent.atomic.AtomicInteger(0);
+        ShimLogic.AudioCaptureGuard<String> guard = new ShimLogic.AudioCaptureGuard<>();
+        assertTrue(guard.shouldContinue(videoStopped.get()), "audio continues initially");
+        assertTrue(guard.register("rec-1", r -> stopAndReleaseCount.incrementAndGet()), "initial recorder registered");
+
+        java.util.concurrent.CountDownLatch enteredLoop = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicInteger zeroByteReads = new java.util.concurrent.atomic.AtomicInteger(0);
+        java.util.concurrent.atomic.AtomicBoolean exitedCleanly = new java.util.concurrent.atomic.AtomicBoolean(false);
+        Thread audioWorker = new Thread(() -> {
+            try {
+                while (guard.shouldContinue(videoStopped.get())) {
+                    enteredLoop.countDown();
+                    // Simulate AudioRecord.read(...) returning 0 bytes repeatedly.
+                    int n = 0;
+                    zeroByteReads.incrementAndGet();
+                    if (!guard.shouldContinue(videoStopped.get())) {
+                        exitedCleanly.set(true);
+                        return;
+                    }
+                    if (n == 0) {
+                        Thread.yield();
+                    }
+                }
+                exitedCleanly.set(true);
+            } finally {
+                guard.releaseIfActive("rec-1", r -> stopAndReleaseCount.incrementAndGet());
+            }
+        }, "test-audio-warm-disconnect");
+        audioWorker.start();
+        try {
+            assertTrue(enteredLoop.await(1, java.util.concurrent.TimeUnit.SECONDS), "audio worker entered zero-byte loop");
+            // Simulate detachForWarm(): stops audio WITHOUT setting videoStopped!
+            guard.stopActive(r -> stopAndReleaseCount.incrementAndGet());
+            assertFalse(videoStopped.get(), "warm disconnect must NOT set video stopped");
+            assertTrue(guard.isAudioStopped(), "warm disconnect sets audioStopped=true");
+            audioWorker.join(1_000L);
+            assertFalse(audioWorker.isAlive(), "audio worker exits promptly on warm disconnect");
+            assertTrue(exitedCleanly.get(), "audio worker exited cleanly");
+            assertEquals(1, stopAndReleaseCount.get(), "active AudioRecord stopped/released exactly once");
+            assertTrue(zeroByteReads.get() > 0, "audio worker ran at least one zero-byte read");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("Interrupted during B5 regression test", e);
+        }
+
+        // Late registration after warm disconnect must immediately stop+release and return false.
+        java.util.concurrent.atomic.AtomicInteger lateReleaseCount = new java.util.concurrent.atomic.AtomicInteger(0);
+        assertFalse(guard.register("rec-late", r -> lateReleaseCount.incrementAndGet()),
+                "late AudioRecord registration rejected after audioStopped");
+        assertEquals(1, lateReleaseCount.get(), "late AudioRecord immediately stopped/released once");
+        assertFalse(guard.shouldContinue(false), "shouldContinue stays false after warm disconnect");
     }
 
     private static String repeatChar(char c, int count) {

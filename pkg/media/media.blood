@@ -29,6 +29,7 @@ pub enum VideoBackend {
 pub enum AudioBackend {
     Auto
     PipeWire
+    CoreAudio
     Sdl3Fallback
     Null
 }
@@ -215,6 +216,25 @@ pub struct TelemetryDeps {
     pub audio_sdl3_loaded: bool
 }
 
+/// Live audio startup and underrun telemetry snapshot.
+@derive(Copy, Eq, Show)
+pub struct TelemetryAudio {
+    pub enabled: bool
+    pub startup_measured: bool
+    pub startup_us: u64
+    pub underruns: u64
+}
+
+/// Returns a disabled/zeroed `TelemetryAudio` record for no-audio runs.
+pub fn empty_telemetry_audio() -> TelemetryAudio {
+    TelemetryAudio {
+        enabled: false
+        startup_measured: false
+        startup_us: 0
+        underruns: 0
+    }
+}
+
 /// Formats a telemetry summary as a single JSON object string including runtime `ffmpeg_loaded`.
 pub fn format_summary_json_with_ffmpeg(
     s: TelemetrySummary,
@@ -249,7 +269,27 @@ pub fn format_summary_json_with_deps(
     deps: TelemetryDeps,
     recording_muxer: str,
 ) -> str {
-    let w = std.json.Writer.with_capacity(448)
+    format_summary_json_with_deps_and_audio(
+        s,
+        backend,
+        steady_allocs,
+        deps,
+        recording_muxer,
+        empty_telemetry_audio(),
+    )
+}
+
+/// Formats a telemetry summary as JSON with loader flags, recording muxer, and audio telemetry
+/// (`audio_startup_ms` and live PipeWire/CoreAudio `audio_underruns`).
+pub fn format_summary_json_with_deps_and_audio(
+    s: TelemetrySummary,
+    backend: str,
+    steady_allocs: u64,
+    deps: TelemetryDeps,
+    recording_muxer: str,
+    audio: TelemetryAudio,
+) -> str {
+    let w = std.json.Writer.with_capacity(512)
     w.begin_object()
     w.field_str("backend", backend)
     w.field_u64("frames", s.frames)
@@ -271,6 +311,13 @@ pub fn format_summary_json_with_deps(
     w.field_bool("video_sdl3_loaded", deps.video_sdl3_loaded)
     w.field_bool("audio_sdl3_loaded", deps.audio_sdl3_loaded)
     w.field_str("recording_muxer", recording_muxer)
+    if audio.enabled && audio.startup_measured {
+        let rounded_centi_ms = (audio.startup_us + 5) / 10
+        w.field_f64("audio_startup_ms", rounded_centi_ms.to_f64() / 100.0)
+    } else {
+        w.field_null("audio_startup_ms")
+    }
+    w.field_u64("audio_underruns", if audio.enabled { audio.underruns } else { 0 })
     w.end_object()
     w.finish()
 }

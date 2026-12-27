@@ -136,6 +136,8 @@ extern "C" {
 #define HYD1_TLV_VD_DESTROY         0x0027u
 #define HYD1_TLV_VD_SYSTEM_DEC      0x0028u
 #define HYD1_TLV_LOG_LEVEL          0x0029u
+#define HYD1_TLV_WARM_ENCODER        0x002Au
+#define HYD1_TLV_WARM_ENCODER_TTL_MS 0x002Bu
 
 /* Media frame timestamp prefix lengths */
 #define HYD1_VIDEO_TS_HEADER_LEN 24u /* pts_us(8) + capture_us(8) + encode_done_us(8) */

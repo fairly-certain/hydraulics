@@ -4811,6 +4811,7 @@ priv fn run_mirror_on(
     hydraulics.media.native.AudioSys,
     hydraulics.media.native.IoSinkSys,
 } {
+    let mirror_start_ns = std.sys.Clock.now()
     let recorder = match LiveRecorder.from_options(options) {
         .Ok(r) => move r
         .Err(msg) => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, msg, 2),
@@ -4917,6 +4918,9 @@ priv fn run_mirror_on(
     let prewarmed_vcodec: u32 = 0
     let requested_vcodec = video_codec_id(options.video_codec)
     let req_hwdec = hwdec_to_native(options.hwdec)
+    if std.os.target() is .Linux && !(options.video_backend is .Sdl3) {
+        hydraulics.media.native.prepare_vulkan_loader_env()
+    }
 
     if should_use_daemon(options)
         && std.sys.Env.var_non_empty("HYDRAULICS_SKIP_PUSH") != .Some("1")
@@ -5090,6 +5094,7 @@ priv fn run_mirror_on(
                         move moved_metal,
                         move moved_dec,
                         prewarmed_vcodec,
+                        mirror_start_ns,
                     )
                 }
                 .Fallback(_) => ()
@@ -5647,6 +5652,8 @@ priv fn run_mirror_on(
     let active_pres_tag: u32 = hydraulics.media.native.PRESENT_NONE
     let steady_alloc_base: u64 = 0
     let steady_armed = false
+    let audio_first_queued_ns: u64 = 0
+    let audio_queued_packets: u64 = 0
     let sdl_active_until_ns: u64 = 0
     let next_sdl_poll_ns: u64 = 0
     let exit_code: u8 = 0
@@ -6193,7 +6200,7 @@ priv fn run_mirror_on(
                                     }
                                     if !steady_armed
                                         && presented_frames >= 2
-                                        && (!audio_pipe.is_enabled() || audio_pipe.is_ready() || !audio_open)
+                                        && (!audio_pipe.is_enabled() || audio_muted || !audio_open || (audio_pipe.is_ready() && audio_queued_packets >= 1))
                                         && (!recorder.is_enabled() || recorder.is_started())
                                     {
                                         steady_alloc_base = std.perf.heap_allocs()
@@ -6579,8 +6586,22 @@ priv fn run_mirror_on(
                                     }
                                 }
                                 if !audio_muted && audio_pipe.is_enabled() {
+                                    let prev_played = audio_pipe.played_frames
                                     if audio_pipe.on_packet(audio_stream.payload.view_of(), pts_us) is .Err(msg) {
                                         std.sys.Stdio.eprintln("[hydraulics] warn: $msg")
+                                    } else if audio_pipe.played_frames > prev_played {
+                                        audio_queued_packets += 1
+                                        if audio_first_queued_ns == 0 {
+                                            audio_first_queued_ns = std.sys.Clock.now()
+                                        }
+                                        if !steady_armed
+                                            && presented_frames >= 2
+                                            && audio_pipe.is_ready()
+                                            && (!recorder.is_enabled() || recorder.is_started())
+                                        {
+                                            steady_alloc_base = std.perf.heap_allocs()
+                                            steady_armed = true
+                                        }
                                     }
                                 }
                             }
@@ -6664,12 +6685,24 @@ priv fn run_mirror_on(
             video_sdl3_loaded: loader.video_sdl3_loaded
             audio_sdl3_loaded: loader.audio_sdl3_loaded
         }
-        let raw_json = hydraulics.media.format_summary_json_with_deps(
+        let audio_tel = if !options.no_audio && audio_pipe.is_enabled() {
+            let measured = audio_first_queued_ns > 0 && audio_first_queued_ns >= mirror_start_ns
+            hydraulics.media.TelemetryAudio {
+                enabled: true
+                startup_measured: measured
+                startup_us: if measured { (audio_first_queued_ns - mirror_start_ns) / 1_000 } else { 0 }
+                underruns: audio_pipe.underrun_events()
+            }
+        } else {
+            hydraulics.media.empty_telemetry_audio()
+        }
+        let raw_json = hydraulics.media.format_summary_json_with_deps_and_audio(
             summary,
             backend_name,
             steady_allocs,
             deps,
             rec_muxer_label,
+            audio_tel,
         )
         let json = if steady_unmeasured {
             raw_json.replace("\"steady_allocs\":0,", "\"steady_allocs\":null,")
@@ -6704,6 +6737,7 @@ priv fn run_mirror_hyd1(
     move prepared_metal: PreparedMacOsMetal,
     move prewarmed_dec: ActiveDecoder,
     requested_vcodec: u32,
+    mirror_start_ns: u64,
 ) -> u8 needs {
     std.tasks.Tasks,
     std.sys.Net,
@@ -6974,6 +7008,8 @@ priv fn run_mirror_hyd1(
     let active_pres_tag: u32 = hydraulics.media.native.PRESENT_NONE
     let steady_alloc_base: u64 = 0
     let steady_armed = false
+    let audio_first_queued_ns: u64 = 0
+    let audio_queued_packets: u64 = 0
     let sdl_active_until_ns: u64 = 0
     let next_sdl_poll_ns: u64 = 0
     let last_encode_us: u64 = 0
@@ -7736,7 +7772,7 @@ priv fn run_mirror_hyd1(
                                 }
                                 if !steady_armed
                                     && presented_frames >= 2
-                                    && (!audio_enabled || !audio_pipe.is_enabled() || audio_pipe.is_ready())
+                                    && (!audio_enabled || audio_muted || !audio_pipe.is_enabled() || (audio_pipe.is_ready() && audio_queued_packets >= 1))
                                     && (!recorder.is_enabled() || recorder.is_started())
                                 {
                                     steady_alloc_base = std.perf.heap_allocs()
@@ -7828,8 +7864,22 @@ priv fn run_mirror_hyd1(
                                 }
                             }
                             if !audio_muted && audio_pipe.is_enabled() {
+                                let prev_played = audio_pipe.played_frames
                                 if audio_pipe.on_packet(raw_a, meta.pts_us) is .Err(msg) {
                                     std.sys.Stdio.eprintln("[hydraulics] warn: $msg")
+                                } else if audio_pipe.played_frames > prev_played {
+                                    audio_queued_packets += 1
+                                    if audio_first_queued_ns == 0 {
+                                        audio_first_queued_ns = std.sys.Clock.now()
+                                    }
+                                    if !steady_armed
+                                        && presented_frames >= 2
+                                        && audio_pipe.is_ready()
+                                        && (!recorder.is_enabled() || recorder.is_started())
+                                    {
+                                        steady_alloc_base = std.perf.heap_allocs()
+                                        steady_armed = true
+                                    }
                                 }
                             }
                         }
@@ -8311,12 +8361,24 @@ priv fn run_mirror_hyd1(
             video_sdl3_loaded: loader.video_sdl3_loaded
             audio_sdl3_loaded: loader.audio_sdl3_loaded
         }
-        let raw_json = hydraulics.media.format_summary_json_with_deps(
+        let audio_tel = if audio_enabled && audio_pipe.is_enabled() {
+            let measured = audio_first_queued_ns > 0 && audio_first_queued_ns >= mirror_start_ns
+            hydraulics.media.TelemetryAudio {
+                enabled: true
+                startup_measured: measured
+                startup_us: if measured { (audio_first_queued_ns - mirror_start_ns) / 1_000 } else { 0 }
+                underruns: audio_pipe.underrun_events()
+            }
+        } else {
+            hydraulics.media.empty_telemetry_audio()
+        }
+        let raw_json = hydraulics.media.format_summary_json_with_deps_and_audio(
             summary,
             backend_name,
             steady_allocs,
             deps,
             rec_muxer_label,
+            audio_tel,
         )
         let json = if steady_unmeasured {
             raw_json.replace("\"steady_allocs\":0,", "\"steady_allocs\":null,")

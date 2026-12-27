@@ -12,6 +12,20 @@ extern "C" {
 /* Vulkan Video capability probe (loads libvulkan.so.1 via dlopen). */
 int32_t hyd_vk_probe_caps(HydVkCaps *out_caps);
 
+/* Single-threaded startup hint: on Linux with known hardware DRM render nodes
+ * and matching Vulkan ICD manifests, sets VK_LOADER_DRIVERS_SELECT (if no user
+ * VK_DRIVER_FILES / VK_ICD_FILENAMES / VK_LOADER_DRIVERS_* override is set) so
+ * libvulkan does not dlopen unused software/foreign ICDs (e.g. lavapipe/LLVM). */
+void hyd_vk_prepare_loader_env(void);
+
+/* Pure helper mapping DRM PCI vendor IDs to VK_LOADER_DRIVERS_SELECT globs.
+ * Returns length written (>0), or 0 when empty/unrecognised/buffer too small. */
+int32_t hyd_vk_build_driver_select(
+    const uint32_t *vendors,
+    size_t count,
+    char *out,
+    size_t out_cap);
+
 /* Hardware video decoder backed by FFmpeg (Vulkan Video -> VA-API -> SW). */
 uint64_t hyd_vdec_open(
     uint32_t codec_id,

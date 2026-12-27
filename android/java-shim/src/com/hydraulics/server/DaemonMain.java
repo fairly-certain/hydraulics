@@ -40,6 +40,7 @@ public final class DaemonMain {
     private final ShimLogic.DaemonArgs args;
     private final long startMonoUs;
     private final AgentRpcBridge agentRpc = new AgentRpcBridge();
+    private final VideoAudioBridge.WarmEncoderPool warmEncoderPool = new VideoAudioBridge.WarmEncoderPool();
     private final Object stateLock = new Object();
     private final AtomicInteger activeClients = new AtomicInteger();
     private final AtomicLong lastIdleSinceMs = new AtomicLong();
@@ -105,6 +106,7 @@ public final class DaemonMain {
             Looper.loop();
         } finally {
             daemon.shutdownRequested.set(true);
+            daemon.warmEncoderPool.close();
             daemon.agentRpc.signalShutdown();
             NativeBridge.nativeDaemonShutdown(dh);
             boolean acceptExited;
@@ -372,6 +374,11 @@ public final class DaemonMain {
         boolean control = tlv.control;
         boolean isCamera = tlv.videoSource == NativeBridge.VIDEO_SOURCE_CAMERA;
         int displayId = tlv.displayId;
+        boolean warmEligible = video && !isCamera && !tlv.hasNewDisplay && !tlv.flexDisplay
+                && displayId >= 0 && tlv.warmEncoder;
+        if (!video) {
+            warmEncoderPool.evictAll("video_disabled");
+        }
 
         VideoAudioBridge bridge = new VideoAudioBridge();
         VideoAudioBridge.VideoConfig videoCfg = new VideoAudioBridge.VideoConfig(p, s, false, false);
@@ -404,7 +411,10 @@ public final class DaemonMain {
         long ctrlCtx = 0L;
         BinderCallbacks cb = null;
         AtomicBoolean sessionDone = new AtomicBoolean();
+        boolean peerDisconnected = false;
         List<Thread> workers = new ArrayList<>();
+        Thread videoThread = null;
+        Thread audioThread = null;
         boolean safeToClose = true;
         try {
             if (control) {
@@ -426,7 +436,9 @@ public final class DaemonMain {
             if (video) {
                 Thread vt = new Thread(() -> {
                     try {
-                        bridge.runVideoHyd1(conn, videoCfg, cbRef);
+                        bridge.runVideoHyd1(conn, videoCfg, cbRef,
+                                warmEncoderPool, tlv.warmEncoder, tlv.warmEncoderTtlMs,
+                                shutdownRequested::get);
                     } catch (Throwable t) {
                         Log.e("hyd-video-" + clientId + " error", t);
                         NativeBridge.nativeHyd1WriteError(conn, ShimLogic.HYD1_STREAM_VIDEO,
@@ -437,6 +449,7 @@ public final class DaemonMain {
                         NativeBridge.nativeHyd1ConnShutdown(conn);
                     }
                 }, "hyd-video-" + clientId);
+                videoThread = vt;
                 workers.add(vt);
                 vt.start();
             }
@@ -450,13 +463,19 @@ public final class DaemonMain {
                         Log.e("hyd-audio-" + clientId + " error", t);
                     }
                 }, "hyd-audio-" + clientId);
+                audioThread = at;
                 workers.add(at);
                 at.start();
             }
 
             while (!shutdownRequested.get() && !sessionDone.get()) {
                 int rc = NativeBridge.nativeHyd1ReadFrame(conn, meta, buf, -1);
-                if (rc != 0) { break; }
+                if (rc != 0) {
+                    if (!shutdownRequested.get() && !sessionDone.get()) {
+                        peerDisconnected = true;
+                    }
+                    break;
+                }
                 int type = meta[0];
                 int streamId = meta[2];
                 int len = meta[3];
@@ -477,25 +496,74 @@ public final class DaemonMain {
                 }
             }
         } finally {
+            boolean tryWarmDetach = peerDisconnected
+                    && !shutdownRequested.get()
+                    && !sessionDone.get()
+                    && warmEligible;
             sessionDone.set(true);
             if (cb != null) { cb.close(); }
-            bridge.stop();
+            if (tryWarmDetach) {
+                warmEncoderPool.beginPark();
+                bridge.detachForWarm();
+            } else {
+                bridge.stop();
+            }
             NativeBridge.nativeHyd1ConnShutdown(conn);
             for (Thread t : workers) { t.interrupt(); }
             long workerDeadline = SystemClock.elapsedRealtime() + SHUTDOWN_JOIN_TIMEOUT_MS;
             boolean allWorkersExited = true;
-            for (Thread t : workers) {
-                long rem = workerDeadline - SystemClock.elapsedRealtime();
-                if (rem > 0L) {
-                    try { t.join(rem); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
+            boolean escalatedAudioStop = false;
+            boolean parkFinalized = false;
+            try {
+                for (Thread t : workers) {
+                    long rem = workerDeadline - SystemClock.elapsedRealtime();
+                    if (rem > 0L) {
+                        try { t.join(rem); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
+                    }
+                    if (t.isAlive()) {
+                        allWorkersExited = false;
+                    }
                 }
-                if (t.isAlive()) {
-                    allWorkersExited = false;
+                if (audioThread != null && audioThread.isAlive()) {
+                    escalatedAudioStop = true;
+                    Log.w("hyd-client-" + clientId + " audio worker still alive after warm/stop join; escalating stop");
+                    bridge.stop();
+                    audioThread.interrupt();
+                    try { audioThread.join(SHUTDOWN_JOIN_TIMEOUT_MS); }
+                    catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
+                    allWorkersExited = true;
+                    for (Thread t : workers) {
+                        if (t.isAlive()) {
+                            allWorkersExited = false;
+                        }
+                    }
+                }
+                if (tryWarmDetach) {
+                    VideoAudioBridge.WarmSlot staged = bridge.takeAndFinalizePendingWarmSlot();
+                    boolean videoExited = (videoThread == null || !videoThread.isAlive());
+                    boolean audioExited = (audioThread == null || !audioThread.isAlive());
+                    boolean cleanWarmExit = allWorkersExited && videoExited && audioExited
+                            && !escalatedAudioStop && !shutdownRequested.get();
+                    if (cleanWarmExit && staged != null) {
+                        warmEncoderPool.commitPark(staged);
+                    } else {
+                        warmEncoderPool.abortPark(staged);
+                    }
+                    parkFinalized = true;
+                }
+            } finally {
+                if (tryWarmDetach && !parkFinalized) {
+                    warmEncoderPool.abortPark(bridge.takeAndFinalizePendingWarmSlot());
+                } else if (!tryWarmDetach) {
+                    VideoAudioBridge.WarmSlot stray = bridge.takeAndFinalizePendingWarmSlot();
+                    if (stray != null) {
+                        stray.closeResources();
+                    }
                 }
             }
             boolean callbacksDone = (cb == null) || cb.awaitCallbacks(SHUTDOWN_JOIN_TIMEOUT_MS);
             if (ctrlCtx != 0L) { NativeBridge.nativeHyd1CloseControlCtx(ctrlCtx); }
-            safeToClose = allWorkersExited && callbacksDone;
+            safeToClose = allWorkersExited && (audioThread == null || !audioThread.isAlive()) && callbacksDone;
             if (safeToClose) {
                 if (transportHandle != 0L) { NativeBridge.nativeCloseTransport(transportHandle); }
             } else {
@@ -570,6 +638,7 @@ public final class DaemonMain {
                 String json = "{\"pid\":" + Os.getpid()
                         + ",\"active_clients\":" + activeClients.get()
                         + ",\"uptime_ms\":" + uptimeMs
+                        + ",\"warm_encoder_active\":" + warmEncoderPool.isActive()
                         + ",\"jar_sha256\":\"" + ShimLogic.escapeJsonString(args.jarSha256) + "\"}";
                 byte[] resp = ShimLogic.encodeRpcResp(req.opcode, 0, json.getBytes(StandardCharsets.UTF_8));
                 NativeBridge.nativeHyd1WriteFrame(conn, ShimLogic.HYD1_FRAME_RPC_RESP, 0,
@@ -578,6 +647,7 @@ public final class DaemonMain {
             }
             case ShimLogic.HYD1_RPC_SHUTDOWN: {
                 shutdownRequested.set(true);
+                warmEncoderPool.close();
                 agentRpc.signalShutdown();
                 byte[] ok = ShimLogic.encodeRpcResp(req.opcode, 0, "ok".getBytes(StandardCharsets.UTF_8));
                 NativeBridge.nativeHyd1WriteFrame(conn, ShimLogic.HYD1_FRAME_RPC_RESP, 0,

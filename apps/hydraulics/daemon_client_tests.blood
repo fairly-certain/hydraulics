@@ -288,6 +288,43 @@ test "build_hyd1_session_tlvs encodes audio_source as UTF-8 name and preserves S
     assert !saw_camera_facing
 }
 
+test "build_hyd1_session_tlvs omits warm-encoder TLVs by default and emits both when enabled" {
+    let default_opts = hydraulics.core.Options.default()
+    let .Ok(default_tlvs) = build_hyd1_session_tlvs(default_opts) else {
+        assert false
+        return
+    }
+    for entry in default_tlvs {
+        assert entry.tag != hydraulics.proto.HYD1_TLV_WARM_ENCODER
+        assert entry.tag != hydraulics.proto.HYD1_TLV_WARM_ENCODER_TTL_MS
+    }
+
+    let warm_opts = hydraulics.core.Options.default()
+    warm_opts.warm_encoder = true
+    warm_opts.warm_encoder_ttl_ms = 22_000
+    let warm_cfg = build_hyd1_session_config(warm_opts)
+    assert warm_cfg.warm_encoder
+    assert warm_cfg.warm_encoder_ttl_ms == 22_000
+    let .Ok(warm_tlvs) = build_hyd1_session_tlvs(warm_opts) else {
+        assert false
+        return
+    }
+    let saw_warm = false
+    let saw_ttl = false
+    for entry in warm_tlvs {
+        if entry.tag == hydraulics.proto.HYD1_TLV_WARM_ENCODER {
+            assert entry.value.len() == 1 && entry.value[0] == 1
+            saw_warm = true
+        }
+        if entry.tag == hydraulics.proto.HYD1_TLV_WARM_ENCODER_TTL_MS {
+            assert entry.value.len() == 4
+            assert std.bytes.load_u32_be(entry.value, 0) == 22_000
+            saw_ttl = true
+        }
+    }
+    assert saw_warm && saw_ttl
+}
+
 priv fn fake_daemon_full_session(
     listener: std.os.Fd,
     tok_hex: str,

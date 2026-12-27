@@ -187,6 +187,29 @@ void *hyd_srv_venc_get_native_window(uint64_t handle);
 /* Status bit flags written by hyd_srv_venc_run_loop via out_status_flags. */
 #define HYD_VENC_STATUS_HEADER_SENT 1
 #define HYD_VENC_STATUS_FRAME_SENT  2
+#define HYD_VENC_STATUS_DETACHED    4
+
+/* Pure state-machine decision for a single HYD1 encoder output buffer.
+ * Shared between Android AMediaCodec run loop and host unit tests so unexpected
+ * early EOS before the first warm-reattached keyframe always returns -EPIPE and
+ * triggers cold-open recovery. */
+typedef struct HydVencOutputStep {
+    bool emit_payload;
+    bool retry_sync;
+    bool end_loop;
+    int32_t exit_rc;
+} HydVencOutputStep;
+
+void hyd_srv_venc_eval_output(
+    bool *wait_for_keyframe,
+    bool has_payload,
+    bool is_config,
+    bool is_key,
+    bool is_eos,
+    bool is_paused,
+    bool stopped,
+    bool detach_requested,
+    HydVencOutputStep *out_step);
 
 int32_t hyd_srv_venc_run_loop(
     uint64_t handle,
@@ -209,6 +232,7 @@ int32_t hyd_srv_venc_run_loop_hyd1(
 int32_t hyd_srv_venc_set_bitrate(uint64_t handle, int32_t bps);
 int32_t hyd_srv_venc_request_keyframe(uint64_t handle);
 int32_t hyd_srv_venc_set_paused(uint64_t handle, bool paused);
+void hyd_srv_venc_detach(uint64_t handle);
 void hyd_srv_venc_stop(uint64_t handle);
 void hyd_srv_venc_close(uint64_t handle);
 

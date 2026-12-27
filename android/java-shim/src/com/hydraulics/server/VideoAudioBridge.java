@@ -12,6 +12,8 @@ import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.util.*;
 import java.util.concurrent.atomic.*;
+import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 
 /**
  * Wires Android virtual displays, Camera2, optional GLES 2.0 affine filters, and
@@ -54,7 +56,6 @@ final class VideoAudioBridge {
         final boolean cameraHighSpeed;
         final boolean cameraTorch;
         final float cameraZoom;
-        final ShimLogic.AlignmentCache alignmentCache;
 
         VideoConfig(long[] p, String[] s, boolean sendStreamMeta, boolean sendFrameMeta) {
             this.codecId = (int) p[NativeBridge.P_VIDEO_CODEC_ID];
@@ -92,7 +93,6 @@ final class VideoAudioBridge {
             this.cameraTorch = p[NativeBridge.P_CAMERA_TORCH] != 0;
             long zoomMilli = p[NativeBridge.P_CAMERA_ZOOM_MILLI];
             this.cameraZoom = zoomMilli > 0 ? zoomMilli / 1000.0f : 1.0f;
-            this.alignmentCache = new ShimLogic.AlignmentCache(this.minSizeAlignment, this.ignoreVideoEncoderConstraints);
         }
     }
 
@@ -105,6 +105,260 @@ final class VideoAudioBridge {
     private static final int[] MAX_SIZE_FALLBACK = { 2560, 1920, 1600, 1280, 1024, 800 };
     private static final int MAX_CONSECUTIVE_ERRORS = 3;
     private static final int FLEX_DEFAULT_WIDTH = 1280, FLEX_DEFAULT_HEIGHT = 960, FLEX_DEFAULT_DPI = 160;
+    private static final long WARM_SCREEN_CHECK_INTERVAL_MS = 2_000L;
+    private static final int WARM_REATTACH_DRAIN_LIMIT = 64;
+    private static final int WARM_REATTACH_SYNC_RETRIES = 8;
+
+    private static final ShimLogic.CodecAlignmentRegistry CODEC_ALIGNMENT_REGISTRY =
+            new ShimLogic.CodecAlignmentRegistry();
+    private static final Object CODEC_LIST_LOCK = new Object();
+    private static volatile MediaCodecInfo[] cachedRegularCodecs;
+    private static volatile MediaCodecInfo[] cachedAllCodecs;
+
+    static final class WarmSlot {
+        final ShimLogic.WarmEncoderKey key;
+        final long vencHandle;
+        final Surface encoderSurface;
+        final VirtualDisplay vd;
+        final IBinder sc;
+        final MediaCodec fallbackCodec;
+        final byte[] fallbackCsd;
+        final int appliedBitRate;
+        final long parkedAtNs;
+        final long expiresAtNs;
+        final int ttlMs;
+        final Handler handler;
+        Object displayListener;
+        Runnable expiryTask;
+        Runnable screenCheckTask;
+        boolean closed;
+
+        WarmSlot(ShimLogic.WarmEncoderKey key, long vencHandle, Surface encoderSurface,
+                 VirtualDisplay vd, IBinder sc, MediaCodec fallbackCodec, byte[] fallbackCsd,
+                 int appliedBitRate, long parkedAtNs, int ttlMs, Handler handler) {
+            this.key = key;
+            this.vencHandle = vencHandle;
+            this.encoderSurface = encoderSurface;
+            this.vd = vd;
+            this.sc = sc;
+            this.fallbackCodec = fallbackCodec;
+            this.fallbackCsd = fallbackCsd;
+            this.appliedBitRate = appliedBitRate;
+            this.parkedAtNs = parkedAtNs;
+            this.ttlMs = ShimLogic.WarmEncoderPolicy.clampWarmEncoderTtlMs(ttlMs);
+            this.expiresAtNs = ShimLogic.WarmEncoderPolicy.computeExpiresAtNs(parkedAtNs, this.ttlMs);
+            this.handler = handler;
+        }
+
+        void detachListenersLocked() {
+            if (handler != null) {
+                if (expiryTask != null) { handler.removeCallbacks(expiryTask); expiryTask = null; }
+                if (screenCheckTask != null) { handler.removeCallbacks(screenCheckTask); screenCheckTask = null; }
+            }
+            if (displayListener != null) {
+                Object listener = displayListener;
+                displayListener = null;
+                try { BinderShim.displayManager().unregisterDisplayListener(listener); }
+                catch (Throwable ignored) {}
+            }
+        }
+
+        void closeResources() {
+            synchronized (this) {
+                if (closed) { return; }
+                closed = true;
+                detachListenersLocked();
+            }
+            if (vd != null) { try { vd.release(); } catch (Throwable ignored) {} }
+            if (sc != null) { try { BinderShim.SurfaceControl.destroyDisplay(sc); } catch (Throwable ignored) {} }
+            if (vencHandle != 0L) { NativeBridge.nativeVencClose(vencHandle); }
+            if (fallbackCodec != null) {
+                try { fallbackCodec.stop(); } catch (IllegalStateException ignored) {}
+                try { fallbackCodec.release(); } catch (Throwable ignored) {}
+            }
+            if (encoderSurface != null) { try { encoderSurface.release(); } catch (Throwable ignored) {} }
+        }
+    }
+
+    static final class WarmEncoderPool implements AutoCloseable {
+        private static final long PARK_WAIT_MS = ShimLogic.WarmSlotCoordinator.DEFAULT_PARK_WAIT_MS;
+        private final ShimLogic.WarmSlotCoordinator<WarmSlot> coordinator;
+
+        WarmEncoderPool() {
+            this(System::nanoTime);
+        }
+
+        WarmEncoderPool(LongSupplier clockNs) {
+            this.coordinator = new ShimLogic.WarmSlotCoordinator<>(clockNs, PARK_WAIT_MS);
+        }
+
+        long nowNs() {
+            return coordinator.nowNs();
+        }
+
+        boolean isActive() {
+            WarmSlot expired;
+            boolean active;
+            synchronized (coordinator.lock()) {
+                expired = coordinator.evictIfExpiredLocked();
+                if (expired != null) {
+                    expired.detachListenersLocked();
+                    active = false;
+                } else {
+                    WarmSlot cur = coordinator.peekRawLocked();
+                    active = cur != null && !cur.closed && coordinator.pendingParks() == 0;
+                }
+            }
+            if (expired != null) {
+                Log.i("warm_encoder: evict (reason=expired)");
+                expired.closeResources();
+            }
+            return active;
+        }
+
+        void beginPark() {
+            coordinator.beginPark();
+        }
+
+        void abortPark(WarmSlot candidate) {
+            coordinator.abortPark(candidate, WarmSlot::closeResources);
+        }
+
+        void commitPark(WarmSlot candidate) {
+            if (candidate == null) {
+                coordinator.abortPark(null, null);
+                return;
+            }
+            int effTtl = ShimLogic.WarmEncoderPolicy.clampWarmEncoderTtlMs(candidate.ttlMs);
+            Handler h = candidate.handler;
+            if (h == null || candidate.closed || coordinator.isClosed()) {
+                coordinator.abortPark(candidate, WarmSlot::closeResources);
+                return;
+            }
+
+            Runnable expiry = () -> evictIfSame(candidate, "expired");
+            final Runnable[] checkHolder = new Runnable[1];
+            checkHolder[0] = () -> {
+                if (!safeIsScreenOn(candidate.key.displayId)) {
+                    evictIfSame(candidate, "screen_off");
+                    return;
+                }
+                long remainingNs = candidate.expiresAtNs - coordinator.nowNs();
+                if (remainingNs <= 0L) {
+                    evictIfSame(candidate, "expired");
+                    return;
+                }
+                long remainingMs = Math.max(1L,
+                        (remainingNs + ShimLogic.WarmEncoderPolicy.NS_PER_MS - 1L) / ShimLogic.WarmEncoderPolicy.NS_PER_MS);
+                synchronized (coordinator.lock()) {
+                    if (!coordinator.isClosedLocked()
+                            && coordinator.peekRawLocked() == candidate
+                            && !candidate.closed) {
+                        h.postDelayed(checkHolder[0], Math.min(WARM_SCREEN_CHECK_INTERVAL_MS, remainingMs));
+                    }
+                }
+            };
+
+            Object listener = null;
+            try {
+                listener = BinderShim.displayManager().registerDisplayListener(candidate.key.displayId, () -> {
+                    if (!safeIsScreenOn(candidate.key.displayId)) {
+                        evictIfSame(candidate, "screen_off");
+                        return;
+                    }
+                    BinderShim.DisplayInfo cur = BinderShim.displayManager().getDisplayInfo(candidate.key.displayId);
+                    if (cur == null
+                            || cur.width != candidate.key.displayWidth
+                            || cur.height != candidate.key.displayHeight
+                            || cur.rotation != candidate.key.displayRotation) {
+                        evictIfSame(candidate, "display_changed");
+                    }
+                }, h);
+            } catch (Throwable t) {
+                Log.w("warm_encoder: abort commitPark (registerDisplayListener failed: " + t.getMessage() + ")");
+                coordinator.abortPark(candidate, WarmSlot::closeResources);
+                return;
+            }
+
+            final Object registeredListener = listener;
+            boolean published = coordinator.commitPark(
+                    candidate,
+                    candidate.parkedAtNs,
+                    effTtl,
+                    WarmSlot::detachListenersLocked,
+                    slot -> {
+                        slot.displayListener = registeredListener;
+                        slot.expiryTask = expiry;
+                        slot.screenCheckTask = checkHolder[0];
+                        h.postDelayed(expiry, effTtl);
+                        h.postDelayed(checkHolder[0], Math.min(WARM_SCREEN_CHECK_INTERVAL_MS, effTtl));
+                    },
+                    WarmSlot::closeResources);
+            if (!published) {
+                if (registeredListener != null) {
+                    try { BinderShim.displayManager().unregisterDisplayListener(registeredListener); }
+                    catch (Throwable ignored) {}
+                }
+                return;
+            }
+            Log.i("warm_encoder: parked (display=" + candidate.key.displayId + ", " + candidate.key.encW
+                    + "x" + candidate.key.encH + ", ttl=" + effTtl + "ms)");
+        }
+
+        WarmSlot takeOrEvict(ShimLogic.WarmEncoderKey expectedKey, boolean warmEligible, int displayId) {
+            WarmSlot taken = coordinator.takeOrEvict(WarmSlot::detachListenersLocked);
+            if (taken == null) {
+                return null;
+            }
+            long nowNs = coordinator.nowNs();
+            boolean expired = ShimLogic.WarmEncoderPolicy.isExpiredNs(nowNs, taken.expiresAtNs);
+            boolean screenOn = !expired && warmEligible && safeIsScreenOn(displayId);
+            if (!taken.closed && ShimLogic.WarmEncoderPolicy.shouldReuseWarmSlot(
+                    taken.key, expectedKey, warmEligible, screenOn, nowNs, taken.expiresAtNs)) {
+                long ageMs = Math.max(0L, (nowNs - taken.parkedAtNs) / ShimLogic.WarmEncoderPolicy.NS_PER_MS);
+                Log.i("warm_encoder: hit (display=" + displayId + ", " + taken.key.encW + "x"
+                        + taken.key.encH + ", age=" + ageMs + "ms)");
+                return taken;
+            }
+            String reason = expired ? "expired" : (!warmEligible ? "ineligible" : (!screenOn ? "screen_off" : "key_mismatch"));
+            Log.i("warm_encoder: evict (reason=" + reason + ")");
+            taken.closeResources();
+            return null;
+        }
+
+        void evictAll(String reason) {
+            WarmSlot old = coordinator.clear(WarmSlot::detachListenersLocked);
+            if (old != null) {
+                Log.i("warm_encoder: evict (reason=" + reason + ")");
+                old.closeResources();
+            }
+        }
+
+        void evictIfSame(WarmSlot target, String reason) {
+            WarmSlot evicted = coordinator.takeIfSame(target, WarmSlot::detachListenersLocked);
+            if (evicted != null) {
+                Log.i("warm_encoder: evict (reason=" + reason + ")");
+                evicted.closeResources();
+            }
+        }
+
+        @Override
+        public void close() {
+            WarmSlot old = coordinator.close(WarmSlot::detachListenersLocked);
+            if (old != null) {
+                Log.i("warm_encoder: evict (reason=pool_closed)");
+                old.closeResources();
+            }
+        }
+    }
+
+    private static boolean safeIsScreenOn(int displayId) {
+        try {
+            return BinderShim.powerManager().isScreenOn(displayId);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
 
     private static final int VD_FLAG_SUPPORTS_TOUCH = 1 << 6;
     private static final int VD_FLAG_ROTATES_WITH_CONTENT = 1 << 7;
@@ -120,15 +374,19 @@ final class VideoAudioBridge {
     private static final int API_37_ANDROID_17 = 37;
 
     private final AtomicBoolean stopped = new AtomicBoolean();
+    private volatile boolean audioStopped;
+    private final AtomicBoolean warmDetachRequested = new AtomicBoolean();
     private final AtomicBoolean paused = new AtomicBoolean();
     private final AtomicBoolean keyframePending = new AtomicBoolean();
     private final AtomicBoolean resetRequested = new AtomicBoolean();
     private final AtomicReference<int[]> pendingResize = new AtomicReference<>();
+    private final ShimLogic.WarmSlotStaging<WarmSlot> pendingWarmSlot = new ShimLogic.WarmSlotStaging<>();
     private final Object vencLock = new Object(), audioLock = new Object();
+    private final ShimLogic.AudioCaptureGuard<AudioRecord> audioGuard = new ShimLogic.AudioCaptureGuard<>(audioLock);
     private long activeVenc;
     private MediaCodec activeFallbackVideoCodec;
-    private AudioRecord activeAudioRecord;
     private volatile int overrideBitRate;
+    private volatile int appliedBitRate;
     private volatile float overrideMaxFps = -1f;
     private volatile float activeConfigMaxFps = -1f;
     private volatile CameraCaptureBridge activeCamera;
@@ -136,12 +394,75 @@ final class VideoAudioBridge {
     private boolean initialOrientCaptured;
     private int initialOrientOrd;
 
+    private boolean shouldContinueAudio() {
+        return !audioStopped && audioGuard.shouldContinue(stopped.get());
+    }
+
+    private void stageWarmSlotForPark(WarmSlot candidate) {
+        if (candidate == null) { return; }
+        if (candidate.handler == null) {
+            candidate.closeResources();
+            return;
+        }
+        if (pendingWarmSlot.isFinalized()) {
+            candidate.closeResources();
+            return;
+        }
+        // Detach VirtualDisplay surface immediately while staged so SurfaceFlinger does zero work
+        // during disconnect teardown. Abort and release cleanly if no VirtualDisplay exists or
+        // setSurface(null) throws. Do NOT publish into WarmEncoderPool here; DaemonMain publishes
+        // via commitPark() only after both video and audio workers are confirmed !isAlive().
+        boolean hasVd = candidate.vd != null;
+        boolean detachOk = false;
+        if (hasVd) {
+            try {
+                candidate.vd.setSurface(null);
+                detachOk = true;
+            } catch (Throwable t) {
+                Log.w("warm_encoder: abort park (setSurface(null) failed: " + t.getMessage() + ")");
+            }
+        } else {
+            Log.w("warm_encoder: abort park (no VirtualDisplay)");
+        }
+        if (!ShimLogic.WarmEncoderPolicy.canParkAfterSurfaceDetach(hasVd, detachOk)) {
+            candidate.closeResources();
+            return;
+        }
+        pendingWarmSlot.stage(candidate, WarmSlot::closeResources);
+    }
+
+    WarmSlot takeAndFinalizePendingWarmSlot() {
+        return pendingWarmSlot.takeAndFinalize();
+    }
+
+    private static void safeStopAndReleaseAudioRecord(AudioRecord rec) {
+        if (rec == null) { return; }
+        try { rec.stop(); } catch (IllegalStateException ignored) {}
+        try { rec.release(); } catch (Throwable ignored) {}
+    }
+
     void stop() {
         stopped.set(true);
+        audioStopped = true;
         signalStop();
-        synchronized (audioLock) {
-            if (activeAudioRecord != null) { try { activeAudioRecord.stop(); } catch (IllegalStateException ignored) {} }
+        audioGuard.stopActive(VideoAudioBridge::safeStopAndReleaseAudioRecord);
+    }
+
+    void detachForWarm() {
+        audioStopped = true;
+        warmDetachRequested.set(true);
+        synchronized (vencLock) {
+            if (activeVenc != 0) {
+                NativeBridge.nativeVencDetach(activeVenc);
+            } else if (activeFallbackVideoCodec != null) {
+                try {
+                    Bundle b = new Bundle();
+                    b.putInt(MediaCodec.PARAMETER_KEY_SUSPEND, 1);
+                    activeFallbackVideoCodec.setParameters(b);
+                } catch (IllegalStateException ignored) {}
+            }
         }
+        audioGuard.stopActive(VideoAudioBridge::safeStopAndReleaseAudioRecord);
     }
 
     void requestReset() { resetRequested.set(true); signalStop(); }
@@ -152,13 +473,20 @@ final class VideoAudioBridge {
         synchronized (vencLock) {
             if (activeVenc != 0) {
                 int rc = NativeBridge.nativeVencSetBitrate(activeVenc, bps);
-                if (rc != 0) { Log.w("nativeVencSetBitrate(" + bps + ") failed: " + rc); }
+                if (rc == 0) {
+                    appliedBitRate = bps;
+                } else {
+                    Log.w("nativeVencSetBitrate(" + bps + ") failed: " + rc);
+                }
             } else if (activeFallbackVideoCodec != null) {
                 try {
                     Bundle b = new Bundle();
                     b.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bps);
                     activeFallbackVideoCodec.setParameters(b);
-                } catch (IllegalStateException ignored) {}
+                    appliedBitRate = bps;
+                } catch (IllegalStateException e) {
+                    Log.w("fallback setVideoBitrate(" + bps + ") failed: " + e.getMessage());
+                }
             }
         }
     }
@@ -300,16 +628,24 @@ final class VideoAudioBridge {
             runCameraVideo(videoFd, 0L, cfg);
             return;
         }
-        runDisplayVideo(videoFd, 0L, cfg, callbacks);
+        runDisplayVideo(videoFd, 0L, cfg, callbacks, null, false, ShimLogic.DEFAULT_WARM_ENCODER_TTL_MS, () -> false);
     }
 
     void runVideoHyd1(long hyd1Conn, VideoConfig cfg, BinderCallbacks callbacks) throws IOException {
+        runVideoHyd1(hyd1Conn, cfg, callbacks, null, false, ShimLogic.DEFAULT_WARM_ENCODER_TTL_MS, () -> false);
+    }
+
+    void runVideoHyd1(long hyd1Conn, VideoConfig cfg, BinderCallbacks callbacks,
+                      WarmEncoderPool warmPool, boolean warmRequested, int warmTtlMs,
+                      BooleanSupplier isShuttingDown) throws IOException {
         Looper.prepare();
         if (cfg.videoSource == NativeBridge.VIDEO_SOURCE_CAMERA) {
+            if (warmPool != null) { warmPool.evictAll("camera_session"); }
             runCameraVideo(-1, hyd1Conn, cfg);
             return;
         }
-        runDisplayVideo(-1, hyd1Conn, cfg, callbacks);
+        runDisplayVideo(-1, hyd1Conn, cfg, callbacks, warmPool, warmRequested, warmTtlMs,
+                isShuttingDown != null ? isShuttingDown : () -> false);
     }
 
     private void runCameraVideo(int videoFd, long hyd1Conn, VideoConfig cfg) throws IOException {
@@ -471,7 +807,7 @@ final class VideoAudioBridge {
                 checkRc(NativeBridge.nativeHyd1WriteVideoReset(hyd1Conn, w, h, 0),
                         "nativeHyd1WriteVideoReset(camera)");
                 outStatus[0] |= NativeBridge.VENC_STATUS_HEADER_SENT;
-                drainFallbackEncoderHyd1(codec, hyd1Conn, scratch, outStatus);
+                drainFallbackEncoderHyd1(codec, hyd1Conn, scratch, outStatus, null, false);
             } else {
                 drainFallbackEncoder(codec, videoFd, cfg.sendFrameMeta, scratch, outStatus);
             }
@@ -487,13 +823,19 @@ final class VideoAudioBridge {
         }
     }
 
-    private void runDisplayVideo(int videoFd, long hyd1Conn, VideoConfig cfg, BinderCallbacks callbacks) throws IOException {
+    private void runDisplayVideo(int videoFd, long hyd1Conn, VideoConfig cfg, BinderCallbacks callbacks,
+                                 WarmEncoderPool warmPool, boolean warmRequested, int warmTtlMs,
+                                 BooleanSupplier isShuttingDown) throws IOException {
         String displayName = (cfg.vdName == null || cfg.vdName.isEmpty()) ? "scrcpy" : cfg.vdName;
         int effCodec = cfg.codecId == 0 ? NativeBridge.CODEC_ID_H264 : cfg.codecId;
         int effAlign = resolveVideoAlignment(cfg);
+        int effWarmTtlMs = ShimLogic.WarmEncoderPolicy.clampWarmEncoderTtlMs(warmTtlMs);
         boolean isNew = cfg.displayId == BinderShim.DISPLAY_ID_NONE;
         if (isNew && cfg.flexDisplay && cfg.cropSpec != null && !cfg.cropSpec.isEmpty()) {
             throw new IOException("Flex display does not support cropping");
+        }
+        if (isNew && warmPool != null) {
+            warmPool.evictAll("new_display");
         }
         int[] ndSpec = isNew ? parseNewDisplay(cfg.newDisplaySpec) : null;
         int mainDpi = cfg.flexDisplay ? FLEX_DEFAULT_DPI : 240;
@@ -516,6 +858,7 @@ final class VideoAudioBridge {
         boolean sentCodecHeader = false;
         boolean firstFrameSent = false;
         boolean retainedClientResized = false;
+        boolean triedWarmReuse = false;
         int retainedResizeW = 0, retainedResizeH = 0;
         int effMaxSize = cfg.maxSize;
         int consecutiveErrors = 0;
@@ -525,9 +868,10 @@ final class VideoAudioBridge {
         }
         int activeVdDisplayId = BinderShim.DISPLAY_ID_NONE;
         Looper mainLooper = Looper.getMainLooper();
+        Handler mainHandler = mainLooper != null ? new Handler(mainLooper) : null;
         Object listener = (isNew || mainLooper == null) ? null : registerDisplayChangeListener(cfg.displayId, mainLooper);
         try {
-            while (!stopped.get()) {
+            while (!stopped.get() && !warmDetachRequested.get()) {
                 resetRequested.set(false);
                 int[] req = pendingResize.getAndSet(null);
                 boolean isResized = (req != null) || retainedClientResized;
@@ -602,96 +946,207 @@ final class VideoAudioBridge {
 
                 int effBitRate = effectiveBitRate(cfg);
                 float effMaxFps = effectiveMaxFps(cfg);
-                Object[] surfaceBox = new Object[1];
-                long venc = NativeBridge.nativeVencOpen(effCodec, plan.encW, plan.encH, effBitRate, effMaxFps,
-                        DEFAULT_IFRAME_INTERVAL_SEC, REPEAT_PREV_FRAME_US, cfg.encoderName, cfg.codecOptions, surfaceBox);
-                Surface encoderSurface = (venc != 0 && surfaceBox[0] instanceof Surface) ? (Surface) surfaceBox[0] : null;
-                if (venc != 0 && encoderSurface == null) { NativeBridge.nativeVencClose(venc); venc = 0; }
-                if (venc == 0) {
-                    if (!firstFrameSent && cfg.downsizeOnError) {
-                        int nextMax = chooseMaxSizeFallback(plan.encW, plan.encH);
-                        if (nextMax > 0) {
-                            Log.i("Retrying native encoder with -m" + nextMax + "...");
-                            effMaxSize = nextMax;
+                boolean warmEligible = warmPool != null && hyd1Conn != 0L
+                        && ShimLogic.WarmEncoderPolicy.isEligibleForWarmEncoder(
+                                warmRequested, false, isNew, plan.needsGl, cfg.displayId);
+                ShimLogic.WarmEncoderKey warmKey = (!isNew && info != null)
+                        ? new ShimLogic.WarmEncoderKey(
+                                cfg.displayId, effCodec, plan.encW, plan.encH, effBitRate,
+                                Math.round(effMaxFps * 1000.0f), cfg.encoderName, cfg.codecOptions,
+                                info.width, info.height, info.rotation)
+                        : null;
+
+                WarmSlot reused = null;
+                if (warmPool != null) {
+                    if (!triedWarmReuse && !isResized && warmEligible && warmKey != null) {
+                        triedWarmReuse = true;
+                        reused = warmPool.takeOrEvict(warmKey, true, cfg.displayId);
+                    } else if (!warmEligible) {
+                        warmPool.evictAll("ineligible");
+                    }
+                }
+
+                long venc;
+                Surface encoderSurface;
+                boolean usingReusedNative = reused != null && reused.vencHandle != 0L;
+                boolean usingReusedFallback = reused != null && reused.fallbackCodec != null;
+                if (usingReusedNative) {
+                    venc = reused.vencHandle;
+                    encoderSurface = reused.encoderSurface;
+                    vd = reused.vd;
+                    sc = reused.sc;
+                } else if (usingReusedFallback) {
+                    venc = 0L;
+                    encoderSurface = reused.encoderSurface;
+                    vd = reused.vd;
+                    sc = reused.sc;
+                } else {
+                    Object[] surfaceBox = new Object[1];
+                    venc = NativeBridge.nativeVencOpen(effCodec, plan.encW, plan.encH, effBitRate, effMaxFps,
+                            DEFAULT_IFRAME_INTERVAL_SEC, REPEAT_PREV_FRAME_US, cfg.encoderName, cfg.codecOptions, surfaceBox);
+                    encoderSurface = (venc != 0 && surfaceBox[0] instanceof Surface) ? (Surface) surfaceBox[0] : null;
+                    if (venc != 0 && encoderSurface == null) { NativeBridge.nativeVencClose(venc); venc = 0; }
+                    if (venc == 0) {
+                        if (!firstFrameSent && cfg.downsizeOnError) {
+                            int nextMax = chooseMaxSizeFallback(plan.encW, plan.encH);
+                            if (nextMax > 0) {
+                                Log.i("Retrying native encoder with -m" + nextMax + "...");
+                                effMaxSize = nextMax;
+                                retainedClientResized = isResized;
+                                retainedResizeW = rw;
+                                retainedResizeH = rh;
+                                continue;
+                            }
+                        } else if (firstFrameSent && consecutiveErrors < MAX_CONSECUTIVE_ERRORS) {
+                            consecutiveErrors++;
                             retainedClientResized = isResized;
                             retainedResizeW = rw;
                             retainedResizeH = rh;
+                            SystemClock.sleep(50);
+                            Log.i("Retrying native encoder after transient open failure...");
                             continue;
                         }
-                    } else if (firstFrameSent && consecutiveErrors < MAX_CONSECUTIVE_ERRORS) {
-                        consecutiveErrors++;
-                        retainedClientResized = isResized;
-                        retainedResizeW = rw;
-                        retainedResizeH = rh;
-                        SystemClock.sleep(50);
-                        Log.i("Retrying native encoder after transient open failure...");
-                        continue;
                     }
                 }
                 int loopCodecId = sentCodecHeader ? 0 : effCodec;
                 if (venc != 0) {
                     int rc = 0;
                     GlSurfaceFilter glFilter = null;
+                    boolean parked = false;
+                    boolean reusedBitRateFailed = false;
                     vencStatus[0] = 0;
                     try {
-                        Surface captureSurface = encoderSurface;
-                        if (plan.needsGl) {
-                            glFilter = new GlSurfaceFilter(encoderSurface, plan.inputW, plan.inputH,
-                                    plan.encW, plan.encH, plan.userMat, null);
-                            captureSurface = glFilter.getInputSurface();
-                        }
-                        DisplayAtt att = attachSurface(displayName, plan.inputW, plan.inputH, plan.dpi,
-                                cfg.displayId, isNew, info, captureSurface, vd, sc, cfg);
-                        vd = att.vd;
-                        sc = att.sc;
-                        if (isNew && vd != null) {
-                            activeVdDisplayId = vd.getDisplay().getDisplayId();
-                            BinderShim.DisplayInfo vdInfo = BinderShim.displayManager().getDisplayInfo(activeVdDisplayId);
-                            if (vdInfo != null) { activeDisplayInfo = vdInfo; }
-                            if (mainLooper != null && listener == null) {
-                                listener = registerDisplayChangeListener(activeVdDisplayId, mainLooper);
+                        if (!usingReusedNative) {
+                            Surface captureSurface = encoderSurface;
+                            if (plan.needsGl) {
+                                glFilter = new GlSurfaceFilter(encoderSurface, plan.inputW, plan.inputH,
+                                        plan.encW, plan.encH, plan.userMat, null);
+                                captureSurface = glFilter.getInputSurface();
                             }
-                        }
-                        notifyTarget(callbacks, cfg.displayId, isNew, vd, info, plan);
-                        boolean shouldRun;
-                        synchronized (vencLock) {
-                            shouldRun = !stopped.get() && !resetRequested.get();
-                            if (shouldRun) {
-                                activeConfigMaxFps = effMaxFps;
-                                if (Float.compare(effMaxFps, effectiveMaxFps(cfg)) != 0) {
-                                    shouldRun = false;
-                                    resetRequested.set(true);
-                                } else {
-                                    activeVenc = venc;
-                                    if (paused.get()) { NativeBridge.nativeVencSetPaused(venc, true); }
+                            DisplayAtt att = attachSurface(displayName, plan.inputW, plan.inputH, plan.dpi,
+                                    cfg.displayId, isNew, info, captureSurface, vd, sc, cfg);
+                            vd = att.vd;
+                            sc = att.sc;
+                            if (isNew && vd != null) {
+                                activeVdDisplayId = vd.getDisplay().getDisplayId();
+                                BinderShim.DisplayInfo vdInfo = BinderShim.displayManager().getDisplayInfo(activeVdDisplayId);
+                                if (vdInfo != null) { activeDisplayInfo = vdInfo; }
+                                if (mainLooper != null && listener == null) {
+                                    listener = registerDisplayChangeListener(activeVdDisplayId, mainLooper);
+                                }
+                            }
+                        } else {
+                            final long reusedVenc = venc;
+                            boolean bitRateOk = ShimLogic.WarmEncoderPolicy.ensureWarmBitRate(
+                                    reused.appliedBitRate, effBitRate,
+                                    bps -> {
+                                        int brc = NativeBridge.nativeVencSetBitrate(reusedVenc, bps);
+                                        if (brc != 0) {
+                                            Log.w("warm_encoder: failed to restore bitrate " + bps + " (rc=" + brc + ")");
+                                            return false;
+                                        }
+                                        return true;
+                                    });
+                            if (!bitRateOk) {
+                                Log.w("warm_encoder: evict (reason=bitrate_restore_failed)");
+                                reusedBitRateFailed = true;
+                            } else {
+                                // Unpause encoder input and latch a sync frame BEFORE reattaching
+                                // VirtualDisplay so SurfaceFlinger's first frame is never dropped
+                                // by drop-input-frames=1 or encoded as a discarded P-frame.
+                                NativeBridge.nativeVencSetPaused(venc, false);
+                                NativeBridge.nativeVencRequestKeyframe(venc);
+                                if (vd != null && encoderSurface != null) {
+                                    vd.setSurface(encoderSurface);
                                 }
                             }
                         }
-                        if (shouldRun) {
-                            rc = hyd1Conn != 0L
-                                    ? NativeBridge.nativeVencRunLoopHyd1(venc, hyd1Conn, loopCodecId, plan.encW, plan.encH, isResized, vencStatus)
-                                    : NativeBridge.nativeVencRunLoop(venc, videoFd, loopCodecId, cfg.sendStreamMeta, cfg.sendFrameMeta,
-                                            plan.encW, plan.encH, isResized, vencStatus);
+                        if (!reusedBitRateFailed) {
+                            notifyTarget(callbacks, cfg.displayId, isNew, vd, info, plan);
+                            boolean shouldRun;
+                            synchronized (vencLock) {
+                                shouldRun = !stopped.get() && !resetRequested.get() && !warmDetachRequested.get();
+                                if (shouldRun) {
+                                    activeConfigMaxFps = effMaxFps;
+                                    if (Float.compare(effMaxFps, effectiveMaxFps(cfg)) != 0) {
+                                        shouldRun = false;
+                                        resetRequested.set(true);
+                                    } else {
+                                        activeVenc = venc;
+                                        appliedBitRate = effBitRate;
+                                        if (paused.get()) { NativeBridge.nativeVencSetPaused(venc, true); }
+                                    }
+                                }
+                            }
+                            if (shouldRun) {
+                                rc = hyd1Conn != 0L
+                                        ? NativeBridge.nativeVencRunLoopHyd1(venc, hyd1Conn, loopCodecId, plan.encW, plan.encH, isResized, vencStatus)
+                                        : NativeBridge.nativeVencRunLoop(venc, videoFd, loopCodecId, cfg.sendStreamMeta, cfg.sendFrameMeta,
+                                                plan.encW, plan.encH, isResized, vencStatus);
+                            }
+                            boolean detachedCleanly = (vencStatus[0] & NativeBridge.VENC_STATUS_DETACHED) != 0;
+                            boolean encoderErrored = (rc != 0);
+                            if (warmPool != null && warmKey != null && vd != null
+                                    && ShimLogic.WarmEncoderPolicy.shouldParkWarmSlot(
+                                            warmEligible, detachedCleanly, encoderErrored, resetRequested.get(),
+                                            isShuttingDown.getAsBoolean() || stopped.get(),
+                                            safeIsScreenOn(cfg.displayId))) {
+                                int parkedBitRate;
+                                synchronized (vencLock) {
+                                    if (activeVenc == venc) { activeVenc = 0; }
+                                    parkedBitRate = appliedBitRate > 0 ? appliedBitRate : effBitRate;
+                                    appliedBitRate = 0;
+                                }
+                                WarmSlot toPark = new WarmSlot(
+                                        warmKey, venc, encoderSurface, vd, sc, null, null,
+                                        parkedBitRate, warmPool.nowNs(), effWarmTtlMs, mainHandler);
+                                vd = null;
+                                sc = null;
+                                encoderSurface = null;
+                                venc = 0L;
+                                parked = true;
+                                stageWarmSlotForPark(toPark);
+                            }
                         }
                     } finally {
                         if ((vencStatus[0] & NativeBridge.VENC_STATUS_HEADER_SENT) != 0) { sentCodecHeader = true; }
                         if ((vencStatus[0] & NativeBridge.VENC_STATUS_FRAME_SENT) != 0) { firstFrameSent = true; consecutiveErrors = 0; }
-                        if (glFilter != null) {
-                            if (isNew) {
-                                if (vd != null) { vd.setSurface(null); }
-                            } else {
+                        if (!parked) {
+                            if (glFilter != null) {
+                                if (isNew) {
+                                    if (vd != null) { vd.setSurface(null); }
+                                } else {
+                                    if (vd != null) { vd.release(); vd = null; }
+                                    if (sc != null) { BinderShim.SurfaceControl.destroyDisplay(sc); sc = null; }
+                                }
+                            }
+                            synchronized (vencLock) {
+                                if (activeVenc == venc && venc != 0L) {
+                                    activeVenc = 0;
+                                    appliedBitRate = 0;
+                                }
+                                if (venc != 0L) { NativeBridge.nativeVencClose(venc); }
+                            }
+                            if (glFilter != null) { glFilter.close(); }
+                            if (encoderSurface != null) { encoderSurface.release(); }
+                            if (usingReusedNative) {
                                 if (vd != null) { vd.release(); vd = null; }
                                 if (sc != null) { BinderShim.SurfaceControl.destroyDisplay(sc); sc = null; }
                             }
                         }
-                        synchronized (vencLock) {
-                            if (activeVenc == venc) { activeVenc = 0; }
-                            NativeBridge.nativeVencClose(venc);
-                        }
-                        if (glFilter != null) { glFilter.close(); }
-                        encoderSurface.release();
                     }
-                    if ((rc == -5 || rc == -19) && !resetRequested.get() && !stopped.get()) {
+                    if (reusedBitRateFailed && !resetRequested.get() && !stopped.get() && !warmDetachRequested.get()) {
+                        Log.w("warm_encoder: falling back to cold open after bitrate restore failure");
+                        continue;
+                    }
+                    boolean frameSentThisAttempt = (vencStatus[0] & NativeBridge.VENC_STATUS_FRAME_SENT) != 0;
+                    if (rc != 0 && ShimLogic.WarmEncoderPolicy.shouldRecoverReattachToColdOpen(
+                            usingReusedNative, frameSentThisAttempt,
+                            resetRequested.get(), stopped.get(), warmDetachRequested.get())) {
+                        Log.w("warm_encoder: reattach failed (rc=" + rc + "); falling back to cold open");
+                        continue;
+                    }
+                    if ((rc == -5 || rc == -19) && !resetRequested.get() && !stopped.get() && !warmDetachRequested.get()) {
                         int next = handleEncoderError(firstFrameSent, cfg.downsizeOnError, consecutiveErrors, plan.encW, plan.encH);
                         if (next > 0) {
                             Log.i("Retrying with -m" + next + "...");
@@ -711,22 +1166,44 @@ final class VideoAudioBridge {
                             continue;
                         }
                     }
-                    if (rc != 0 && !resetRequested.get() && !stopped.get()) {
+                    if (rc != 0 && !resetRequested.get() && !stopped.get() && !warmDetachRequested.get()) {
                         throw new IOException("nativeVencRunLoop failed: " + rc);
                     }
                 } else {
-                    Log.w("nativeVencOpen returned 0; using Java MediaCodec + direct Blood writev fallback");
+                    if (!usingReusedFallback) {
+                        Log.w("nativeVencOpen returned 0; using Java MediaCodec + direct Blood writev fallback");
+                    }
                     vencStatus[0] = 0;
-                    DisplayAtt att = null;
+                    boolean fallbackErrored = false;
+                    FallbackResult fbRes = null;
                     try {
-                        att = runFallbackVideo(videoFd, hyd1Conn, effCodec, !sentCodecHeader, displayName, plan, cfg,
-                                info, isNew, effBitRate, effMaxFps, isResized, vd, sc, callbacks, vencStatus);
+                        fbRes = runFallbackVideo(videoFd, hyd1Conn, effCodec, !sentCodecHeader, displayName, plan, cfg,
+                                info, isNew, effBitRate, effMaxFps, isResized, vd, sc, callbacks, vencStatus,
+                                usingReusedFallback ? reused : null, warmEligible, warmPool, warmKey,
+                                effWarmTtlMs, mainHandler, isShuttingDown);
+                    } catch (IOException | RuntimeException e) {
+                        fallbackErrored = true;
+                        boolean frameSentThisAttempt = (vencStatus[0] & NativeBridge.VENC_STATUS_FRAME_SENT) != 0;
+                        if (ShimLogic.WarmEncoderPolicy.shouldRecoverReattachToColdOpen(
+                                usingReusedFallback, frameSentThisAttempt,
+                                resetRequested.get(), stopped.get(), warmDetachRequested.get())) {
+                            Log.w("warm_encoder: fallback reattach failed (" + e.getMessage() + "); falling back to cold open");
+                            vd = null;
+                            sc = null;
+                            continue;
+                        }
+                        throw e;
                     } finally {
                         if ((vencStatus[0] & NativeBridge.VENC_STATUS_HEADER_SENT) != 0) { sentCodecHeader = true; }
                         if ((vencStatus[0] & NativeBridge.VENC_STATUS_FRAME_SENT) != 0) { firstFrameSent = true; consecutiveErrors = 0; }
                     }
-                    vd = att.vd;
-                    sc = att.sc;
+                    if (usingReusedFallback) {
+                        vd = null;
+                        sc = null;
+                    } else if (fbRes != null && !fallbackErrored) {
+                        vd = fbRes.vd;
+                        sc = fbRes.sc;
+                    }
                     if (isNew && vd != null) {
                         activeVdDisplayId = vd.getDisplay().getDisplayId();
                         BinderShim.DisplayInfo vdInfo = BinderShim.displayManager().getDisplayInfo(activeVdDisplayId);
@@ -736,7 +1213,7 @@ final class VideoAudioBridge {
                         }
                     }
                 }
-                if (!resetRequested.get()) { break; }
+                if (!resetRequested.get() || warmDetachRequested.get()) { break; }
             }
         } finally {
             if (listener != null) { BinderShim.displayManager().unregisterDisplayListener(listener); }
@@ -954,9 +1431,16 @@ final class VideoAudioBridge {
     }
 
     private void drainFallbackEncoderHyd1(MediaCodec codec, long hyd1Conn, ByteBuffer[] scratch,
-                                          int[] outStatus) throws IOException {
+                                          int[] outStatus, byte[][] csdRef, boolean waitForKeyframe) throws IOException {
         MediaCodec.BufferInfo bi = new MediaCodec.BufferInfo();
-        while (!stopped.get() && !resetRequested.get()) {
+        boolean waitingKey = waitForKeyframe;
+        int syncRetries = 0;
+        long keyframeDeadlineMs = waitForKeyframe
+                ? (SystemClock.elapsedRealtime() + ShimLogic.WarmEncoderPolicy.REATTACH_KEYFRAME_TIMEOUT_MS) : 0L;
+        while (!stopped.get() && !resetRequested.get() && !warmDetachRequested.get()) {
+            if (waitingKey && keyframeDeadlineMs > 0L && SystemClock.elapsedRealtime() >= keyframeDeadlineMs) {
+                throw new IOException("warm fallback encoder timed out waiting for sync frame");
+            }
             if (keyframePending.getAndSet(false)) {
                 try {
                     Bundle b = new Bundle();
@@ -964,71 +1448,171 @@ final class VideoAudioBridge {
                     codec.setParameters(b);
                 } catch (IllegalStateException ignored) {}
             }
-            int idx = codec.dequeueOutputBuffer(bi, 10_000L);
+            int idx = codec.dequeueOutputBuffer(bi, 5_000L);
             if (idx < 0) { continue; }
             try {
                 boolean isCfg = (bi.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
                 boolean isKey = (bi.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
+                boolean isEos = (bi.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
                 if (bi.size > 0 && (!paused.get() || isCfg)) {
-                    ByteBuffer buf = codec.getOutputBuffer(idx);
-                    if (buf != null) {
-                        int hflags = (isCfg ? ShimLogic.HYD1_FLAG_CONFIG : 0)
-                                | (isKey ? ShimLogic.HYD1_FLAG_KEY_FRAME : 0);
-                        long encDoneUs = NativeBridge.nativeHyd1MonoUs();
-                        long ptsUs = Math.max(0L, bi.presentationTimeUs);
-                        long captureUs = (ptsUs > 0L && ptsUs <= encDoneUs) ? ptsUs : encDoneUs;
-                        writeMediaBufferHyd1Video(hyd1Conn, hflags, ptsUs, captureUs, encDoneUs,
-                                buf, bi.offset, bi.size, scratch, 262144);
-                        if (!isCfg && outStatus != null) {
-                            outStatus[0] |= NativeBridge.VENC_STATUS_FRAME_SENT;
+                    boolean shouldEmit = false;
+                    if (waitingKey && !isCfg) {
+                        if (!isKey) {
+                            if (syncRetries < WARM_REATTACH_SYNC_RETRIES) {
+                                syncRetries++;
+                                try {
+                                    Bundle b = new Bundle();
+                                    b.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
+                                    codec.setParameters(b);
+                                } catch (IllegalStateException ignored) {}
+                            }
+                        } else {
+                            shouldEmit = true;
+                        }
+                    } else if (!(isEos && ShimLogic.WarmEncoderPolicy.isUnexpectedEarlyReattachEos(
+                            waitingKey, stopped.get(), resetRequested.get(), warmDetachRequested.get()))) {
+                        shouldEmit = true;
+                    }
+                    if (shouldEmit) {
+                        ByteBuffer buf = codec.getOutputBuffer(idx);
+                        if (buf != null) {
+                            if (isCfg && csdRef != null) {
+                                ByteBuffer dup = buf.duplicate();
+                                dup.position(bi.offset).limit(bi.offset + bi.size);
+                                byte[] copy = new byte[bi.size];
+                                dup.get(copy);
+                                csdRef[0] = copy;
+                            }
+                            if (waitingKey && !isCfg && isKey) {
+                                waitingKey = false;
+                            }
+                            int hflags = (isCfg ? ShimLogic.HYD1_FLAG_CONFIG : 0)
+                                    | (isKey ? ShimLogic.HYD1_FLAG_KEY_FRAME : 0);
+                            long encDoneUs = NativeBridge.nativeHyd1MonoUs();
+                            long ptsUs = Math.max(0L, bi.presentationTimeUs);
+                            long captureUs = (ptsUs > 0L && ptsUs <= encDoneUs) ? ptsUs : encDoneUs;
+                            writeMediaBufferHyd1Video(hyd1Conn, hflags, ptsUs, captureUs, encDoneUs,
+                                    buf, bi.offset, bi.size, scratch, 262144);
+                            if (!isCfg && outStatus != null) {
+                                outStatus[0] |= NativeBridge.VENC_STATUS_FRAME_SENT;
+                            }
                         }
                     }
                 }
-                if ((bi.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) { break; }
+                if (isEos) {
+                    if (ShimLogic.WarmEncoderPolicy.isUnexpectedEarlyReattachEos(
+                            waitingKey, stopped.get(), resetRequested.get(), warmDetachRequested.get())) {
+                        throw new IOException("warm fallback encoder hit unexpected early EOS before first keyframe");
+                    }
+                    break;
+                }
             } finally { codec.releaseOutputBuffer(idx, false); }
+        }
+        if (warmDetachRequested.get() && !stopped.get() && !resetRequested.get() && outStatus != null) {
+            outStatus[0] |= NativeBridge.VENC_STATUS_DETACHED;
         }
     }
 
-    private DisplayAtt runFallbackVideo(int videoFd, long hyd1Conn, int codecId, boolean writeCodecHdr, String displayName,
-                                        DisplayPlan plan, VideoConfig cfg, BinderShim.DisplayInfo info,
-                                        boolean isNew, int bitRate, float maxFps, boolean isResized,
-                                        VirtualDisplay prevVd, IBinder prevSc, BinderCallbacks callbacks,
-                                        int[] outStatus) throws IOException {
+    private static final class FallbackResult {
+        final VirtualDisplay vd;
+        final IBinder sc;
+        FallbackResult(VirtualDisplay vd, IBinder sc) { this.vd = vd; this.sc = sc; }
+    }
+
+    private FallbackResult runFallbackVideo(int videoFd, long hyd1Conn, int codecId, boolean writeCodecHdr, String displayName,
+                                            DisplayPlan plan, VideoConfig cfg, BinderShim.DisplayInfo info,
+                                            boolean isNew, int bitRate, float maxFps, boolean isResized,
+                                            VirtualDisplay prevVd, IBinder prevSc, BinderCallbacks callbacks,
+                                            int[] outStatus, WarmSlot reused, boolean warmEligible,
+                                            WarmEncoderPool warmPool, ShimLogic.WarmEncoderKey warmKey,
+                                            int effWarmTtlMs, Handler mainHandler, BooleanSupplier isShuttingDown) throws IOException {
+        boolean isReattach = reused != null && reused.fallbackCodec != null;
         String mime = videoMime(codecId);
-        MediaCodec codec = (cfg.encoderName != null && !cfg.encoderName.isEmpty())
-                ? MediaCodec.createByCodecName(cfg.encoderName) : MediaCodec.createEncoderByType(mime);
-        Surface encoderSurface = null;
+        MediaCodec codec = isReattach ? reused.fallbackCodec
+                : ((cfg.encoderName != null && !cfg.encoderName.isEmpty())
+                        ? MediaCodec.createByCodecName(cfg.encoderName) : MediaCodec.createEncoderByType(mime));
+        Surface encoderSurface = isReattach ? reused.encoderSurface : null;
         GlSurfaceFilter glFilter = null;
-        VirtualDisplay curVd = prevVd;
-        IBinder curSc = prevSc;
-        boolean started = false;
+        VirtualDisplay curVd = isReattach ? reused.vd : prevVd;
+        IBinder curSc = isReattach ? reused.sc : prevSc;
+        boolean started = isReattach;
+        boolean parked = false;
+        boolean errored = false;
+        byte[][] csdRef = new byte[][]{ isReattach ? reused.fallbackCsd : null };
         ByteBuffer[] scratch = new ByteBuffer[1];
         try {
-            MediaFormat fmt = createVideoFormat(mime, plan.encW, plan.encH, bitRate, maxFps, cfg.codecOptions);
-            codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-            encoderSurface = codec.createInputSurface();
-            Surface captureSurface = encoderSurface;
-            if (plan.needsGl) {
-                glFilter = new GlSurfaceFilter(encoderSurface, plan.inputW, plan.inputH,
-                        plan.encW, plan.encH, plan.userMat, null);
-                captureSurface = glFilter.getInputSurface();
+            if (!isReattach) {
+                MediaFormat fmt = createVideoFormat(mime, plan.encW, plan.encH, bitRate, maxFps, cfg.codecOptions);
+                codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                encoderSurface = codec.createInputSurface();
+                Surface captureSurface = encoderSurface;
+                if (plan.needsGl) {
+                    glFilter = new GlSurfaceFilter(encoderSurface, plan.inputW, plan.inputH,
+                            plan.encW, plan.encH, plan.userMat, null);
+                    captureSurface = glFilter.getInputSurface();
+                }
+                DisplayAtt att = attachSurface(displayName, plan.inputW, plan.inputH, plan.dpi,
+                        cfg.displayId, isNew, info, captureSurface, prevVd, prevSc, cfg);
+                curVd = att.vd;
+                curSc = att.sc;
+                codec.start();
+                started = true;
             }
-            DisplayAtt att = attachSurface(displayName, plan.inputW, plan.inputH, plan.dpi,
-                    cfg.displayId, isNew, info, captureSurface, prevVd, prevSc, cfg);
-            curVd = att.vd;
-            curSc = att.sc;
+            if (isReattach && hyd1Conn != 0L) {
+                MediaCodec.BufferInfo dbi = new MediaCodec.BufferInfo();
+                for (int i = 0; i < WARM_REATTACH_DRAIN_LIMIT; i++) {
+                    int didx = codec.dequeueOutputBuffer(dbi, 0L);
+                    if (didx == MediaCodec.INFO_TRY_AGAIN_LATER) { break; }
+                    if (didx < 0) { continue; }
+                    boolean sawEos = (dbi.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
+                    try {
+                        if (dbi.size > 0 && (dbi.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                            ByteBuffer dbuf = codec.getOutputBuffer(didx);
+                            if (dbuf != null) {
+                                ByteBuffer dup = dbuf.duplicate();
+                                dup.position(dbi.offset).limit(dbi.offset + dbi.size);
+                                byte[] copy = new byte[dbi.size];
+                                dup.get(copy);
+                                csdRef[0] = copy;
+                            }
+                        }
+                    } finally {
+                        codec.releaseOutputBuffer(didx, false);
+                    }
+                    if (sawEos) { throw new IOException("warm fallback encoder hit EOS"); }
+                }
+            }
+            if (isReattach) {
+                boolean bitRateOk = ShimLogic.WarmEncoderPolicy.ensureWarmBitRate(
+                        reused.appliedBitRate, bitRate,
+                        bps -> {
+                            try {
+                                Bundle b = new Bundle();
+                                b.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bps);
+                                codec.setParameters(b);
+                                return true;
+                            } catch (RuntimeException ex) {
+                                Log.w("warm_encoder: fallback failed to restore bitrate " + bps + ": " + ex.getMessage());
+                                return false;
+                            }
+                        });
+                if (!bitRateOk) {
+                    throw new IOException("warm fallback encoder failed to restore bitrate to " + bitRate);
+                }
+            }
             notifyTarget(callbacks, cfg.displayId, isNew, curVd, info, plan);
-            codec.start();
-            started = true;
             synchronized (vencLock) {
-                if (stopped.get() || resetRequested.get()) { return new DisplayAtt(curVd, curSc); }
+                if (stopped.get() || resetRequested.get() || warmDetachRequested.get()) {
+                    return new FallbackResult(curVd, curSc);
+                }
                 activeConfigMaxFps = maxFps;
                 if (Float.compare(maxFps, effectiveMaxFps(cfg)) != 0) {
                     resetRequested.set(true);
-                    return new DisplayAtt(curVd, curSc);
+                    return new FallbackResult(curVd, curSc);
                 }
                 activeFallbackVideoCodec = codec;
-                if (paused.get()) {
+                appliedBitRate = bitRate;
+                if (!isReattach && paused.get()) {
                     try {
                         Bundle b = new Bundle();
                         b.putInt(MediaCodec.PARAMETER_KEY_SUSPEND, 1);
@@ -1047,27 +1631,75 @@ final class VideoAudioBridge {
                 checkRc(NativeBridge.nativeHyd1WriteVideoReset(hyd1Conn, plan.encW, plan.encH, isResized ? 1 : 0),
                         "nativeHyd1WriteVideoReset");
                 outStatus[0] |= NativeBridge.VENC_STATUS_HEADER_SENT;
-                drainFallbackEncoderHyd1(codec, hyd1Conn, scratch, outStatus);
+                if (isReattach) {
+                    if (csdRef[0] != null && csdRef[0].length > 0) {
+                        long nowUs = NativeBridge.nativeHyd1MonoUs();
+                        ByteBuffer csdBuf = ByteBuffer.wrap(csdRef[0]);
+                        writeMediaBufferHyd1Video(hyd1Conn, ShimLogic.HYD1_FLAG_CONFIG, 0L, nowUs, nowUs,
+                                csdBuf, 0, csdRef[0].length, scratch, 4096);
+                    }
+                    Bundle b = new Bundle();
+                    b.putInt(MediaCodec.PARAMETER_KEY_SUSPEND, 0);
+                    b.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
+                    codec.setParameters(b);
+                    if (curVd != null && encoderSurface != null) {
+                        curVd.setSurface(encoderSurface);
+                    }
+                }
+                drainFallbackEncoderHyd1(codec, hyd1Conn, scratch, outStatus, csdRef, isReattach);
             } else {
                 drainFallbackEncoder(codec, videoFd, cfg.sendFrameMeta, scratch, outStatus);
             }
-            return new DisplayAtt(curVd, curSc);
+            boolean detachedCleanly = (outStatus[0] & NativeBridge.VENC_STATUS_DETACHED) != 0;
+            if (warmPool != null && warmKey != null && curVd != null
+                    && ShimLogic.WarmEncoderPolicy.shouldParkWarmSlot(
+                            warmEligible, detachedCleanly, errored, resetRequested.get(),
+                            isShuttingDown.getAsBoolean() || stopped.get(),
+                            safeIsScreenOn(cfg.displayId))) {
+                int parkedBitRate;
+                synchronized (vencLock) {
+                    if (activeFallbackVideoCodec == codec) { activeFallbackVideoCodec = null; }
+                    parkedBitRate = appliedBitRate > 0 ? appliedBitRate : bitRate;
+                    appliedBitRate = 0;
+                }
+                WarmSlot toPark = new WarmSlot(
+                        warmKey, 0L, encoderSurface, curVd, curSc, codec, csdRef[0],
+                        parkedBitRate, warmPool.nowNs(), effWarmTtlMs, mainHandler);
+                parked = true;
+                curVd = null;
+                curSc = null;
+                encoderSurface = null;
+                stageWarmSlotForPark(toPark);
+            }
+            return new FallbackResult(curVd, curSc);
+        } catch (IOException | RuntimeException e) {
+            errored = true;
+            throw e;
         } finally {
-            if (glFilter != null) {
-                if (curVd != null && isNew) {
-                    curVd.setSurface(null);
-                } else {
-                    if (curVd != null) { curVd.release(); curVd = null; }
-                    if (curSc != null) { BinderShim.SurfaceControl.destroyDisplay(curSc); curSc = null; }
+            if (!parked) {
+                if (glFilter != null) {
+                    if (curVd != null && isNew) {
+                        curVd.setSurface(null);
+                    } else {
+                        if (curVd != null) { curVd.release(); curVd = null; }
+                        if (curSc != null) { BinderShim.SurfaceControl.destroyDisplay(curSc); curSc = null; }
+                    }
+                }
+                synchronized (vencLock) {
+                    if (activeFallbackVideoCodec == codec) {
+                        activeFallbackVideoCodec = null;
+                        appliedBitRate = 0;
+                    }
+                    if (started) { try { codec.stop(); } catch (IllegalStateException ignored) {} }
+                    try { codec.release(); } catch (Throwable ignored) {}
+                }
+                if (glFilter != null) { glFilter.close(); }
+                if (encoderSurface != null) { encoderSurface.release(); }
+                if (isReattach) {
+                    if (curVd != null) { try { curVd.release(); } catch (Throwable ignored) {} }
+                    if (curSc != null) { try { BinderShim.SurfaceControl.destroyDisplay(curSc); } catch (Throwable ignored) {} }
                 }
             }
-            synchronized (vencLock) {
-                if (activeFallbackVideoCodec == codec) { activeFallbackVideoCodec = null; }
-                if (started) { try { codec.stop(); } catch (IllegalStateException ignored) {} }
-                codec.release();
-            }
-            if (glFilter != null) { glFilter.close(); }
-            if (encoderSurface != null) { encoderSurface.release(); }
         }
     }
 
@@ -1211,7 +1843,7 @@ final class VideoAudioBridge {
         try {
             runAudioImpl(-1, hyd1Conn, codecId, bitRate, false, false, encoderName, codecOptions, audioSource, audioDup);
         } catch (Throwable t) {
-            if (!stopped.get()) {
+            if (shouldContinueAudio()) {
                 String reason = (t.getMessage() != null && !t.getMessage().isEmpty())
                         ? t.getMessage() : t.getClass().getSimpleName();
                 sendHyd1AudioError(hyd1Conn, reason);
@@ -1225,7 +1857,7 @@ final class VideoAudioBridge {
 
     private void runAudioImpl(int audioFd, long hyd1Conn, int codecId, int bitRate, boolean sendStreamMeta, boolean sendFrameMeta,
                               String encoderName, String codecOptions, String audioSource, boolean audioDup) throws IOException {
-        if (stopped.get()) {
+        if (!shouldContinueAudio()) {
             return;
         }
         if (Build.VERSION.SDK_INT < 30) {
@@ -1248,22 +1880,19 @@ final class VideoAudioBridge {
         if (session == null) {
             String reason = "Audio disabled: capture unavailable for '" + srcName + "'";
             Log.w(reason);
-            if (hyd1Conn != 0L && !stopped.get()) { sendHyd1AudioError(hyd1Conn, reason); }
+            if (hyd1Conn != 0L && shouldContinueAudio()) { sendHyd1AudioError(hyd1Conn, reason); }
             else if (hyd1Conn == 0L) { NativeBridge.nativeWriteCodecHeader(audioFd, NativeBridge.CODEC_ID_DISABLED); }
             return;
         }
-        synchronized (audioLock) {
-            if (stopped.get()) { session.releaseRecord(); session.unregisterPolicy(); return; }
-            activeAudioRecord = session.record;
+        if (!audioGuard.register(session.record, VideoAudioBridge::safeStopAndReleaseAudioRecord)) {
+            session.unregisterPolicy();
+            return;
         }
         try {
             if (effCodec == NativeBridge.CODEC_ID_RAW) { runAudioRaw(audioFd, hyd1Conn, session.record, sendStreamMeta, sendFrameMeta); }
             else { runAudioEncoded(audioFd, hyd1Conn, session.record, effCodec, bitRate > 0 ? bitRate : 128_000, sendStreamMeta, sendFrameMeta, encoderName, codecOptions); }
         } finally {
-            synchronized (audioLock) {
-                if (activeAudioRecord == session.record) { activeAudioRecord = null; }
-                session.releaseRecord();
-            }
+            audioGuard.releaseIfActive(session.record, VideoAudioBridge::safeStopAndReleaseAudioRecord);
             session.unregisterPolicy();
         }
     }
@@ -1273,15 +1902,22 @@ final class VideoAudioBridge {
         ByteBuffer direct = ByteBuffer.allocateDirect(MAX_AUDIO_READ);
         AudioTimestamp ts = new AudioTimestamp();
         long prevNano = -1L, prevPts = 0L, nextPts = 0L;
-        while (!stopped.get()) {
+        while (shouldContinueAudio()) {
             direct.clear();
-            int n = rec.read(direct, MAX_AUDIO_READ);
-            if (stopped.get()) { return; }
+            int n;
+            try {
+                n = rec.read(direct, MAX_AUDIO_READ);
+            } catch (RuntimeException e) {
+                if (!shouldContinueAudio()) { return; }
+                throw e;
+            }
+            if (!shouldContinueAudio()) { return; }
             if (n < 0) { throw new IOException("AudioRecord.read failed: " + n); }
             if (n == 0) { continue; }
             long pts = computeAudioPts(rec, ts, prevNano, prevPts, nextPts);
             prevNano = ts.nanoTime; prevPts = pts;
             nextPts = pts + (n * 1_000_000L) / (CHANNELS * BYTES_PER_SAMPLE * SAMPLE_RATE);
+            if (!shouldContinueAudio()) { return; }
             if (hyd1Conn != 0L) {
                 if (!paused.get()) {
                     long capUs = NativeBridge.nativeHyd1MonoUs();
@@ -1315,28 +1951,36 @@ final class VideoAudioBridge {
             MediaCodec.BufferInfo bi = new MediaCodec.BufferInfo();
             AudioTimestamp ts = new AudioTimestamp();
             long prevNano = -1L, prevInPts = 0L, nextInPts = 0L, prevOutPts = 0L;
-            while (!stopped.get()) {
+            while (shouldContinueAudio()) {
                 int inIdx = codec.dequeueInputBuffer(5_000L);
+                if (!shouldContinueAudio()) { return; }
                 if (inIdx >= 0) {
                     ByteBuffer in = codec.getInputBuffer(inIdx);
                     if (in != null) {
                         in.clear();
-                        int n = rec.read(in, Math.min(MAX_AUDIO_READ, in.capacity()));
-                        if (stopped.get()) { return; }
+                        int n;
+                        try {
+                            n = rec.read(in, Math.min(MAX_AUDIO_READ, in.capacity()));
+                        } catch (RuntimeException e) {
+                            if (!shouldContinueAudio()) { return; }
+                            throw e;
+                        }
+                        if (!shouldContinueAudio()) { return; }
                         if (n < 0) { throw new IOException("AudioRecord.read failed: " + n); }
                         long pts = n > 0 ? computeAudioPts(rec, ts, prevNano, prevInPts, nextInPts) : 0;
                         if (n > 0) {
                             prevNano = ts.nanoTime; prevInPts = pts;
                             nextInPts = pts + (n * 1_000_000L) / (CHANNELS * BYTES_PER_SAMPLE * SAMPLE_RATE);
                         }
+                        if (!shouldContinueAudio()) { return; }
                         codec.queueInputBuffer(inIdx, 0, n, pts, 0);
                     }
                 }
                 int outIdx;
-                while ((outIdx = codec.dequeueOutputBuffer(bi, 0)) >= 0) {
+                while (shouldContinueAudio() && (outIdx = codec.dequeueOutputBuffer(bi, 0)) >= 0) {
                     try {
                         ByteBuffer out = bi.size > 0 ? codec.getOutputBuffer(outIdx) : null;
-                        if (out != null) {
+                        if (out != null && shouldContinueAudio()) {
                             boolean isCfg = (bi.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
                             long pts = bi.presentationTimeUs;
                             if (recreatePts && !isCfg) {
@@ -1492,13 +2136,40 @@ final class VideoAudioBridge {
         }
     }
 
+    private static MediaCodecInfo[] getCodecInfosCached(boolean includeAll) {
+        MediaCodecInfo[] snap = includeAll ? cachedAllCodecs : cachedRegularCodecs;
+        if (snap != null) {
+            return snap;
+        }
+        synchronized (CODEC_LIST_LOCK) {
+            snap = includeAll ? cachedAllCodecs : cachedRegularCodecs;
+            if (snap != null) {
+                return snap;
+            }
+            MediaCodecInfo[] fetched = new MediaCodecList(
+                    includeAll ? MediaCodecList.ALL_CODECS : MediaCodecList.REGULAR_CODECS).getCodecInfos();
+            if (fetched != null && fetched.length > 0) {
+                if (includeAll) {
+                    cachedAllCodecs = fetched;
+                } else {
+                    cachedRegularCodecs = fetched;
+                }
+            }
+            return fetched;
+        }
+    }
+
     static int resolveVideoAlignment(VideoConfig cfg) {
-        boolean wasCached = cfg.alignmentCache.cachedAlignment() > 0;
         int effCodec = cfg.codecId == 0 ? NativeBridge.CODEC_ID_H264 : cfg.codecId;
-        int effAlign = cfg.alignmentCache.resolve(() -> queryCodecAlignment(videoMime(effCodec), cfg.encoderName));
+        String mime = videoMime(effCodec);
+        boolean wasCached = cfg.ignoreVideoEncoderConstraints
+                || CODEC_ALIGNMENT_REGISTRY.getCachedCodecAlignment(mime, cfg.encoderName) != null;
+        int effAlign = CODEC_ALIGNMENT_REGISTRY.resolve(
+                mime, cfg.encoderName, cfg.minSizeAlignment, cfg.ignoreVideoEncoderConstraints,
+                () -> queryCodecAlignment(mime, cfg.encoderName));
         if (!wasCached) {
-            if (cfg.alignmentCache.cachedAlignment() > 0) {
-                Log.d("Video codec size alignment: effective=" + effAlign + "px");
+            if (CODEC_ALIGNMENT_REGISTRY.getCachedCodecAlignment(mime, cfg.encoderName) != null) {
+                Log.d("Video codec size alignment cached for " + mime + ": effective=" + effAlign + "px");
             } else {
                 Log.d("Video codec alignment lookup failed; using uncached fallback=" + effAlign + "px");
             }
@@ -1509,8 +2180,10 @@ final class VideoAudioBridge {
     private static Integer queryCodecAlignment(String mime, String encoderName) {
         try {
             boolean hasExplicit = encoderName != null && !encoderName.isEmpty();
-            MediaCodecInfo[] infos = new MediaCodecList(
-                    hasExplicit ? MediaCodecList.ALL_CODECS : MediaCodecList.REGULAR_CODECS).getCodecInfos();
+            MediaCodecInfo[] infos = getCodecInfosCached(hasExplicit);
+            if (infos == null || infos.length == 0) {
+                return null;
+            }
             for (MediaCodecInfo info : infos) {
                 if (!info.isEncoder()) { continue; }
                 if (hasExplicit) {

@@ -1116,3 +1116,24 @@ test "cli record-format auto/aac, videotoolbox hwdec, and otg metal rejection" {
     assert expect_err(parse_argv(["--otg", "--video-backend=metal"]))
     assert expect_err(parse_argv(["--otg", "--backend=metal"]))
 }
+
+test "cli coreaudio backend and warm-encoder options" {
+    assert expect_ok(parse_argv(["--audio-backend=coreaudio"]))?.audio_backend == .CoreAudio
+    assert expect_ok(parse_argv(["--audio-backend=ca"]))?.audio_backend == .CoreAudio
+
+    let defaults = expect_ok(parse_argv([]))?
+    assert !defaults.warm_encoder
+    assert defaults.warm_encoder_ttl_ms == DEFAULT_WARM_ENCODER_TTL_MS
+
+    let warm = expect_ok(parse_argv(["--warm-encoder", "--warm-encoder-ttl-ms=20000"]))?
+    assert warm.warm_encoder
+    assert warm.warm_encoder_ttl_ms == 20_000
+
+    assert expect_ok(parse_argv(["--warm-encoder-ttl-ms", "1000"]))?.warm_encoder_ttl_ms == 1_000
+    assert expect_ok(parse_argv(["--warm-encoder-ttl-ms=60000"]))?.warm_encoder_ttl_ms == 60_000
+
+    assert expect_err(parse_argv(["--warm-encoder=1"]))
+    assert expect_err(parse_argv(["--warm-encoder-ttl-ms=999"]))
+    assert expect_err(parse_argv(["--warm-encoder-ttl-ms=60001"]))
+    assert expect_err(parse_argv(["--warm-encoder-ttl-ms=abc"]))
+}

@@ -175,6 +175,8 @@ pub const HYD1_TLV_FLEX_DISPLAY: u16 = 0x0026
 pub const HYD1_TLV_VD_DESTROY: u16 = 0x0027
 pub const HYD1_TLV_VD_SYSTEM_DEC: u16 = 0x0028
 pub const HYD1_TLV_LOG_LEVEL: u16 = 0x0029
+pub const HYD1_TLV_WARM_ENCODER: u16 = 0x002A
+pub const HYD1_TLV_WARM_ENCODER_TTL_MS: u16 = 0x002B
 
 // ---------------------------------------------------------------------------
 // Frame header
@@ -910,7 +912,7 @@ pub fn decode_hyd1_snapshot_header(raw: [u8]) -> Hyd1SnapshotHeader fails { Wire
 // Primitive session configuration TLV encoder helper
 // ---------------------------------------------------------------------------
 
-/// Primitive HYD1 session configuration fields matching TLV tags `0x0001..=0x0029`.
+/// Primitive HYD1 session configuration fields matching TLV tags `0x0001..=0x002B`.
 @derive(Eq, Show)
 pub struct Hyd1SessionConfig {
     pub video: bool = true
@@ -955,6 +957,8 @@ pub struct Hyd1SessionConfig {
     pub vd_destroy: bool = true
     pub vd_system_dec: bool = true
     pub log_level: u8 = 2
+    pub warm_encoder: bool = false
+    pub warm_encoder_ttl_ms: u32 = 15_000
 }
 
 /// Encodes all configured HYD1 session options as TLV entries into `out` and returns
@@ -1072,5 +1076,9 @@ pub fn encode_options_tlv_bytes(config: Hyd1SessionConfig, mut out: std.bytes.By
         encode_hyd1_tlv_bool(HYD1_TLV_VD_SYSTEM_DEC, false, mut out); count += 1
     }
     encode_hyd1_tlv_u8(HYD1_TLV_LOG_LEVEL, config.log_level, mut out); count += 1
+    if config.warm_encoder {
+        encode_hyd1_tlv_bool(HYD1_TLV_WARM_ENCODER, true, mut out); count += 1
+        encode_hyd1_tlv_u32(HYD1_TLV_WARM_ENCODER_TTL_MS, config.warm_encoder_ttl_ms, mut out); count += 1
+    }
     count
 }

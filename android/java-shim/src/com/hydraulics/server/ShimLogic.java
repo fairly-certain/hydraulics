@@ -14,9 +14,12 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -206,6 +209,12 @@ public final class ShimLogic {
     public static final int HYD1_TLV_VD_DESTROY = 0x0027;
     public static final int HYD1_TLV_VD_SYSTEM_DEC = 0x0028;
     public static final int HYD1_TLV_LOG_LEVEL = 0x0029;
+    public static final int HYD1_TLV_WARM_ENCODER = 0x002A;
+    public static final int HYD1_TLV_WARM_ENCODER_TTL_MS = 0x002B;
+
+    public static final int DEFAULT_WARM_ENCODER_TTL_MS = 15_000;
+    public static final int MIN_WARM_ENCODER_TTL_MS = 1_000;
+    public static final int MAX_WARM_ENCODER_TTL_MS = 60_000;
 
     public static final int MAX_TLV_STR_LEN = 4096;
 
@@ -370,6 +379,588 @@ public final class ShimLogic {
         }
     }
 
+    /**
+     * Normalized cache key for encoder capability alignment lookups.
+     */
+    public static final class CodecAlignmentKey {
+        public final String mime;
+        public final String encoderName;
+
+        public CodecAlignmentKey(String mime, String encoderName) {
+            this.mime = mime != null ? mime : "";
+            this.encoderName = encoderName != null ? encoderName : "";
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) { return true; }
+            if (!(o instanceof CodecAlignmentKey)) { return false; }
+            CodecAlignmentKey other = (CodecAlignmentKey) o;
+            return mime.equals(other.mime) && encoderName.equals(other.encoderName);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(mime, encoderName);
+        }
+    }
+
+    /**
+     * Process-lifetime thread-safe encoder alignment cache keyed by {@code (mime, encoderName)}.
+     * Transient probe failures ({@code null}, non-positive, or thrown error) return an uncached
+     * fallback so later sessions retry cleanly. Per-session {@code minSizeAlignment} and
+     * {@code ignoreVideoEncoderConstraints} are applied on top of the cached codec alignment.
+     */
+    public static final class CodecAlignmentRegistry {
+        private final ConcurrentHashMap<CodecAlignmentKey, Integer> cache = new ConcurrentHashMap<>();
+
+        public int cachedCount() {
+            return cache.size();
+        }
+
+        public Integer getCachedCodecAlignment(String mime, String encoderName) {
+            return cache.get(new CodecAlignmentKey(mime, encoderName));
+        }
+
+        public int resolve(String mime, String encoderName, int minSizeAlignment,
+                           boolean ignoreVideoEncoderConstraints, AlignmentProbe probe) {
+            int minAlign = Math.max(1, minSizeAlignment);
+            if (ignoreVideoEncoderConstraints) {
+                return minAlign;
+            }
+            CodecAlignmentKey key = new CodecAlignmentKey(mime, encoderName);
+            Integer cached = cache.get(key);
+            if (cached != null && cached > 0) {
+                return Math.max(cached, minAlign);
+            }
+            synchronized (this) {
+                cached = cache.get(key);
+                if (cached != null && cached > 0) {
+                    return Math.max(cached, minAlign);
+                }
+                Integer codecAlign;
+                try {
+                    codecAlign = probe.query();
+                } catch (Throwable ignored) {
+                    codecAlign = null;
+                }
+                if (codecAlign == null || codecAlign <= 0) {
+                    return Math.max(DEFAULT_CODEC_ALIGNMENT_FALLBACK, minAlign);
+                }
+                cache.put(key, codecAlign);
+                return Math.max(codecAlign, minAlign);
+            }
+        }
+    }
+
+    /**
+     * Immutable compatibility key for a parked warm display encoder.
+     */
+    public static final class WarmEncoderKey {
+        public final int displayId;
+        public final int codecId;
+        public final int encW;
+        public final int encH;
+        public final int bitRate;
+        public final int maxFpsMilli;
+        public final String encoderName;
+        public final String codecOptions;
+        public final int displayWidth;
+        public final int displayHeight;
+        public final int displayRotation;
+
+        public WarmEncoderKey(int displayId, int codecId, int encW, int encH, int bitRate, int maxFpsMilli,
+                              String encoderName, String codecOptions,
+                              int displayWidth, int displayHeight, int displayRotation) {
+            this.displayId = displayId;
+            this.codecId = codecId;
+            this.encW = encW;
+            this.encH = encH;
+            this.bitRate = bitRate;
+            this.maxFpsMilli = maxFpsMilli;
+            this.encoderName = encoderName != null ? encoderName : "";
+            this.codecOptions = codecOptions != null ? codecOptions : "";
+            this.displayWidth = displayWidth;
+            this.displayHeight = displayHeight;
+            this.displayRotation = displayRotation;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) { return true; }
+            if (!(o instanceof WarmEncoderKey)) { return false; }
+            WarmEncoderKey other = (WarmEncoderKey) o;
+            return displayId == other.displayId
+                    && codecId == other.codecId
+                    && encW == other.encW
+                    && encH == other.encH
+                    && bitRate == other.bitRate
+                    && maxFpsMilli == other.maxFpsMilli
+                    && displayWidth == other.displayWidth
+                    && displayHeight == other.displayHeight
+                    && displayRotation == other.displayRotation
+                    && encoderName.equals(other.encoderName)
+                    && codecOptions.equals(other.codecOptions);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(displayId, codecId, encW, encH, bitRate, maxFpsMilli,
+                    encoderName, codecOptions, displayWidth, displayHeight, displayRotation);
+        }
+    }
+
+    /**
+     * Pure eligibility, TTL clamping, monotonic expiry, bitrate restoration, reuse, and parking
+     * policy helpers for daemon warm encoders.
+     */
+    public static final class WarmEncoderPolicy {
+        public static final long NS_PER_MS = 1_000_000L;
+        public static final int REATTACH_KEYFRAME_TIMEOUT_MS = 500;
+
+        private WarmEncoderPolicy() {}
+
+        @FunctionalInterface
+        public interface IntOperation {
+            boolean apply(int value);
+        }
+
+        public static int clampWarmEncoderTtlMs(int ttlMs) {
+            if (ttlMs < MIN_WARM_ENCODER_TTL_MS) { return MIN_WARM_ENCODER_TTL_MS; }
+            if (ttlMs > MAX_WARM_ENCODER_TTL_MS) { return MAX_WARM_ENCODER_TTL_MS; }
+            return ttlMs;
+        }
+
+        public static long computeExpiresAtNs(long nowNs, int ttlMs) {
+            return nowNs + clampWarmEncoderTtlMs(ttlMs) * NS_PER_MS;
+        }
+
+        public static boolean isExpiredNs(long nowNs, long expiresAtNs) {
+            return (nowNs - expiresAtNs) >= 0L;
+        }
+
+        public static boolean isEligibleForWarmEncoder(boolean warmRequested, boolean isCamera,
+                                                       boolean isNewDisplay, boolean needsGl, int displayId) {
+            return warmRequested && !isCamera && !isNewDisplay && !needsGl && displayId >= 0;
+        }
+
+        public static boolean shouldReuseWarmSlot(WarmEncoderKey parkedKey, WarmEncoderKey requestedKey,
+                                                  boolean warmEligible, boolean screenOn) {
+            return warmEligible && screenOn && parkedKey != null && parkedKey.equals(requestedKey);
+        }
+
+        public static boolean shouldReuseWarmSlot(WarmEncoderKey parkedKey, WarmEncoderKey requestedKey,
+                                                  boolean warmEligible, boolean screenOn,
+                                                  long nowNs, long expiresAtNs) {
+            return !isExpiredNs(nowNs, expiresAtNs)
+                    && shouldReuseWarmSlot(parkedKey, requestedKey, warmEligible, screenOn);
+        }
+
+        public static boolean shouldParkWarmSlot(boolean warmEligible, boolean detachedCleanly,
+                                                 boolean encoderErrored, boolean resetRequested,
+                                                 boolean daemonShuttingDown, boolean screenOn) {
+            return warmEligible && detachedCleanly && !encoderErrored
+                    && !resetRequested && !daemonShuttingDown && screenOn;
+        }
+
+        public static boolean canParkAfterSurfaceDetach(boolean hasVirtualDisplay, boolean detachSucceeded) {
+            return hasVirtualDisplay && detachSucceeded;
+        }
+
+        /**
+         * Ensures a parked warm encoder's active bitrate matches {@code expectedBitRate}.
+         * Skips redundant updates when {@code slotAppliedBitRate == expectedBitRate}.
+         * Returns {@code false} when bitrate restoration fails so the caller can evict and cold-open.
+         */
+        public static boolean ensureWarmBitRate(int slotAppliedBitRate, int expectedBitRate,
+                                                IntOperation applyBitRate) {
+            if (expectedBitRate <= 0) {
+                return false;
+            }
+            if (slotAppliedBitRate == expectedBitRate) {
+                return true;
+            }
+            if (applyBitRate == null) {
+                return false;
+            }
+            return applyBitRate.apply(expectedBitRate);
+        }
+
+        public static boolean shouldRecoverReattachToColdOpen(boolean isReattach, boolean firstFrameSent,
+                                                              boolean resetRequested, boolean stopped,
+                                                              boolean warmDetachRequested) {
+            return isReattach && !firstFrameSent && !resetRequested && !stopped && !warmDetachRequested;
+        }
+
+        /**
+         * Returns {@code true} when an encoder EOS arrives during warm reattachment before the
+         * first reattached keyframe has been emitted and no intentional stop/reset/detach is active.
+         */
+        public static boolean isUnexpectedEarlyReattachEos(boolean awaitingFirstWarmKeyframe,
+                                                           boolean stopped,
+                                                           boolean resetRequested,
+                                                           boolean warmDetachRequested) {
+            return awaitingFirstWarmKeyframe && !stopped && !resetRequested && !warmDetachRequested;
+        }
+    }
+
+    /**
+     * Monotonic deadline tracker for a single parked warm encoder slot.
+     * Enforces TTL expiry on read/take even when a main-looper timer callback lags.
+     */
+    public static final class WarmSlotExpiry<T> {
+        private final LongSupplier clockNs;
+        private T slot;
+        private long expiresAtNs;
+
+        public WarmSlotExpiry() {
+            this(System::nanoTime);
+        }
+
+        public WarmSlotExpiry(LongSupplier clockNs) {
+            this.clockNs = Objects.requireNonNull(clockNs, "clockNs");
+        }
+
+        public long nowNs() {
+            return clockNs.getAsLong();
+        }
+
+        public long expiresAtNs() {
+            return expiresAtNs;
+        }
+
+        public T peekRaw() {
+            return slot;
+        }
+
+        public void installAt(T candidate, long parkedAtNs, int ttlMs) {
+            this.slot = candidate;
+            this.expiresAtNs = WarmEncoderPolicy.computeExpiresAtNs(parkedAtNs, ttlMs);
+        }
+
+        public T clear() {
+            T old = slot;
+            slot = null;
+            expiresAtNs = 0L;
+            return old;
+        }
+
+        public T takeIfSame(T target) {
+            if (slot == target) {
+                slot = null;
+                expiresAtNs = 0L;
+                return target;
+            }
+            return null;
+        }
+
+        public T evictIfExpired() {
+            if (slot != null && WarmEncoderPolicy.isExpiredNs(nowNs(), expiresAtNs)) {
+                return clear();
+            }
+            return null;
+        }
+    }
+
+    /**
+     * Thread-safe two-phase warm slot parking coordinator shared between
+     * {@code VideoAudioBridge.WarmEncoderPool} and JVM regression tests.
+     *
+     * <p>Phase 1 ({@link #beginPark()}) increments {@code pendingParks} before the disconnecting
+     * session detaches its workers, causing arriving {@link #takeOrEvict} calls to wait
+     * unconditionally while {@code pendingParks > 0} (even if a slot is already present).
+     * Phase 2 ({@link #commitPark} or {@link #abortPark}) runs only after both video and audio
+     * workers have terminated, atomically publishing or discarding the staged slot, decrementing
+     * {@code pendingParks}, and waking all waiting clients.
+     */
+    public static final class WarmSlotCoordinator<T> {
+        public static final long DEFAULT_PARK_WAIT_MS = 40L;
+
+        private final Object lock;
+        private final WarmSlotExpiry<T> slotExpiry;
+        private final long parkWaitMs;
+        private int pendingParks;
+        private boolean closed;
+
+        public WarmSlotCoordinator() {
+            this(new Object(), System::nanoTime, DEFAULT_PARK_WAIT_MS);
+        }
+
+        public WarmSlotCoordinator(LongSupplier clockNs, long parkWaitMs) {
+            this(new Object(), clockNs, parkWaitMs);
+        }
+
+        public WarmSlotCoordinator(Object lock, LongSupplier clockNs, long parkWaitMs) {
+            this.lock = Objects.requireNonNull(lock, "lock");
+            this.slotExpiry = new WarmSlotExpiry<>(clockNs);
+            this.parkWaitMs = Math.max(0L, parkWaitMs);
+        }
+
+        public Object lock() {
+            return lock;
+        }
+
+        public long nowNs() {
+            return slotExpiry.nowNs();
+        }
+
+        public int pendingParks() {
+            synchronized (lock) {
+                return pendingParks;
+            }
+        }
+
+        public T peekRawLocked() {
+            return slotExpiry.peekRaw();
+        }
+
+        public T evictIfExpiredLocked() {
+            return slotExpiry.evictIfExpired();
+        }
+
+        public boolean isClosedLocked() {
+            return closed;
+        }
+
+        public boolean isClosed() {
+            synchronized (lock) {
+                return closed;
+            }
+        }
+
+        public void beginPark() {
+            synchronized (lock) {
+                pendingParks++;
+            }
+        }
+
+        public boolean commitPark(T candidate, long parkedAtNs, int ttlMs,
+                                  Consumer<T> onDisplacedLocked,
+                                  Consumer<T> onInstalledLocked,
+                                  Consumer<T> onRelease) {
+            T displaced = null;
+            boolean published = false;
+            try {
+                synchronized (lock) {
+                    try {
+                        if (!closed && candidate != null) {
+                            displaced = slotExpiry.clear();
+                            if (displaced != null && onDisplacedLocked != null) {
+                                onDisplacedLocked.accept(displaced);
+                            }
+                            slotExpiry.installAt(candidate, parkedAtNs, ttlMs);
+                            if (onInstalledLocked != null) {
+                                onInstalledLocked.accept(candidate);
+                            }
+                            published = true;
+                        }
+                    } finally {
+                        if (pendingParks > 0) {
+                            pendingParks--;
+                        }
+                        lock.notifyAll();
+                    }
+                }
+            } finally {
+                if (displaced != null && onRelease != null) {
+                    onRelease.accept(displaced);
+                }
+                if (!published && candidate != null && onRelease != null) {
+                    onRelease.accept(candidate);
+                }
+            }
+            return published;
+        }
+
+        public void abortPark(T candidate, Consumer<T> onRelease) {
+            synchronized (lock) {
+                if (pendingParks > 0) {
+                    pendingParks--;
+                }
+                lock.notifyAll();
+            }
+            if (candidate != null && onRelease != null) {
+                onRelease.accept(candidate);
+            }
+        }
+
+        public T takeOrEvict(Consumer<T> onTakenLocked) {
+            synchronized (lock) {
+                if (!closed && pendingParks > 0 && parkWaitMs > 0L) {
+                    long deadlineNs = System.nanoTime() + parkWaitMs * WarmEncoderPolicy.NS_PER_MS;
+                    while (!closed && pendingParks > 0) {
+                        long remNs = deadlineNs - System.nanoTime();
+                        if (remNs <= 0L) {
+                            break;
+                        }
+                        long waitMs = Math.max(1L,
+                                (remNs + WarmEncoderPolicy.NS_PER_MS - 1L) / WarmEncoderPolicy.NS_PER_MS);
+                        try {
+                            lock.wait(waitMs);
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                    }
+                }
+                if (closed || pendingParks > 0) {
+                    return null;
+                }
+                T taken = slotExpiry.clear();
+                if (taken != null && onTakenLocked != null) {
+                    onTakenLocked.accept(taken);
+                }
+                return taken;
+            }
+        }
+
+        public T clear(Consumer<T> onClearedLocked) {
+            synchronized (lock) {
+                T old = slotExpiry.clear();
+                if (old != null && onClearedLocked != null) {
+                    onClearedLocked.accept(old);
+                }
+                return old;
+            }
+        }
+
+        public T takeIfSame(T target, Consumer<T> onClearedLocked) {
+            synchronized (lock) {
+                T old = slotExpiry.takeIfSame(target);
+                if (old != null && onClearedLocked != null) {
+                    onClearedLocked.accept(old);
+                }
+                return old;
+            }
+        }
+
+        public T close(Consumer<T> onClearedLocked) {
+            synchronized (lock) {
+                closed = true;
+                T old = slotExpiry.clear();
+                if (old != null && onClearedLocked != null) {
+                    onClearedLocked.accept(old);
+                }
+                lock.notifyAll();
+                return old;
+            }
+        }
+    }
+
+    /**
+     * Thread-safe atomic staging cell for a single session's pending warm-park candidate.
+     * Once {@link #takeAndFinalize()} runs (e.g. after DaemonMain joins or times out waiting
+     * for workers), the cell enters a terminal finalized state and any late {@link #stage}
+     * from a delayed video worker immediately releases the candidate so it can never be stranded.
+     */
+    public static final class WarmSlotStaging<T> {
+        private final Object lock = new Object();
+        private boolean finalized;
+        private T staged;
+
+        public boolean stage(T candidate, Consumer<T> releaser) {
+            if (candidate == null) {
+                return false;
+            }
+            T toRelease = null;
+            boolean accepted;
+            synchronized (lock) {
+                if (finalized) {
+                    toRelease = candidate;
+                    accepted = false;
+                } else {
+                    if (staged != candidate) {
+                        toRelease = staged;
+                        staged = candidate;
+                    }
+                    accepted = true;
+                }
+            }
+            if (toRelease != null && releaser != null) {
+                releaser.accept(toRelease);
+            }
+            return accepted;
+        }
+
+        public T takeAndFinalize() {
+            synchronized (lock) {
+                finalized = true;
+                T out = staged;
+                staged = null;
+                return out;
+            }
+        }
+
+        public boolean isFinalized() {
+            synchronized (lock) {
+                return finalized;
+            }
+        }
+    }
+
+    /**
+     * Thread-safe audio capture stop/registration coordinator shared between {@code VideoAudioBridge}
+     * and JVM regression tests. Guarantees that a warm disconnect stops audio immediately without
+     * setting video {@code stopped}, and that an audio recorder registered after stop is immediately
+     * stopped/released exactly once.
+     */
+    public static final class AudioCaptureGuard<R> {
+        private final Object lock;
+        private volatile boolean audioStopped;
+        private R active;
+
+        public AudioCaptureGuard() {
+            this(new Object());
+        }
+
+        public AudioCaptureGuard(Object lock) {
+            this.lock = Objects.requireNonNull(lock, "lock");
+        }
+
+        public boolean isAudioStopped() {
+            return audioStopped;
+        }
+
+        public boolean shouldContinue(boolean sessionStopped) {
+            return !sessionStopped && !audioStopped;
+        }
+
+        public boolean register(R resource, Consumer<R> stopAndRelease) {
+            synchronized (lock) {
+                if (audioStopped) {
+                    if (resource != null && stopAndRelease != null) {
+                        stopAndRelease.accept(resource);
+                    }
+                    return false;
+                }
+                active = resource;
+                return true;
+            }
+        }
+
+        public void stopActive(Consumer<R> stopAndRelease) {
+            audioStopped = true;
+            synchronized (lock) {
+                R rec = active;
+                active = null;
+                if (rec != null && stopAndRelease != null) {
+                    stopAndRelease.accept(rec);
+                }
+            }
+        }
+
+        public void releaseIfActive(R resource, Consumer<R> release) {
+            synchronized (lock) {
+                if (active == resource) {
+                    active = null;
+                    if (release != null) {
+                        release.accept(resource);
+                    }
+                }
+            }
+        }
+    }
+
     // ---------- Big-endian binary helpers ----------
 
     public static int getU16Be(byte[] buf, int off) {
@@ -452,6 +1043,8 @@ public final class ShimLogic {
         public boolean vdDestroy = true;
         public boolean vdSystemDec = true;
         public int logLevel = 2;
+        public boolean warmEncoder = false;
+        public int warmEncoderTtlMs = DEFAULT_WARM_ENCODER_TTL_MS;
         public int unknownTagCount = 0;
 
         public long[] toIntParams() {
@@ -668,6 +1261,17 @@ public final class ShimLogic {
                 case HYD1_TLV_VD_DESTROY:         cfg.vdDestroy = readTlvBool(buf, pos, vlen, tag); break;
                 case HYD1_TLV_VD_SYSTEM_DEC:      cfg.vdSystemDec = readTlvBool(buf, pos, vlen, tag); break;
                 case HYD1_TLV_LOG_LEVEL:          cfg.logLevel = readTlvU8OrI32(buf, pos, vlen, tag); break;
+                case HYD1_TLV_WARM_ENCODER:       cfg.warmEncoder = readTlvBool(buf, pos, vlen, tag); break;
+                case HYD1_TLV_WARM_ENCODER_TTL_MS: {
+                    int ttl = readTlvI32(buf, pos, vlen, tag);
+                    if (ttl < MIN_WARM_ENCODER_TTL_MS || ttl > MAX_WARM_ENCODER_TTL_MS) {
+                        throw new IllegalArgumentException(
+                                "TLV WARM_ENCODER_TTL_MS out of range [" + MIN_WARM_ENCODER_TTL_MS
+                                + ", " + MAX_WARM_ENCODER_TTL_MS + "]: " + ttl);
+                    }
+                    cfg.warmEncoderTtlMs = ttl;
+                    break;
+                }
                 default:
                     cfg.unknownTagCount++;
                     break;

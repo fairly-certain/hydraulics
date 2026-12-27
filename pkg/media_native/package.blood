@@ -23,6 +23,7 @@ Package {
                 "c/protocols/relative-pointer-unstable-v1-protocol.c",
                 "c/protocols/pointer-constraints-unstable-v1-protocol.c",
                 "c/hydraulics_wl_csd.c",
+                "c/hydraulics_vk_video.c",
                 "c/hydraulics_vk_wl.c",
                 "c/hydraulics_sdl3.c",
                 "c/hydraulics_audio.c",
@@ -36,6 +37,7 @@ Package {
         macos: Link {
             c_sources: [
                 "c/hydraulics_wl_csd.c",
+                "c/hydraulics_vk_video.c",
                 "c/hydraulics_vk_wl.c",
                 "c/hydraulics_sdl3.c",
                 "c/hydraulics_audio.c",
@@ -45,7 +47,7 @@ Package {
             include_dirs: ["c"]
             c_flags: ["-std=c11", "-I/opt/homebrew/include", "-I/usr/local/include"]
             libs: ["dl", "m"]
-            frameworks: ["Cocoa", "Metal", "QuartzCore", "VideoToolbox", "CoreMedia", "CoreVideo", "IOSurface"]
+            frameworks: ["Cocoa", "Metal", "QuartzCore", "VideoToolbox", "CoreMedia", "CoreVideo", "IOSurface", "AudioToolbox", "CoreAudio"]
         }
     } }
 }

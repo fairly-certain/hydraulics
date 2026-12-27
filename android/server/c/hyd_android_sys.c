@@ -1763,15 +1763,46 @@ static void hyd_apply_codec_options(AMediaFormat *fmt, const char *opts) {
     }
 }
 
+#define HYD_VENC_MAX_CSD_LEN 262144u
+#define HYD_VENC_DEQUEUE_TIMEOUT_US 5000LL
+#define HYD_VENC_REATTACH_DRAIN_LIMIT 64
+#define HYD_VENC_REATTACH_SYNC_RETRIES 8
+#define HYD_VENC_REATTACH_KEYFRAME_TIMEOUT_US 500000ULL
+
 typedef struct HydVenc {
     pthread_mutex_t codec_mu;
     AMediaCodec *codec;
     ANativeWindow *window;
+    uint8_t *csd_buf;
+    size_t csd_len;
+    size_t csd_cap;
     atomic_int stopped;
+    atomic_int detach_requested;
     atomic_int started;
     atomic_int paused;
     atomic_int keyframe_pending;
 } HydVenc;
+
+static void hyd_venc_cache_csd_locked(HydVenc *enc, const uint8_t *data, size_t len) {
+    if (!enc || !data || len == 0u || len > HYD_VENC_MAX_CSD_LEN) {
+        return;
+    }
+    if (len > enc->csd_cap) {
+        uint8_t *next = realloc(enc->csd_buf, len);
+        if (!next) {
+            hyd_srv_log(HYD_LOG_WARN, "failed to allocate %zu bytes for encoder CSD cache", len);
+            return;
+        }
+        enc->csd_buf = next;
+        enc->csd_cap = len;
+    }
+    memcpy(enc->csd_buf, data, len);
+    enc->csd_len = len;
+}
+
+static bool hyd_venc_is_disconnect_err(int32_t rc) {
+    return rc == -EPIPE || rc == -ECONNRESET || rc == -ESHUTDOWN || rc == -EBADF;
+}
 
 uint64_t hyd_srv_venc_open(
     int32_t width,
@@ -1854,6 +1885,7 @@ uint64_t hyd_srv_venc_open(
     enc->codec = codec;
     enc->window = win;
     atomic_init(&enc->stopped, 0);
+    atomic_init(&enc->detach_requested, 0);
     atomic_init(&enc->started, 0);
     atomic_init(&enc->paused, 0);
     atomic_init(&enc->keyframe_pending, 0);
@@ -1911,7 +1943,7 @@ int32_t hyd_srv_venc_run_loop(
     AMediaCodecBufferInfo info;
     while (!atomic_load_explicit(&enc->stopped, memory_order_acquire)) {
         memset(&info, 0, sizeof(info));
-        ssize_t idx = g_media.AMediaCodec_dequeueOutputBuffer(enc->codec, &info, 100000LL);
+        ssize_t idx = g_media.AMediaCodec_dequeueOutputBuffer(enc->codec, &info, HYD_VENC_DEQUEUE_TIMEOUT_US);
         if (idx == AMEDIACODEC_INFO_TRY_AGAIN_LATER ||
             idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED ||
             idx == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) {
@@ -1930,6 +1962,11 @@ int32_t hyd_srv_venc_run_loop(
             }
             bool is_config = (info.flags & AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG) != 0u;
             bool is_key = (info.flags & AMEDIACODEC_BUFFER_FLAG_KEY_FRAME) != 0u;
+            if (is_config) {
+                pthread_mutex_lock(&enc->codec_mu);
+                hyd_venc_cache_csd_locked(enc, buf + info.offset, (size_t)info.size);
+                pthread_mutex_unlock(&enc->codec_mu);
+            }
             write_rc = hyd_srv_write_packet(
                 fd,
                 buf + info.offset,
@@ -2041,10 +2078,16 @@ int32_t hyd_srv_venc_run_loop_hyd1(
     if (!enc || !enc->codec || hyd1_conn == 0u) {
         return -EINVAL;
     }
+    bool is_reattach = false;
+    bool wait_for_keyframe = false;
+    int sync_retries = 0;
+    uint64_t reattach_deadline_us = 0u;
+
+    pthread_mutex_lock(&enc->codec_mu);
     if (atomic_load_explicit(&enc->stopped, memory_order_acquire) != 0) {
+        pthread_mutex_unlock(&enc->codec_mu);
         return 0;
     }
-    pthread_mutex_lock(&enc->codec_mu);
     if (atomic_load_explicit(&enc->started, memory_order_acquire) == 0) {
         media_status_t st = g_media.AMediaCodec_start(enc->codec);
         if (st != AMEDIA_OK) {
@@ -2053,12 +2096,49 @@ int32_t hyd_srv_venc_run_loop_hyd1(
             return -ENODEV;
         }
         atomic_store_explicit(&enc->started, 1, memory_order_release);
+    } else {
+        is_reattach = true;
+        atomic_store_explicit(&enc->detach_requested, 0, memory_order_release);
+        atomic_store_explicit(&enc->paused, 0, memory_order_release);
     }
     if (atomic_load_explicit(&enc->paused, memory_order_acquire) != 0 &&
         g_media.AMediaCodec_setParameters) {
         (void)hyd_venc_set_param_int32_locked(enc, "drop-input-frames", 1);
     }
     pthread_mutex_unlock(&enc->codec_mu);
+
+    if (is_reattach) {
+        for (int drain_i = 0; drain_i < HYD_VENC_REATTACH_DRAIN_LIMIT; drain_i++) {
+            AMediaCodecBufferInfo dinfo;
+            memset(&dinfo, 0, sizeof(dinfo));
+            ssize_t didx = g_media.AMediaCodec_dequeueOutputBuffer(enc->codec, &dinfo, 0);
+            if (didx == AMEDIACODEC_INFO_TRY_AGAIN_LATER) {
+                break;
+            }
+            if (didx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED ||
+                didx == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) {
+                continue;
+            }
+            if (didx < 0) {
+                return -EIO;
+            }
+            if (dinfo.size > 0 && dinfo.offset >= 0 &&
+                (dinfo.flags & AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG) != 0u) {
+                size_t out_size = 0;
+                uint8_t *buf = g_media.AMediaCodec_getOutputBuffer(enc->codec, (size_t)didx, &out_size);
+                if (buf && (size_t)dinfo.offset <= out_size && (size_t)dinfo.size <= out_size - (size_t)dinfo.offset) {
+                    pthread_mutex_lock(&enc->codec_mu);
+                    hyd_venc_cache_csd_locked(enc, buf + dinfo.offset, (size_t)dinfo.size);
+                    pthread_mutex_unlock(&enc->codec_mu);
+                }
+            }
+            bool saw_eos = (dinfo.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0u;
+            g_media.AMediaCodec_releaseOutputBuffer(enc->codec, (size_t)didx, false);
+            if (saw_eos) {
+                return -EPIPE;
+            }
+        }
+    }
 
     if (width > 0 && height > 0) {
         uint32_t rflags = is_client_resize ? HYD_SRV_SESSION_CLIENT_RESIZED : 0u;
@@ -2071,13 +2151,59 @@ int32_t hyd_srv_venc_run_loop_hyd1(
         }
     }
 
+    if (is_reattach) {
+        uint8_t *csd_copy = NULL;
+        size_t csd_copy_len = 0u;
+        pthread_mutex_lock(&enc->codec_mu);
+        if (enc->csd_buf && enc->csd_len > 0u) {
+            csd_copy = malloc(enc->csd_len);
+            if (csd_copy) {
+                memcpy(csd_copy, enc->csd_buf, enc->csd_len);
+                csd_copy_len = enc->csd_len;
+            }
+        }
+        pthread_mutex_unlock(&enc->codec_mu);
+        if (csd_copy && csd_copy_len > 0u) {
+            uint64_t now_us = hyd_hyd1_mono_us();
+            int32_t crc = hyd_hyd1_write_video_packet(
+                hyd1_conn,
+                HYD1_FLAG_CONFIG,
+                0u,
+                now_us,
+                now_us,
+                csd_copy,
+                csd_copy_len);
+            free(csd_copy);
+            if (crc < 0) {
+                return crc;
+            }
+        } else {
+            free(csd_copy);
+        }
+        if (g_media.AMediaCodec_setParameters) {
+            pthread_mutex_lock(&enc->codec_mu);
+            (void)hyd_venc_set_param_int32_locked(enc, "drop-input-frames", 0);
+            (void)hyd_venc_set_param_int32_locked(enc, "request-sync", 0);
+            pthread_mutex_unlock(&enc->codec_mu);
+        }
+        atomic_store_explicit(&enc->keyframe_pending, 0, memory_order_release);
+        wait_for_keyframe = true;
+        reattach_deadline_us = hyd_hyd1_mono_us() + HYD_VENC_REATTACH_KEYFRAME_TIMEOUT_US;
+    }
+
     AMediaCodecBufferInfo info;
-    while (!atomic_load_explicit(&enc->stopped, memory_order_acquire)) {
+    while (!atomic_load_explicit(&enc->stopped, memory_order_acquire) &&
+           !atomic_load_explicit(&enc->detach_requested, memory_order_acquire)) {
+        if (wait_for_keyframe && reattach_deadline_us > 0u &&
+            hyd_hyd1_mono_us() >= reattach_deadline_us) {
+            hyd_srv_log(HYD_LOG_WARN, "warm_encoder reattach timed out waiting for sync frame");
+            return -ETIMEDOUT;
+        }
         if (atomic_exchange_explicit(&enc->keyframe_pending, 0, memory_order_acq_rel) != 0) {
             (void)hyd_venc_set_param_int32(enc, "request-sync", 0);
         }
         memset(&info, 0, sizeof(info));
-        ssize_t idx = g_media.AMediaCodec_dequeueOutputBuffer(enc->codec, &info, 100000LL);
+        ssize_t idx = g_media.AMediaCodec_dequeueOutputBuffer(enc->codec, &info, HYD_VENC_DEQUEUE_TIMEOUT_US);
         if (idx == AMEDIACODEC_INFO_TRY_AGAIN_LATER ||
             idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED ||
             idx == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) {
@@ -2087,45 +2213,103 @@ int32_t hyd_srv_venc_run_loop_hyd1(
             return -EIO;
         }
         int32_t write_rc = 0;
-        if (info.size > 0 && info.offset >= 0) {
-            bool is_config = (info.flags & AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG) != 0u;
-            bool is_key = (info.flags & AMEDIACODEC_BUFFER_FLAG_KEY_FRAME) != 0u;
-            bool is_paused = atomic_load_explicit(&enc->paused, memory_order_acquire) != 0;
-            if (!is_paused || is_config) {
-                size_t out_size = 0;
-                uint8_t *buf = g_media.AMediaCodec_getOutputBuffer(enc->codec, (size_t)idx, &out_size);
-                if (!buf || (size_t)info.offset > out_size || (size_t)info.size > out_size - (size_t)info.offset) {
-                    g_media.AMediaCodec_releaseOutputBuffer(enc->codec, (size_t)idx, false);
-                    return -EPROTO;
-                }
-                uint8_t hflags = 0u;
-                if (is_config) hflags |= HYD1_FLAG_CONFIG;
-                if (is_key) hflags |= HYD1_FLAG_KEY_FRAME;
-                uint64_t encode_done_us = hyd_hyd1_mono_us();
-                uint64_t pts_us = info.presentationTimeUs > 0 ? (uint64_t)info.presentationTimeUs : 0u;
-                uint64_t capture_us = (pts_us > 0u && pts_us <= encode_done_us) ? pts_us : encode_done_us;
-                write_rc = hyd_hyd1_write_video_packet(
-                    hyd1_conn,
-                    hflags,
-                    pts_us,
-                    capture_us,
-                    encode_done_us,
-                    buf + info.offset,
-                    (size_t)info.size);
-                if (write_rc == 0 && !is_config && out_status_flags) {
-                    *out_status_flags |= HYD_VENC_STATUS_FRAME_SENT;
-                }
+        bool has_payload = (info.size > 0 && info.offset >= 0);
+        bool is_config = has_payload && ((info.flags & AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG) != 0u);
+        bool is_key = has_payload && ((info.flags & AMEDIACODEC_BUFFER_FLAG_KEY_FRAME) != 0u);
+        bool is_eos = (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0u;
+        bool is_paused = atomic_load_explicit(&enc->paused, memory_order_acquire) != 0;
+        bool is_stopped = atomic_load_explicit(&enc->stopped, memory_order_acquire) != 0;
+        bool is_detached = atomic_load_explicit(&enc->detach_requested, memory_order_acquire) != 0;
+
+        HydVencOutputStep step;
+        hyd_srv_venc_eval_output(
+            &wait_for_keyframe,
+            has_payload,
+            is_config,
+            is_key,
+            is_eos,
+            is_paused,
+            is_stopped,
+            is_detached,
+            &step);
+
+        if (step.retry_sync && sync_retries < HYD_VENC_REATTACH_SYNC_RETRIES && g_media.AMediaCodec_setParameters) {
+            sync_retries++;
+            (void)hyd_venc_set_param_int32(enc, "request-sync", 0);
+        }
+        if (step.emit_payload) {
+            size_t out_size = 0;
+            uint8_t *buf = g_media.AMediaCodec_getOutputBuffer(enc->codec, (size_t)idx, &out_size);
+            if (!buf || (size_t)info.offset > out_size || (size_t)info.size > out_size - (size_t)info.offset) {
+                g_media.AMediaCodec_releaseOutputBuffer(enc->codec, (size_t)idx, false);
+                return -EPROTO;
+            }
+            if (is_config) {
+                pthread_mutex_lock(&enc->codec_mu);
+                hyd_venc_cache_csd_locked(enc, buf + info.offset, (size_t)info.size);
+                pthread_mutex_unlock(&enc->codec_mu);
+            }
+            uint8_t hflags = 0u;
+            if (is_config) hflags |= HYD1_FLAG_CONFIG;
+            if (is_key) hflags |= HYD1_FLAG_KEY_FRAME;
+            uint64_t encode_done_us = hyd_hyd1_mono_us();
+            uint64_t pts_us = info.presentationTimeUs > 0 ? (uint64_t)info.presentationTimeUs : 0u;
+            uint64_t capture_us = (pts_us > 0u && pts_us <= encode_done_us) ? pts_us : encode_done_us;
+            write_rc = hyd_hyd1_write_video_packet(
+                hyd1_conn,
+                hflags,
+                pts_us,
+                capture_us,
+                encode_done_us,
+                buf + info.offset,
+                (size_t)info.size);
+            if (write_rc == 0 && !is_config && out_status_flags) {
+                *out_status_flags |= HYD_VENC_STATUS_FRAME_SENT;
             }
         }
         g_media.AMediaCodec_releaseOutputBuffer(enc->codec, (size_t)idx, false);
         if (write_rc < 0) {
+            if (atomic_load_explicit(&enc->detach_requested, memory_order_acquire) != 0 &&
+                atomic_load_explicit(&enc->stopped, memory_order_acquire) == 0 &&
+                hyd_venc_is_disconnect_err(write_rc)) {
+                if (out_status_flags) {
+                    *out_status_flags |= HYD_VENC_STATUS_DETACHED;
+                }
+                return 0;
+            }
             return write_rc;
         }
-        if ((info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0u) {
-            break;
+        if (step.end_loop) {
+            if (step.exit_rc < 0) {
+                hyd_srv_log(HYD_LOG_WARN,
+                            "warm_encoder reattach hit unexpected early EOS before first keyframe");
+            }
+            return step.exit_rc;
+        }
+    }
+    if (atomic_load_explicit(&enc->detach_requested, memory_order_acquire) != 0 &&
+        atomic_load_explicit(&enc->stopped, memory_order_acquire) == 0) {
+        if (out_status_flags) {
+            *out_status_flags |= HYD_VENC_STATUS_DETACHED;
         }
     }
     return 0;
+}
+
+void hyd_srv_venc_detach(uint64_t handle) {
+    HydVenc *enc = (HydVenc *)(uintptr_t)handle;
+    if (!enc) {
+        return;
+    }
+    atomic_store_explicit(&enc->detach_requested, 1, memory_order_release);
+    pthread_mutex_lock(&enc->codec_mu);
+    if (enc->codec && atomic_load_explicit(&enc->started, memory_order_acquire) != 0 &&
+        atomic_load_explicit(&enc->stopped, memory_order_acquire) == 0 &&
+        g_media.AMediaCodec_setParameters) {
+        atomic_store_explicit(&enc->paused, 1, memory_order_release);
+        (void)hyd_venc_set_param_int32_locked(enc, "drop-input-frames", 1);
+    }
+    pthread_mutex_unlock(&enc->codec_mu);
 }
 
 void hyd_srv_venc_stop(uint64_t handle) {
@@ -2156,6 +2340,10 @@ void hyd_srv_venc_close(uint64_t handle) {
         (void)g_media.AMediaCodec_delete(enc->codec);
         enc->codec = NULL;
     }
+    free(enc->csd_buf);
+    enc->csd_buf = NULL;
+    enc->csd_len = 0u;
+    enc->csd_cap = 0u;
     pthread_mutex_unlock(&enc->codec_mu);
     if (enc->window) {
         g_media.ANativeWindow_release(enc->window);
@@ -2255,6 +2443,10 @@ int32_t hyd_srv_venc_set_paused(uint64_t handle, bool paused) {
     return -ENOSYS;
 }
 
+void hyd_srv_venc_detach(uint64_t handle) {
+    (void)handle;
+}
+
 void hyd_srv_venc_stop(uint64_t handle) {
     (void)handle;
 }
@@ -2264,6 +2456,44 @@ void hyd_srv_venc_close(uint64_t handle) {
 }
 
 #endif
+
+void hyd_srv_venc_eval_output(
+    bool *wait_for_keyframe,
+    bool has_payload,
+    bool is_config,
+    bool is_key,
+    bool is_eos,
+    bool is_paused,
+    bool stopped,
+    bool detach_requested,
+    HydVencOutputStep *out_step) {
+    if (!out_step) {
+        return;
+    }
+    memset(out_step, 0, sizeof(*out_step));
+    bool waiting = wait_for_keyframe ? *wait_for_keyframe : false;
+    bool early_reattach_eos = is_eos && waiting && !stopped && !detach_requested;
+    if (has_payload && (!is_paused || is_config)) {
+        if (waiting && !is_config) {
+            if (!is_key) {
+                out_step->retry_sync = true;
+            } else {
+                waiting = false;
+                early_reattach_eos = false;
+                out_step->emit_payload = true;
+            }
+        } else if (!early_reattach_eos) {
+            out_step->emit_payload = true;
+        }
+    }
+    if (wait_for_keyframe) {
+        *wait_for_keyframe = waiting;
+    }
+    if (is_eos) {
+        out_step->end_loop = true;
+        out_step->exit_rc = (waiting && !stopped && !detach_requested) ? -EPIPE : 0;
+    }
+}
 
 /* ==========================================================================
  * Fast PNG RGBA8 encoder (libz via dlopen, zero link-time -lz dependency)

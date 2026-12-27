@@ -33,7 +33,7 @@ final class NativeBridge {
     static final int P_KEEP_ACTIVE = 41, P_IGNORE_VIDEO_ENCODER_CONSTRAINTS = 42;
     static final int P_FLEX_DISPLAY = 43, P_LOG_LEVEL = 44;
 
-    static final int VENC_STATUS_HEADER_SENT = 1, VENC_STATUS_FRAME_SENT = 2;
+    static final int VENC_STATUS_HEADER_SENT = 1, VENC_STATUS_FRAME_SENT = 2, VENC_STATUS_DETACHED = 4;
 
     static final int S_VIDEO_ENCODER = 0, S_AUDIO_ENCODER = 1, S_VIDEO_CODEC_OPTIONS = 2, S_AUDIO_CODEC_OPTIONS = 3;
     static final int S_CROP = 4, S_NEW_DISPLAY = 5, S_VD_NAME = 6, S_AUDIO_SOURCE = 7;
@@ -137,6 +137,7 @@ final class NativeBridge {
     static native int nativeWritePacketDirect(int fd, ByteBuffer directBuf, int offset, int len, long ptsUs, boolean isConfig, boolean isKeyFrame, boolean sendFrameMeta);
     static native long nativeVencOpen(int codecId, int width, int height, int bitRate, float maxFps, int iFrameIntervalSec, long repeatPreviousFrameAfterUs, String encoderName, String codecOptions, Object[] outSurfaceBox);
     static native int nativeVencRunLoop(long vencHandle, int videoFd, int codecId, boolean sendStreamMeta, boolean sendFrameMeta, int width, int height, boolean clientResized, int[] outStatus);
+    static native void nativeVencDetach(long vencHandle);
     static native void nativeVencStop(long vencHandle);
     static native void nativeVencClose(long vencHandle);
     static native int nativeVencRunLoopHyd1(long vencHandle, long hyd1Conn, int codecId, int width, int height, boolean clientResized, int[] outStatus);

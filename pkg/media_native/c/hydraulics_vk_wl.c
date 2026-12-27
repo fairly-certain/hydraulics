@@ -10,6 +10,7 @@
 #include "hydraulics_vk_wl.h"
 #include "hydraulics_wl_csd.h"
 #if defined(__linux__)
+#  include "hydraulics_vk_video.h"
 #  include "hydraulics_ycbcr_spv.h"
 #endif
 
@@ -24,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #if defined(__linux__)
+#  include <dirent.h>
 #  include <stdatomic.h>
 #  include <sys/mman.h>
 #  include <sys/stat.h>
@@ -473,22 +475,204 @@ static uint32_t hyd_vk_find_mem_type(
     return UINT32_MAX;
 }
 
-static void hyd_vk_check_inst_surface_exts(int *out_has_surface, int *out_has_wayland) {
-    *out_has_surface = 0;
-    *out_has_wayland = 0;
-    uint32_t count = 0;
-    if (g_vk.enum_inst_exts(NULL, &count, NULL) != VK_SUCCESS || count == 0) {
+int32_t hyd_vk_build_driver_select(
+    const uint32_t *vendors,
+    size_t count,
+    char *out,
+    size_t out_cap) {
+    if (out != NULL && out_cap > 0u) {
+        out[0] = '\0';
+    }
+    if (vendors == NULL || count == 0u || out == NULL || out_cap < 8u) {
+        return 0;
+    }
+    uint32_t mask = 0u;
+    for (size_t i = 0u; i < count; i++) {
+        switch (vendors[i]) {
+            case 0x1002u: mask |= (1u << 0); break; /* AMD */
+            case 0x8086u: mask |= (1u << 1); break; /* Intel */
+            case 0x10deu: mask |= (1u << 2); break; /* NVIDIA */
+            case 0x1af4u: mask |= (1u << 3); break; /* VirtIO */
+            case 0x5143u: mask |= (1u << 4); break; /* Qualcomm */
+            case 0x106bu: mask |= (1u << 5); break; /* Apple */
+            case 0x14e4u: mask |= (1u << 6); break; /* Broadcom */
+            case 0x13b5u: mask |= (1u << 7); break; /* ARM */
+            default:
+                /* Unrecognised GPU vendor: leave loader discovery unrestricted. */
+                return 0;
+        }
+    }
+    static const char *const k_globs[8] = {
+        "*radeon*,*amd*",
+        "*intel*",
+        "*nvidia*,*nouveau*,*nvk*",
+        "*virtio*",
+        "*freedreno*",
+        "*asahi*",
+        "*broadcom*",
+        "*panfrost*,*mali*",
+    };
+    size_t pos = 0u;
+    for (uint32_t b = 0u; b < 8u; b++) {
+        if ((mask & (1u << b)) == 0u) {
+            continue;
+        }
+        const char *g = k_globs[b];
+        size_t glen = strlen(g);
+        size_t need = glen + (pos > 0u ? 1u : 0u) + 1u;
+        if (pos + need > out_cap) {
+            out[0] = '\0';
+            return 0;
+        }
+        if (pos > 0u) {
+            out[pos++] = ',';
+        }
+        memcpy(out + pos, g, glen);
+        pos += glen;
+    }
+    out[pos] = '\0';
+    return (int32_t)pos;
+}
+
+static int hyd_vk_str_contains_ci(const char *hay, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0u) {
+        return 0;
+    }
+    for (const char *p = hay; *p != '\0'; p++) {
+        size_t i = 0u;
+        while (i < nlen && p[i] != '\0') {
+            unsigned char a = (unsigned char)p[i];
+            unsigned char b = (unsigned char)needle[i];
+            if (a >= 'A' && a <= 'Z') a = (unsigned char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (unsigned char)(b - 'A' + 'a');
+            if (a != b) {
+                break;
+            }
+            i++;
+        }
+        if (i == nlen) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int hyd_vk_icd_manifest_matches_select(const char *select_csv) {
+    static const char *const k_icd_dirs[3] = {
+        "/usr/share/vulkan/icd.d",
+        "/etc/vulkan/icd.d",
+        "/usr/local/share/vulkan/icd.d",
+    };
+    for (size_t d = 0u; d < 3u; d++) {
+        DIR *dir = opendir(k_icd_dirs[d]);
+        if (dir == NULL) {
+            continue;
+        }
+        struct dirent *ent = NULL;
+        while ((ent = readdir(dir)) != NULL) {
+            size_t len = strlen(ent->d_name);
+            if (len < 6u || strcmp(ent->d_name + len - 5u, ".json") != 0) {
+                continue;
+            }
+            const char *p = select_csv;
+            while (*p != '\0') {
+                while (*p == ',' || *p == '*') p++;
+                const char *start = p;
+                while (*p != '\0' && *p != ',' && *p != '*') p++;
+                size_t tlen = (size_t)(p - start);
+                if (tlen > 0u && tlen < 32u) {
+                    char tok[32];
+                    memcpy(tok, start, tlen);
+                    tok[tlen] = '\0';
+                    if (hyd_vk_str_contains_ci(ent->d_name, tok)) {
+                        closedir(dir);
+                        return 1;
+                    }
+                }
+                while (*p != '\0' && *p != ',') p++;
+            }
+        }
+        closedir(dir);
+    }
+    return 0;
+}
+
+void hyd_vk_prepare_loader_env(void) {
+    static int s_prepared = 0;
+    if (s_prepared) {
         return;
     }
-    VkExtensionProperties *exts = (VkExtensionProperties *)calloc(count, sizeof(*exts));
-    if (exts == NULL) {
+    s_prepared = 1;
+
+    static const char *const k_overrides[5] = {
+        "VK_DRIVER_FILES",
+        "VK_ICD_FILENAMES",
+        "VK_ADD_DRIVER_FILES",
+        "VK_LOADER_DRIVERS_SELECT",
+        "VK_LOADER_DRIVERS_DISABLE",
+    };
+    for (size_t i = 0u; i < 5u; i++) {
+        const char *v = getenv(k_overrides[i]);
+        if (v != NULL && v[0] != '\0') {
+            return;
+        }
+    }
+
+    DIR *drm = opendir("/sys/class/drm");
+    if (drm == NULL) {
         return;
     }
-    if (g_vk.enum_inst_exts(NULL, &count, exts) == VK_SUCCESS) {
-        *out_has_surface = hyd_vk_has_ext(exts, count, VK_KHR_SURFACE_EXTENSION_NAME);
-        *out_has_wayland = hyd_vk_has_ext(exts, count, VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME);
+    uint32_t vendors[16];
+    size_t vcount = 0u;
+    int unreadable = 0;
+    struct dirent *ent = NULL;
+    while ((ent = readdir(drm)) != NULL) {
+        if (strncmp(ent->d_name, "renderD", 7u) != 0) {
+            continue;
+        }
+        char vpath[256];
+        int pn = snprintf(vpath, sizeof(vpath), "/sys/class/drm/%s/device/vendor", ent->d_name);
+        if (pn <= 0 || (size_t)pn >= sizeof(vpath)) {
+            unreadable = 1;
+            break;
+        }
+        int fd = open(vpath, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            unreadable = 1;
+            break;
+        }
+        char buf[32];
+        ssize_t n = read(fd, buf, sizeof(buf) - 1u);
+        close(fd);
+        if (n <= 0) {
+            unreadable = 1;
+            break;
+        }
+        buf[n] = '\0';
+        char *endp = NULL;
+        unsigned long vid = strtoul(buf, &endp, 0);
+        if (endp == buf || vid == 0ul || vid > 0xFFFFul) {
+            unreadable = 1;
+            break;
+        }
+        if (vcount < 16u) {
+            vendors[vcount++] = (uint32_t)vid;
+        }
     }
-    free(exts);
+    closedir(drm);
+
+    if (unreadable || vcount == 0u) {
+        return;
+    }
+    char select_buf[256];
+    if (hyd_vk_build_driver_select(vendors, vcount, select_buf, sizeof(select_buf)) <= 0) {
+        return;
+    }
+    if (!hyd_vk_icd_manifest_matches_select(select_buf)) {
+        return;
+    }
+    (void)setenv("VK_LOADER_DRIVERS_SELECT", select_buf, 0);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -505,17 +689,10 @@ int32_t hyd_vk_probe_caps(HydVkCaps *out_caps) {
         return 0;
     }
 
-    int has_surface = 0;
-    int has_wayland = 0;
-    hyd_vk_check_inst_surface_exts(&has_surface, &has_wayland);
-    int enable_wl = has_surface && has_wayland;
-
-    const char *inst_exts[2];
-    uint32_t inst_ext_count = 0;
-    if (enable_wl) {
-        inst_exts[inst_ext_count++] = VK_KHR_SURFACE_EXTENSION_NAME;
-        inst_exts[inst_ext_count++] = VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME;
-    }
+    const char *inst_exts[2] = {
+        VK_KHR_SURFACE_EXTENSION_NAME,
+        VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME,
+    };
 
     VkApplicationInfo app = {0};
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
@@ -525,14 +702,21 @@ int32_t hyd_vk_probe_caps(HydVkCaps *out_caps) {
     app.engineVersion = VK_MAKE_API_VERSION(0, 0, 1, 0);
     app.apiVersion = VK_API_VERSION_1_3;
 
+    int enable_wl = 1;
     VkInstanceCreateInfo ci = {0};
     ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     ci.pApplicationInfo = &app;
-    ci.enabledExtensionCount = inst_ext_count;
-    ci.ppEnabledExtensionNames = inst_ext_count > 0 ? inst_exts : NULL;
+    ci.enabledExtensionCount = 2u;
+    ci.ppEnabledExtensionNames = inst_exts;
 
     VkInstance inst = VK_NULL_HANDLE;
     VkResult res = g_vk.create_instance(&ci, NULL, &inst);
+    if (res == VK_ERROR_EXTENSION_NOT_PRESENT) {
+        enable_wl = 0;
+        ci.enabledExtensionCount = 0u;
+        ci.ppEnabledExtensionNames = NULL;
+        res = g_vk.create_instance(&ci, NULL, &inst);
+    }
     if (res != VK_SUCCESS) {
         app.apiVersion = VK_API_VERSION_1_2;
         res = g_vk.create_instance(&ci, NULL, &inst);
@@ -680,6 +864,7 @@ typedef struct HydVkShared {
     VkQueueFlagBits video_flags;
     VkVideoCodecOperationFlagsKHR video_caps;
     VkQueue gfx_queue;
+    VkQueue video_queue;
 
     pthread_mutex_t gfx_q_mu;
     pthread_mutex_t video_q_mu;
@@ -695,6 +880,7 @@ typedef struct HydVkShared {
     VkPhysicalDeviceVulkan13Features feats13;
     VkPhysicalDeviceVideoMaintenance1FeaturesKHR vmaint1;
     int has_vmaint1;
+    int gpu_unconfirmed_leak;
 } HydVkShared;
 
 static HydVkShared g_vk_shared = {
@@ -703,6 +889,7 @@ static HydVkShared g_vk_shared = {
     .video_q_mu = PTHREAD_MUTEX_INITIALIZER,
     .refs = 0,
     .valid = 0,
+    .gpu_unconfirmed_leak = 0,
 };
 
 static void hyd_vk_shared_lock_q(uint32_t qf) {
@@ -736,27 +923,51 @@ static void hyd_vk_av_unlock_queue(AVHWDeviceContext *ctx, uint32_t qf, uint32_t
 #endif
 
 static void hyd_vk_shared_destroy_locked(void) {
+    int skip_destroy = g_vk_shared.gpu_unconfirmed_leak;
     if (g_vk_shared.dev != VK_NULL_HANDLE) {
-        if (g_vk_shared.dp.device_wait_idle != NULL) {
-            g_vk_shared.dp.device_wait_idle(g_vk_shared.dev);
+        if (!skip_destroy && g_vk_shared.dp.device_wait_idle != NULL) {
+            pthread_mutex_lock(&g_vk_shared.gfx_q_mu);
+            int lock_video = (g_vk_shared.video_family != UINT32_MAX &&
+                              g_vk_shared.video_family != g_vk_shared.gfx_family);
+            if (lock_video) {
+                pthread_mutex_lock(&g_vk_shared.video_q_mu);
+            }
+            VkResult idle_rc = g_vk_shared.dp.device_wait_idle(g_vk_shared.dev);
+            if (lock_video) {
+                pthread_mutex_unlock(&g_vk_shared.video_q_mu);
+            }
+            pthread_mutex_unlock(&g_vk_shared.gfx_q_mu);
+            if (idle_rc != VK_SUCCESS) {
+                skip_destroy = 1;
+            }
         }
-        PFN_vkDestroyDevice destroy_dev = g_vk_shared.dp.destroy_device;
-        if (destroy_dev == NULL && g_vk_shared.ip.get_device_proc_addr != NULL) {
-            destroy_dev = (PFN_vkDestroyDevice)g_vk_shared.ip.get_device_proc_addr(
-                g_vk_shared.dev, "vkDestroyDevice");
-        }
-        if (destroy_dev != NULL) {
-            destroy_dev(g_vk_shared.dev, NULL);
+        if (!skip_destroy) {
+            PFN_vkDestroyDevice destroy_dev = g_vk_shared.dp.destroy_device;
+            if (destroy_dev == NULL && g_vk_shared.ip.get_device_proc_addr != NULL) {
+                destroy_dev = (PFN_vkDestroyDevice)g_vk_shared.ip.get_device_proc_addr(
+                    g_vk_shared.dev, "vkDestroyDevice");
+            }
+            if (destroy_dev != NULL) {
+                destroy_dev(g_vk_shared.dev, NULL);
+            }
+        } else {
+            fprintf(stderr,
+                    "[hyd_vk_shared] warning: GPU completion unconfirmed on teardown; "
+                    "skipping vkDestroyDevice/vkDestroyInstance\n");
         }
         g_vk_shared.dev = VK_NULL_HANDLE;
     }
     if (g_vk_shared.inst != VK_NULL_HANDLE && g_vk_shared.ip.destroy_instance != NULL) {
-        g_vk_shared.ip.destroy_instance(g_vk_shared.inst, NULL);
+        if (!skip_destroy) {
+            g_vk_shared.ip.destroy_instance(g_vk_shared.inst, NULL);
+        }
         g_vk_shared.inst = VK_NULL_HANDLE;
     }
     g_vk_shared.phys = VK_NULL_HANDLE;
     g_vk_shared.gfx_queue = VK_NULL_HANDLE;
+    g_vk_shared.video_queue = VK_NULL_HANDLE;
     g_vk_shared.valid = 0;
+    g_vk_shared.gpu_unconfirmed_leak = 0;
     g_vk_shared.has_wl_surface = 0;
     g_vk_shared.has_swapchain = 0;
     g_vk_shared.has_video_decode = 0;
@@ -769,6 +980,10 @@ static void hyd_vk_shared_destroy_locked(void) {
 static int hyd_vk_shared_acquire(int require_video, int require_wl_swapchain) {
     pthread_mutex_lock(&g_vk_shared.mu);
     if (g_vk_shared.valid) {
+        if (g_vk_shared.gpu_unconfirmed_leak) {
+            pthread_mutex_unlock(&g_vk_shared.mu);
+            return 0;
+        }
         if ((!require_video || g_vk_shared.has_video_decode) &&
             (!require_wl_swapchain || (g_vk_shared.has_wl_surface && g_vk_shared.has_swapchain))) {
             g_vk_shared.refs++;
@@ -784,20 +999,10 @@ static int hyd_vk_shared_acquire(int require_video, int require_wl_swapchain) {
         return 0;
     }
 
-    int has_surface = 0;
-    int has_wl = 0;
-    hyd_vk_check_inst_surface_exts(&has_surface, &has_wl);
-    int enable_wl = has_surface && has_wl;
-    if (require_wl_swapchain && !enable_wl) {
-        pthread_mutex_unlock(&g_vk_shared.mu);
-        return 0;
-    }
-
-    g_vk_shared.nb_inst_exts = 0;
-    if (enable_wl) {
-        g_vk_shared.inst_exts[g_vk_shared.nb_inst_exts++] = VK_KHR_SURFACE_EXTENSION_NAME;
-        g_vk_shared.inst_exts[g_vk_shared.nb_inst_exts++] = VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME;
-    }
+    int enable_wl = 1;
+    g_vk_shared.nb_inst_exts = 2;
+    g_vk_shared.inst_exts[0] = VK_KHR_SURFACE_EXTENSION_NAME;
+    g_vk_shared.inst_exts[1] = VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME;
 
     VkApplicationInfo app = {0};
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
@@ -811,9 +1016,17 @@ static int hyd_vk_shared_acquire(int require_video, int require_wl_swapchain) {
     ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     ici.pApplicationInfo = &app;
     ici.enabledExtensionCount = (uint32_t)g_vk_shared.nb_inst_exts;
-    ici.ppEnabledExtensionNames = g_vk_shared.nb_inst_exts > 0 ? g_vk_shared.inst_exts : NULL;
+    ici.ppEnabledExtensionNames = g_vk_shared.inst_exts;
 
-    if (g_vk.create_instance(&ici, NULL, &g_vk_shared.inst) != VK_SUCCESS) {
+    VkResult inst_res = g_vk.create_instance(&ici, NULL, &g_vk_shared.inst);
+    if (inst_res == VK_ERROR_EXTENSION_NOT_PRESENT && !require_wl_swapchain) {
+        enable_wl = 0;
+        g_vk_shared.nb_inst_exts = 0;
+        ici.enabledExtensionCount = 0u;
+        ici.ppEnabledExtensionNames = NULL;
+        inst_res = g_vk.create_instance(&ici, NULL, &g_vk_shared.inst);
+    }
+    if (inst_res != VK_SUCCESS) {
         hyd_vk_shared_destroy_locked();
         pthread_mutex_unlock(&g_vk_shared.mu);
         return 0;
@@ -844,6 +1057,8 @@ static int hyd_vk_shared_acquire(int require_video, int require_wl_swapchain) {
 
     int best_score = -1;
     VkPhysicalDevice best_dev = VK_NULL_HANDLE;
+    VkExtensionProperties *best_exts = NULL;
+    uint32_t best_ext_count = 0;
     uint32_t best_gfx = UINT32_MAX;
     uint32_t best_vid = UINT32_MAX;
     VkQueueFlagBits best_gfx_flags = 0;
@@ -861,6 +1076,7 @@ static int hyd_vk_shared_acquire(int require_video, int require_wl_swapchain) {
                 g_vk_shared.ip.enum_dev_exts(devs[d], NULL, &e_count, exts) != VK_SUCCESS) {
                 free(exts);
                 exts = NULL;
+                e_count = 0;
             }
         }
         int has_sc = exts ? hyd_vk_has_ext(exts, e_count, VK_KHR_SWAPCHAIN_EXTENSION_NAME) : 0;
@@ -870,13 +1086,12 @@ static int hyd_vk_shared_acquire(int require_video, int require_wl_swapchain) {
         int has_h265 = exts ? hyd_vk_has_ext(exts, e_count, VK_KHR_VIDEO_DECODE_H265_EXTENSION_NAME) : 0;
         int has_av1 = exts ? hyd_vk_has_ext(exts, e_count, VK_KHR_VIDEO_DECODE_AV1_EXTENSION_NAME) : 0;
         int has_vp9 = exts ? hyd_vk_has_ext(exts, e_count, VK_KHR_VIDEO_DECODE_VP9_EXTENSION_NAME) : 0;
-        free(exts);
 
         uint32_t q_count = 0;
         g_vk_shared.ip.get_queue_props(devs[d], &q_count, NULL);
-        if (q_count == 0) continue;
+        if (q_count == 0) { free(exts); continue; }
         VkQueueFamilyProperties *qs = (VkQueueFamilyProperties *)calloc(q_count, sizeof(*qs));
-        if (qs == NULL) continue;
+        if (qs == NULL) { free(exts); continue; }
         g_vk_shared.ip.get_queue_props(devs[d], &q_count, qs);
 
         uint32_t gfx_q = UINT32_MAX;
@@ -895,11 +1110,11 @@ static int hyd_vk_shared_acquire(int require_video, int require_wl_swapchain) {
         }
         free(qs);
 
-        if (gfx_q == UINT32_MAX) continue;
+        if (gfx_q == UINT32_MAX) { free(exts); continue; }
         int has_vid = (vid_q != UINT32_MAX && has_vq && has_vdq &&
                        (has_h264 || has_h265 || has_av1 || has_vp9));
-        if (require_video && !has_vid) continue;
-        if (require_wl_swapchain && !has_sc) continue;
+        if (require_video && !has_vid) { free(exts); continue; }
+        if (require_wl_swapchain && !has_sc) { free(exts); continue; }
 
         VkPhysicalDeviceProperties props;
         g_vk_shared.ip.get_phys_props(devs[d], &props);
@@ -914,6 +1129,10 @@ static int hyd_vk_shared_acquire(int require_video, int require_wl_swapchain) {
         if (score > best_score) {
             best_score = score;
             best_dev = devs[d];
+            free(best_exts);
+            best_exts = exts;
+            best_ext_count = e_count;
+            exts = NULL;
             best_gfx = gfx_q;
             best_vid = vid_q;
             best_gfx_flags = gfx_fl;
@@ -930,10 +1149,12 @@ static int hyd_vk_shared_acquire(int require_video, int require_wl_swapchain) {
             if (has_vp9)  best_vcaps |= VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR;
 #endif
         }
+        free(exts);
     }
     free(devs);
 
     if (best_dev == VK_NULL_HANDLE) {
+        free(best_exts);
         hyd_vk_shared_destroy_locked();
         pthread_mutex_unlock(&g_vk_shared.mu);
         return 0;
@@ -957,23 +1178,18 @@ static int hyd_vk_shared_acquire(int require_video, int require_wl_swapchain) {
     };
     g_vk_shared.nb_dev_exts = 0;
     int has_vmaint1 = 0;
-    uint32_t e_count = 0;
-    if (g_vk_shared.ip.enum_dev_exts(best_dev, NULL, &e_count, NULL) == VK_SUCCESS && e_count > 0) {
-        VkExtensionProperties *exts = (VkExtensionProperties *)calloc(e_count, sizeof(*exts));
-        if (exts != NULL &&
-            g_vk_shared.ip.enum_dev_exts(best_dev, NULL, &e_count, exts) == VK_SUCCESS) {
-            for (size_t i = 0; i < sizeof(k_wanted_exts) / sizeof(k_wanted_exts[0]); i++) {
-                if (hyd_vk_has_ext(exts, e_count, k_wanted_exts[i]) &&
-                    g_vk_shared.nb_dev_exts < 16) {
-                    g_vk_shared.dev_exts[g_vk_shared.nb_dev_exts++] = k_wanted_exts[i];
-                    if (strcmp(k_wanted_exts[i], VK_KHR_VIDEO_MAINTENANCE_1_EXTENSION_NAME) == 0) {
-                        has_vmaint1 = 1;
-                    }
+    if (best_exts != NULL && best_ext_count > 0) {
+        for (size_t i = 0; i < sizeof(k_wanted_exts) / sizeof(k_wanted_exts[0]); i++) {
+            if (hyd_vk_has_ext(best_exts, best_ext_count, k_wanted_exts[i]) &&
+                g_vk_shared.nb_dev_exts < 16) {
+                g_vk_shared.dev_exts[g_vk_shared.nb_dev_exts++] = k_wanted_exts[i];
+                if (strcmp(k_wanted_exts[i], VK_KHR_VIDEO_MAINTENANCE_1_EXTENSION_NAME) == 0) {
+                    has_vmaint1 = 1;
                 }
             }
         }
-        free(exts);
     }
+    free(best_exts);
 
     memset(&g_vk_shared.vmaint1, 0, sizeof(g_vk_shared.vmaint1));
     g_vk_shared.vmaint1.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_MAINTENANCE_1_FEATURES_KHR;
@@ -1070,14 +1286,26 @@ static int hyd_vk_shared_acquire(int require_video, int require_wl_swapchain) {
     g_vk_shared.has_swapchain = best_has_sc;
     g_vk_shared.has_video_decode = best_has_vid;
     g_vk_shared.dp.get_device_queue(g_vk_shared.dev, best_gfx, 0, &g_vk_shared.gfx_queue);
+    if (best_has_vid) {
+        if (best_vid == best_gfx) {
+            g_vk_shared.video_queue = g_vk_shared.gfx_queue;
+        } else {
+            g_vk_shared.dp.get_device_queue(g_vk_shared.dev, best_vid, 0, &g_vk_shared.video_queue);
+        }
+    } else {
+        g_vk_shared.video_queue = VK_NULL_HANDLE;
+    }
     g_vk_shared.valid = 1;
     g_vk_shared.refs = 1;
     pthread_mutex_unlock(&g_vk_shared.mu);
     return 1;
 }
 
-static void hyd_vk_shared_release(void) {
+static void hyd_vk_shared_release_status(int gpu_unconfirmed) {
     pthread_mutex_lock(&g_vk_shared.mu);
+    if (gpu_unconfirmed) {
+        g_vk_shared.gpu_unconfirmed_leak = 1;
+    }
     if (g_vk_shared.refs > 0) {
         g_vk_shared.refs--;
     }
@@ -1086,6 +1314,119 @@ static void hyd_vk_shared_release(void) {
     }
     pthread_mutex_unlock(&g_vk_shared.mu);
 }
+
+static void hyd_vk_shared_release(void) {
+    hyd_vk_shared_release_status(0);
+}
+
+#ifdef HYD_TEST_VK_SHARED
+static uint32_t g_test_shared_wait_idle_calls = 0u;
+static uint32_t g_test_shared_destroy_dev_calls = 0u;
+static uint32_t g_test_shared_destroy_inst_calls = 0u;
+static VkResult g_test_shared_wait_idle_rc = VK_SUCCESS;
+
+static VKAPI_ATTR VkResult VKAPI_CALL hyd_test_shared_wait_idle(VkDevice d) {
+    (void)d;
+    g_test_shared_wait_idle_calls++;
+    return g_test_shared_wait_idle_rc;
+}
+
+static VKAPI_ATTR void VKAPI_CALL hyd_test_shared_destroy_dev(
+    VkDevice d, const VkAllocationCallbacks *a) {
+    (void)d;
+    (void)a;
+    g_test_shared_destroy_dev_calls++;
+}
+
+static VKAPI_ATTR void VKAPI_CALL hyd_test_shared_destroy_inst(
+    VkInstance inst, const VkAllocationCallbacks *a) {
+    (void)inst;
+    (void)a;
+    g_test_shared_destroy_inst_calls++;
+}
+
+int hyd_vk_shared_test_fault_teardown(void);
+int hyd_vk_shared_test_fault_teardown(void) {
+    /* Case 1: failed hyd_vkvid_close propagates gpu_unconfirmed=1 -> skips vkDestroyDevice/Instance
+     * even if vkDeviceWaitIdle would return VK_SUCCESS (child objects were retained). */
+    pthread_mutex_lock(&g_vk_shared.mu);
+    if (g_vk_shared.refs != 0 || g_vk_shared.valid != 0) {
+        pthread_mutex_unlock(&g_vk_shared.mu);
+        return -1;
+    }
+    g_test_shared_wait_idle_calls = 0u;
+    g_test_shared_destroy_dev_calls = 0u;
+    g_test_shared_destroy_inst_calls = 0u;
+    g_test_shared_wait_idle_rc = VK_SUCCESS;
+    g_vk_shared.valid = 1;
+    g_vk_shared.refs = 1;
+    g_vk_shared.gpu_unconfirmed_leak = 0;
+    g_vk_shared.dev = (VkDevice)(uintptr_t)0x1111u;
+    g_vk_shared.inst = (VkInstance)(uintptr_t)0x2222u;
+    g_vk_shared.dp.device_wait_idle = hyd_test_shared_wait_idle;
+    g_vk_shared.dp.destroy_device = hyd_test_shared_destroy_dev;
+    g_vk_shared.ip.destroy_instance = hyd_test_shared_destroy_inst;
+    pthread_mutex_unlock(&g_vk_shared.mu);
+
+    hyd_vk_shared_release_status(1);
+    if (g_test_shared_destroy_dev_calls != 0u ||
+        g_test_shared_destroy_inst_calls != 0u ||
+        g_vk_shared.valid != 0 ||
+        g_vk_shared.dev != VK_NULL_HANDLE) {
+        return -2;
+    }
+
+    /* Case 2: normal release where vkDeviceWaitIdle returns VK_ERROR_OUT_OF_HOST_MEMORY ->
+     * skips vkDestroyDevice and vkDestroyInstance. */
+    pthread_mutex_lock(&g_vk_shared.mu);
+    g_test_shared_wait_idle_calls = 0u;
+    g_test_shared_destroy_dev_calls = 0u;
+    g_test_shared_destroy_inst_calls = 0u;
+    g_test_shared_wait_idle_rc = VK_ERROR_OUT_OF_HOST_MEMORY;
+    g_vk_shared.valid = 1;
+    g_vk_shared.refs = 1;
+    g_vk_shared.gpu_unconfirmed_leak = 0;
+    g_vk_shared.dev = (VkDevice)(uintptr_t)0x3333u;
+    g_vk_shared.inst = (VkInstance)(uintptr_t)0x4444u;
+    g_vk_shared.dp.device_wait_idle = hyd_test_shared_wait_idle;
+    g_vk_shared.dp.destroy_device = hyd_test_shared_destroy_dev;
+    g_vk_shared.ip.destroy_instance = hyd_test_shared_destroy_inst;
+    pthread_mutex_unlock(&g_vk_shared.mu);
+
+    hyd_vk_shared_release();
+    if (g_test_shared_wait_idle_calls != 1u ||
+        g_test_shared_destroy_dev_calls != 0u ||
+        g_test_shared_destroy_inst_calls != 0u ||
+        g_vk_shared.valid != 0) {
+        return -3;
+    }
+
+    /* Case 3: healthy release with VK_SUCCESS destroys device and instance cleanly. */
+    pthread_mutex_lock(&g_vk_shared.mu);
+    g_test_shared_wait_idle_calls = 0u;
+    g_test_shared_destroy_dev_calls = 0u;
+    g_test_shared_destroy_inst_calls = 0u;
+    g_test_shared_wait_idle_rc = VK_SUCCESS;
+    g_vk_shared.valid = 1;
+    g_vk_shared.refs = 1;
+    g_vk_shared.gpu_unconfirmed_leak = 0;
+    g_vk_shared.dev = (VkDevice)(uintptr_t)0x5555u;
+    g_vk_shared.inst = (VkInstance)(uintptr_t)0x6666u;
+    g_vk_shared.dp.device_wait_idle = hyd_test_shared_wait_idle;
+    g_vk_shared.dp.destroy_device = hyd_test_shared_destroy_dev;
+    g_vk_shared.ip.destroy_instance = hyd_test_shared_destroy_inst;
+    pthread_mutex_unlock(&g_vk_shared.mu);
+
+    hyd_vk_shared_release();
+    if (g_test_shared_wait_idle_calls != 1u ||
+        g_test_shared_destroy_dev_calls != 1u ||
+        g_test_shared_destroy_inst_calls != 1u ||
+        g_vk_shared.valid != 0) {
+        return -4;
+    }
+    return 0;
+}
+#endif
 
 #if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(59, 34, 100)
 static void hyd_vk_avdev_free(AVHWDeviceContext *ctx) {
@@ -1338,6 +1679,14 @@ typedef struct HydVideoDecoder {
     uint32_t bgra_h;
     uint32_t bgra_stride;
 
+#if defined(__linux__)
+    HydVkVidDecoder *vk_direct;
+    uint8_t *direct_nv12_buf;
+    size_t direct_nv12_cap;
+    int direct_nv12_dirty;
+    HydVkVidFrameInfo direct_info;
+#endif
+
     uint64_t frame_index;
 } HydVideoDecoder;
 
@@ -1574,40 +1923,72 @@ static int hyd_vdec_try_open_sw(HydVideoDecoder *dec) {
     return 1;
 }
 
-uint64_t hyd_vdec_open(
-    uint32_t codec_id,
-    uint32_t requested_hwdec,
-    uint32_t *out_active_backend) {
-    if (out_active_backend != NULL) {
-        *out_active_backend = HYD_DEC_NONE;
-    }
-    if (hyd_codec_hw_name(codec_id) == NULL) {
+#if defined(__linux__)
+static int hyd_vdec_try_open_direct_vk(HydVideoDecoder *dec) {
+    if (dec->codec_id != HYD_CODEC_H264 && dec->codec_id != HYD_CODEC_H265) {
         return 0;
     }
+    if (!hyd_vk_shared_acquire(1, 0)) {
+        return 0;
+    }
+    HydVkVidHost host;
+    memset(&host, 0, sizeof(host));
+    host.inst = g_vk_shared.inst;
+    host.phys = g_vk_shared.phys;
+    host.dev = g_vk_shared.dev;
+    host.mem_props = g_vk_shared.mem_props;
+    host.get_instance_proc_addr = g_vk.get_instance_proc_addr;
+    host.get_device_proc_addr = g_vk_shared.ip.get_device_proc_addr;
+    host.video_family = g_vk_shared.video_family;
+    host.gfx_family = g_vk_shared.gfx_family;
+    host.video_queue = g_vk_shared.video_queue;
+    host.gfx_queue = g_vk_shared.gfx_queue;
+    host.lock_q = hyd_vk_shared_lock_q;
+    host.unlock_q = hyd_vk_shared_unlock_q;
+    host.video_caps = g_vk_shared.video_caps;
+    host.has_vmaint1 = (g_vk_shared.has_vmaint1 && g_vk_shared.vmaint1.videoMaintenance1) ? 1 : 0;
+
+    HydVkVidDecoder *vkd = hyd_vkvid_open(dec->codec_id, &host);
+    if (vkd == NULL) {
+        hyd_vk_shared_release();
+        return 0;
+    }
+    dec->vk_direct = vkd;
+    dec->active_backend = HYD_DEC_VULKAN_VIDEO;
+    dec->hw_direct_vk = 1;
+    dec->uses_shared_vk = 1;
+    return 1;
+}
+
+static void hyd_vdec_close_direct_vk(HydVideoDecoder *dec) {
+    if (dec->vk_direct != NULL) {
+        int close_rc = hyd_vkvid_close(dec->vk_direct);
+        dec->vk_direct = NULL;
+        if (dec->uses_shared_vk) {
+            hyd_vk_shared_release_status(close_rc != HYD_VKVID_OK);
+            dec->uses_shared_vk = 0;
+        }
+        dec->hw_direct_vk = 0;
+    }
+    dec->direct_nv12_dirty = 0;
+}
+#endif
+
+static int hyd_vdec_open_ffmpeg(HydVideoDecoder *dec) {
     if (!hyd_av_load()) {
         return 0;
     }
-
-    HydVideoDecoder *dec = (HydVideoDecoder *)calloc(1, sizeof(*dec));
-    if (dec == NULL) {
-        return 0;
-    }
-    dec->codec_id = codec_id;
-    dec->requested_hwdec = requested_hwdec;
-    dec->hw_pix_fmt = AV_PIX_FMT_NONE;
-
-    dec->pkt = g_av.av_packet_alloc();
-    dec->hw_frame = g_av.av_frame_alloc();
-    dec->tmp_frame = g_av.av_frame_alloc();
-    dec->sw_frame = g_av.av_frame_alloc();
+    if (dec->pkt == NULL) dec->pkt = g_av.av_packet_alloc();
+    if (dec->hw_frame == NULL) dec->hw_frame = g_av.av_frame_alloc();
+    if (dec->tmp_frame == NULL) dec->tmp_frame = g_av.av_frame_alloc();
+    if (dec->sw_frame == NULL) dec->sw_frame = g_av.av_frame_alloc();
     if (!dec->pkt || !dec->hw_frame || !dec->tmp_frame || !dec->sw_frame) {
-        hyd_vdec_close((uint64_t)(uintptr_t)dec);
         return 0;
     }
 
     int opened = 0;
 #if defined(__linux__)
-    if (requested_hwdec == 0 || requested_hwdec == 1) {
+    if (dec->requested_hwdec == 0 || dec->requested_hwdec == 1) {
         if (!opened) {
             opened = hyd_vdec_try_open_hw(dec, AV_HWDEVICE_TYPE_VULKAN, HYD_DEC_VULKAN_VIDEO);
         }
@@ -1617,7 +1998,7 @@ uint64_t hyd_vdec_open(
         if (!opened) {
             opened = hyd_vdec_try_open_sw(dec);
         }
-    } else if (requested_hwdec == 2) {
+    } else if (dec->requested_hwdec == 2) {
         opened = hyd_vdec_try_open_hw(dec, AV_HWDEVICE_TYPE_VAAPI, HYD_DEC_VAAPI);
         if (!opened) {
             opened = hyd_vdec_try_open_sw(dec);
@@ -1626,7 +2007,7 @@ uint64_t hyd_vdec_open(
         opened = hyd_vdec_try_open_sw(dec);
     }
 #elif defined(__APPLE__)
-    if (requested_hwdec == 0 || requested_hwdec == HYD_DEC_VIDEOTOOLBOX) {
+    if (dec->requested_hwdec == 0 || dec->requested_hwdec == HYD_DEC_VIDEOTOOLBOX) {
         opened = hyd_vdec_try_open_hw(dec, AV_HWDEVICE_TYPE_VIDEOTOOLBOX, HYD_DEC_VIDEOTOOLBOX);
         if (!opened) {
             opened = hyd_vdec_try_open_sw(dec);
@@ -1638,8 +2019,41 @@ uint64_t hyd_vdec_open(
     (void)hyd_vdec_try_open_hw;
     opened = hyd_vdec_try_open_sw(dec);
 #endif
+    return opened;
+}
 
-    if (!opened) {
+uint64_t hyd_vdec_open(
+    uint32_t codec_id,
+    uint32_t requested_hwdec,
+    uint32_t *out_active_backend) {
+    if (out_active_backend != NULL) {
+        *out_active_backend = HYD_DEC_NONE;
+    }
+    if (hyd_codec_hw_name(codec_id) == NULL) {
+        return 0;
+    }
+
+    HydVideoDecoder *dec = (HydVideoDecoder *)calloc(1, sizeof(*dec));
+    if (dec == NULL) {
+        return 0;
+    }
+    dec->codec_id = codec_id;
+    dec->requested_hwdec = requested_hwdec;
+    dec->hw_pix_fmt = AV_PIX_FMT_NONE;
+
+#if defined(__linux__)
+    if ((codec_id == HYD_CODEC_H264 || codec_id == HYD_CODEC_H265) &&
+        (requested_hwdec == 0 || requested_hwdec == 1)) {
+        if (hyd_vdec_try_open_direct_vk(dec)) {
+            if (out_active_backend != NULL) {
+                *out_active_backend = dec->active_backend;
+            }
+            return (uint64_t)(uintptr_t)dec;
+        }
+    }
+#endif
+
+    if (!hyd_vdec_open_ffmpeg(dec)) {
         hyd_vdec_close((uint64_t)(uintptr_t)dec);
         return 0;
     }
@@ -1816,7 +2230,7 @@ int32_t hyd_vdec_decode_packet(
     int32_t is_config,
     HydFrameMetrics *out_metrics) {
     HydVideoDecoder *dec = (HydVideoDecoder *)(uintptr_t)handle;
-    if (dec == NULL || dec->ctx == NULL) {
+    if (dec == NULL) {
         return -1;
     }
     if (data == NULL && len > 0) {
@@ -1838,6 +2252,66 @@ int32_t hyd_vdec_decode_packet(
             memcpy(dec->config_buf, data, len);
             dec->config_len = len;
         }
+    }
+
+#if defined(__linux__)
+    if (dec->vk_direct != NULL) {
+        uint64_t t0 = hyd_now_us();
+        HydVkVidFrameInfo info;
+        memset(&info, 0, sizeof(info));
+        int drc = hyd_vkvid_decode_packet(dec->vk_direct, data, len, pts_us, is_config, &info);
+        if (drc == HYD_VKVID_FRAME) {
+            dec->direct_info = info;
+            dec->has_frame = 1;
+            dec->has_decoded_any = 1;
+            dec->direct_nv12_dirty = 1;
+            dec->bgra_dirty = 1;
+            dec->frame_index = info.frame_index;
+            uint64_t t1 = hyd_now_us();
+            if (out_metrics != NULL) {
+                memset(out_metrics, 0, sizeof(*out_metrics));
+                out_metrics->width = info.disp_w;
+                out_metrics->height = info.disp_h;
+                out_metrics->dec_backend = dec->active_backend;
+                out_metrics->decode_us = t1 >= t0 ? (t1 - t0) : 0;
+                out_metrics->frame_index = dec->frame_index;
+            }
+            return 1;
+        }
+        if (drc == HYD_VKVID_OK) {
+            uint64_t t1 = hyd_now_us();
+            if (out_metrics != NULL) {
+                memset(out_metrics, 0, sizeof(*out_metrics));
+                if (dec->has_frame) {
+                    out_metrics->width = dec->direct_info.disp_w;
+                    out_metrics->height = dec->direct_info.disp_h;
+                }
+                out_metrics->dec_backend = dec->active_backend;
+                out_metrics->decode_us = t1 >= t0 ? (t1 - t0) : 0;
+                out_metrics->frame_index = dec->frame_index;
+            }
+            return 0;
+        }
+        if (!dec->has_decoded_any) {
+            /* Seamless fallback to FFmpeg before any frame has been output. */
+            hyd_vdec_close_direct_vk(dec);
+            dec->has_frame = 0;
+            dec->direct_nv12_dirty = 0;
+            if (!hyd_vdec_open_ffmpeg(dec)) {
+                return -1;
+            }
+            if (!is_config && dec->config_len > 0) {
+                int cfg_got = 0;
+                (void)hyd_vdec_send_and_drain(dec, dec->config_buf, dec->config_len, 0, &cfg_got);
+            }
+        } else {
+            return drc;
+        }
+    }
+#endif
+
+    if (dec->ctx == NULL) {
+        return -1;
     }
 
     uint64_t t0 = hyd_now_us();
@@ -2492,6 +2966,82 @@ static int hyd_convert_frame_to_bgra(
     return hyd_convert_frame_to_bgra_impl(f, dst, dst_stride, 1);
 }
 
+#if defined(__linux__)
+static int hyd_convert_nv12_planes_to_bgra(
+    const uint8_t *yp,
+    int y_stride,
+    const uint8_t *uvp,
+    int uv_stride,
+    uint8_t *dst,
+    uint32_t dst_stride,
+    int w,
+    int h,
+    int full_range,
+    int bt709) {
+    if (!yp || !uvp || !dst || w <= 0 || h <= 0 || y_stride < 0 || uv_stride < 0) {
+        return -1;
+    }
+    int32_t y_off, cy, crv, cgu, cgv, cbu;
+    hyd_yuv_coeffs(full_range, bt709, &y_off, &cy, &crv, &cgu, &cgv, &cbu);
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+    if (hyd_cpu_has_avx2()) {
+        hyd_convert_nv12_to_bgra_avx2(
+            yp, y_stride, uvp, uv_stride,
+            dst, dst_stride, w, h, y_off, cy, crv, cgu, cgv, cbu);
+        return 0;
+    }
+#elif defined(__aarch64__)
+    hyd_convert_nv12_to_bgra_neon(
+        yp, y_stride, uvp, uv_stride,
+        dst, dst_stride, w, h, y_off, cy, crv, cgu, cgv, cbu);
+    return 0;
+#endif
+    for (int y = 0; y < h; y++) {
+        const uint8_t *y_row = yp + (size_t)y * (size_t)y_stride;
+        const uint8_t *uv_row = uvp + (size_t)(y >> 1) * (size_t)uv_stride;
+        uint8_t *d = dst + (size_t)y * (size_t)dst_stride;
+        hyd_convert_nv12_row_scalar(y_row, uv_row, d, 0, w, y_off, cy, crv, cgu, cgv, cbu);
+    }
+    return 0;
+}
+
+static int hyd_vdec_ensure_direct_nv12(HydVideoDecoder *dec) {
+    if (dec == NULL || dec->vk_direct == NULL || !dec->has_frame) {
+        return -1;
+    }
+    if (!dec->direct_nv12_dirty && dec->direct_nv12_buf != NULL) {
+        return 0;
+    }
+    uint32_t w = dec->direct_info.disp_w;
+    uint32_t h = dec->direct_info.disp_h;
+    if (w == 0 || h == 0 || w > HYD_MAX_DIM || h > HYD_MAX_DIM) {
+        return -1;
+    }
+    uint32_t cw = (w + 1u) / 2u;
+    uint32_t ch = (h + 1u) / 2u;
+    size_t y_bytes = (size_t)w * (size_t)h;
+    size_t uv_bytes = (size_t)cw * 2u * (size_t)ch;
+    if (y_bytes > SIZE_MAX - uv_bytes) {
+        return -1;
+    }
+    size_t need = y_bytes + uv_bytes;
+    if (need > dec->direct_nv12_cap) {
+        uint8_t *nb = (uint8_t *)realloc(dec->direct_nv12_buf, need);
+        if (nb == NULL) {
+            return -1;
+        }
+        dec->direct_nv12_buf = nb;
+        dec->direct_nv12_cap = need;
+    }
+    if (hyd_vkvid_readback_nv12(dec->vk_direct, dec->direct_nv12_buf, dec->direct_nv12_cap,
+                                &dec->direct_info) != HYD_VKVID_OK) {
+        return -1;
+    }
+    dec->direct_nv12_dirty = 0;
+    return 0;
+}
+#endif
+
 static int32_t hyd_vdec_simd_check_case(
     enum AVPixelFormat fmt,
     enum AVColorSpace csp,
@@ -2700,7 +3250,35 @@ int32_t hyd_vdec_get_raw_frame(
     }
     memset(out_frame, 0, sizeof(*out_frame));
     HydVideoDecoder *dec = (HydVideoDecoder *)(uintptr_t)handle;
-    if (dec == NULL || !dec->has_frame || dec->latest_frame == NULL) {
+    if (dec == NULL || !dec->has_frame) {
+        return -1;
+    }
+#if defined(__linux__)
+    if (dec->vk_direct != NULL) {
+        uint32_t w = dec->direct_info.disp_w;
+        uint32_t h = dec->direct_info.disp_h;
+        if (w == 0 || h == 0 || w > HYD_MAX_DIM || h > HYD_MAX_DIM) {
+            return -1;
+        }
+        out_frame->width = w;
+        out_frame->height = h;
+        out_frame->full_range = dec->direct_info.full_range;
+        out_frame->bt709 = dec->direct_info.bt709;
+        out_frame->dec_backend = dec->active_backend;
+        out_frame->frame_index = dec->frame_index;
+        if (hyd_vdec_ensure_direct_nv12(dec) < 0) {
+            return -1;
+        }
+        uint32_t cw = (w + 1u) / 2u;
+        out_frame->kind = 1u;
+        out_frame->planes[0] = dec->direct_nv12_buf;
+        out_frame->planes[1] = dec->direct_nv12_buf + (size_t)w * (size_t)h;
+        out_frame->linesize[0] = (int32_t)w;
+        out_frame->linesize[1] = (int32_t)(cw * 2u);
+        return 0;
+    }
+#endif
+    if (dec->latest_frame == NULL) {
         return -1;
     }
     const AVFrame *f = dec->latest_frame;
@@ -2755,7 +3333,52 @@ int32_t hyd_vdec_get_bgra(
     uint32_t *out_h,
     uint32_t *out_stride) {
     HydVideoDecoder *dec = (HydVideoDecoder *)(uintptr_t)handle;
-    if (dec == NULL || !dec->has_frame || dec->latest_frame == NULL) {
+    if (dec == NULL || !dec->has_frame) {
+        return -1;
+    }
+#if defined(__linux__)
+    if (dec->vk_direct != NULL) {
+        if (hyd_vdec_ensure_direct_nv12(dec) < 0) {
+            return -1;
+        }
+        uint32_t w = dec->direct_info.disp_w;
+        uint32_t h = dec->direct_info.disp_h;
+        if (w == 0 || h == 0 || w > HYD_MAX_DIM || h > HYD_MAX_DIM) {
+            return -1;
+        }
+        uint32_t stride = w * 4u;
+        size_t need = (size_t)stride * (size_t)h;
+        if (need > dec->bgra_buf_cap) {
+            uint8_t *nb = (uint8_t *)realloc(dec->bgra_buf, need);
+            if (nb == NULL) {
+                return -1;
+            }
+            dec->bgra_buf = nb;
+            dec->bgra_buf_cap = need;
+            dec->bgra_dirty = 1;
+        }
+        if (dec->bgra_dirty || dec->bgra_w != w || dec->bgra_h != h) {
+            uint32_t cw = (w + 1u) / 2u;
+            const uint8_t *yp = dec->direct_nv12_buf;
+            const uint8_t *uvp = yp + (size_t)w * (size_t)h;
+            if (hyd_convert_nv12_planes_to_bgra(
+                    yp, (int)w, uvp, (int)(cw * 2u), dec->bgra_buf, stride,
+                    (int)w, (int)h, dec->direct_info.full_range, dec->direct_info.bt709) < 0) {
+                return -1;
+            }
+            dec->bgra_w = w;
+            dec->bgra_h = h;
+            dec->bgra_stride = stride;
+            dec->bgra_dirty = 0;
+        }
+        if (out_ptr != NULL) *out_ptr = dec->bgra_buf;
+        if (out_w != NULL) *out_w = dec->bgra_w;
+        if (out_h != NULL) *out_h = dec->bgra_h;
+        if (out_stride != NULL) *out_stride = dec->bgra_stride;
+        return 0;
+    }
+#endif
+    if (dec->latest_frame == NULL) {
         return -1;
     }
     const AVFrame *sw = hyd_vdec_ensure_sw_frame(dec);
@@ -2819,7 +3442,42 @@ int32_t hyd_dec_snapshot_rgba(
     if (dec == NULL) {
         return -EINVAL;
     }
-    if (!dec->has_frame || dec->latest_frame == NULL) {
+    if (!dec->has_frame) {
+        return -EAGAIN;
+    }
+#if defined(__linux__)
+    if (dec->vk_direct != NULL) {
+        uint32_t w = dec->direct_info.disp_w;
+        uint32_t h = dec->direct_info.disp_h;
+        if (w == 0 || h == 0 || w > HYD_MAX_DIM || h > HYD_MAX_DIM) {
+            return -EINVAL;
+        }
+        if (out_w != NULL) *out_w = w;
+        if (out_h != NULL) *out_h = h;
+        size_t row_bytes = (size_t)w * 4u;
+        if ((size_t)h > SIZE_MAX / row_bytes) {
+            return -EOVERFLOW;
+        }
+        size_t need = row_bytes * (size_t)h;
+        if (out_rgba == NULL || out_cap < need) {
+            return -ENOBUFS;
+        }
+        if (hyd_vdec_ensure_direct_nv12(dec) < 0) {
+            return -EIO;
+        }
+        uint32_t cw = (w + 1u) / 2u;
+        const uint8_t *yp = dec->direct_nv12_buf;
+        const uint8_t *uvp = yp + (size_t)w * (size_t)h;
+        if (hyd_convert_nv12_planes_to_bgra(
+                yp, (int)w, uvp, (int)(cw * 2u), out_rgba, (uint32_t)row_bytes,
+                (int)w, (int)h, dec->direct_info.full_range, dec->direct_info.bt709) < 0) {
+            return -ENOTSUP;
+        }
+        hyd_bgra_to_rgba_inplace(out_rgba, (size_t)w * (size_t)h);
+        return 0;
+    }
+#endif
+    if (dec->latest_frame == NULL) {
         return -EAGAIN;
     }
     const AVFrame *sw = hyd_vdec_ensure_sw_frame(dec);
@@ -2870,7 +3528,23 @@ int32_t hyd_dec_snapshot_rgba(
 
 int32_t hyd_vdec_reset(uint64_t handle) {
     HydVideoDecoder *dec = (HydVideoDecoder *)(uintptr_t)handle;
-    if (dec == NULL || dec->ctx == NULL) {
+    if (dec == NULL) {
+        return -1;
+    }
+#if defined(__linux__)
+    if (dec->vk_direct != NULL) {
+        if (hyd_vkvid_reset(dec->vk_direct) != HYD_VKVID_OK) {
+            return -1;
+        }
+        dec->has_frame = 0;
+        dec->has_decoded_any = 0;
+        dec->direct_nv12_dirty = 0;
+        dec->bgra_dirty = 1;
+        dec->config_len = 0;
+        return 0;
+    }
+#endif
+    if (dec->ctx == NULL) {
         return -1;
     }
     g_av.avcodec_flush_buffers(dec->ctx);
@@ -2891,6 +3565,12 @@ void hyd_vdec_close(uint64_t handle) {
     if (dec == NULL) {
         return;
     }
+#if defined(__linux__)
+    hyd_vdec_close_direct_vk(dec);
+    free(dec->direct_nv12_buf);
+    dec->direct_nv12_buf = NULL;
+    dec->direct_nv12_cap = 0;
+#endif
     hyd_vdec_close_ctx(dec);
     if (g_av.ok) {
         if (dec->pkt != NULL) g_av.av_packet_free(&dec->pkt);
@@ -3364,6 +4044,14 @@ typedef struct HydWaylandWin {
     struct xkb_context *xkb_ctx;
     struct xkb_keymap *xkb_keymap;
     struct xkb_state *xkb_state;
+    char *xkb_raw_keymap;
+    size_t xkb_raw_len;
+    int xkb_dirty;
+    int xkb_mods_valid;
+    uint32_t xkb_mods_depressed;
+    uint32_t xkb_mods_latched;
+    uint32_t xkb_mods_locked;
+    uint32_t xkb_mods_group;
     uint32_t mod_bits_keys;
     uint32_t repeat_rate;
     uint32_t repeat_delay;
@@ -3632,8 +4320,58 @@ static void hyd_rotate_bgra(
     }
 }
 
-static uint32_t hyd_current_mods(const HydWaylandWin *w) {
+static void hyd_wl_ensure_xkb(HydWaylandWin *w) {
+    if (!w->xkb_dirty) {
+        return;
+    }
+    w->xkb_dirty = 0;
+    if (w->xkb_raw_keymap == NULL || w->xkb_raw_len == 0u) {
+        return;
+    }
+    if (w->xkb_ctx == NULL) {
+        w->xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    }
+    if (w->xkb_ctx == NULL) {
+        free(w->xkb_raw_keymap);
+        w->xkb_raw_keymap = NULL;
+        w->xkb_raw_len = 0u;
+        return;
+    }
+    struct xkb_keymap *km = xkb_keymap_new_from_buffer(
+        w->xkb_ctx, w->xkb_raw_keymap, w->xkb_raw_len,
+        XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    free(w->xkb_raw_keymap);
+    w->xkb_raw_keymap = NULL;
+    w->xkb_raw_len = 0u;
+    if (km == NULL) {
+        return;
+    }
+    struct xkb_state *st = xkb_state_new(km);
+    if (st == NULL) {
+        xkb_keymap_unref(km);
+        return;
+    }
+    if (w->xkb_state != NULL) xkb_state_unref(w->xkb_state);
+    if (w->xkb_keymap != NULL) xkb_keymap_unref(w->xkb_keymap);
+    w->xkb_keymap = km;
+    w->xkb_state = st;
+    if (w->xkb_mods_valid) {
+        xkb_state_update_mask(
+            w->xkb_state,
+            w->xkb_mods_depressed,
+            w->xkb_mods_latched,
+            w->xkb_mods_locked,
+            0, 0,
+            w->xkb_mods_group);
+    }
+}
+
+static uint32_t hyd_current_mods(HydWaylandWin *w) {
     uint32_t mods = w->mod_bits_keys;
+    if (w->xkb_dirty && w->xkb_mods_valid &&
+        (w->xkb_mods_locked != 0u || w->xkb_mods_depressed != 0u || w->xkb_mods_latched != 0u)) {
+        hyd_wl_ensure_xkb(w);
+    }
     if (w->xkb_state != NULL) {
         if (xkb_state_mod_name_is_active(w->xkb_state, XKB_MOD_NAME_CAPS, XKB_STATE_MODS_LOCKED) > 0) {
             mods |= HYD_HOST_MOD_CAPS;
@@ -4177,7 +4915,7 @@ static void on_kbd_keymap(
     uint32_t size) {
     (void)kbd;
     HydWaylandWin *w = (HydWaylandWin *)data;
-    if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 || size <= 1u || w->xkb_ctx == NULL) {
+    if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 || size <= 1u || size > (1024u * 1024u)) {
         if (fd >= 0) close(fd);
         return;
     }
@@ -4187,21 +4925,24 @@ static void on_kbd_keymap(
         return;
     }
     size_t klen = (map[size - 1u] == '\0') ? (size_t)(size - 1u) : (size_t)size;
-    struct xkb_keymap *km = xkb_keymap_new_from_buffer(
-        w->xkb_ctx, map, klen, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    char *copy = (char *)malloc(klen + 1u);
+    if (copy != NULL) {
+        memcpy(copy, map, klen);
+        copy[klen] = '\0';
+        free(w->xkb_raw_keymap);
+        w->xkb_raw_keymap = copy;
+        w->xkb_raw_len = klen;
+        if (w->xkb_state != NULL) {
+            xkb_state_unref(w->xkb_state);
+            w->xkb_state = NULL;
+        }
+        if (w->xkb_keymap != NULL) {
+            xkb_keymap_unref(w->xkb_keymap);
+            w->xkb_keymap = NULL;
+        }
+        w->xkb_dirty = 1;
+    }
     munmap(map, size);
-    if (km == NULL) {
-        return;
-    }
-    struct xkb_state *st = xkb_state_new(km);
-    if (st == NULL) {
-        xkb_keymap_unref(km);
-        return;
-    }
-    if (w->xkb_state != NULL) xkb_state_unref(w->xkb_state);
-    if (w->xkb_keymap != NULL) xkb_keymap_unref(w->xkb_keymap);
-    w->xkb_keymap = km;
-    w->xkb_state = st;
 }
 
 static void on_kbd_enter(
@@ -4254,6 +4995,7 @@ static void on_kbd_key(
     w->last_input_serial = serial;
     int pressed = (state == WL_KEYBOARD_KEY_STATE_PRESSED);
     hyd_update_key_mod(w, key, pressed);
+    hyd_wl_ensure_xkb(w);
 
     uint32_t sym = 0;
     if (w->xkb_state != NULL) {
@@ -4302,6 +5044,11 @@ static void on_kbd_modifiers(
     (void)kbd;
     (void)serial;
     HydWaylandWin *w = (HydWaylandWin *)data;
+    w->xkb_mods_depressed = mods_depressed;
+    w->xkb_mods_latched = mods_latched;
+    w->xkb_mods_locked = mods_locked;
+    w->xkb_mods_group = group;
+    w->xkb_mods_valid = 1;
     if (w->xkb_state != NULL) {
         xkb_state_update_mask(
             w->xkb_state, mods_depressed, mods_latched, mods_locked, 0, 0, group);
@@ -5992,10 +6739,11 @@ static void hyd_vk_destroy_swapchain(HydWaylandWin *w) {
     }
 }
 
-static void hyd_vk_device_wait_idle(HydWaylandWin *w) {
+static VkResult hyd_vk_device_wait_idle(HydWaylandWin *w) {
     if (w->vk_dev == VK_NULL_HANDLE || w->vk_dp.device_wait_idle == NULL) {
-        return;
+        return VK_SUCCESS;
     }
+    VkResult rc = VK_SUCCESS;
     if (w->vk_uses_shared) {
         pthread_mutex_lock(&g_vk_shared.gfx_q_mu);
         int lock_video = (g_vk_shared.video_family != UINT32_MAX &&
@@ -6003,14 +6751,15 @@ static void hyd_vk_device_wait_idle(HydWaylandWin *w) {
         if (lock_video) {
             pthread_mutex_lock(&g_vk_shared.video_q_mu);
         }
-        w->vk_dp.device_wait_idle(w->vk_dev);
+        rc = w->vk_dp.device_wait_idle(w->vk_dev);
         if (lock_video) {
             pthread_mutex_unlock(&g_vk_shared.video_q_mu);
         }
         pthread_mutex_unlock(&g_vk_shared.gfx_q_mu);
     } else {
-        w->vk_dp.device_wait_idle(w->vk_dev);
+        rc = w->vk_dp.device_wait_idle(w->vk_dev);
     }
+    return rc;
 }
 
 static void hyd_vk_reset_fence_signaled(HydWaylandWin *w, uint32_t slot) {
@@ -6660,59 +7409,68 @@ cleanup:
 }
 
 static void hyd_vk_destroy(HydWaylandWin *w) {
+    int win_gpu_unconfirmed = 0;
     if (w->vk_dev != VK_NULL_HANDLE) {
-        hyd_vk_device_wait_idle(w);
-        for (uint32_t i = 0; i < HYD_VK_MAX_FRAMES; i++) {
-            if (w->vk_in_flight_frame[i] != NULL && g_av.ok) {
-                g_av.av_frame_free(&w->vk_in_flight_frame[i]);
-            }
-            hyd_vk_destroy_nv12_slot(w, i);
-            hyd_vk_destroy_upload_img(w, i);
-            hyd_vk_destroy_staging(w, i);
+        if (hyd_vk_device_wait_idle(w) != VK_SUCCESS) {
+            win_gpu_unconfirmed = 1;
         }
-        hyd_vk_destroy_swapchain(w);
-        hyd_vk_destroy_nv12_pipeline(w);
-        if (w->vk_pipe_cache != VK_NULL_HANDLE && w->vk_dp.destroy_pipeline_cache != NULL) {
-            w->vk_dp.destroy_pipeline_cache(w->vk_dev, w->vk_pipe_cache, NULL);
-            w->vk_pipe_cache = VK_NULL_HANDLE;
-        }
-        memset(&w->vk_pipe_cache_state, 0, sizeof(w->vk_pipe_cache_state));
-        for (uint32_t i = 0; i < HYD_VK_MAX_FRAMES; i++) {
-            if (w->vk_fences[i] != VK_NULL_HANDLE && w->vk_dp.destroy_fence != NULL) {
-                w->vk_dp.destroy_fence(w->vk_dev, w->vk_fences[i], NULL);
-                w->vk_fences[i] = VK_NULL_HANDLE;
+        if (!win_gpu_unconfirmed) {
+            for (uint32_t i = 0; i < HYD_VK_MAX_FRAMES; i++) {
+                if (w->vk_in_flight_frame[i] != NULL && g_av.ok) {
+                    g_av.av_frame_free(&w->vk_in_flight_frame[i]);
+                }
+                hyd_vk_destroy_nv12_slot(w, i);
+                hyd_vk_destroy_upload_img(w, i);
+                hyd_vk_destroy_staging(w, i);
             }
-            if (w->vk_img_avail[i] != VK_NULL_HANDLE && w->vk_dp.destroy_semaphore != NULL) {
-                w->vk_dp.destroy_semaphore(w->vk_dev, w->vk_img_avail[i], NULL);
-                w->vk_img_avail[i] = VK_NULL_HANDLE;
+            hyd_vk_destroy_swapchain(w);
+            hyd_vk_destroy_nv12_pipeline(w);
+            if (w->vk_pipe_cache != VK_NULL_HANDLE && w->vk_dp.destroy_pipeline_cache != NULL) {
+                w->vk_dp.destroy_pipeline_cache(w->vk_dev, w->vk_pipe_cache, NULL);
+                w->vk_pipe_cache = VK_NULL_HANDLE;
             }
-        }
-        if (w->vk_cmd_pool != VK_NULL_HANDLE && w->vk_dp.destroy_cmd_pool != NULL) {
-            w->vk_dp.destroy_cmd_pool(w->vk_dev, w->vk_cmd_pool, NULL);
-            w->vk_cmd_pool = VK_NULL_HANDLE;
-        }
-        if (!w->vk_uses_shared) {
-            PFN_vkDestroyDevice destroy_dev = w->vk_dp.destroy_device;
-            if (destroy_dev == NULL && w->vk_ip.get_device_proc_addr != NULL) {
-                destroy_dev = (PFN_vkDestroyDevice)w->vk_ip.get_device_proc_addr(
-                    w->vk_dev, "vkDestroyDevice");
+            memset(&w->vk_pipe_cache_state, 0, sizeof(w->vk_pipe_cache_state));
+            for (uint32_t i = 0; i < HYD_VK_MAX_FRAMES; i++) {
+                if (w->vk_fences[i] != VK_NULL_HANDLE && w->vk_dp.destroy_fence != NULL) {
+                    w->vk_dp.destroy_fence(w->vk_dev, w->vk_fences[i], NULL);
+                    w->vk_fences[i] = VK_NULL_HANDLE;
+                }
+                if (w->vk_img_avail[i] != VK_NULL_HANDLE && w->vk_dp.destroy_semaphore != NULL) {
+                    w->vk_dp.destroy_semaphore(w->vk_dev, w->vk_img_avail[i], NULL);
+                    w->vk_img_avail[i] = VK_NULL_HANDLE;
+                }
             }
-            if (destroy_dev != NULL) {
-                destroy_dev(w->vk_dev, NULL);
+            if (w->vk_cmd_pool != VK_NULL_HANDLE && w->vk_dp.destroy_cmd_pool != NULL) {
+                w->vk_dp.destroy_cmd_pool(w->vk_dev, w->vk_cmd_pool, NULL);
+                w->vk_cmd_pool = VK_NULL_HANDLE;
             }
+            if (!w->vk_uses_shared) {
+                PFN_vkDestroyDevice destroy_dev = w->vk_dp.destroy_device;
+                if (destroy_dev == NULL && w->vk_ip.get_device_proc_addr != NULL) {
+                    destroy_dev = (PFN_vkDestroyDevice)w->vk_ip.get_device_proc_addr(
+                        w->vk_dev, "vkDestroyDevice");
+                }
+                if (destroy_dev != NULL) {
+                    destroy_dev(w->vk_dev, NULL);
+                }
+            }
+        } else {
+            fprintf(stderr,
+                    "[hyd_vk_wl] warning: vkDeviceWaitIdle failed on window destroy; "
+                    "skipping destruction of in-flight Vulkan resources\n");
         }
         w->vk_dev = VK_NULL_HANDLE;
     }
-    if (w->vk_surface != VK_NULL_HANDLE && w->vk_inst != VK_NULL_HANDLE &&
+    if (!win_gpu_unconfirmed && w->vk_surface != VK_NULL_HANDLE && w->vk_inst != VK_NULL_HANDLE &&
         w->vk_ip.destroy_surface != NULL) {
         w->vk_ip.destroy_surface(w->vk_inst, w->vk_surface, NULL);
         w->vk_surface = VK_NULL_HANDLE;
     }
     if (w->vk_uses_shared) {
-        hyd_vk_shared_release();
+        hyd_vk_shared_release_status(win_gpu_unconfirmed);
         w->vk_uses_shared = 0;
         w->vk_inst = VK_NULL_HANDLE;
-    } else if (w->vk_inst != VK_NULL_HANDLE && w->vk_ip.destroy_instance != NULL) {
+    } else if (!win_gpu_unconfirmed && w->vk_inst != VK_NULL_HANDLE && w->vk_ip.destroy_instance != NULL) {
         w->vk_ip.destroy_instance(w->vk_inst, NULL);
         w->vk_inst = VK_NULL_HANDLE;
     }
@@ -7253,12 +8011,6 @@ static int hyd_vk_init_for_wayland_premap(HydWaylandWin *w) {
     if (!hyd_vk_load_global()) {
         return 0;
     }
-    int has_surface = 0;
-    int has_wl = 0;
-    hyd_vk_check_inst_surface_exts(&has_surface, &has_wl);
-    if (!has_surface || !has_wl) {
-        return 0;
-    }
 
     const char *inst_exts[2] = {
         VK_KHR_SURFACE_EXTENSION_NAME,
@@ -7625,7 +8377,294 @@ static int hyd_vk_ensure_nv12_slot(HydWaylandWin *w, uint32_t slot, uint32_t wid
 }
 
 /* Returns 1 if presented zero-copy, 0 to fall back to CPU staging, -1 on fatal error. */
+static int hyd_wl_present_vk_zerocopy_direct(HydWaylandWin *w, HydVideoDecoder *dec) {
+    if (!w->vk_nv12_ready || !w->vk_uses_shared || !dec->uses_shared_vk || w->vk_sc_count == 0) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < w->vk_sc_count; i++) {
+        if (w->vk_sc_fbs[i] == VK_NULL_HANDLE) {
+            return 0;
+        }
+    }
+    HydVkVidOutputImage vi;
+    if (hyd_vkvid_get_latest_image(dec->vk_direct, &vi) != HYD_VKVID_OK) {
+        return 0;
+    }
+    uint32_t ox = vi.crop_x & ~1u;
+    uint32_t oy = vi.crop_y & ~1u;
+    if (ox >= vi.coded_w || oy >= vi.coded_h) {
+        return 0;
+    }
+    uint32_t copy_w = vi.disp_w;
+    uint32_t copy_h = vi.disp_h;
+    if (ox + copy_w > vi.coded_w) copy_w = vi.coded_w - ox;
+    if (oy + copy_h > vi.coded_h) copy_h = vi.coded_h - oy;
+    copy_w &= ~1u;
+    copy_h &= ~1u;
+    if (copy_w == 0 || copy_h == 0 || copy_w > HYD_MAX_DIM || copy_h > HYD_MAX_DIM) {
+        return 0;
+    }
+
+    uint32_t slot = w->vk_frame_slot;
+    VkFence fence = w->vk_fences[slot];
+    if (w->vk_dp.wait_for_fences(w->vk_dev, 1, &fence, VK_TRUE, 1000000000ull) != VK_SUCCESS) {
+        return -1;
+    }
+    if (w->vk_in_flight_frame[slot] != NULL && g_av.ok) {
+        g_av.av_frame_unref(w->vk_in_flight_frame[slot]);
+    }
+    if (!hyd_vk_ensure_nv12_slot(w, slot, copy_w, copy_h)) {
+        return 0;
+    }
+
+    uint32_t img_idx = 0;
+    VkResult ar = w->vk_dp.acquire_next_image(
+        w->vk_dev, w->vk_swapchain, 1000000000ull, w->vk_img_avail[slot], VK_NULL_HANDLE, &img_idx);
+    if (ar == VK_ERROR_OUT_OF_DATE_KHR) {
+        hyd_vk_device_wait_idle(w);
+        if (!hyd_vk_create_swapchain(w)) {
+            w->vk_need_recreate = 1;
+            return -1;
+        }
+        int sc_ready = (w->vk_nv12_ready && w->vk_sc_count > 0);
+        for (uint32_t i = 0; sc_ready && i < w->vk_sc_count; i++) {
+            if (w->vk_sc_fbs[i] == VK_NULL_HANDLE) sc_ready = 0;
+        }
+        if (!sc_ready) {
+            return 0;
+        }
+        ar = w->vk_dp.acquire_next_image(
+            w->vk_dev, w->vk_swapchain, 1000000000ull, w->vk_img_avail[slot], VK_NULL_HANDLE, &img_idx);
+        if (ar == VK_ERROR_OUT_OF_DATE_KHR) {
+            w->vk_need_recreate = 1;
+            return 1;
+        }
+    }
+    if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) {
+        return -1;
+    }
+    if (ar == VK_SUBOPTIMAL_KHR) {
+        w->vk_need_recreate = 1;
+    }
+    if (img_idx >= w->vk_sc_count || w->vk_sc_fbs[img_idx] == VK_NULL_HANDLE) {
+        return -1;
+    }
+
+    VkCommandBuffer cb = w->vk_cmd[slot];
+    w->vk_dp.reset_cmd_buf(cb, 0);
+    VkCommandBufferBeginInfo bi = {0};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (w->vk_dp.begin_cmd_buf(cb, &bi) != VK_SUCCESS) {
+        return -1;
+    }
+
+    VkImageSubresourceRange color_range = {
+        .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+        .baseMipLevel = 0,
+        .levelCount = 1,
+        .baseArrayLayer = 0,
+        .layerCount = 1,
+    };
+
+    VkImageMemoryBarrier pre = {0};
+    pre.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    pre.srcAccessMask = 0;
+    pre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    pre.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    pre.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    pre.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    pre.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    pre.image = w->vk_nv12_img[slot];
+    pre.subresourceRange = color_range;
+    w->vk_dp.cmd_pipeline_barrier(
+        cb,
+        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0, 0, NULL, 0, NULL, 1, &pre);
+
+    VkImageCopy copies[2];
+    memset(copies, 0, sizeof(copies));
+    copies[0].srcSubresource.aspectMask = VK_IMAGE_ASPECT_PLANE_0_BIT;
+    copies[0].srcSubresource.baseArrayLayer = vi.array_layer;
+    copies[0].srcSubresource.layerCount = 1;
+    copies[0].srcOffset.x = (int32_t)ox;
+    copies[0].srcOffset.y = (int32_t)oy;
+    copies[0].dstSubresource.aspectMask = VK_IMAGE_ASPECT_PLANE_0_BIT;
+    copies[0].dstSubresource.layerCount = 1;
+    copies[0].extent.width = copy_w;
+    copies[0].extent.height = copy_h;
+    copies[0].extent.depth = 1;
+
+    copies[1].srcSubresource.aspectMask = VK_IMAGE_ASPECT_PLANE_1_BIT;
+    copies[1].srcSubresource.baseArrayLayer = vi.array_layer;
+    copies[1].srcSubresource.layerCount = 1;
+    copies[1].srcOffset.x = (int32_t)(ox / 2u);
+    copies[1].srcOffset.y = (int32_t)(oy / 2u);
+    copies[1].dstSubresource.aspectMask = VK_IMAGE_ASPECT_PLANE_1_BIT;
+    copies[1].dstSubresource.layerCount = 1;
+    copies[1].extent.width = copy_w / 2u;
+    copies[1].extent.height = copy_h / 2u;
+    copies[1].extent.depth = 1;
+
+    w->vk_dp.cmd_copy_image(
+        cb,
+        vi.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        w->vk_nv12_img[slot], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        2, copies);
+
+    VkImageMemoryBarrier to_sample = {0};
+    to_sample.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    to_sample.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    to_sample.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    to_sample.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    to_sample.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    to_sample.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_sample.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_sample.image = w->vk_nv12_img[slot];
+    to_sample.subresourceRange = color_range;
+    w->vk_dp.cmd_pipeline_barrier(
+        cb,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        0, 0, NULL, 0, NULL, 1, &to_sample);
+
+    VkClearValue clear = { .color = { { 0.0f, 0.0f, 0.0f, 1.0f } } };
+    VkRenderPassBeginInfo rpbi = {0};
+    rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rpbi.renderPass = w->vk_rp;
+    rpbi.framebuffer = w->vk_sc_fbs[img_idx];
+    rpbi.renderArea.extent = w->vk_sc_extent;
+    rpbi.clearValueCount = 1;
+    rpbi.pClearValues = &clear;
+    w->vk_dp.cmd_begin_render_pass(cb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+
+    int32_t dx = 0, dy = 0, dw = 0, dh = 0;
+    uint32_t is_swap = (w->orientation & 1u) != 0u;
+    uint32_t disp_w = is_swap ? copy_h : copy_w;
+    uint32_t disp_h = is_swap ? copy_w : copy_h;
+    hyd_compute_fit_rect(disp_w, disp_h, w->vk_sc_extent.width, w->vk_sc_extent.height, &dx, &dy, &dw, &dh);
+    VkViewport viewport = {
+        .x = (float)dx,
+        .y = (float)dy,
+        .width = (float)dw,
+        .height = (float)dh,
+        .minDepth = 0.0f,
+        .maxDepth = 1.0f,
+    };
+    VkRect2D scissor = {
+        .offset = { .x = dx, .y = dy },
+        .extent = { .width = (uint32_t)dw, .height = (uint32_t)dh },
+    };
+    w->vk_dp.cmd_set_viewport(cb, 0, 1, &viewport);
+    w->vk_dp.cmd_set_scissor(cb, 0, 1, &scissor);
+    w->vk_dp.cmd_bind_pipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, w->vk_nv12_pipe);
+    w->vk_dp.cmd_bind_desc_sets(
+        cb, VK_PIPELINE_BIND_POINT_GRAPHICS, w->vk_nv12_pl, 0, 1, &w->vk_nv12_ds[slot], 0, NULL);
+
+    int32_t y_off_i, cy_i, crv_i, cgu_i, cgv_i, cbu_i;
+    hyd_yuv_coeffs(vi.full_range, vi.bt709, &y_off_i, &cy_i, &crv_i, &cgu_i, &cgv_i, &cbu_i);
+    float m00 = 1.0f, m01 = 0.0f, m10 = 0.0f, m11 = 1.0f, oxf = 0.0f, oyf = 0.0f;
+    hyd_d4_params(w->orientation, &m00, &m01, &m10, &m11, &oxf, &oyf);
+    HydYuvPush push = {
+        .y_off = (float)y_off_i,
+        .cy = (float)cy_i,
+        .crv = (float)crv_i,
+        .cgu = (float)cgu_i,
+        .cgv = (float)cgv_i,
+        .cbu = (float)cbu_i,
+        .uv_sx = 1.0f,
+        .uv_sy = 1.0f,
+        .m00 = m00,
+        .m01 = m01,
+        .m10 = m10,
+        .m11 = m11,
+        .ox = oxf,
+        .oy = oyf,
+        .pad0 = 0.0f,
+        .pad1 = 0.0f,
+    };
+    w->vk_dp.cmd_push_constants(
+        cb, w->vk_nv12_pl,
+        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+        0, sizeof(push), &push);
+    w->vk_dp.cmd_draw(cb, 3, 1, 0, 0);
+    w->vk_dp.cmd_end_render_pass(cb);
+
+    if (w->vk_dp.end_cmd_buf(cb) != VK_SUCCESS) {
+        return -1;
+    }
+    if (w->vk_dp.reset_fences(w->vk_dev, 1, &fence) != VK_SUCCESS) {
+        return -1;
+    }
+
+    VkSemaphore wait_sems[2] = { w->vk_img_avail[slot], vi.wait_sem };
+    VkPipelineStageFlags wait_stages[2] = {
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+    };
+    uint64_t wait_vals[2] = { 0, vi.wait_val };
+    VkSemaphore sig_sems[2] = { w->vk_render_done[img_idx], vi.signal_sem };
+    uint64_t sig_vals[2] = { 0, vi.signal_val };
+
+    VkTimelineSemaphoreSubmitInfo tl_info = {0};
+    tl_info.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+    tl_info.waitSemaphoreValueCount = 2;
+    tl_info.pWaitSemaphoreValues = wait_vals;
+    tl_info.signalSemaphoreValueCount = 2;
+    tl_info.pSignalSemaphoreValues = sig_vals;
+
+    VkSubmitInfo si = {0};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.pNext = &tl_info;
+    si.waitSemaphoreCount = 2;
+    si.pWaitSemaphores = wait_sems;
+    si.pWaitDstStageMask = wait_stages;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cb;
+    si.signalSemaphoreCount = 2;
+    si.pSignalSemaphores = sig_sems;
+
+    hyd_vk_shared_lock_q(w->vk_gfx_family);
+    VkResult sr = w->vk_dp.queue_submit(w->vk_queue, 1, &si, fence);
+    if (sr == VK_SUCCESS) {
+        hyd_vkvid_commit_present_signal(dec->vk_direct, vi.out_slot, vi.signal_val);
+    }
+    if (sr != VK_SUCCESS) {
+        hyd_vk_shared_unlock_q(w->vk_gfx_family);
+        hyd_vk_reset_fence_signaled(w, slot);
+        return -1;
+    }
+
+    VkPresentInfoKHR pi = {0};
+    pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+    pi.waitSemaphoreCount = 1;
+    pi.pWaitSemaphores = &w->vk_render_done[img_idx];
+    pi.swapchainCount = 1;
+    pi.pSwapchains = &w->vk_swapchain;
+    pi.pImageIndices = &img_idx;
+    VkResult pr = w->vk_dp.queue_present(w->vk_queue, &pi);
+    hyd_vk_shared_unlock_q(w->vk_gfx_family);
+
+    if (pr == VK_ERROR_OUT_OF_DATE_KHR) {
+        hyd_vk_device_wait_idle(w);
+        if (!hyd_vk_create_swapchain(w)) {
+            w->vk_need_recreate = 1;
+        }
+    } else if (pr == VK_SUBOPTIMAL_KHR) {
+        w->vk_need_recreate = 1;
+    } else if (pr != VK_SUCCESS) {
+        return -1;
+    }
+
+    w->vk_frame_slot = (slot + 1u) % HYD_VK_MAX_FRAMES;
+    return 1;
+}
+
 static int hyd_wl_present_vk_zerocopy(HydWaylandWin *w, HydVideoDecoder *dec) {
+    if (dec->vk_direct != NULL) {
+        return hyd_wl_present_vk_zerocopy_direct(w, dec);
+    }
     AVFrame *f = dec->hw_frame;
     if (!w->vk_nv12_ready || !w->vk_uses_shared || !dec->uses_shared_vk ||
         f == NULL || f->format != AV_PIX_FMT_VULKAN || f->hw_frames_ctx == NULL) {
@@ -8012,18 +9051,31 @@ static int hyd_wl_present_vk(HydWaylandWin *w, HydVideoDecoder *dec) {
         }
     }
 
-    const AVFrame *sw = hyd_vdec_ensure_sw_frame(dec);
-    if (sw == NULL) {
-        return -1;
+    uint32_t fw = 0, fh = 0;
+    const AVFrame *sw = NULL;
+    if (dec->vk_direct != NULL) {
+        if (hyd_vdec_ensure_direct_nv12(dec) < 0) {
+            return -1;
+        }
+        fw = dec->direct_info.disp_w;
+        fh = dec->direct_info.disp_h;
+        if (fw == 0 || fh == 0 || fw > HYD_MAX_DIM || fh > HYD_MAX_DIM) {
+            return -1;
+        }
+    } else {
+        sw = hyd_vdec_ensure_sw_frame(dec);
+        if (sw == NULL) {
+            return -1;
+        }
+        int frame_w = sw->width;
+        int frame_h = sw->height;
+        if (frame_w <= 0 || frame_h <= 0 ||
+            (uint32_t)frame_w > HYD_MAX_DIM || (uint32_t)frame_h > HYD_MAX_DIM) {
+            return -1;
+        }
+        fw = (uint32_t)frame_w;
+        fh = (uint32_t)frame_h;
     }
-    int frame_w = sw->width;
-    int frame_h = sw->height;
-    if (frame_w <= 0 || frame_h <= 0 ||
-        (uint32_t)frame_w > HYD_MAX_DIM || (uint32_t)frame_h > HYD_MAX_DIM) {
-        return -1;
-    }
-    uint32_t fw = (uint32_t)frame_w;
-    uint32_t fh = (uint32_t)frame_h;
     uint32_t fstride = fw * 4u;
     size_t fbytes = (size_t)fstride * (size_t)fh;
     uint32_t orient = w->orientation;
@@ -8046,7 +9098,14 @@ static int hyd_wl_present_vk(HydWaylandWin *w, HydVideoDecoder *dec) {
         return -1;
     }
     if (orient == 0u) {
-        if (hyd_convert_frame_to_bgra(sw, (uint8_t *)w->vk_staging_map[slot], fstride) < 0) {
+        int crc = (dec->vk_direct != NULL)
+            ? hyd_convert_nv12_planes_to_bgra(
+                dec->direct_nv12_buf, (int)fw,
+                dec->direct_nv12_buf + (size_t)fw * (size_t)fh, (int)(((fw + 1u) / 2u) * 2u),
+                (uint8_t *)w->vk_staging_map[slot], fstride, (int)fw, (int)fh,
+                dec->direct_info.full_range, dec->direct_info.bt709)
+            : hyd_convert_frame_to_bgra(sw, (uint8_t *)w->vk_staging_map[slot], fstride);
+        if (crc < 0) {
             return -1;
         }
     } else {
@@ -8058,7 +9117,14 @@ static int hyd_wl_present_vk(HydWaylandWin *w, HydVideoDecoder *dec) {
             w->rot_scratch = nb;
             w->rot_scratch_cap = fbytes;
         }
-        if (hyd_convert_frame_to_bgra(sw, w->rot_scratch, fstride) < 0) {
+        int crc = (dec->vk_direct != NULL)
+            ? hyd_convert_nv12_planes_to_bgra(
+                dec->direct_nv12_buf, (int)fw,
+                dec->direct_nv12_buf + (size_t)fw * (size_t)fh, (int)(((fw + 1u) / 2u) * 2u),
+                w->rot_scratch, fstride, (int)fw, (int)fh,
+                dec->direct_info.full_range, dec->direct_info.bt709)
+            : hyd_convert_frame_to_bgra(sw, w->rot_scratch, fstride);
+        if (crc < 0) {
             return -1;
         }
         hyd_rotate_bgra(w->rot_scratch, fw, fh, fstride, orient,
@@ -8359,8 +9425,6 @@ uint64_t hyd_wl_prepare_ex(
     w->borderless = borderless ? 1 : 0;
     w->decor_mode = HYD_DECOR_NONE;
     w->mapped = 0;
-
-    w->xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
 
     w->display = wl_display_connect(NULL);
     if (w->display == NULL) {
@@ -8956,7 +10020,8 @@ int32_t hyd_wl_present_decoder_frame(
     HydFrameMetrics *out_metrics) {
     HydWaylandWin *w = (HydWaylandWin *)(uintptr_t)handle;
     HydVideoDecoder *dec = (HydVideoDecoder *)(uintptr_t)vdec_handle;
-    if (w == NULL || !w->mapped || dec == NULL || !dec->has_frame || dec->latest_frame == NULL) {
+    if (w == NULL || !w->mapped || dec == NULL || !dec->has_frame ||
+        (dec->vk_direct == NULL && dec->latest_frame == NULL)) {
         return -1;
     }
 
@@ -8975,8 +10040,13 @@ int32_t hyd_wl_present_decoder_frame(
     uint64_t t1 = hyd_now_us();
 
     if (out_metrics != NULL) {
-        out_metrics->width = (uint32_t)(dec->latest_frame->width > 0 ? dec->latest_frame->width : 0);
-        out_metrics->height = (uint32_t)(dec->latest_frame->height > 0 ? dec->latest_frame->height : 0);
+        if (dec->vk_direct != NULL) {
+            out_metrics->width = dec->direct_info.disp_w;
+            out_metrics->height = dec->direct_info.disp_h;
+        } else {
+            out_metrics->width = (uint32_t)(dec->latest_frame->width > 0 ? dec->latest_frame->width : 0);
+            out_metrics->height = (uint32_t)(dec->latest_frame->height > 0 ? dec->latest_frame->height : 0);
+        }
         out_metrics->dec_backend = dec->active_backend;
         out_metrics->present_backend = w->present_backend;
         out_metrics->upload_present_us = t1 >= t0 ? (t1 - t0) : 0;
@@ -9461,6 +10531,9 @@ void hyd_wl_close(uint64_t handle) {
     if (w->registry != NULL) wl_registry_destroy(w->registry);
     if (w->display != NULL) wl_display_disconnect(w->display);
 
+    free(w->xkb_raw_keymap);
+    w->xkb_raw_keymap = NULL;
+    w->xkb_raw_len = 0u;
     if (w->xkb_state != NULL) xkb_state_unref(w->xkb_state);
     if (w->xkb_keymap != NULL) xkb_keymap_unref(w->xkb_keymap);
     if (w->xkb_ctx != NULL) xkb_context_unref(w->xkb_ctx);
@@ -9484,6 +10557,22 @@ int32_t hyd_wl_self_test_suspended(void) {
         hyd_wl_select_xdg_wm_base_version(6u) != 6u ||
         hyd_wl_select_xdg_wm_base_version(7u) != 6u) {
         return -1;
+    }
+    return 0;
+}
+
+void hyd_vk_prepare_loader_env(void) {
+}
+
+int32_t hyd_vk_build_driver_select(
+    const uint32_t *vendors,
+    size_t count,
+    char *out,
+    size_t out_cap) {
+    (void)vendors;
+    (void)count;
+    if (out != NULL && out_cap > 0u) {
+        out[0] = '\0';
     }
     return 0;
 }

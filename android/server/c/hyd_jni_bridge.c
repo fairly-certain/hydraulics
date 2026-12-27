@@ -565,6 +565,11 @@ static jint jni_venc_run_loop(
     return rc;
 }
 
+static void jni_venc_detach(JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    hyd_srv_venc_detach((uint64_t)handle);
+}
+
 static void jni_venc_stop(JNIEnv *env, jclass cls, jlong handle) {
     (void)env; (void)cls;
     hyd_srv_venc_stop((uint64_t)handle);
@@ -1797,6 +1802,7 @@ static const JNINativeMethod k_native_methods[] = {
     { "nativeWritePacketDirect",    "(ILjava/nio/ByteBuffer;IIJZZZ)I",                                (void *)jni_write_packet_direct },
     { "nativeVencOpen",             "(IIIIFIJLjava/lang/String;Ljava/lang/String;[Ljava/lang/Object;)J", (void *)jni_venc_open },
     { "nativeVencRunLoop",          "(JIIZZIIZ[I)I",                                                  (void *)jni_venc_run_loop },
+    { "nativeVencDetach",           "(J)V",                                                           (void *)jni_venc_detach },
     { "nativeVencStop",             "(J)V",                                                           (void *)jni_venc_stop },
     { "nativeVencClose",            "(J)V",                                                           (void *)jni_venc_close },
     { "nativeVencRunLoopHyd1",      "(JJIIIZ[I)I",                                                    (void *)jni_venc_run_loop_hyd1 },

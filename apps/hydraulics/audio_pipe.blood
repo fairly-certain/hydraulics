@@ -106,6 +106,7 @@ pub fn audio_backend_to_native(backend: hydraulics.core.AudioBackend) -> u32 {
     match backend {
         .Auto => hydraulics.media.native.AOUT_AUTO
         .PipeWire => hydraulics.media.native.AOUT_PIPEWIRE
+        .CoreAudio => hydraulics.media.native.AOUT_COREAUDIO
         .Sdl3 => hydraulics.media.native.AOUT_SDL3
         .Null => hydraulics.media.native.AOUT_NULL
     }
@@ -114,6 +115,7 @@ pub fn audio_backend_to_native(backend: hydraulics.core.AudioBackend) -> u32 {
 pub fn audio_backend_label(tag: u32) -> str {
     match tag {
         hydraulics.media.native.AOUT_PIPEWIRE => "PipeWire"
+        hydraulics.media.native.AOUT_COREAUDIO => "CoreAudio"
         hydraulics.media.native.AOUT_SDL3 => "SDL3"
         hydraulics.media.native.AOUT_NULL => "Null"
         _ => "Unknown"
@@ -131,7 +133,7 @@ pub fn target_audio_buffer_ms(options: hydraulics.core.Options, codec_id: u32) -
     }
 }
 
-/// Live audio decode + PipeWire/SDL3/Null output pipeline.
+/// Live audio decode + PipeWire/CoreAudio/SDL3/Null output pipeline.
 /// Preallocates PCM scratch buffers on codec/config setup so steady-state decode
 /// and `push_pcm` perform zero Blood heap allocations.
 pub linear struct AudioPipe {
@@ -149,6 +151,7 @@ pub linear struct AudioPipe {
     zero_pcm: Vec<i16>
     prev_frames_played: u64
     prev_underrun_frames: u64
+    last_underrun_events: u64
     pub discontinuities: u64
     pub overflow_drops: u64
     pub played_frames: u64
@@ -170,6 +173,7 @@ pub fn AudioPipe.new(options: hydraulics.core.Options) -> AudioPipe {
         zero_pcm: []
         prev_frames_played: 0
         prev_underrun_frames: 0
+        last_underrun_events: 0
         discontinuities: 0
         overflow_drops: 0
         played_frames: 0
@@ -182,6 +186,24 @@ pub fn AudioPipe.is_enabled(p: AudioPipe) -> bool {
 
 pub fn AudioPipe.is_ready(p: AudioPipe) -> bool {
     !(p.dec is .None) && !(p.out is .None)
+}
+
+/// Queries live hardware/output underrun event count (PipeWire/CoreAudio SPSC ring),
+/// falling back to the last observed count if the output stream is already closed.
+pub fn AudioPipe.underrun_events(mut p: AudioPipe) -> u64 needs { hydraulics.media.native.AudioSys } {
+    let out_state = std.mem.replace(mut p.out, .None)
+    match move out_state {
+        .None => p.last_underrun_events
+        .Open(out) => {
+            let events = match try out.stats() {
+                .Ok(st) => st.underrun_events
+                .Err(_) => p.last_underrun_events
+            }
+            ActiveAudioOut.close(std.mem.replace(mut p.out, .Open(move out)))
+            p.last_underrun_events = events
+            events
+        }
+    }
 }
 
 pub fn AudioPipe.on_codec_ready(
@@ -212,6 +234,7 @@ pub fn AudioPipe.on_codec_ready(
     p.zero_pcm = Vec.filled(AUDIO_ZERO_PAD_SAMPLES, 0)
     p.prev_frames_played = 0
     p.prev_underrun_frames = 0
+    p.last_underrun_events = 0
 
     if cid == hydraulics.proto.AUDIO_CODEC_FLAC {
         ActiveAudioDec.close(std.mem.replace(mut p.dec, .None))
@@ -313,6 +336,7 @@ priv fn push_pcm_and_track_drift(
             }
             let played_now = stats.frames_played
             let underrun_now = stats.underrun_frames
+            p.last_underrun_events = stats.underrun_events
             let d_played = if played_now >= p.prev_frames_played { played_now - p.prev_frames_played } else { 0 }
             let d_underrun = if underrun_now >= p.prev_underrun_frames { underrun_now - p.prev_underrun_frames } else { 0 }
             p.prev_frames_played = played_now
@@ -448,6 +472,7 @@ pub fn AudioPipe.close(move p: AudioPipe) needs { hydraulics.media.native.AudioS
         zero_pcm: _,
         prev_frames_played: _,
         prev_underrun_frames: _,
+        last_underrun_events: _,
         discontinuities: _,
         overflow_drops: _,
         played_frames: _,

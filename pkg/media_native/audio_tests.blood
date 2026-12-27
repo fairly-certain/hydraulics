@@ -66,22 +66,100 @@ test "raw audio decoder passes stereo S16LE PCM through verbatim" {
     }
 }
 
-test "aac and flac decoders open via pinned ffmpeg and close cleanly" {
+test "aac decoder opens and accepts Android ASC extradata" {
     provide { AudioSys } {
         let empty: Vec<u8> = []
         let aac = AudioDecoder.open(AUDIO_CODEC_AAC, empty.view_of())?
         defer AudioDecoder.close(move aac)
         let aac_asc: Vec<u8> = [0x11, 0x90]
         aac.set_extradata(aac_asc.view_of())?
-
-        let flac = AudioDecoder.open(AUDIO_CODEC_FLAC, empty.view_of())?
-        defer AudioDecoder.close(move flac)
     }
 }
 
-test "audio output probes PipeWire, opens live stream, pushes PCM, and closes cleanly" {
+test "flac decoder runs in pure Blood and decodes 48kHz stereo frame" {
+    provide { AudioSys } {
+        let empty: Vec<u8> = []
+        let flac_dec = AudioDecoder.open(AUDIO_CODEC_FLAC, empty.view_of())?
+        defer AudioDecoder.close(move flac_dec)
+        assert flac_dec.is_open()
+        assert flac_dec.codec_id() == AUDIO_CODEC_FLAC
+
+        // 34-byte STREAMINFO: 48 kHz, stereo, 16-bit, fixed block size 16.
+        let streaminfo: Vec<u8> = [
+            0x00, 0x10, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0b, 0xb8,
+            0x02, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]
+        // Valid 16-frame stereo verbatim FLAC frame (L = (i+1)*100, R = -(i+1)*100).
+        let frame: Vec<u8> = [
+            0xff, 0xf8, 0x6a, 0x18, 0x00, 0x0f, 0xa8, 0x02, 0x00, 0x64, 0x00, 0xc8,
+            0x01, 0x2c, 0x01, 0x90, 0x01, 0xf4, 0x02, 0x58, 0x02, 0xbc, 0x03, 0x20,
+            0x03, 0x84, 0x03, 0xe8, 0x04, 0x4c, 0x04, 0xb0, 0x05, 0x14, 0x05, 0x78,
+            0x05, 0xdc, 0x06, 0x40, 0x02, 0xff, 0x9c, 0xff, 0x38, 0xfe, 0xd4, 0xfe,
+            0x70, 0xfe, 0x0c, 0xfd, 0xa8, 0xfd, 0x44, 0xfc, 0xe0, 0xfc, 0x7c, 0xfc,
+            0x18, 0xfb, 0xb4, 0xfb, 0x50, 0xfa, 0xec, 0xfa, 0x88, 0xfa, 0x24, 0xf9,
+            0xc0, 0xf6, 0xd5,
+        ]
+
+        // Decoding before STREAMINFO is set fails cleanly with Unavailable.
+        let pcm: Vec<i16> = Vec.filled(64, 0)
+        let unconfigured = try {
+            let _ = flac_dec.decode(frame.view_of(), mut pcm.items.slice_mut(0, pcm.len()))?
+            false
+        } catch {
+            AudioError.Unavailable => true
+            AudioError.InvalidArg => false
+            AudioError.InvalidHandle => false
+            AudioError.BufferTooSmall => false
+            AudioError.InteriorNul => false
+            AudioError.Failed { code: _ } => false
+        }
+        assert unconfigured
+
+        // Invalid config fails cleanly with InvalidArg.
+        let bad_cfg: Vec<u8> = [1, 2, 3, 4]
+        let bad_rejected = try {
+            flac_dec.set_extradata(bad_cfg.view_of())?
+            false
+        } catch {
+            AudioError.InvalidArg => true
+            AudioError.Unavailable => false
+            AudioError.InvalidHandle => false
+            AudioError.BufferTooSmall => false
+            AudioError.InteriorNul => false
+            AudioError.Failed { code: _ } => false
+        }
+        assert bad_rejected
+
+        flac_dec.set_extradata(streaminfo.view_of())?
+        let got = flac_dec.decode(frame.view_of(), mut pcm.items.slice_mut(0, pcm.len()))?
+        assert got == 16
+        assert pcm[0] == 100
+        assert pcm[1] == -100
+        assert pcm[30] == 1600
+        assert pcm[31] == -1600
+
+        // Tiny output buffer fails with BufferTooSmall.
+        let tiny: Vec<i16> = Vec.filled(8, 0)
+        let too_small = try {
+            let _ = flac_dec.decode(frame.view_of(), mut tiny.items.slice_mut(0, tiny.len()))?
+            false
+        } catch {
+            AudioError.BufferTooSmall => true
+            AudioError.Unavailable => false
+            AudioError.InvalidArg => false
+            AudioError.InvalidHandle => false
+            AudioError.InteriorNul => false
+            AudioError.Failed { code: _ } => false
+        }
+        assert too_small
+    }
+}
+
+test "audio output probes PipeWire or CoreAudio, opens live stream, pushes PCM, and closes cleanly" {
     provide { AudioSys } {
         let pw_avail = probe_pipewire()
+        let ca_avail = probe_coreaudio()
         let opened: Result<AudioOutput, AudioError> = try {
             .Ok(AudioOutput.open("hydraulics-audio-test", AOUT_AUTO, 20)?)
         } catch {
@@ -90,7 +168,7 @@ test "audio output probes PipeWire, opens live stream, pushes PCM, and closes cl
         let out = match move opened {
             .Ok(o) => move o
             .Err(e) => {
-                if (!pw_avail || !(std.os.target() is .Linux)) && e is .Unavailable {
+                if (!pw_avail && !ca_avail) && e is .Unavailable {
                     return ()
                 }
                 fail e
@@ -101,6 +179,8 @@ test "audio output probes PipeWire, opens live stream, pushes PCM, and closes cl
         let backend = out.active_backend()
         if pw_avail {
             assert backend == AOUT_PIPEWIRE || backend == AOUT_SDL3
+        } else if ca_avail {
+            assert backend == AOUT_COREAUDIO
         } else {
             assert backend == AOUT_SDL3
         }
@@ -187,6 +267,20 @@ test "audio invalid handles and arguments fail safely without crashing" {
         }
         assert odd_rejected
         AudioOutput.close(move sink)
+
+        let bad_backend = try {
+            let o = AudioOutput.open("bad-backend", AOUT_COREAUDIO + 1, 20)?
+            AudioOutput.close(move o)
+            false
+        } catch {
+            AudioError.InvalidArg => true
+            AudioError.Unavailable => false
+            AudioError.InvalidHandle => false
+            AudioError.BufferTooSmall => false
+            AudioError.InteriorNul => false
+            AudioError.Failed { code: _ } => false
+        }
+        assert bad_backend
     }
 }
 

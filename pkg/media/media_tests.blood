@@ -32,12 +32,14 @@ test "backend and pixel format enums support equality and display" {
     assert HwDecMode.VulkanVideo != HwDecMode.Software
     assert VideoBackend.VulkanWayland != VideoBackend.Sdl3Fallback
     assert VideoBackend.MacOsMetal != VideoBackend.VulkanWayland
-    assert AudioBackend.PipeWire != AudioBackend.Null
+    assert AudioBackend.PipeWire != AudioBackend.CoreAudio
+    assert AudioBackend.CoreAudio != AudioBackend.Null
     assert PixelFormat.Nv12 != PixelFormat.VulkanExternal
     assert std.text.show(HwDecMode.VulkanVideo) == "HwDecMode.VulkanVideo"
     assert std.text.show(VideoBackend.MacOsMetal) == "VideoBackend.MacOsMetal"
     assert std.text.show(VideoBackend.Headless) == "VideoBackend.Headless"
     assert std.text.show(AudioBackend.PipeWire) == "AudioBackend.PipeWire"
+    assert std.text.show(AudioBackend.CoreAudio) == "AudioBackend.CoreAudio"
     assert std.text.show(PixelFormat.Rgba8) == "PixelFormat.Rgba8"
 }
 
@@ -234,6 +236,45 @@ test "format_summary_json_with_ffmpeg emits ffmpeg_loaded boolean" {
     assert !c_deps.field("video_sdl3_loaded")?.as_bool()?
     assert c_deps.field("audio_sdl3_loaded")?.as_bool()?
     assert c_deps.field("recording_muxer")?.as_str()? == "pure_blood_mp4"
+    c_deps.field("audio_startup_ms")?.as_null()?
+    assert c_deps.field("audio_underruns")?.as_u64()? == 0
+
+    let audio_live = TelemetryAudio {
+        enabled: true
+        startup_measured: true
+        startup_us: 142_356
+        underruns: 3
+    }
+    let json_audio = format_summary_json_with_deps_and_audio(
+        summary,
+        "vulkan-wayland",
+        0,
+        deps,
+        "none",
+        audio_live,
+    )
+    let c_audio = std.json.Cursor.new(std.bytes.of_str(json_audio))
+    assert c_audio.field("steady_allocs")?.as_u64()? == 0
+    assert c_audio.field("audio_startup_ms")?.as_f64()? == 142.36
+    assert c_audio.field("audio_underruns")?.as_u64()? == 3
+
+    let audio_pending = TelemetryAudio {
+        enabled: true
+        startup_measured: false
+        startup_us: 0
+        underruns: 1
+    }
+    let json_pending = format_summary_json_with_deps_and_audio(
+        summary,
+        "macos-metal",
+        0,
+        deps,
+        "none",
+        audio_pending,
+    )
+    let c_pending = std.json.Cursor.new(std.bytes.of_str(json_pending))
+    c_pending.field("audio_startup_ms")?.as_null()?
+    assert c_pending.field("audio_underruns")?.as_u64()? == 1
 }
 
 test "telemetry percentiles are monotonic across random sequences" (seed: u64) {
@@ -299,4 +340,50 @@ test "decode_png_icon decodes upstream scrcpy PNG icons when present" {
             }
         }
     }
+}
+
+test "FlacAudioDecoder.from_config accepts raw STREAMINFO, native 42B header, and multi-block header" {
+    let format = flac.Format {
+        sample_rate: SCRCPY_AUDIO_SAMPLE_RATE
+        channels: SCRCPY_AUDIO_CHANNELS
+        bits_per_sample: SCRCPY_AUDIO_BITS_PER_SAMPLE
+    }
+    let pcm: Vec<u8> = Vec.filled(16u64 * SCRCPY_AUDIO_FRAME_BYTES, 0)
+    for i in 0..16u64 {
+        let base = i * 4
+        let sample = ((i + 1) * 100).to_i16().to_u16()
+        pcm[base] = (sample & 0xffu16).to_u8()
+        pcm[base + 1] = (sample >> 8).to_u8()
+        pcm[base + 2] = (sample & 0xffu16).to_u8()
+        pcm[base + 3] = (sample >> 8).to_u8()
+    }
+    let enc = flac.Encoder.new(format)?
+    let pkt = enc.encode_frame(pcm)?
+    let streaminfo = enc.streaminfo()
+    let native_hdr = enc.stream_header()
+    assert streaminfo.len() == FLAC_STREAMINFO_LEN
+    assert native_hdr.len() == 42
+
+    // 1. Raw 34-byte STREAMINFO.
+    let d_raw = FlacAudioDecoder.from_config(streaminfo)?
+    let p_raw = d_raw.decode_frame(pkt)?
+    assert std.bytes.eq(p_raw.view_of(), pcm.view_of())
+
+    // 2. Native 42-byte fLaC + 0x80 0x00 0x00 0x22 + 34B STREAMINFO.
+    assert native_hdr[4] == 0x80u8
+    let d_native = FlacAudioDecoder.from_config(native_hdr)?
+    let p_native = d_native.decode_frame(pkt)?
+    assert std.bytes.eq(p_native.view_of(), pcm.view_of())
+
+    // 3. Multi-block fLaC stream header (is_last == 0 on STREAMINFO + VORBIS_COMMENT + PADDING).
+    let multi = std.bytes.Bytes.new()
+    multi.push_bytes(b"fLaC")
+    multi.push_bytes([0x00u8, 0x00, 0x00, 0x22])
+    multi.push_bytes(streaminfo)
+    multi.push_bytes([0x04u8, 0x00, 0x00, 0x04, 1, 2, 3, 4])
+    multi.push_bytes([0x81u8, 0x00, 0x00, 0x04, 0, 0, 0, 0])
+    let multi_vec = std.bytes.Bytes.into_vec(move multi)
+    let d_multi = FlacAudioDecoder.from_config(multi_vec)?
+    let p_multi = d_multi.decode_frame(pkt)?
+    assert std.bytes.eq(p_multi.view_of(), pcm.view_of())
 }

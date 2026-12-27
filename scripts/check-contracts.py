@@ -344,6 +344,8 @@ HYD1_SHARED_CONST_NAMES: dict[str, tuple[str, str, str]] = {
             "HYD1_TLV_VD_DESTROY",
             "HYD1_TLV_VD_SYSTEM_DEC",
             "HYD1_TLV_LOG_LEVEL",
+            "HYD1_TLV_WARM_ENCODER",
+            "HYD1_TLV_WARM_ENCODER_TTL_MS",
         )
     },
 }
@@ -486,7 +488,7 @@ def check_hyd1_contract(
             if name.startswith(_HYD1_STRICT_PREFIXES) and name not in expected:
                 errors.append(f"{label}: unexpected untracked HYD1 constant {name}={table[name]} (0x{table[name]:x})")
 
-    # 5. Verify TLV tags cover 0x0001..0x0029 with zero duplicates or gaps.
+    # 5. Verify TLV tags cover 0x0001..0x002B with zero duplicates or gaps.
     tlv_names = [n for n in HYD1_SHARED_CONST_NAMES if n.startswith("HYD1_TLV_")]
     tlv_by_val: dict[int, str] = {}
     for n in tlv_names:
@@ -497,7 +499,7 @@ def check_hyd1_contract(
             errors.append(f"HYD1 duplicate TLV tag 0x{v:04x}: {tlv_by_val[v]} and {n}")
         else:
             tlv_by_val[v] = n
-    expected_tlv_vals = set(range(0x0001, 0x002A))
+    expected_tlv_vals = set(range(0x0001, 0x002C))
     if set(tlv_by_val.keys()) != expected_tlv_vals:
         missing = [f"0x{x:04x}" for x in sorted(expected_tlv_vals - set(tlv_by_val.keys()))]
         extra = [f"0x{x:04x}" for x in sorted(set(tlv_by_val.keys()) - expected_tlv_vals)]
@@ -513,7 +515,12 @@ def check_hyd1_contract(
 
 def check_header_hygiene() -> list[str]:
     errors: list[str] = []
-    sources = ["pkg/media_native/c/hydraulics_vk_wl.c", "pkg/media_native/c/hydraulics_wl_csd.c"]
+    sources = [
+        "pkg/media_native/c/hydraulics_vk_video.c",
+        "pkg/media_native/c/hydraulics_vk_wl.c",
+        "pkg/media_native/c/hydraulics_wl_csd.c",
+        "pkg/media_native/c/hydraulics_audio.c",
+    ]
     missing = [s for s in sources if not (ROOT / s).is_file()]
     if missing:
         errors.append(f"header hygiene: missing C source(s): {', '.join(missing)}")

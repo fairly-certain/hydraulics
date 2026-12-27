@@ -12,7 +12,7 @@ SERVER_JAR ?= build/android/hydraulics-server.jar
 BLOOD_BUILD_ENV := $(strip $(if $(BLOOD_CC),BLOOD_CC="$(BLOOD_CC)",) $(if $(BLOOD_CPU),BLOOD_CPU="$(BLOOD_CPU)",) $(if $(BLOOD_JOBS),BLOOD_JOBS="$(BLOOD_JOBS)",) $(if $(BLOOD_THREADS),BLOOD_THREADS="$(BLOOD_THREADS)",))
 
 .DEFAULT_GOAL := typecheck
-.PHONY: check check-contracts test-c test-wl-csd test-png-encode test-macos-metal test-hyd1 test-java test-bench typecheck lint test build pgo-build install clean
+.PHONY: check check-contracts test-c test-wl-csd test-png-encode test-vk-video-parse test-vk-live test-macos-metal test-macos-audio test-hyd1 test-java test-bench typecheck lint test build pgo-build install clean
 
 check-contracts:
 	python3 scripts/check-contracts.py
@@ -43,6 +43,110 @@ test-png-encode:
 	fi
 	./build/test_png_encode
 
+test-vk-video-parse:
+	mkdir -p build
+	@set -e; \
+	if [ "$$(uname -s)" = "Linux" ]; then \
+		extra_inc=""; \
+		if [ ! -f /usr/include/vulkan/vulkan.h ] && [ -d pkg/media_native/c/sysroot_inc ]; then \
+			extra_inc="-Ipkg/media_native/c/sysroot_inc"; \
+		fi; \
+		gcc -std=c11 -D_GNU_SOURCE -DHYD_STANDALONE_PARSER -Wall -Wextra -Werror -fsanitize=address,undefined \
+			-Ipkg/media_native/c $$extra_inc \
+			pkg/media_native/c/tests/test_vk_video_parse.c \
+			pkg/media_native/c/hydraulics_vk_video.c \
+			-o build/test_vk_video_parse && \
+		./build/test_vk_video_parse; \
+	else \
+		cc -std=c11 -Wall -Wextra -Werror -fsyntax-only \
+			-Ipkg/media_native/c pkg/media_native/c/hydraulics_vk_video.c; \
+	fi
+
+test-vk-live:
+	mkdir -p build
+	@set -e; \
+	if [ "$$(uname -s)" != "Linux" ]; then \
+		echo "[test-vk-live] skipping: Linux-only Vulkan Video target"; \
+		exit 0; \
+	fi; \
+	extra_inc=""; \
+	if [ ! -f /usr/include/vulkan/vulkan.h ] && [ -d pkg/media_native/c/sysroot_inc ]; then \
+		extra_inc="-Ipkg/media_native/c/sysroot_inc"; \
+	fi; \
+	if [ ! -f /usr/include/libavcodec/avcodec.h ] && [ -d pkg/media_native/c/sysroot_inc ]; then \
+		extra_inc="$$extra_inc -Ipkg/media_native/c/sysroot_inc"; \
+	fi; \
+	gcc -std=c11 -D_GNU_SOURCE -DHYD_TEST_VK_SHARED -Wall -Wextra -Werror -pthread \
+		-Ipkg/media_native/c -Ipkg/media_native/c/protocols $$extra_inc \
+		pkg/media_native/c/tests/test_vk_video_parse.c \
+		pkg/media_native/c/hydraulics_vk_video.c \
+		pkg/media_native/c/hydraulics_vk_wl.c \
+		pkg/media_native/c/hydraulics_wl_csd.c \
+		pkg/media_native/c/protocols/xdg-shell-protocol.c \
+		pkg/media_native/c/protocols/xdg-activation-v1-protocol.c \
+		pkg/media_native/c/protocols/viewporter-protocol.c \
+		pkg/media_native/c/protocols/fractional-scale-v1-protocol.c \
+		pkg/media_native/c/protocols/relative-pointer-unstable-v1-protocol.c \
+		pkg/media_native/c/protocols/pointer-constraints-unstable-v1-protocol.c \
+		-lwayland-client -lxkbcommon -ldl -lm \
+		-o build/test_vk_live; \
+	layer_env=""; \
+	has_layer=0; \
+	for d in $${VK_ADD_LAYER_PATH:-} $${VK_LAYER_PATH:-} /etc/vulkan/explicit_layer.d /usr/share/vulkan/explicit_layer.d; do \
+		[ -n "$$d" ] || continue; \
+		for f in "$$d"/*.json; do \
+			[ -f "$$f" ] || continue; \
+			if grep -q '"VK_LAYER_KHRONOS_validation"' "$$f" 2>/dev/null; then \
+				has_layer=1; \
+				break 2; \
+			fi; \
+		done; \
+	done; \
+	if [ "$$has_layer" -eq 0 ]; then \
+		so_path="$${VK_VALIDATION_LAYER_SO:-}"; \
+		if [ -z "$$so_path" ]; then \
+			for cand in /usr/lib/*/libVkLayer_khronos_validation.so "$$HOME/.local/share/Steam/steamrt64/libVkLayer_khronos_validation.so"; do \
+				if [ -f "$$cand" ]; then \
+					so_path="$$cand"; \
+					break; \
+				fi; \
+			done; \
+		fi; \
+		if [ -n "$$so_path" ] && [ -f "$$so_path" ]; then \
+			mkdir -p build/vk-layers; \
+			printf '{\n  "file_format_version": "1.2.0",\n  "layer": {\n    "name": "VK_LAYER_KHRONOS_validation",\n    "type": "GLOBAL",\n    "library_path": "%s",\n    "api_version": "1.3.280",\n    "implementation_version": "1",\n    "description": "Khronos Validation Layer"\n  }\n}\n' "$$so_path" > build/vk-layers/VkLayer_khronos_validation.json; \
+			layer_env="VK_ADD_LAYER_PATH=$(CURDIR)/build/vk-layers"; \
+			echo "[test-vk-live] using validation layer SO: $$so_path"; \
+		else \
+			echo "[test-vk-live] error: VK_LAYER_KHRONOS_validation manifest/library not found" >&2; \
+			exit 1; \
+		fi; \
+	fi; \
+	env $$layer_env HYD_VK_REQUIRE_VALIDATION=1 ./build/test_vk_live
+
+test-macos-audio:
+	mkdir -p build
+	@set -e; \
+	if [ "$$(uname -s)" = "Darwin" ]; then \
+		extra_inc=""; \
+		if [ -d /opt/homebrew/include ]; then extra_inc="$$extra_inc -I/opt/homebrew/include"; fi; \
+		if [ -d /usr/local/include ]; then extra_inc="$$extra_inc -I/usr/local/include"; fi; \
+		clang -std=c11 -Wall -Wextra -Werror -Ipkg/media_native/c $$extra_inc \
+			pkg/media_native/c/tests/test_macos_audio.c \
+			pkg/media_native/c/hydraulics_audio.c \
+			-framework AudioToolbox -framework CoreAudio -lm \
+			-o build/test_macos_audio && \
+		./build/test_macos_audio; \
+	else \
+		extra_inc=""; \
+		if [ ! -f /usr/include/libavcodec/avcodec.h ] && [ -d pkg/media_native/c/sysroot_inc ]; then \
+			extra_inc="-Ipkg/media_native/c/sysroot_inc"; \
+		fi; \
+		gcc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -fsyntax-only \
+			-Ipkg/media_native/c -I/usr/include/pipewire-0.3 -I/usr/include/spa-0.2 $$extra_inc \
+			pkg/media_native/c/hydraulics_audio.c pkg/media_native/c/tests/test_macos_audio.c; \
+	fi
+
 test-macos-metal:
 	mkdir -p build
 	@if [ "$$(uname -s)" = "Darwin" ]; then \
@@ -59,7 +163,7 @@ test-macos-metal:
 			-Ipkg/media_native/c pkg/media_native/c/hydraulics_macos_metal_stub.c; \
 	fi
 
-test-c: test-wl-csd test-png-encode test-macos-metal
+test-c: test-wl-csd test-png-encode test-vk-video-parse test-macos-metal test-macos-audio
 
 test-hyd1:
 	mkdir -p build
@@ -423,4 +527,4 @@ install: build
 	fi
 
 clean:
-	rm -f build/hydraulics build/hydraulics-pgo build/test_wl_csd build/test_png_encode build/test_macos_metal build/test_hyd_hyd1
+	rm -f build/hydraulics build/hydraulics-pgo build/test_wl_csd build/test_png_encode build/test_vk_video_parse build/test_macos_metal build/test_macos_audio build/test_hyd_hyd1

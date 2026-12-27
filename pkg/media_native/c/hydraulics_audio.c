@@ -27,6 +27,9 @@
 #  include <spa/param/audio/format-utils.h>
 #  include <spa/param/audio/raw.h>
 #  include <spa/pod/builder.h>
+#elif defined(__APPLE__)
+#  include <AudioToolbox/AudioToolbox.h>
+#  include <CoreAudio/CoreAudio.h>
 #endif
 
 #include <opus/opus.h>
@@ -378,6 +381,16 @@ typedef struct HydAdecCtx {
 
     OpusDecoder *opus_dec;
 
+#if defined(__APPLE__)
+    bool use_audiotoolbox;
+    AudioConverterRef ca_conv;
+    UInt32 ca_in_rate;
+    UInt32 ca_in_channels;
+    UInt32 ca_frames_per_packet;
+    int16_t *ca_out_pcm;
+    size_t ca_out_cap_frames;
+#endif
+
     const HydFfmpegApi *ff;
     const AVCodec *avcodec;
     AVCodecContext *avctx;
@@ -603,12 +616,7 @@ static size_t hyd_staging_drain(HydAdecCtx *ctx, int16_t *pcm_out,
     return take;
 }
 
-static int hyd_staging_append_frame(HydAdecCtx *ctx, const AVFrame *frame,
-                                    int start_frame, int count) {
-    if (count <= 0) {
-        return 0;
-    }
-    size_t add = (size_t)count;
+static int hyd_staging_reserve(HydAdecCtx *ctx, size_t add, int16_t **out_dst) {
     size_t queued = ctx->staging_write_frames - ctx->staging_read_frames;
     if (ctx->staging_read_frames > 0u && queued > 0u) {
         memmove(ctx->staging_pcm,
@@ -621,6 +629,9 @@ static int hyd_staging_append_frame(HydAdecCtx *ctx, const AVFrame *frame,
         ctx->staging_write_frames = 0u;
     }
 
+    if (add > SIZE_MAX - ctx->staging_write_frames) {
+        return HYD_AUDIO_ERR_FAILED;
+    }
     size_t need = ctx->staging_write_frames + add;
     if (need > ctx->staging_cap_frames) {
         size_t new_cap = (ctx->staging_cap_frames == 0u) ? 4096u : ctx->staging_cap_frames;
@@ -638,15 +649,548 @@ static int hyd_staging_append_frame(HydAdecCtx *ctx, const AVFrame *frame,
         ctx->staging_pcm = new_buf;
         ctx->staging_cap_frames = new_cap;
     }
+    *out_dst = ctx->staging_pcm + ctx->staging_write_frames * HYD_AUDIO_CHANNELS;
+    return 0;
+}
 
-    if (hyd_convert_frame_range(
-            frame, start_frame, count,
-            ctx->staging_pcm + ctx->staging_write_frames * HYD_AUDIO_CHANNELS) != 0) {
+static int hyd_staging_append_frame(HydAdecCtx *ctx, const AVFrame *frame,
+                                    int start_frame, int count) {
+    if (count <= 0) {
+        return 0;
+    }
+    size_t add = (size_t)count;
+    int16_t *dst = NULL;
+    int rc = hyd_staging_reserve(ctx, add, &dst);
+    if (rc < 0) {
+        return rc;
+    }
+    if (hyd_convert_frame_range(frame, start_frame, count, dst) != 0) {
         return HYD_AUDIO_ERR_FAILED;
     }
     ctx->staging_write_frames += add;
     return 0;
 }
+
+#if defined(__APPLE__)
+#  define HYD_CA_ERR_NO_MORE_DATA ((OSStatus)0x6879644Eu) /* 'hydN' */
+
+static int hyd_staging_append_s16(HydAdecCtx *ctx, const int16_t *src,
+                                  size_t count) {
+    if (count == 0u) {
+        return 0;
+    }
+    int16_t *dst = NULL;
+    int rc = hyd_staging_reserve(ctx, count, &dst);
+    if (rc < 0) {
+        return rc;
+    }
+    memcpy(dst, src, count * HYD_AUDIO_FRAME_BYTES);
+    ctx->staging_write_frames += count;
+    return 0;
+}
+
+typedef struct HydBitReader {
+    const uint8_t *data;
+    size_t len;
+    size_t bit_pos;
+} HydBitReader;
+
+static bool hyd_br_read(HydBitReader *br, uint32_t bits, uint32_t *out) {
+    if (bits == 0u || bits > 32u) {
+        return false;
+    }
+    if (br->len > SIZE_MAX / 8u || br->bit_pos > br->len * 8u ||
+        (size_t)bits > br->len * 8u - br->bit_pos) {
+        return false;
+    }
+    uint32_t val = 0u;
+    for (uint32_t i = 0u; i < bits; i++) {
+        size_t pos = br->bit_pos + (size_t)i;
+        uint32_t bit = (uint32_t)((br->data[pos >> 3u] >> (7u - (pos & 7u))) & 1u);
+        val = (val << 1u) | bit;
+    }
+    br->bit_pos += (size_t)bits;
+    *out = val;
+    return true;
+}
+
+static bool hyd_asc_read_freq(HydBitReader *br, uint32_t *out_rate) {
+    static const uint32_t k_freq_table[13] = {
+        96000u, 88200u, 64000u, 48000u, 44100u, 32000u, 24000u,
+        22050u, 16000u, 12000u, 11025u, 8000u, 7350u,
+    };
+    uint32_t idx = 0u;
+    if (!hyd_br_read(br, 4u, &idx)) {
+        return false;
+    }
+    if (idx == 0x0Fu) {
+        uint32_t rate = 0u;
+        if (!hyd_br_read(br, 24u, &rate) || rate == 0u || rate > 192000u) {
+            return false;
+        }
+        *out_rate = rate;
+        return true;
+    }
+    if (idx < 13u) {
+        *out_rate = k_freq_table[idx];
+        return true;
+    }
+    return false;
+}
+
+typedef struct HydAacAscInfo {
+    uint32_t aot;
+    uint32_t sample_rate;
+    uint32_t channels;
+    uint32_t frames_per_packet;
+} HydAacAscInfo;
+
+static bool hyd_parse_aac_asc(const uint8_t *extradata, size_t extradata_len,
+                              HydAacAscInfo *out) {
+    out->aot = 2u; /* AAC-LC */
+    out->sample_rate = HYD_AUDIO_SAMPLE_RATE;
+    out->channels = HYD_AUDIO_CHANNELS;
+    out->frames_per_packet = 1024u;
+    if (extradata == NULL || extradata_len == 0u) {
+        return true;
+    }
+
+    HydBitReader br = { extradata, extradata_len, 0u };
+    uint32_t aot = 0u;
+    if (!hyd_br_read(&br, 5u, &aot) || aot == 0u) {
+        return false;
+    }
+    if (aot == 31u) {
+        uint32_t ext_aot = 0u;
+        if (!hyd_br_read(&br, 6u, &ext_aot)) {
+            return false;
+        }
+        aot = 32u + ext_aot;
+    }
+
+    uint32_t core_rate = 0u;
+    if (!hyd_asc_read_freq(&br, &core_rate)) {
+        return false;
+    }
+
+    uint32_t ch_cfg = 0u;
+    if (!hyd_br_read(&br, 4u, &ch_cfg)) {
+        return false;
+    }
+    uint32_t channels = HYD_AUDIO_CHANNELS;
+    if (ch_cfg >= 1u && ch_cfg <= 6u) {
+        channels = ch_cfg;
+    } else if (ch_cfg == 7u) {
+        channels = 8u;
+    } else if (ch_cfg > 7u) {
+        return false;
+    }
+
+    uint32_t out_rate = core_rate;
+    uint32_t frames_per_pkt = 1024u;
+    if (aot == 5u || aot == 29u) {
+        frames_per_pkt = 2048u;
+        uint32_t ext_rate = 0u;
+        if (hyd_asc_read_freq(&br, &ext_rate)) {
+            out_rate = ext_rate;
+        } else if (core_rate <= 96000u) {
+            out_rate = core_rate * 2u;
+        }
+    }
+
+    out->aot = aot;
+    out->sample_rate = out_rate;
+    out->channels = channels;
+    out->frames_per_packet = frames_per_pkt;
+    return true;
+}
+
+static size_t hyd_esds_len_size(size_t len) {
+    if (len < 0x80u) {
+        return 1u;
+    }
+    if (len < 0x4000u) {
+        return 2u;
+    }
+    if (len < 0x200000u) {
+        return 3u;
+    }
+    return 4u;
+}
+
+static size_t hyd_esds_write_len(uint8_t *dst, size_t len) {
+    size_t n = hyd_esds_len_size(len);
+    for (size_t i = 0u; i < n; i++) {
+        size_t shift = (n - 1u - i) * 7u;
+        uint8_t b = (uint8_t)((len >> shift) & 0x7Fu);
+        if (i + 1u < n) {
+            b |= 0x80u;
+        }
+        dst[i] = b;
+    }
+    return n;
+}
+
+/* Builds an ISO 14496-1 ESDescriptor (starting at tag 0x03) wrapping an
+ * ISO 14496-3 AudioSpecificConfig for kAudioConverterDecompressionMagicCookie. */
+static uint8_t *hyd_build_aac_esds(const uint8_t *asc, size_t asc_len,
+                                   size_t *out_len) {
+    if (asc == NULL || asc_len == 0u || asc_len > 0x0FFFFFFFu) {
+        return NULL;
+    }
+    size_t dsi_total = 1u + hyd_esds_len_size(asc_len) + asc_len;
+    size_t dec_cfg_body = 13u + dsi_total;
+    size_t dec_cfg_total = 1u + hyd_esds_len_size(dec_cfg_body) + dec_cfg_body;
+    size_t sl_total = 3u;
+    size_t es_body = 3u + dec_cfg_total + sl_total;
+    size_t total = 1u + hyd_esds_len_size(es_body) + es_body;
+
+    uint8_t *buf = (uint8_t *)malloc(total);
+    if (buf == NULL) {
+        return NULL;
+    }
+    size_t p = 0u;
+    buf[p++] = 0x03u; /* ES_DescrTag */
+    p += hyd_esds_write_len(buf + p, es_body);
+    buf[p++] = 0x00u; /* ES_ID high */
+    buf[p++] = 0x01u; /* ES_ID low */
+    buf[p++] = 0x00u; /* flags */
+
+    buf[p++] = 0x04u; /* DecoderConfigDescrTag */
+    p += hyd_esds_write_len(buf + p, dec_cfg_body);
+    buf[p++] = 0x40u; /* objectTypeIndication: Audio ISO/IEC 14496-3 */
+    buf[p++] = 0x15u; /* streamType: audio (5 << 2) | 1 */
+    buf[p++] = 0x00u; /* bufferSizeDB */
+    buf[p++] = 0x00u;
+    buf[p++] = 0x00u;
+    buf[p++] = 0x00u; /* maxBitrate */
+    buf[p++] = 0x00u;
+    buf[p++] = 0x00u;
+    buf[p++] = 0x00u;
+    buf[p++] = 0x00u; /* avgBitrate */
+    buf[p++] = 0x00u;
+    buf[p++] = 0x00u;
+    buf[p++] = 0x00u;
+
+    buf[p++] = 0x05u; /* DecSpecificInfoTag */
+    p += hyd_esds_write_len(buf + p, asc_len);
+    memcpy(buf + p, asc, asc_len);
+    p += asc_len;
+
+    buf[p++] = 0x06u; /* SLConfigDescrTag */
+    buf[p++] = 0x01u;
+    buf[p++] = 0x02u; /* predefined: MP4 */
+
+    *out_len = p;
+    return buf;
+}
+
+static void hyd_strip_adts_if_present(const uint8_t *data, size_t len,
+                                      const uint8_t **out_data,
+                                      size_t *out_len) {
+    *out_data = data;
+    *out_len = len;
+    if (len < 7u || data[0] != 0xFFu || (data[1] & 0xF0u) != 0xF0u ||
+        (data[1] & 0x06u) != 0x00u) {
+        return;
+    }
+    size_t header_len = ((data[1] & 0x01u) == 0u) ? 9u : 7u;
+    size_t frame_len = (((size_t)(data[3] & 0x03u)) << 11u) |
+                       ((size_t)data[4] << 3u) |
+                       ((size_t)(data[5] >> 5u));
+    if (frame_len > header_len && frame_len <= len) {
+        *out_data = data + header_len;
+        *out_len = frame_len - header_len;
+    }
+}
+
+static int hyd_adec_create_ca_aac(const uint8_t *extradata,
+                                  size_t extradata_len,
+                                  AudioConverterRef *out_conv,
+                                  HydAacAscInfo *out_info) {
+    HydAacAscInfo info;
+    if (!hyd_parse_aac_asc(extradata, extradata_len, &info)) {
+        return -1;
+    }
+
+    AudioStreamBasicDescription in_asbd;
+    memset(&in_asbd, 0, sizeof(in_asbd));
+    in_asbd.mSampleRate = (Float64)info.sample_rate;
+    in_asbd.mChannelsPerFrame = (UInt32)info.channels;
+    in_asbd.mFramesPerPacket = (UInt32)info.frames_per_packet;
+    if (info.aot == 5u) {
+        in_asbd.mFormatID = kAudioFormatMPEG4AAC_HE;
+        in_asbd.mFormatFlags = 0u;
+    } else if (info.aot == 29u) {
+        in_asbd.mFormatID = kAudioFormatMPEG4AAC_HE_V2;
+        in_asbd.mFormatFlags = 0u;
+    } else {
+        in_asbd.mFormatID = kAudioFormatMPEG4AAC;
+        in_asbd.mFormatFlags = (info.aot == 2u) ? kMPEG4Object_AAC_LC : 0u;
+    }
+
+    AudioStreamBasicDescription out_asbd;
+    memset(&out_asbd, 0, sizeof(out_asbd));
+    out_asbd.mSampleRate = (Float64)HYD_AUDIO_SAMPLE_RATE;
+    out_asbd.mFormatID = kAudioFormatLinearPCM;
+    out_asbd.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+    out_asbd.mBytesPerPacket = HYD_AUDIO_FRAME_BYTES;
+    out_asbd.mFramesPerPacket = 1u;
+    out_asbd.mBytesPerFrame = HYD_AUDIO_FRAME_BYTES;
+    out_asbd.mChannelsPerFrame = HYD_AUDIO_CHANNELS;
+    out_asbd.mBitsPerChannel = 16u;
+
+    AudioConverterRef conv = NULL;
+    OSStatus st = AudioConverterNew(&in_asbd, &out_asbd, &conv);
+    if (st != noErr || conv == NULL) {
+        return -1;
+    }
+
+    if (extradata != NULL && extradata_len > 0u) {
+        size_t esds_len = 0u;
+        uint8_t *esds = hyd_build_aac_esds(extradata, extradata_len, &esds_len);
+        if (esds == NULL || esds_len > (size_t)UINT32_MAX) {
+            free(esds);
+            (void)AudioConverterDispose(conv);
+            return -1;
+        }
+        st = AudioConverterSetProperty(conv,
+                                       kAudioConverterDecompressionMagicCookie,
+                                       (UInt32)esds_len, esds);
+        free(esds);
+        if (st != noErr) {
+            (void)AudioConverterDispose(conv);
+            return -1;
+        }
+    }
+
+    if (info.channels == 1u && HYD_AUDIO_CHANNELS == 2u) {
+        SInt32 ch_map[2] = { 0, 0 };
+        st = AudioConverterSetProperty(conv, kAudioConverterChannelMap,
+                                       (UInt32)sizeof(ch_map), ch_map);
+        if (st != noErr) {
+            (void)AudioConverterDispose(conv);
+            return -1;
+        }
+    }
+
+    *out_conv = conv;
+    *out_info = info;
+    return 0;
+}
+
+static int hyd_adec_open_audiotoolbox_aac(HydAdecCtx *ctx,
+                                          const uint8_t *extradata,
+                                          size_t extradata_len) {
+    AudioConverterRef conv = NULL;
+    HydAacAscInfo info;
+    if (hyd_adec_create_ca_aac(extradata, extradata_len, &conv, &info) != 0) {
+        return -1;
+    }
+    ctx->ca_conv = conv;
+    ctx->ca_in_rate = (UInt32)info.sample_rate;
+    ctx->ca_in_channels = (UInt32)info.channels;
+    ctx->ca_frames_per_packet = (UInt32)info.frames_per_packet;
+    ctx->use_audiotoolbox = true;
+    return 0;
+}
+
+static int hyd_adec_reopen_audiotoolbox_aac(HydAdecCtx *ctx,
+                                            const uint8_t *extradata,
+                                            size_t extradata_len) {
+    AudioConverterRef new_conv = NULL;
+    HydAacAscInfo info;
+    if (hyd_adec_create_ca_aac(extradata, extradata_len, &new_conv, &info) != 0) {
+        return HYD_AUDIO_ERR_FAILED;
+    }
+    if (ctx->ca_conv != NULL) {
+        (void)AudioConverterDispose(ctx->ca_conv);
+    }
+    ctx->ca_conv = new_conv;
+    ctx->ca_in_rate = (UInt32)info.sample_rate;
+    ctx->ca_in_channels = (UInt32)info.channels;
+    ctx->ca_frames_per_packet = (UInt32)info.frames_per_packet;
+    ctx->staging_read_frames = 0u;
+    ctx->staging_write_frames = 0u;
+    return 0;
+}
+
+typedef struct HydCaInputCtx {
+    const uint8_t *data;
+    UInt32 len;
+    UInt32 channels;
+    bool consumed;
+    AudioStreamPacketDescription pkt_desc;
+} HydCaInputCtx;
+
+static OSStatus hyd_ca_input_cb(AudioConverterRef converter,
+                                UInt32 *ioNumberDataPackets,
+                                AudioBufferList *ioData,
+                                AudioStreamPacketDescription **outDataPacketDescription,
+                                void *inUserData) {
+    (void)converter;
+    HydCaInputCtx *in = (HydCaInputCtx *)inUserData;
+    if (in == NULL || in->consumed || in->len == 0u) {
+        *ioNumberDataPackets = 0u;
+        if (outDataPacketDescription != NULL) {
+            *outDataPacketDescription = NULL;
+        }
+        return HYD_CA_ERR_NO_MORE_DATA;
+    }
+    in->consumed = true;
+    ioData->mNumberBuffers = 1u;
+    ioData->mBuffers[0].mNumberChannels = in->channels;
+    ioData->mBuffers[0].mDataByteSize = in->len;
+    ioData->mBuffers[0].mData = (void *)(uintptr_t)in->data;
+    *ioNumberDataPackets = 1u;
+    if (outDataPacketDescription != NULL) {
+        in->pkt_desc.mStartOffset = 0;
+        in->pkt_desc.mVariableFramesInPacket = 0u;
+        in->pkt_desc.mDataByteSize = in->len;
+        *outDataPacketDescription = &in->pkt_desc;
+    }
+    return noErr;
+}
+
+/* Validates AudioConverterFillComplexBuffer status and output byte/packet counts.
+ * Rejects any OSStatus other than noErr or HYD_CA_ERR_NO_MORE_DATA, and verifies
+ * produced PCM frames against out_byte_size rather than trusting pre-filled capacity. */
+int32_t hyd_audio_validate_ca_fill_result(OSStatus st, UInt32 out_packets,
+                                          UInt32 out_byte_size, size_t dst_cap,
+                                          size_t *out_frames) {
+    if (out_frames == NULL) {
+        return HYD_AUDIO_ERR_INVALID_ARG;
+    }
+    *out_frames = 0u;
+    if (st != noErr && st != HYD_CA_ERR_NO_MORE_DATA) {
+        return HYD_AUDIO_ERR_FAILED;
+    }
+    if ((size_t)out_packets > dst_cap) {
+        return HYD_AUDIO_ERR_FAILED;
+    }
+    if (out_packets == 0u) {
+        return 0;
+    }
+    if ((out_byte_size % HYD_AUDIO_FRAME_BYTES) != 0u) {
+        return HYD_AUDIO_ERR_FAILED;
+    }
+    size_t byte_frames = (size_t)(out_byte_size / HYD_AUDIO_FRAME_BYTES);
+    if (byte_frames > dst_cap || byte_frames != (size_t)out_packets) {
+        return HYD_AUDIO_ERR_FAILED;
+    }
+    *out_frames = byte_frames;
+    return 0;
+}
+
+static int32_t hyd_adec_decode_audiotoolbox_aac(HydAdecCtx *ctx,
+                                                const uint8_t *data, size_t len,
+                                                int16_t *pcm_out,
+                                                uint32_t max_frames) {
+    if (ctx->ca_conv == NULL) {
+        return HYD_AUDIO_ERR_UNAVAILABLE;
+    }
+    size_t written = hyd_staging_drain(ctx, pcm_out, (size_t)max_frames);
+    if (len == 0u) {
+        return (int32_t)written;
+    }
+
+    const uint8_t *in_data = data;
+    size_t in_len = len;
+    hyd_strip_adts_if_present(data, len, &in_data, &in_len);
+    if (in_len == 0u || in_len > (size_t)UINT32_MAX) {
+        return (written > 0u) ? (int32_t)written : HYD_AUDIO_ERR_INVALID_ARG;
+    }
+
+    size_t chunk_frames = (ctx->ca_frames_per_packet > 0u)
+                              ? (size_t)ctx->ca_frames_per_packet
+                              : 1024u;
+    if (ctx->ca_in_rate > 0u && ctx->ca_in_rate < HYD_AUDIO_SAMPLE_RATE) {
+        uint64_t scaled = ((uint64_t)chunk_frames * (uint64_t)HYD_AUDIO_SAMPLE_RATE +
+                           (uint64_t)ctx->ca_in_rate - 1u) /
+                          (uint64_t)ctx->ca_in_rate;
+        chunk_frames = (scaled > 16384u) ? 16384u : (size_t)scaled;
+    }
+    chunk_frames += 256u;
+    if (chunk_frames < 2048u) {
+        chunk_frames = 2048u;
+    }
+
+    HydCaInputCtx in_ctx;
+    memset(&in_ctx, 0, sizeof(in_ctx));
+    in_ctx.data = in_data;
+    in_ctx.len = (UInt32)in_len;
+    in_ctx.channels = (ctx->ca_in_channels > 0u) ? ctx->ca_in_channels : HYD_AUDIO_CHANNELS;
+    in_ctx.consumed = false;
+
+    for (int iter = 0; iter < 8; iter++) {
+        size_t avail_out = ((size_t)max_frames > written)
+                               ? ((size_t)max_frames - written)
+                               : 0u;
+        bool direct = (avail_out >= chunk_frames);
+        int16_t *dst = NULL;
+        size_t dst_cap = 0u;
+        if (direct) {
+            dst = pcm_out + written * HYD_AUDIO_CHANNELS;
+            dst_cap = chunk_frames;
+        } else {
+            if (ctx->ca_out_cap_frames < chunk_frames) {
+                int16_t *nbuf = (int16_t *)realloc(
+                    ctx->ca_out_pcm, chunk_frames * HYD_AUDIO_FRAME_BYTES);
+                if (nbuf == NULL) {
+                    return (written > 0u) ? (int32_t)written : HYD_AUDIO_ERR_FAILED;
+                }
+                ctx->ca_out_pcm = nbuf;
+                ctx->ca_out_cap_frames = chunk_frames;
+            }
+            dst = ctx->ca_out_pcm;
+            dst_cap = chunk_frames;
+        }
+
+        UInt32 out_packets = (UInt32)dst_cap;
+        AudioBufferList out_abl;
+        out_abl.mNumberBuffers = 1u;
+        out_abl.mBuffers[0].mNumberChannels = HYD_AUDIO_CHANNELS;
+        out_abl.mBuffers[0].mDataByteSize = (UInt32)(dst_cap * HYD_AUDIO_FRAME_BYTES);
+        out_abl.mBuffers[0].mData = dst;
+
+        OSStatus st = AudioConverterFillComplexBuffer(
+            ctx->ca_conv, hyd_ca_input_cb, &in_ctx, &out_packets, &out_abl, NULL);
+        size_t got = 0u;
+        int32_t val_rc = hyd_audio_validate_ca_fill_result(
+            st, out_packets, out_abl.mBuffers[0].mDataByteSize, dst_cap, &got);
+        if (val_rc < 0) {
+            return val_rc;
+        }
+        if (got > 0u) {
+            if (direct) {
+                written += got;
+            } else {
+                size_t copy_n = (got < avail_out) ? got : avail_out;
+                if (copy_n > 0u) {
+                    memcpy(pcm_out + written * HYD_AUDIO_CHANNELS, dst,
+                           copy_n * HYD_AUDIO_FRAME_BYTES);
+                    written += copy_n;
+                }
+                if (copy_n < got) {
+                    int s_rc = hyd_staging_append_s16(ctx,
+                                                      dst + copy_n * HYD_AUDIO_CHANNELS,
+                                                      got - copy_n);
+                    if (s_rc < 0) {
+                        return (written > 0u) ? (int32_t)written : s_rc;
+                    }
+                }
+            }
+        }
+
+        if (st == HYD_CA_ERR_NO_MORE_DATA || got == 0u ||
+            (in_ctx.consumed && got < dst_cap)) {
+            break;
+        }
+    }
+
+    return (int32_t)written;
+}
+#endif
 
 static int hyd_adec_reopen_ffmpeg(HydAdecCtx *ctx, const uint8_t *extradata,
                                   size_t extradata_len) {
@@ -700,6 +1244,14 @@ static void hyd_adec_destroy_ctx(HydAdecCtx *ctx) {
         }
         ctx->opus_dec = NULL;
     }
+#if defined(__APPLE__)
+    if (ctx->ca_conv != NULL) {
+        (void)AudioConverterDispose(ctx->ca_conv);
+        ctx->ca_conv = NULL;
+    }
+    free(ctx->ca_out_pcm);
+    ctx->ca_out_pcm = NULL;
+#endif
     if (ctx->ff != NULL) {
         if (ctx->avctx != NULL) {
             ctx->ff->free_context(&ctx->avctx);
@@ -795,25 +1347,35 @@ uint64_t hyd_adec_open(uint32_t codec_id, const uint8_t *extradata,
             return 0u;
         }
     } else if (codec_id == HYD_AUDIO_AAC || codec_id == HYD_AUDIO_FLAC) {
-        const HydFfmpegApi *ff = hyd_ffmpeg_api();
-        if (ff == NULL) {
-            hyd_adec_destroy_ctx(ctx);
-            return 0u;
+        bool opened_native = false;
+#if defined(__APPLE__)
+        if (codec_id == HYD_AUDIO_AAC) {
+            if (hyd_adec_open_audiotoolbox_aac(ctx, extradata, extradata_len) == 0) {
+                opened_native = true;
+            }
         }
-        ctx->ff = ff;
-        enum AVCodecID ff_id = (codec_id == HYD_AUDIO_AAC)
-                                   ? AV_CODEC_ID_AAC
-                                   : AV_CODEC_ID_FLAC;
-        ctx->avcodec = ff->find_decoder(ff_id);
-        ctx->avpkt = ff->packet_alloc();
-        ctx->avframe = ff->frame_alloc();
-        if (ctx->avcodec == NULL || ctx->avpkt == NULL || ctx->avframe == NULL) {
-            hyd_adec_destroy_ctx(ctx);
-            return 0u;
-        }
-        if (hyd_adec_reopen_ffmpeg(ctx, extradata, extradata_len) != 0) {
-            hyd_adec_destroy_ctx(ctx);
-            return 0u;
+#endif
+        if (!opened_native) {
+            const HydFfmpegApi *ff = hyd_ffmpeg_api();
+            if (ff == NULL) {
+                hyd_adec_destroy_ctx(ctx);
+                return 0u;
+            }
+            ctx->ff = ff;
+            enum AVCodecID ff_id = (codec_id == HYD_AUDIO_AAC)
+                                       ? AV_CODEC_ID_AAC
+                                       : AV_CODEC_ID_FLAC;
+            ctx->avcodec = ff->find_decoder(ff_id);
+            ctx->avpkt = ff->packet_alloc();
+            ctx->avframe = ff->frame_alloc();
+            if (ctx->avcodec == NULL || ctx->avpkt == NULL || ctx->avframe == NULL) {
+                hyd_adec_destroy_ctx(ctx);
+                return 0u;
+            }
+            if (hyd_adec_reopen_ffmpeg(ctx, extradata, extradata_len) != 0) {
+                hyd_adec_destroy_ctx(ctx);
+                return 0u;
+            }
         }
     }
 
@@ -855,6 +1417,11 @@ int32_t hyd_adec_set_extradata(uint64_t handle, const uint8_t *extradata,
 
     int32_t rc = 0;
     pthread_mutex_lock(&ctx->op_lock);
+#if defined(__APPLE__)
+    if (ctx->codec_id == HYD_AUDIO_AAC && ctx->use_audiotoolbox) {
+        rc = hyd_adec_reopen_audiotoolbox_aac(ctx, extradata, extradata_len);
+    } else
+#endif
     if (ctx->codec_id == HYD_AUDIO_AAC || ctx->codec_id == HYD_AUDIO_FLAC) {
         rc = hyd_adec_reopen_ffmpeg(ctx, extradata, extradata_len);
     }
@@ -916,6 +1483,13 @@ int32_t hyd_adec_decode(uint64_t handle, const uint8_t *data, size_t len,
             }
         }
     } else if (ctx->codec_id == HYD_AUDIO_AAC || ctx->codec_id == HYD_AUDIO_FLAC) {
+#if defined(__APPLE__)
+        if (ctx->codec_id == HYD_AUDIO_AAC && ctx->use_audiotoolbox) {
+            result = hyd_adec_decode_audiotoolbox_aac(ctx, data, len,
+                                                      pcm_out, max_frames);
+            goto done;
+        }
+#endif
         if (ctx->avctx == NULL || ctx->ff == NULL) {
             result = HYD_AUDIO_ERR_UNAVAILABLE;
         } else {
@@ -1111,7 +1685,19 @@ static uint32_t hyd_spsc_write(HydSpscRing *ring, const int16_t *pcm,
     return to_write;
 }
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
+static uint32_t hyd_calc_start_threshold_frames(uint32_t target_buffer_ms,
+                                                uint32_t cap_frames) {
+    if (target_buffer_ms == 0u) {
+        /* Explicit 0 ms target disables startup prefill gate so playback never deadlocks. */
+        return 0u;
+    }
+    uint64_t half_cap = (uint64_t)cap_frames / 2u;
+    uint32_t gate_ms = (target_buffer_ms > 2000u) ? 2000u : target_buffer_ms;
+    uint64_t gate64 = ((uint64_t)HYD_AUDIO_SAMPLE_RATE * (uint64_t)gate_ms) / 1000u;
+    return (uint32_t)((gate64 < half_cap) ? gate64 : half_cap);
+}
+
 static void hyd_spsc_read_rt(HydSpscRing *ring, int16_t *dst,
                              uint32_t want_frames) {
     uint64_t rd = atomic_load_explicit(&ring->read_pos, memory_order_relaxed);
@@ -1185,6 +1771,10 @@ typedef struct HydAoutCtx {
     struct pw_stream *pw_stream;
     bool pw_loop_started;
     _Atomic int32_t pw_stream_error;
+#elif defined(__APPLE__)
+    AudioComponentInstance ca_unit;
+    bool ca_initialized;
+    bool ca_started;
 #endif
 
     SDL_AudioStream *sdl_stream;
@@ -1361,6 +1951,70 @@ int32_t hyd_aout_probe_pipewire(void) {
 }
 #endif
 
+#if defined(__APPLE__)
+int32_t hyd_aout_probe_coreaudio(void) {
+    AudioDeviceID dev_id = kAudioObjectUnknown;
+    UInt32 size = (UInt32)sizeof(dev_id);
+    AudioObjectPropertyAddress addr = {
+        kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        0u, /* kAudioObjectPropertyElementMain */
+    };
+    OSStatus st = AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr,
+                                             0u, NULL, &size, &dev_id);
+    if (st != noErr || dev_id == kAudioObjectUnknown) {
+        return 0;
+    }
+
+    AudioComponentDescription desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.componentType = kAudioUnitType_Output;
+    desc.componentSubType = kAudioUnitSubType_DefaultOutput;
+    desc.componentManufacturer = kAudioUnitManufacturer_Apple;
+    AudioComponent comp = AudioComponentFindNext(NULL, &desc);
+    return (comp != NULL) ? 1 : 0;
+}
+
+/* Realtime CoreAudio render callback: zero heap allocations, zero locks. */
+static OSStatus hyd_ca_render_cb(void *inRefCon,
+                                 AudioUnitRenderActionFlags *ioActionFlags,
+                                 const AudioTimeStamp *inTimeStamp,
+                                 UInt32 inBusNumber,
+                                 UInt32 inNumberFrames,
+                                 AudioBufferList *ioData) {
+    (void)ioActionFlags;
+    (void)inTimeStamp;
+    (void)inBusNumber;
+    HydAoutCtx *ctx = (HydAoutCtx *)inRefCon;
+    if (ctx == NULL || ioData == NULL || ioData->mNumberBuffers < 1u) {
+        return noErr;
+    }
+    AudioBuffer *buf0 = &ioData->mBuffers[0];
+    if (buf0->mData != NULL && buf0->mDataByteSize >= HYD_AUDIO_FRAME_BYTES) {
+        UInt32 cap_frames = buf0->mDataByteSize / HYD_AUDIO_FRAME_BYTES;
+        UInt32 want = (inNumberFrames < cap_frames) ? inNumberFrames : cap_frames;
+        if (want > 0u) {
+            hyd_spsc_read_rt(&ctx->ring, (int16_t *)buf0->mData, (uint32_t)want);
+        }
+        buf0->mDataByteSize = want * HYD_AUDIO_FRAME_BYTES;
+    } else if (buf0->mData != NULL && buf0->mDataByteSize > 0u) {
+        memset(buf0->mData, 0, buf0->mDataByteSize);
+    }
+    for (UInt32 i = 1u; i < ioData->mNumberBuffers; i++) {
+        if (ioData->mBuffers[i].mData != NULL &&
+            ioData->mBuffers[i].mDataByteSize > 0u) {
+            memset(ioData->mBuffers[i].mData, 0,
+                   ioData->mBuffers[i].mDataByteSize);
+        }
+    }
+    return noErr;
+}
+#else
+int32_t hyd_aout_probe_coreaudio(void) {
+    return 0;
+}
+#endif
+
 static void hyd_aout_destroy_ctx(HydAoutCtx *ctx) {
     if (ctx == NULL) {
         return;
@@ -1383,6 +2037,21 @@ static void hyd_aout_destroy_ctx(HydAoutCtx *ctx) {
             ctx->pw_stream = NULL;
         }
         hyd_pw_release();
+    } else
+#elif defined(__APPLE__)
+    if (ctx->backend == HYD_AOUT_COREAUDIO) {
+        if (ctx->ca_unit != NULL) {
+            if (ctx->ca_started) {
+                (void)AudioOutputUnitStop(ctx->ca_unit);
+                ctx->ca_started = false;
+            }
+            if (ctx->ca_initialized) {
+                (void)AudioUnitUninitialize(ctx->ca_unit);
+                ctx->ca_initialized = false;
+            }
+            (void)AudioComponentInstanceDispose(ctx->ca_unit);
+            ctx->ca_unit = NULL;
+        }
     } else
 #endif
     if (ctx->backend == HYD_AOUT_SDL3 || ctx->sdl_audio_init) {
@@ -1421,16 +2090,8 @@ static int hyd_aout_open_pipewire(HydAoutCtx *ctx, const char *app_name,
     if (eff_ms > 2000u) {
         eff_ms = 2000u;
     }
-    uint64_t half_cap = (uint64_t)cap_frames / 2u;
-    if (target_buffer_ms == 0u) {
-        /* Explicit 0 ms target disables startup prefill gate so playback never deadlocks. */
-        ctx->ring.start_threshold_frames = 0u;
-    } else {
-        uint32_t gate_ms = (target_buffer_ms > 2000u) ? 2000u : target_buffer_ms;
-        uint64_t gate64 = ((uint64_t)HYD_AUDIO_SAMPLE_RATE * (uint64_t)gate_ms) / 1000u;
-        ctx->ring.start_threshold_frames =
-            (uint32_t)((gate64 < half_cap) ? gate64 : half_cap);
-    }
+    ctx->ring.start_threshold_frames =
+        hyd_calc_start_threshold_frames(target_buffer_ms, cap_frames);
     uint64_t q64 = ((uint64_t)HYD_AUDIO_SAMPLE_RATE * (uint64_t)eff_ms) / 1000u;
     if (q64 < 128u) {
         q64 = 128u;
@@ -1529,6 +2190,97 @@ fail:
 }
 #endif
 
+#if defined(__APPLE__)
+static int hyd_aout_open_coreaudio(HydAoutCtx *ctx, uint32_t target_buffer_ms) {
+    if (hyd_aout_probe_coreaudio() != 1) {
+        return -1;
+    }
+    uint32_t cap_frames = hyd_calc_ring_cap_frames(target_buffer_ms);
+    if (hyd_spsc_init(&ctx->ring, cap_frames) != 0) {
+        return -1;
+    }
+    ctx->ring.start_threshold_frames =
+        hyd_calc_start_threshold_frames(target_buffer_ms, cap_frames);
+
+    AudioComponentDescription desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.componentType = kAudioUnitType_Output;
+    desc.componentSubType = kAudioUnitSubType_DefaultOutput;
+    desc.componentManufacturer = kAudioUnitManufacturer_Apple;
+    AudioComponent comp = AudioComponentFindNext(NULL, &desc);
+    if (comp == NULL) {
+        goto fail;
+    }
+
+    AudioComponentInstance unit = NULL;
+    if (AudioComponentInstanceNew(comp, &unit) != noErr || unit == NULL) {
+        goto fail;
+    }
+    ctx->ca_unit = unit;
+
+    AudioStreamBasicDescription asbd;
+    memset(&asbd, 0, sizeof(asbd));
+    asbd.mSampleRate = (Float64)HYD_AUDIO_SAMPLE_RATE;
+    asbd.mFormatID = kAudioFormatLinearPCM;
+    asbd.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+    asbd.mBytesPerPacket = HYD_AUDIO_FRAME_BYTES;
+    asbd.mFramesPerPacket = 1u;
+    asbd.mBytesPerFrame = HYD_AUDIO_FRAME_BYTES;
+    asbd.mChannelsPerFrame = HYD_AUDIO_CHANNELS;
+    asbd.mBitsPerChannel = 16u;
+
+    OSStatus st = AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat,
+                                       kAudioUnitScope_Input, 0u,
+                                       &asbd, (UInt32)sizeof(asbd));
+    if (st != noErr) {
+        goto fail;
+    }
+
+    AURenderCallbackStruct cb;
+    memset(&cb, 0, sizeof(cb));
+    cb.inputProc = hyd_ca_render_cb;
+    cb.inputProcRefCon = ctx;
+    st = AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback,
+                              kAudioUnitScope_Input, 0u,
+                              &cb, (UInt32)sizeof(cb));
+    if (st != noErr) {
+        goto fail;
+    }
+
+    st = AudioUnitInitialize(unit);
+    if (st != noErr) {
+        goto fail;
+    }
+    ctx->ca_initialized = true;
+
+    st = AudioOutputUnitStart(unit);
+    if (st != noErr) {
+        goto fail;
+    }
+    ctx->ca_started = true;
+    ctx->backend = HYD_AOUT_COREAUDIO;
+    return 0;
+
+fail:
+    if (ctx->ca_unit != NULL) {
+        if (ctx->ca_started) {
+            (void)AudioOutputUnitStop(ctx->ca_unit);
+            ctx->ca_started = false;
+        }
+        if (ctx->ca_initialized) {
+            (void)AudioUnitUninitialize(ctx->ca_unit);
+            ctx->ca_initialized = false;
+        }
+        (void)AudioComponentInstanceDispose(ctx->ca_unit);
+        ctx->ca_unit = NULL;
+    }
+    free(ctx->ring.samples);
+    ctx->ring.samples = NULL;
+    ctx->backend = HYD_AOUT_AUTO;
+    return -1;
+}
+#endif
+
 static int hyd_aout_open_sdl3(HydAoutCtx *ctx, uint32_t target_buffer_ms) {
     const HydSdlAudioApi *sdl = hyd_sdl_audio_api();
     if (sdl == NULL) {
@@ -1592,7 +2344,7 @@ uint64_t hyd_aout_open(const char *app_name, uint32_t requested_backend,
     if (out_active_backend != NULL) {
         *out_active_backend = 0u;
     }
-    if (requested_backend > (uint32_t)HYD_AOUT_NULL) {
+    if (requested_backend > (uint32_t)HYD_AOUT_COREAUDIO) {
         return 0u;
     }
 #if defined(__linux__)
@@ -1619,6 +2371,10 @@ uint64_t hyd_aout_open(const char *app_name, uint32_t requested_backend,
         if (hyd_aout_probe_pipewire() == 1) {
             rc = hyd_aout_open_pipewire(ctx, safe_name, target_buffer_ms);
         }
+#elif defined(__APPLE__)
+        if (hyd_aout_probe_coreaudio() == 1) {
+            rc = hyd_aout_open_coreaudio(ctx, target_buffer_ms);
+        }
 #endif
         if (rc != 0) {
             rc = hyd_aout_open_sdl3(ctx, target_buffer_ms);
@@ -1628,6 +2384,10 @@ uint64_t hyd_aout_open(const char *app_name, uint32_t requested_backend,
         if (hyd_aout_probe_pipewire() == 1) {
             rc = hyd_aout_open_pipewire(ctx, safe_name, target_buffer_ms);
         }
+#endif
+    } else if (requested_backend == (uint32_t)HYD_AOUT_COREAUDIO) {
+#if defined(__APPLE__)
+        rc = hyd_aout_open_coreaudio(ctx, target_buffer_ms);
 #endif
     } else if (requested_backend == (uint32_t)HYD_AOUT_SDL3) {
         rc = hyd_aout_open_sdl3(ctx, target_buffer_ms);
@@ -1696,6 +2456,11 @@ int32_t hyd_aout_push_pcm(uint64_t handle, const int16_t *pcm,
         uint32_t accepted = hyd_spsc_write(&ctx->ring, pcm, frames);
         result = (int32_t)accepted;
     } else
+#elif defined(__APPLE__)
+    if (ctx->backend == HYD_AOUT_COREAUDIO) {
+        uint32_t accepted = hyd_spsc_write(&ctx->ring, pcm, frames);
+        result = (int32_t)accepted;
+    } else
 #endif
     if (ctx->backend == HYD_AOUT_NULL) {
         uint32_t accepted = hyd_spsc_write(&ctx->ring, pcm, frames);
@@ -1748,7 +2513,7 @@ int32_t hyd_aout_queued_frames(uint64_t handle) {
     }
 
     int32_t queued = 0;
-    if (ctx->backend == HYD_AOUT_PIPEWIRE || ctx->backend == HYD_AOUT_NULL) {
+    if (ctx->backend == HYD_AOUT_PIPEWIRE || ctx->backend == HYD_AOUT_COREAUDIO || ctx->backend == HYD_AOUT_NULL) {
         queued = (int32_t)hyd_spsc_queued(&ctx->ring);
     } else if (ctx->backend == HYD_AOUT_SDL3) {
         const HydSdlAudioApi *sdl = hyd_sdl_audio_api();
@@ -1788,7 +2553,7 @@ int32_t hyd_aout_get_stats(uint64_t handle, HydAudioStats *out_stats) {
                                                       memory_order_relaxed);
     out_stats->ring_capacity_frames = ctx->ring.cap_frames;
 
-    if (ctx->backend == HYD_AOUT_PIPEWIRE || ctx->backend == HYD_AOUT_NULL) {
+    if (ctx->backend == HYD_AOUT_PIPEWIRE || ctx->backend == HYD_AOUT_COREAUDIO || ctx->backend == HYD_AOUT_NULL) {
         /* Lock-free consistent snapshot: load `underrun_frames` (acquire) first,
          * then derive BOTH `frames_played` and `queued_frames` from one `read_pos`
          * load so producer-side `queued_before + d_played` never tears on x86 or ARM64. */

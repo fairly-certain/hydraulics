@@ -25,6 +25,7 @@ enum HydAudioOutBackend {
     HYD_AOUT_PIPEWIRE = 1,
     HYD_AOUT_SDL3 = 2,
     HYD_AOUT_NULL = 3,
+    HYD_AOUT_COREAUDIO = 4,
 };
 
 /* Negative error codes returned by hyd_adec_* and hyd_aout_* functions. */
@@ -48,15 +49,19 @@ typedef struct HydAudioStats {
 } HydAudioStats;
 
 /* Opens an audio decoder outputting interleaved 48000 Hz stereo S16LE PCM.
- * - HYD_AUDIO_OPUS: dynamically loads libopus.so.0 (no FFmpeg dependency).
+ * - HYD_AUDIO_OPUS: dynamically loads libopus.so.0 / libopus.dylib (no FFmpeg).
  * - HYD_AUDIO_RAW:  pass-through for interleaved S16LE stereo PCM.
- * - HYD_AUDIO_AAC / HYD_AUDIO_FLAC: dynamically loads libavcodec/libavutil
- *   pinned to compile-time major versions.
+ * - HYD_AUDIO_AAC:  on macOS uses native AudioToolbox AudioConverter first,
+ *   falling back to FFmpeg only if AudioConverter creation fails; elsewhere
+ *   dynamically loads libavcodec/libavutil pinned to compile-time major versions.
+ * - HYD_AUDIO_FLAC: pure-Blood decoding is preferred in Blood callers; native
+ *   fallback dynamically loads libavcodec/libavutil.
  * Returns a non-zero opaque handle on success, or 0 on failure. */
 uint64_t hyd_adec_open(uint32_t codec_id, const uint8_t *extradata,
                        size_t extradata_len);
 
-/* Updates codec extradata (re-opening the FFmpeg decoder context for AAC/FLAC).
+/* Updates codec extradata (re-creating the AudioToolbox AAC converter on macOS
+ * or re-opening the FFmpeg decoder context for AAC/FLAC).
  * Returns 0 on success or a negative HydAudioErr code. */
 int32_t hyd_adec_set_extradata(uint64_t handle, const uint8_t *extradata,
                                size_t extradata_len);
@@ -81,9 +86,13 @@ int32_t hyd_audio_is_sdl3_loaded(void);
  * Returns 1 if available, 0 otherwise. */
 int32_t hyd_aout_probe_pipewire(void);
 
+/* Probes whether macOS CoreAudio has a default output device available.
+ * Returns 1 if available, 0 otherwise (always 0 on non-Apple platforms). */
+int32_t hyd_aout_probe_coreaudio(void);
+
 /* Opens a low-latency 48 kHz stereo S16LE audio output stream.
- * - HYD_AOUT_AUTO tries PipeWire first, then SDL3 audio.
- * - HYD_AOUT_PIPEWIRE / HYD_AOUT_SDL3 require that backend.
+ * - HYD_AOUT_AUTO tries PipeWire (Linux) or CoreAudio (macOS) first, then SDL3.
+ * - HYD_AOUT_PIPEWIRE / HYD_AOUT_COREAUDIO / HYD_AOUT_SDL3 require that backend.
  * - HYD_AOUT_NULL opens an in-memory SPSC ring sink for headless testing.
  * Writes the active HydAudioOutBackend to out_active_backend if non-NULL.
  * Returns a non-zero opaque handle on success, or 0 on failure. */

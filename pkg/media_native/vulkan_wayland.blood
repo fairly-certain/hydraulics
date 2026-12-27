@@ -28,6 +28,7 @@ pub struct BgraFrame {
 /// C-ABI imports implemented in `c/hydraulics_vk_wl.c`.
 pub extern service VkWlSys {
     fn vk_probe_caps(mut out_caps: VkCaps) -> i32 = "hyd_vk_probe_caps"
+    fn vk_prepare_loader_env() = "hyd_vk_prepare_loader_env"
 
     fn vdec_open(
         codec_id: u32,
@@ -150,6 +151,13 @@ priv fn zero_frame_metrics() -> FrameMetrics {
         upload_present_us: 0
         frame_index: 0
     }
+}
+
+/// Configures a single-threaded Linux Vulkan ICD discovery hint matching present
+/// hardware DRM render nodes (when no user `VK_DRIVER_FILES` / `VK_LOADER_DRIVERS_*`
+/// override is set) so unused software/foreign ICDs are not dlopen'd on startup.
+pub fn prepare_vulkan_loader_env() needs { VkWlSys } {
+    VkWlSys.vk_prepare_loader_env()
 }
 
 /// Probes host Vulkan 1.3 loader and device video decode capabilities.

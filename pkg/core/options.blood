@@ -15,6 +15,11 @@ pub const DEFAULT_AUDIO_BUFFER_MS: i64 = 50
 /// Default audio buffering delay in milliseconds for FLAC.
 pub const DEFAULT_FLAC_AUDIO_BUFFER_MS: i64 = 120
 
+/// Default and allowed bounds for `--warm-encoder-ttl-ms`.
+pub const DEFAULT_WARM_ENCODER_TTL_MS: u32 = 15_000
+pub const MIN_WARM_ENCODER_TTL_MS: u32 = 1_000
+pub const MAX_WARM_ENCODER_TTL_MS: u32 = 60_000
+
 /// Shortcut modifier bitmask constants matching `enum sc_shortcut_mod`.
 pub const SHORTCUT_MOD_LCTRL: u8 = 1
 pub const SHORTCUT_MOD_RCTRL: u8 = 2
@@ -307,6 +312,7 @@ pub enum VideoBackend {
 pub enum AudioBackend {
     Auto
     PipeWire
+    CoreAudio
     Sdl3
     Null
 }
@@ -453,6 +459,8 @@ pub struct Options {
     pub use_daemon: bool = true
     pub abr_enabled: bool = true
     pub daemon_idle_ms: u32 = 300_000
+    pub warm_encoder: bool = false
+    pub warm_encoder_ttl_ms: u32 = DEFAULT_WARM_ENCODER_TTL_MS
     pub daemon_cmd: str = ""
     pub peer: str = ""
     pub peer_adb_port: u16 = 0
