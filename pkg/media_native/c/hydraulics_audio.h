@@ -69,6 +69,14 @@ int32_t hyd_adec_decode(uint64_t handle, const uint8_t *data, size_t len,
 /* Closes and frees handle. Safe on 0 or any invalid/already-closed handle. */
 void hyd_adec_close(uint64_t handle);
 
+/* Returns 1 if libavcodec/libavutil is currently dynamically loaded in this
+ * process by the audio decoder, or 0 otherwise. Never triggers dlopen(). */
+int32_t hyd_audio_is_ffmpeg_loaded(void);
+
+/* Returns 1 if libSDL3 is currently dynamically loaded in this process by the
+ * audio output backend, or 0 otherwise. Never triggers dlopen(). */
+int32_t hyd_audio_is_sdl3_loaded(void);
+
 /* Probes whether the PipeWire daemon socket is currently reachable.
  * Returns 1 if available, 0 otherwise. */
 int32_t hyd_aout_probe_pipewire(void);

@@ -1,0 +1,236 @@
+namespace hydraulics.media.native
+
+/// Genuine ffmpeg-encoded 128x128 H.264 Baseline Annex-B SPS + PPS + IDR frame.
+priv fn macos_sample_h264_128x128() -> Vec<u8> {
+    [
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x1e, 0xdc, 0x20, 0x46, 0xc0,
+        0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xc8, 0x3c,
+        0x58, 0xbe, 0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x0f, 0x2c, 0x80,
+        0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x04, 0xbc, 0x46, 0x28, 0x00,
+        0x0a, 0x8b, 0xc7, 0x00, 0x01, 0x28, 0xd8, 0xe0, 0x00, 0x2f, 0xad, 0x27,
+        0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+        0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+        0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+        0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+        0x80,
+    ]
+}
+
+/// Genuine ffmpeg-encoded 256x256 H.264 Baseline Annex-B SPS + PPS + IDR frame.
+priv fn macos_sample_h264_256x256() -> Vec<u8> {
+    [
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x1e, 0xdc, 0x10, 0x08, 0x6c,
+        0x04, 0x40, 0x00, 0x00, 0x03, 0x00, 0x40, 0x00, 0x00, 0x0c, 0x83, 0xc5,
+        0x8b, 0xe0, 0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x0f, 0x2c, 0x80,
+        0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x04, 0xbc, 0x46, 0x28, 0x00,
+        0x0c, 0xc4, 0xc7, 0x00, 0x01, 0x7d, 0x68, 0xe0, 0x00, 0x22, 0x43, 0x27,
+        0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x27,
+        0x27, 0x27, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+        0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+        0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+        0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+        0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+        0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+        0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+        0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+        0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+        0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+        0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+        0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+        0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+        0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+        0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+        0x75, 0xd7, 0x80,
+    ]
+}
+
+/// Genuine ffmpeg/libx265-encoded 128x128 HEVC Main Profile L3.0 solid green
+/// Annex-B VPS + SPS + PPS + IDR_N_LP frame.
+priv fn macos_sample_h265_128x128() -> Vec<u8> {
+    [
+        0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60,
+        0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00,
+        0x1e, 0x92, 0x80, 0x90, 0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01,
+        0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03,
+        0x00, 0x1e, 0xa0, 0x10, 0x20, 0x20, 0x59, 0x64, 0xa9, 0x24, 0xca, 0xf0,
+        0x16, 0x80, 0x80, 0x00, 0x00, 0x03, 0x00, 0x80, 0x00, 0x00, 0x0c, 0x84,
+        0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xc1, 0x72, 0xb4, 0x22, 0x40, 0x00,
+        0x00, 0x01, 0x28, 0x01, 0xaf, 0x1d, 0x80, 0xf7, 0xcf, 0x80, 0xdc, 0x57,
+        0x21, 0xfe, 0x5b, 0x41, 0xfc, 0x21, 0x16, 0xba, 0xfa, 0xcd, 0x61, 0xb5,
+        0xe3, 0xc1, 0x8f,
+    ]
+}
+
+/// Malformed H.264 SPS + PPS pair that triggers VideoToolbox session init failure.
+priv fn macos_sample_h264_corrupt_ps() -> Vec<u8> {
+    [
+        0x00, 0x00, 0x00, 0x01, 0x67, 0xFF, 0xFF, 0xFF,
+        0x00, 0x00, 0x00, 0x01, 0x68, 0xFF, 0xFF, 0xFF,
+    ]
+}
+
+test "macos metal probe matches target platform" {
+    assert METAL_PRESENT_SKIPPED == 1
+    assert METAL_ERR_SESSION_INIT == -10
+    assert METAL_ERR_WRONG_THREAD == -11
+    provide { MacOsMetalSys } {
+        let avail = probe_macos_metal()
+        if std.os.target() is .MacOs {
+            assert avail
+            assert PRESENT_MACOS_METAL == 5
+        } else {
+            assert !avail
+        }
+    }
+}
+
+test "macos metal invalid and zero handles fail safely on all platforms" {
+    provide { MacOsMetalSys } {
+        let empty: Vec<u8> = []
+        let w: u32 = 99
+        let h: u32 = 99
+        let metrics = empty_frame_metrics()
+        assert MacOsMetalSys.vt_decode_packet(0, empty, 0, 0, 0, mut metrics) < 0
+        assert MacOsMetalSys.vt_decode_packet(0xDEAD_BEEF, empty, 0, 0, 0, mut metrics) < 0
+        assert MacOsMetalSys.vt_reset(0) < 0
+        assert MacOsMetalSys.vt_reset(0xDEAD_BEEF) < 0
+        assert MacOsMetalSys.vt_snapshot_rgba(0, mut empty, 0, mut w, mut h) < 0
+        assert w == 0 && h == 0
+        MacOsMetalSys.vt_close(0)
+        MacOsMetalSys.vt_close(0xDEAD_BEEF)
+
+        let events: Vec<InputEvent> = Vec.filled(4, empty_input_event())
+        let buf: Vec<u8> = Vec.filled(64, 0)
+        let rgba: Vec<u8> = Vec.filled(64, 0)
+        assert MacOsMetalSys.win_present_vt_frame(0, 0, mut metrics) == -2
+        assert MacOsMetalSys.win_present_vt_frame(0, 1, mut metrics) == -1
+        assert MacOsMetalSys.win_poll_events(0, mut events, 4) == -1
+        assert MacOsMetalSys.win_poll_events(0xDEAD_BEEF, mut events, 4) == -1
+        assert MacOsMetalSys.win_is_suspended(0) == 0
+        assert MacOsMetalSys.win_is_suspended(0xDEAD_BEEF) == 0
+        assert MacOsMetalSys.win_set_icon_rgba(0, rgba, 4, 4) == -1
+        assert MacOsMetalSys.win_set_title(0, c"hydraulics") == -1
+        assert MacOsMetalSys.win_raise_window(0) == -1
+        assert MacOsMetalSys.win_set_fullscreen(0, 1) == -1
+        assert MacOsMetalSys.win_set_relative_mouse(0, 1) == -1
+        assert MacOsMetalSys.win_set_orientation(0, 0) == -1
+        assert MacOsMetalSys.win_set_orientation(0, 8) == -2
+        assert MacOsMetalSys.win_pop_drop_path(0, mut buf, 64) == -1
+        assert MacOsMetalSys.win_pop_drop_path(0, mut buf, 0) == -2
+        assert MacOsMetalSys.win_get_clipboard(0, mut buf, 64) == -1
+        assert MacOsMetalSys.win_get_clipboard(0, mut buf, 0) == -2
+        assert MacOsMetalSys.win_set_clipboard(0, c"hello") == -1
+        assert MacOsMetalSys.win_map(0, c"hydraulics", 64, 64) == -1
+        assert MacOsMetalSys.win_map(0, c"hydraulics", 0, 64) == -2
+        assert MacOsMetalSys.win_map(0, c"hydraulics", 64, 16_385) == -2
+        MacOsMetalSys.win_close(0)
+        MacOsMetalSys.win_close(0xDEAD_BEEF)
+    }
+}
+
+test "macos videotoolbox decodes h264 128x128 and switches mid-stream to 256x256" {
+    if !(std.os.target() is .MacOs) {
+        return ()
+    }
+    provide { MacOsMetalSys } {
+        let dec = MacOsVtDecoder.open(hydraulics.proto.VIDEO_CODEC_H264)?
+        defer dec.close()
+
+        assert dec.snapshot_rgba().is_err()
+
+        let pkt128 = macos_sample_h264_128x128()
+        let got128 = dec.decode_packet(pkt128.view_of(), 0, false)?
+        assert got128.is_some()
+        let .Some(m128) = got128 else {
+            fail MacOsMetalError.DecodeFailed
+        }
+        assert m128.width == 128
+        assert m128.height == 128
+        assert m128.dec_backend == DEC_VIDEOTOOLBOX
+        assert m128.frame_index == 1
+
+        let (rgba128, w128, h128) = match dec.snapshot_rgba() {
+            .Ok(t) => move t
+            .Err(_) => {
+                assert false
+                return ()
+            }
+        }
+        assert w128 == 128 && h128 == 128
+        assert rgba128.len() == 128 * 128 * 4
+        assert rgba128[3] == 255
+
+        let pkt256 = macos_sample_h264_256x256()
+        let got256 = dec.decode_packet(pkt256.view_of(), 33_333, false)?
+        assert got256.is_some()
+        let .Some(m256) = got256 else {
+            fail MacOsMetalError.DecodeFailed
+        }
+        assert m256.width == 256
+        assert m256.height == 256
+        assert m256.dec_backend == DEC_VIDEOTOOLBOX
+        assert m256.frame_index == 2
+
+        let (rgba256, w256, h256) = match dec.snapshot_rgba() {
+            .Ok(t) => move t
+            .Err(_) => {
+                assert false
+                return ()
+            }
+        }
+        assert w256 == 256 && h256 == 256
+        assert rgba256.len() == 256 * 256 * 4
+        assert rgba256[3] == 255
+
+        dec.reset()?
+        assert dec.snapshot_rgba().is_err()
+    }
+}
+
+test "macos videotoolbox reports session init failure on corrupt parameter sets" {
+    if !(std.os.target() is .MacOs) {
+        return ()
+    }
+    provide { MacOsMetalSys } {
+        let dec = MacOsVtDecoder.open(hydraulics.proto.VIDEO_CODEC_H264)?
+        defer dec.close()
+        let bad = macos_sample_h264_corrupt_ps()
+        match (try dec.decode_packet(bad.view_of(), 0, true)) {
+            .Err(.SessionInitFailed) => ()
+            _ => assert false
+        }
+    }
+}
+
+test "macos videotoolbox decodes h265 128x128 keyframe" {
+    if !(std.os.target() is .MacOs) {
+        return ()
+    }
+    provide { MacOsMetalSys } {
+        let dec = MacOsVtDecoder.open(hydraulics.proto.VIDEO_CODEC_H265)?
+        defer dec.close()
+        let pkt = macos_sample_h265_128x128()
+        let got = dec.decode_packet(pkt.view_of(), 0, false)?
+        let .Some(m) = got else {
+            fail MacOsMetalError.DecodeFailed
+        }
+        assert m.width == 128
+        assert m.height == 128
+        assert m.dec_backend == DEC_VIDEOTOOLBOX
+        assert m.frame_index == 1
+
+        let (rgba, w, h) = match dec.snapshot_rgba() {
+            .Ok(t) => move t
+            .Err(_) => {
+                assert false
+                return ()
+            }
+        }
+        assert w == 128 && h == 128
+        assert rgba.len() == 128 * 128 * 4
+        assert rgba[0] <= 40
+        assert rgba[1] >= 200
+        assert rgba[2] <= 40
+        assert rgba[3] == 255
+    }
+}

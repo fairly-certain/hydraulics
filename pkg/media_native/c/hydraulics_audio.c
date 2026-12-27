@@ -199,6 +199,7 @@ typedef struct HydFfmpegApi {
 
 static pthread_once_t g_ff_once = PTHREAD_ONCE_INIT;
 static HydFfmpegApi g_ff;
+static _Atomic int32_t g_ff_loaded = 0;
 
 static void hyd_ffmpeg_init_once(void) {
 #if defined(__APPLE__)
@@ -271,11 +272,16 @@ static void hyd_ffmpeg_init_once(void) {
     g_ff.avcodec_lib = avcodec_lib;
     g_ff.avutil_lib = avutil_lib;
     g_ff.ok = true;
+    atomic_store_explicit(&g_ff_loaded, 1, memory_order_release);
 }
 
 static const HydFfmpegApi *hyd_ffmpeg_api(void) {
     pthread_once(&g_ff_once, hyd_ffmpeg_init_once);
     return g_ff.ok ? &g_ff : NULL;
+}
+
+int32_t hyd_audio_is_ffmpeg_loaded(void) {
+    return atomic_load_explicit(&g_ff_loaded, memory_order_acquire) ? 1 : 0;
 }
 
 /* --------------------------------------------------------------------------
@@ -314,6 +320,7 @@ typedef struct HydSdlAudioApi {
 
 static pthread_once_t g_sdl_audio_once = PTHREAD_ONCE_INIT;
 static HydSdlAudioApi g_sdl_audio;
+static _Atomic int32_t g_sdl_audio_loaded = 0;
 
 static void hyd_sdl_audio_init_once(void) {
 #if defined(__APPLE__)
@@ -349,11 +356,16 @@ static void hyd_sdl_audio_init_once(void) {
     }
     g_sdl_audio.lib = lib;
     g_sdl_audio.ok = true;
+    atomic_store_explicit(&g_sdl_audio_loaded, 1, memory_order_release);
 }
 
 static const HydSdlAudioApi *hyd_sdl_audio_api(void) {
     pthread_once(&g_sdl_audio_once, hyd_sdl_audio_init_once);
     return g_sdl_audio.ok ? &g_sdl_audio : NULL;
+}
+
+int32_t hyd_audio_is_sdl3_loaded(void) {
+    return atomic_load_explicit(&g_sdl_audio_loaded, memory_order_acquire) ? 1 : 0;
 }
 
 /* --------------------------------------------------------------------------

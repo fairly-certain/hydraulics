@@ -537,11 +537,14 @@ test "dump_ring_to_file handles disabled, empty, valid MP4/MKV mux, timeline, an
             state.has_origin = true
             state.record_action(510_000, "open_url", "https://example.com?<redacted>")
 
+            let ffmpeg_before = hydraulics.media.native.is_rec_ffmpeg_loaded()
             let ok_mp4 = dump_ring_to_file(mut state, mp4_path)
             assert ok_mp4.contains("\"ok\":true")
             assert ok_mp4.contains("\"packets\":2")
             assert ok_mp4.contains("\"ts_us\":10000")
             assert ok_mp4.contains("https://example.com?<redacted>")
+            // Pure Blood MP4 ring dump must never dlopen libavformat.
+            assert hydraulics.media.native.is_rec_ffmpeg_loaded() == ffmpeg_before
 
             // Refuses to overwrite existing file or symlink.
             assert dump_ring_to_file(mut state, mp4_path).contains("\"code\":\"already_exists\"")
@@ -684,5 +687,764 @@ test "M6 ring timeline records timeout eviction and direct open_url worker compl
         assert entries.len() == 2
         assert entries[0].op == "open_url" && entries[0].detail.contains("err:timeout")
         assert entries[1].op == "open_url" && entries[1].detail.contains("ok https://example.com?<redacted>")
+    }
+}
+
+test "LiveRecorder streams pure Blood MP4 without loading libavformat and handles mid-stream reset" {
+    provide { std.sys.Host, hydraulics.media.native.IoSinkSys } {
+        let dir = std.r#test.TempDir.with_prefix("hyd_live_mp4_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let out_mp4 = dir.join("live.mp4")?
+
+        let opts = hydraulics.core.Options.default()
+        opts.record_filename = .Some(out_mp4.clone())
+        opts.record_format = .Mp4
+        opts.no_audio = true
+
+        let vcfg_128: Vec<u8> = [
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x1e, 0xdc, 0x20, 0x46, 0xc0,
+            0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xc8, 0x3c,
+            0x58, 0xbe, 0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x0f, 0x2c, 0x80,
+        ]
+        let vidr_128: Vec<u8> = [
+            0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x04, 0xbc, 0x46, 0x28, 0x00,
+            0x0a, 0x8b, 0xc7, 0x00, 0x01, 0x28, 0xd8, 0xe0, 0x00, 0x2f, 0xad, 0x27,
+            0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+            0x80,
+        ]
+        let vcfg_256: Vec<u8> = [
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x1e, 0xdc, 0x10, 0x08, 0x6c,
+            0x04, 0x40, 0x00, 0x00, 0x03, 0x00, 0x40, 0x00, 0x00, 0x0c, 0x83, 0xc5,
+            0x8b, 0xe0, 0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x0f, 0x2c, 0x80,
+        ]
+        let vidr_256: Vec<u8> = [
+            0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x04, 0xbc, 0x46, 0x28, 0x00,
+            0x0c, 0xc4, 0xc7, 0x00, 0x01, 0x7d, 0x68, 0xe0, 0x00, 0x22, 0x43, 0x27,
+            0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+            0x80,
+        ]
+
+        let ff_before = hydraulics.media.native.is_rec_ffmpeg_loaded()
+        let rec = match LiveRecorder.from_options(opts) {
+            .Ok(r) => move r
+            .Err(_msg) => { assert false; return }
+        }
+        defer rec.close_quiet()
+        assert rec.on_video_codec(hydraulics.proto.VIDEO_CODEC_H264) is .Ok(())
+        assert rec.on_video_session(128, 128) is .Ok(())
+        assert rec.on_video_config(vcfg_128.view_of()) is .Ok(())
+        assert rec.write_video_packet(vidr_128.view_of(), 100_000, true) is .Ok(())
+        assert rec.on_video_session(256, 256) is .Ok(())
+        assert rec.on_video_config(vcfg_256.view_of()) is .Ok(())
+        assert rec.write_video_packet(vidr_256.view_of(), 133_333, true) is .Ok(())
+        assert rec.finish(true) is .Ok(())
+        assert hydraulics.media.native.is_rec_ffmpeg_loaded() == ff_before
+        if std.sys.Env.var_non_empty("HYD_REQUIRE_FRESH_ZERO_FFMPEG") == .Some("1") {
+            assert !hydraulics.media.native.is_rec_ffmpeg_loaded()
+        }
+
+        let bytes = std.sys.Fs.read(out_mp4)?
+        assert bytes.len() > 200
+        assert bytes[4] == 'f' && bytes[5] == 't' && bytes[6] == 'y' && bytes[7] == 'p'
+        assert bytes[28] == 'f' && bytes[29] == 'r' && bytes[30] == 'e' && bytes[31] == 'e'
+        assert bytes[36] == 'm' && bytes[37] == 'd' && bytes[38] == 'a' && bytes[39] == 't'
+        let has_moov = false
+        for off in 0..=(bytes.len() - 4) {
+            if bytes[off] == 'm' && bytes[off + 1] == 'o' && bytes[off + 2] == 'o' && bytes[off + 3] == 'v' {
+                has_moov = true
+                break
+            }
+        }
+        assert has_moov
+        // B2: pure MP4 recording must have private 0600 permissions even under umask 022.
+        let st = std.sys.Fs.lstat(out_mp4)?
+        assert (st.mode & 0o7777) == 0o600
+    }
+}
+
+test "B1 and B2 LiveRecorder open_eager rejects empty and inter-frame-only, enforces 0600 and no-clobber" {
+    provide { std.sys.Host, hydraulics.media.native.IoSinkSys } {
+        let dir = std.r#test.TempDir.with_prefix("hyd_rec_b1_b2_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let vcfg_128: Vec<u8> = [
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x1e, 0xdc, 0x20, 0x46, 0xc0,
+            0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xc8, 0x3c,
+            0x58, 0xbe, 0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x0f, 0x2c, 0x80,
+        ]
+        let vidr_128: Vec<u8> = [
+            0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x04, 0xbc, 0x46, 0x28, 0x00,
+            0x0a, 0x8b, 0xc7, 0x00, 0x01, 0x28, 0xd8, 0xe0, 0x00, 0x2f, 0xad, 0x27,
+            0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+            0x80,
+        ]
+        let vp_inter: Vec<u8> = [
+            0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x22, 0x11, 0x33, 0x44, 0x55, 0x66,
+        ]
+        let acfg_aac: Vec<u8> = [0x11, 0x90]
+        let apkt_aac: Vec<u8> = [0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c]
+
+        // (a) Eager start + immediate stop fails cleanly and leaves no output or temp file.
+        let empty_path = dir.join("eager_empty.mp4")?
+        let opts_empty = hydraulics.core.Options.default()
+        opts_empty.record_filename = .Some(empty_path.clone())
+        opts_empty.record_format = .Mp4
+        opts_empty.no_audio = true
+        let rec_empty = match LiveRecorder.from_options_no_clobber(opts_empty) {
+            .Ok(r) => move r
+            .Err(_) => { assert false; return }
+        }
+        assert rec_empty.on_video_codec(hydraulics.proto.VIDEO_CODEC_H264) is .Ok(())
+        assert rec_empty.on_video_session(128, 128) is .Ok(())
+        assert rec_empty.on_video_config(vcfg_128.view_of()) is .Ok(())
+        assert rec_empty.open_eager() is .Ok(())
+        assert !rec_empty.is_started()
+        assert rec_empty.muxer_name() == "pure_blood_mp4"
+        assert rec_empty.finish(true) is .Err(_)
+        rec_empty.close_quiet()
+        assert !(std.sys.Fs.exists(empty_path)?)
+
+        // (b) Eager start + inter-frame only fails cleanly and leaves no output or temp file.
+        let inter_path = dir.join("eager_inter.mp4")?
+        let opts_inter = hydraulics.core.Options.default()
+        opts_inter.record_filename = .Some(inter_path.clone())
+        opts_inter.record_format = .Mp4
+        opts_inter.no_audio = true
+        let rec_inter = match LiveRecorder.from_options_no_clobber(opts_inter) {
+            .Ok(r) => move r
+            .Err(_) => { assert false; return }
+        }
+        assert rec_inter.on_video_codec(hydraulics.proto.VIDEO_CODEC_H264) is .Ok(())
+        assert rec_inter.on_video_session(128, 128) is .Ok(())
+        assert rec_inter.on_video_config(vcfg_128.view_of()) is .Ok(())
+        assert rec_inter.open_eager() is .Ok(())
+        assert rec_inter.write_video_packet(vp_inter.view_of(), 50_000, false) is .Ok(())
+        assert !rec_inter.is_started()
+        assert rec_inter.finish(true) is .Err(_)
+        rec_inter.close_quiet()
+        assert !(std.sys.Fs.exists(inter_path)?)
+
+        // (c) Eager start + pre-keyframe inter-frame & audio + keyframe + post-keyframe audio succeeds cleanly.
+        let ok_path = dir.join("eager_ok.mp4")?
+        let opts_ok = hydraulics.core.Options.default()
+        opts_ok.record_filename = .Some(ok_path.clone())
+        opts_ok.record_format = .Mp4
+        opts_ok.no_audio = false
+        opts_ok.audio_codec = .Aac
+        let rec_ok = match LiveRecorder.from_options_no_clobber(opts_ok) {
+            .Ok(r) => move r
+            .Err(_) => { assert false; return }
+        }
+        assert rec_ok.on_video_codec(hydraulics.proto.VIDEO_CODEC_H264) is .Ok(())
+        assert rec_ok.on_video_session(128, 128) is .Ok(())
+        assert rec_ok.on_video_config(vcfg_128.view_of()) is .Ok(())
+        assert rec_ok.on_audio_codec(hydraulics.proto.AUDIO_CODEC_AAC) is .Ok(())
+        assert rec_ok.on_audio_config(acfg_aac.view_of()) is .Ok(())
+        assert rec_ok.open_eager() is .Ok(())
+        assert !rec_ok.is_started()
+        // Inter-frame and pre-keyframe audio are gated/discarded until keyframe arrives.
+        assert rec_ok.write_video_packet(vp_inter.view_of(), 90_000, false) is .Ok(())
+        assert rec_ok.write_audio_packet(apkt_aac.view_of(), 95_000) is .Ok(())
+        assert !rec_ok.is_started()
+        assert rec_ok.write_video_packet(vidr_128.view_of(), 100_000, true) is .Ok(())
+        assert rec_ok.write_audio_packet(apkt_aac.view_of(), 110_000) is .Ok(())
+        assert rec_ok.is_started()
+        assert rec_ok.finish(true) is .Ok(())
+        rec_ok.close_quiet()
+        let ok_st = std.sys.Fs.lstat(ok_path)?
+        assert (ok_st.mode & 0o7777) == 0o600
+        assert ok_st.len > 200
+
+        // (d) B2 IPC no-clobber rejects existing destination without modifying it.
+        let keep_path = dir.join("existing.mp4")?
+        std.sys.Fs.write(keep_path, b"DO-NOT-CLOBBER")?
+        let opts_nc = hydraulics.core.Options.default()
+        opts_nc.record_filename = .Some(keep_path.clone())
+        opts_nc.record_format = .Mp4
+        opts_nc.no_audio = true
+        let rec_nc = match LiveRecorder.from_options_no_clobber(opts_nc) {
+            .Ok(r) => move r
+            .Err(_) => { assert false; return }
+        }
+        assert rec_nc.on_video_codec(hydraulics.proto.VIDEO_CODEC_H264) is .Ok(())
+        assert rec_nc.on_video_session(128, 128) is .Ok(())
+        assert rec_nc.on_video_config(vcfg_128.view_of()) is .Ok(())
+        assert rec_nc.open_eager() is .Err(_)
+        rec_nc.close_quiet()
+        assert std.sys.Fs.read(keep_path)?.view_of() == b"DO-NOT-CLOBBER"
+
+        // (e) B2 CLI --record leaves existing file untouched on failed recording (no early truncation).
+        let opts_cli = hydraulics.core.Options.default()
+        opts_cli.record_filename = .Some(keep_path.clone())
+        opts_cli.record_format = .Mp4
+        opts_cli.no_audio = true
+        let rec_cli = match LiveRecorder.from_options(opts_cli) {
+            .Ok(r) => move r
+            .Err(_) => { assert false; return }
+        }
+        assert rec_cli.on_video_codec(hydraulics.proto.VIDEO_CODEC_H264) is .Ok(())
+        assert rec_cli.on_video_session(128, 128) is .Ok(())
+        assert rec_cli.on_video_config(vcfg_128.view_of()) is .Ok(())
+        assert rec_cli.open_eager() is .Ok(())
+        assert rec_cli.finish(true) is .Err(_)
+        rec_cli.close_quiet()
+        assert std.sys.Fs.read(keep_path)?.view_of() == b"DO-NOT-CLOBBER"
+
+        // Verify no stray temp files remain in temp dir.
+        let entries = std.sys.Fs.list(dir.path())?
+        for ent in entries {
+            assert !ent.name.starts_with(".hyd-rec-")
+        }
+    }
+}
+
+priv fn rec_test_find_box(data: [u8], start: u64, end: u64, tag: str) -> Option<(u64, u64, u64)> {
+    let tag_bytes: [u8] = tag
+    let pos = start
+    while pos + 8 <= end {
+        let sz32 = std.bytes.load_u32_be(data, pos).to_u64()
+        let (hdr_len, b_end) = if sz32 == 1 {
+            if pos + 16 > end { return .None }
+            let sz64 = std.bytes.load_u64_be(data, pos + 8)
+            if sz64 < 16 || sz64 > end - pos { return .None }
+            (16u64, pos + sz64)
+        } else if sz32 == 0 {
+            (8u64, end)
+        } else {
+            if sz32 < 8 || sz32 > end - pos { return .None }
+            (8u64, pos + sz32)
+        }
+        if std.bytes.eq(data[(pos + 4)..(pos + 8)], tag_bytes) {
+            return .Some((pos, pos + hdr_len, b_end))
+        }
+        pos = b_end
+    }
+    .None
+}
+
+priv fn rec_test_find_trak_by_handler(data: [u8], moov_payload: u64, moov_end: u64, handler: str) -> Option<(u64, u64, u64)> {
+    let h_bytes: [u8] = handler
+    let pos = moov_payload
+    while pos + 8 <= moov_end {
+        let sz = std.bytes.load_u32_be(data, pos).to_u64()
+        if sz < 8 || sz > moov_end - pos { return .None }
+        let b_end = pos + sz
+        if std.bytes.eq(data[(pos + 4)..(pos + 8)], b"trak") {
+            if rec_test_find_box(data, pos + 8, b_end, "mdia") is .Some((_, mp, me)) {
+                if rec_test_find_box(data, mp, me, "hdlr") is .Some((_, hp, he)) {
+                    if he - hp >= 12 && std.bytes.eq(data[(hp + 8)..(hp + 12)], h_bytes) {
+                        return .Some((pos, pos + 8, b_end))
+                    }
+                }
+            }
+        }
+        pos = b_end
+    }
+    .None
+}
+
+test "B2 failed CLI recording after valid IDR never replaces existing destination or leaks temps" {
+    provide { std.sys.Host, hydraulics.media.native.IoSinkSys } {
+        let dir = std.r#test.TempDir.with_prefix("hyd_rec_b2_fail_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let vcfg_128: Vec<u8> = [
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x1e, 0xdc, 0x20, 0x46, 0xc0,
+            0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xc8, 0x3c,
+            0x58, 0xbe, 0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x0f, 0x2c, 0x80,
+        ]
+        let vidr_128: Vec<u8> = [
+            0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x04, 0xbc, 0x46, 0x28, 0x00,
+            0x0a, 0x8b, 0xc7, 0x00, 0x01, 0x28, 0xd8, 0xe0, 0x00, 0x2f, 0xad, 0x27,
+            0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+            0x80,
+        ]
+        let bad_video_pkt: Vec<u8> = [0x01, 0x02, 0x03, 0x04, 0x05]
+
+        let dest_path = dir.join("existing_cli.mp4")?
+        std.sys.Fs.write(dest_path, b"DO-NOT-CLOBBER")?
+
+        let opts = hydraulics.core.Options.default()
+        opts.record_filename = .Some(dest_path.clone())
+        opts.record_format = .Mp4
+        opts.no_audio = true
+        let rec = match LiveRecorder.from_options(opts) {
+            .Ok(r) => move r
+            .Err(_) => { assert false; return }
+        }
+        assert rec.on_video_codec(hydraulics.proto.VIDEO_CODEC_H264) is .Ok(())
+        assert rec.on_video_session(128, 128) is .Ok(())
+        assert rec.on_video_config(vcfg_128.view_of()) is .Ok(())
+        assert rec.write_video_packet(vidr_128.view_of(), 100_000, true) is .Ok(())
+        assert rec.is_started()
+        assert rec.write_video_packet(bad_video_pkt.view_of(), 133_333, false) is .Err(_)
+        assert rec.finish(false) is .Err(_)
+        rec.close_quiet()
+
+        assert std.sys.Fs.read(dest_path)?.view_of() == b"DO-NOT-CLOBBER"
+        let entries = std.sys.Fs.list(dir.path())?
+        for ent in entries {
+            assert !ent.name.starts_with(".hyd-rec-")
+        }
+    }
+}
+
+test "B1 late pre-keyframe audio after recording start is discarded at first-keyframe boundary" {
+    provide { std.sys.Host, hydraulics.media.native.IoSinkSys } {
+        let dir = std.r#test.TempDir.with_prefix("hyd_rec_b1_late_audio_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let vcfg_128: Vec<u8> = [
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x1e, 0xdc, 0x20, 0x46, 0xc0,
+            0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xc8, 0x3c,
+            0x58, 0xbe, 0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x0f, 0x2c, 0x80,
+        ]
+        let vidr_128: Vec<u8> = [
+            0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x04, 0xbc, 0x46, 0x28, 0x00,
+            0x0a, 0x8b, 0xc7, 0x00, 0x01, 0x28, 0xd8, 0xe0, 0x00, 0x2f, 0xad, 0x27,
+            0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+            0x80,
+        ]
+        let acfg_aac: Vec<u8> = [0x11, 0x90]
+        // Distinct lengths/bytes to prove ONLY the 110 ms packet is recorded.
+        let apkt_95ms: Vec<u8> = [0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c, 0x95]
+        let apkt_98ms: Vec<u8> = [0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c, 0x98, 0x98]
+        let apkt_110ms: Vec<u8> = [0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c]
+
+        let out_mp4 = dir.join("b1_late_audio.mp4")?
+        let opts = hydraulics.core.Options.default()
+        opts.record_filename = .Some(out_mp4.clone())
+        opts.record_format = .Mp4
+        opts.no_audio = false
+        opts.audio_codec = .Aac
+        let rec = match LiveRecorder.from_options(opts) {
+            .Ok(r) => move r
+            .Err(_) => { assert false; return }
+        }
+        assert rec.on_video_codec(hydraulics.proto.VIDEO_CODEC_H264) is .Ok(())
+        assert rec.on_video_session(128, 128) is .Ok(())
+        assert rec.on_video_config(vcfg_128.view_of()) is .Ok(())
+        assert rec.on_audio_codec(hydraulics.proto.AUDIO_CODEC_AAC) is .Ok(())
+        assert rec.on_audio_config(acfg_aac.view_of()) is .Ok(())
+
+        // 1. Pre-keyframe audio at 95 ms (queued before start, dropped when keyframe at 100 ms starts recording).
+        assert rec.write_audio_packet(apkt_95ms.view_of(), 95_000) is .Ok(())
+        assert !rec.is_started()
+        // 2. Keyframe at 100 ms starts recording with first_video_pts_us = 100_000.
+        assert rec.write_video_packet(vidr_128.view_of(), 100_000, true) is .Ok(())
+        assert rec.is_started()
+        // 3. Late pre-keyframe audio at 98 ms arrives after start -> MUST be discarded!
+        assert rec.write_audio_packet(apkt_98ms.view_of(), 98_000) is .Ok(())
+        // 4. Valid post-keyframe audio at 110 ms -> MUST be recorded!
+        assert rec.write_audio_packet(apkt_110ms.view_of(), 110_000) is .Ok(())
+        assert rec.finish(true) is .Ok(())
+        rec.close_quiet()
+
+        let bytes = std.sys.Fs.read(out_mp4)?
+        let mv = bytes.view_of()
+        let .Some((_, moov_p, moov_e)) = rec_test_find_box(mv, 0, mv.len(), "moov") else { assert false; return }
+        let .Some((_, atrak_p, atrak_e)) = rec_test_find_trak_by_handler(mv, moov_p, moov_e, "soun") else { assert false; return }
+        let .Some((_, mdia_p, mdia_e)) = rec_test_find_box(mv, atrak_p, atrak_e, "mdia") else { assert false; return }
+        let .Some((_, minf_p, minf_e)) = rec_test_find_box(mv, mdia_p, mdia_e, "minf") else { assert false; return }
+        let .Some((_, stbl_p, stbl_e)) = rec_test_find_box(mv, minf_p, minf_e, "stbl") else { assert false; return }
+        let .Some((_, stsz_p, _)) = rec_test_find_box(mv, stbl_p, stbl_e, "stsz") else { assert false; return }
+        // Exactly 1 audio sample recorded (only 110 ms, not 95 ms or 98 ms).
+        assert std.bytes.load_u32_be(mv, stsz_p + 8) == 1
+        assert std.bytes.load_u32_be(mv, stsz_p + 12) == apkt_110ms.len().to_u32()
+
+        let .Some((_, stco_p, _)) = rec_test_find_box(mv, stbl_p, stbl_e, "stco") else { assert false; return }
+        assert std.bytes.load_u32_be(mv, stco_p + 4) == 1
+        let a_off = std.bytes.load_u32_be(mv, stco_p + 8).to_u64()
+        assert std.bytes.eq(mv[a_off..(a_off + apkt_110ms.len())], apkt_110ms.view_of())
+
+        // Verify audio edit list starts at +10 ms (110 ms - 100 ms video keyframe origin).
+        let .Some((_, edts_p, edts_e)) = rec_test_find_box(mv, atrak_p, atrak_e, "edts") else { assert false; return }
+        let .Some((_, elst_p, _)) = rec_test_find_box(mv, edts_p, edts_e, "elst") else { assert false; return }
+        assert std.bytes.load_u32_be(mv, elst_p + 4) == 2
+        assert std.bytes.load_u32_be(mv, elst_p + 8) == 10
+    }
+}
+
+test "B5 decide_metal_vt_init_failure falls back on auto before first frame and fails closed on explicit metal" {
+    assert decide_metal_vt_init_failure(.Auto, false) == .FallbackToSdl3
+    assert decide_metal_vt_init_failure(.Auto, true) == .WarnAndContinue
+    assert decide_metal_vt_init_failure(.Metal, false) == .FailClosed
+    assert decide_metal_vt_init_failure(.Metal, true) == .FailClosed
+    assert decide_metal_vt_init_failure(.Sdl3, false) == .WarnAndContinue
+    assert decide_metal_vt_init_failure(.Vulkan, false) == .WarnAndContinue
+}
+
+test "M8 recording format and pure MP4 vs libavformat muxer routing" {
+    assert should_use_pure_mp4(hydraulics.media.native.REC_FMT_MP4, hydraulics.proto.VIDEO_CODEC_H264, 0)
+    assert should_use_pure_mp4(hydraulics.media.native.REC_FMT_MP4, hydraulics.proto.VIDEO_CODEC_H265, hydraulics.proto.AUDIO_CODEC_AAC)
+    assert should_use_pure_mp4(hydraulics.media.native.REC_FMT_MP4, hydraulics.proto.VIDEO_CODEC_VP9, hydraulics.proto.AUDIO_CODEC_OPUS)
+    assert should_use_pure_mp4(hydraulics.media.native.REC_FMT_MP4, hydraulics.proto.VIDEO_CODEC_AV1, hydraulics.proto.AUDIO_CODEC_OPUS)
+    assert recording_muxer_label(hydraulics.media.native.REC_FMT_MP4, hydraulics.proto.VIDEO_CODEC_H264, hydraulics.proto.AUDIO_CODEC_AAC) == "pure_blood_mp4"
+
+    // Unsupported MP4 audio (FLAC/RAW), VP8, or MKV route to FFmpeg libavformat.
+    assert !should_use_pure_mp4(hydraulics.media.native.REC_FMT_MP4, hydraulics.proto.VIDEO_CODEC_H264, hydraulics.proto.AUDIO_CODEC_FLAC)
+    assert !should_use_pure_mp4(hydraulics.media.native.REC_FMT_MP4, hydraulics.proto.VIDEO_CODEC_H264, hydraulics.proto.AUDIO_CODEC_RAW)
+    assert !should_use_pure_mp4(hydraulics.media.native.REC_FMT_MP4, hydraulics.proto.VIDEO_CODEC_VP8, 0)
+    assert !should_use_pure_mp4(hydraulics.media.native.REC_FMT_MKV, hydraulics.proto.VIDEO_CODEC_H264, hydraulics.proto.AUDIO_CODEC_OPUS)
+    assert recording_muxer_label(hydraulics.media.native.REC_FMT_MP4, hydraulics.proto.VIDEO_CODEC_H264, hydraulics.proto.AUDIO_CODEC_FLAC) == "ffmpeg_libavformat"
+    assert recording_muxer_label(hydraulics.media.native.REC_FMT_MKV, hydraulics.proto.VIDEO_CODEC_H264, hydraulics.proto.AUDIO_CODEC_OPUS) == "ffmpeg_libavformat"
+
+    let dis = LiveRecorder.disabled()
+    assert dis.muxer_name() == "none"
+    provide { std.sys.Host, hydraulics.media.native.IoSinkSys } {
+        dis.close_quiet()
+    }
+
+    // Format resolution checks across mp4/mkv/m4a/aac/auto and rejected RAW/VP8 combinations.
+    let o_auto = hydraulics.core.Options.default()
+    o_auto.record_format = .Auto
+    assert resolve_record_format(o_auto, "/tmp/clip.mp4") == .Ok(hydraulics.media.native.REC_FMT_MP4)
+    assert resolve_record_format(o_auto, "/tmp/clip.mkv") == .Ok(hydraulics.media.native.REC_FMT_MKV)
+
+    let o_audio = hydraulics.core.Options.default()
+    o_audio.no_video = true
+    o_audio.audio_codec = .Aac
+    o_audio.record_format = .Auto
+    assert resolve_record_format(o_audio, "/tmp/clip.m4a") == .Ok(hydraulics.media.native.REC_FMT_MP4)
+    assert resolve_record_format(o_audio, "/tmp/clip.aac") == .Ok(hydraulics.media.native.REC_FMT_MP4)
+
+    let o_flac = hydraulics.core.Options.default()
+    o_flac.audio_codec = .Flac
+    o_flac.record_format = .Mp4
+    assert resolve_record_format(o_flac, "/tmp/clip.mp4") == .Ok(hydraulics.media.native.REC_FMT_MP4)
+
+    let o_raw = hydraulics.core.Options.default()
+    o_raw.audio_codec = .Raw
+    o_raw.record_format = .Mp4
+    assert resolve_record_format(o_raw, "/tmp/clip.mp4") is .Err(_)
+
+    let o_vp8 = hydraulics.core.Options.default()
+    o_vp8.video_codec = .Vp8
+    o_vp8.record_format = .Mp4
+    assert resolve_record_format(o_vp8, "/tmp/clip.mp4") is .Err(_)
+}
+
+test "M9 run_otg explicitly rejects --video-backend=metal" {
+    provide {
+        std.sys.Host,
+        hydraulics.media.native.VkWlSys,
+        hydraulics.media.native.Sdl3Sys,
+        hydraulics.media.native.UsbSys,
+        hydraulics.media.native.IoSinkSys,
+    } {
+        let opts = hydraulics.core.Options.default()
+        opts.otg = true
+        opts.video_backend = .Metal
+        assert run_otg(opts) == 2
+    }
+}
+
+priv fn make_test_cmd(prog: str, move args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(prog)
+    cmd.args = move args
+    cmd
+}
+
+priv fn cmd_succeeds(prog: str, move args: Vec<str>) -> bool needs { std.sys.Process } {
+    let _ = std.sys.Process.run(make_test_cmd(prog, move args)) catch {
+        std.sys.IoError { .. } => return false
+        std.sys.Nonzero { .. } => return false
+    }
+    true
+}
+
+test "B1 B3 B4 M2 real ffmpeg bitstreams decode cleanly via ffprobe and ffmpeg when installed" {
+    provide { std.sys.Host, hydraulics.media.native.IoSinkSys } {
+        let dir = std.r#test.TempDir.with_prefix("hyd_ffprobe_matrix_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        // 1. B3: Real libx264 -bf 2 25fps (PTS 0, 120, 40, 80 ms) via LiveRecorder
+        let bf2_avcc: Vec<u8> = [
+            0x01, 0x4d, 0x40, 0x0b, 0xff, 0xe1, 0x00, 0x16, 0x67, 0x4d, 0x40, 0x0b,
+            0xe9, 0x84, 0x08, 0xd8, 0x08, 0x80, 0x00, 0x00, 0x03, 0x00, 0x80, 0x00,
+            0x00, 0x19, 0x07, 0x8a, 0x14, 0x9c, 0x01, 0x00, 0x05, 0x68, 0xef, 0x8f,
+            0x2c, 0x80,
+        ]
+        let bf2_f0: Vec<u8> = [
+            0x00, 0x00, 0x00, 0x33, 0x65, 0x88, 0x84, 0x00, 0x67, 0xff, 0xfe, 0xdf,
+            0x32, 0xf8, 0x14, 0xcd, 0xc5, 0x89, 0xce, 0xcc, 0x80, 0x5c, 0x9e, 0x94,
+            0xc2, 0x5c, 0x76, 0x37, 0x17, 0x72, 0xac, 0x52, 0xfc, 0xd9, 0xe1, 0x6d,
+            0xb6, 0x82, 0x5f, 0x23, 0x93, 0x52, 0xda, 0xca, 0x40, 0xef, 0xe0, 0x00,
+            0x2f, 0x80, 0x48, 0x09, 0x61, 0xfa, 0x41,
+        ]
+        let bf2_f1: Vec<u8> = [
+            0x00, 0x00, 0x00, 0x0b, 0x41, 0x9a, 0x26, 0x31, 0x0a, 0xff, 0xfe, 0x38,
+            0x40, 0x16, 0x90,
+        ]
+        let bf2_f2: Vec<u8> = [
+            0x00, 0x00, 0x00, 0x08, 0x01, 0x9e, 0x42, 0x88, 0x57, 0xff, 0x01, 0x31,
+        ]
+        let bf2_f3: Vec<u8> = [
+            0x00, 0x00, 0x00, 0x08, 0x01, 0x9e, 0x44, 0x88, 0x57, 0xff, 0x01, 0x31,
+        ]
+        let bf2_path = dir.join("b3_bf2.mp4")?
+        let opts_bf2 = hydraulics.core.Options.default()
+        opts_bf2.record_filename = .Some(bf2_path.clone())
+        opts_bf2.record_format = .Mp4
+        opts_bf2.no_audio = true
+        let rec_bf2 = match LiveRecorder.from_options(opts_bf2) {
+            .Ok(r) => move r
+            .Err(_) => { assert false; return }
+        }
+        assert rec_bf2.on_video_codec(hydraulics.proto.VIDEO_CODEC_H264) is .Ok(())
+        assert rec_bf2.on_video_session(128, 128) is .Ok(())
+        assert rec_bf2.on_video_config(bf2_avcc.view_of()) is .Ok(())
+        assert rec_bf2.write_video_packet(bf2_f0.view_of(), 0, true) is .Ok(())
+        assert rec_bf2.write_video_packet(bf2_f1.view_of(), 120_000, false) is .Ok(())
+        assert rec_bf2.write_video_packet(bf2_f2.view_of(), 40_000, false) is .Ok(())
+        assert rec_bf2.write_video_packet(bf2_f3.view_of(), 80_000, false) is .Ok(())
+        assert rec_bf2.finish(true) is .Ok(())
+        rec_bf2.close_quiet()
+
+        // 2. B1 (c): Eager start + inter-frame then keyframe via LiveRecorder
+        let eager_path = dir.join("b1_eager_ok.mp4")?
+        let opts_eager = hydraulics.core.Options.default()
+        opts_eager.record_filename = .Some(eager_path.clone())
+        opts_eager.record_format = .Mp4
+        opts_eager.no_audio = true
+        let rec_eager = match LiveRecorder.from_options_no_clobber(opts_eager) {
+            .Ok(r) => move r
+            .Err(_) => { assert false; return }
+        }
+        assert rec_eager.on_video_codec(hydraulics.proto.VIDEO_CODEC_H264) is .Ok(())
+        assert rec_eager.on_video_session(128, 128) is .Ok(())
+        assert rec_eager.on_video_config(bf2_avcc.view_of()) is .Ok(())
+        assert rec_eager.open_eager() is .Ok(())
+        assert rec_eager.write_video_packet(bf2_f1.view_of(), 40_000, false) is .Ok(())
+        assert rec_eager.write_video_packet(bf2_f0.view_of(), 80_000, true) is .Ok(())
+        assert rec_eager.finish(true) is .Ok(())
+        rec_eager.close_quiet()
+
+        // 3. B4: Real libvpx-vp9 full-range 128x128 + inter-frame, and 128->256 reset via LiveRecorder
+        let vp9_128_kf: Vec<u8> = [
+            0x82, 0x49, 0x83, 0x42, 0x50, 0x07, 0xf0, 0x07, 0xf6, 0x00, 0x38, 0x24,
+            0x1c, 0x18, 0x4a, 0x00, 0x00, 0x30, 0x60, 0x00, 0x00, 0x13, 0xbf, 0xff,
+            0xf8, 0x73, 0x10, 0x00, 0x08, 0xff, 0xff, 0xff, 0xf7, 0x14, 0xdb, 0xff,
+            0xff, 0xff, 0xfe, 0xac, 0x75, 0x91, 0x1b, 0xb0,
+        ]
+        let vp9_128_inter: Vec<u8> = [
+            0x86, 0x00, 0x40, 0x92, 0x9c, 0x00, 0x50, 0x00, 0x00, 0x03, 0x20, 0x00,
+            0x00, 0x5a, 0x04, 0x80,
+        ]
+        let vp9_256_kf: Vec<u8> = [
+            0x82, 0x49, 0x83, 0x42, 0x50, 0x0f, 0xf0, 0x0f, 0xf6, 0x00, 0x38, 0x24,
+            0x1c, 0x18, 0x4a, 0x00, 0x00, 0x50, 0x61, 0xf6, 0x30, 0x00, 0x00, 0x67,
+            0x0e, 0x35, 0x3f, 0xff, 0xff, 0xff, 0xf5, 0x1d, 0x87, 0xff, 0xff, 0xff,
+            0x57, 0xc7, 0x51, 0x52, 0x87, 0x82, 0xfc, 0xe0, 0x63, 0x50,
+        ]
+        let vp9_full_path = dir.join("b4_vp9_full.mp4")?
+        let opts_vp9a = hydraulics.core.Options.default()
+        opts_vp9a.record_filename = .Some(vp9_full_path.clone())
+        opts_vp9a.record_format = .Mp4
+        opts_vp9a.no_audio = true
+        let rec_vp9a = match LiveRecorder.from_options(opts_vp9a) {
+            .Ok(r) => move r
+            .Err(_) => { assert false; return }
+        }
+        assert rec_vp9a.on_video_codec(hydraulics.proto.VIDEO_CODEC_VP9) is .Ok(())
+        assert rec_vp9a.on_video_session(128, 128) is .Ok(())
+        assert rec_vp9a.write_video_packet(vp9_128_kf.view_of(), 0, true) is .Ok(())
+        assert rec_vp9a.write_video_packet(vp9_128_inter.view_of(), 40_000, false) is .Ok(())
+        assert rec_vp9a.finish(true) is .Ok(())
+        rec_vp9a.close_quiet()
+
+        let vp9_reset_path = dir.join("b4_vp9_reset.mp4")?
+        let opts_vp9r = hydraulics.core.Options.default()
+        opts_vp9r.record_filename = .Some(vp9_reset_path.clone())
+        opts_vp9r.record_format = .Mp4
+        opts_vp9r.no_audio = true
+        let rec_vp9r = match LiveRecorder.from_options(opts_vp9r) {
+            .Ok(r) => move r
+            .Err(_) => { assert false; return }
+        }
+        assert rec_vp9r.on_video_codec(hydraulics.proto.VIDEO_CODEC_VP9) is .Ok(())
+        assert rec_vp9r.on_video_session(128, 128) is .Ok(())
+        assert rec_vp9r.write_video_packet(vp9_128_kf.view_of(), 0, true) is .Ok(())
+        assert rec_vp9r.on_video_session(256, 256) is .Ok(())
+        assert rec_vp9r.write_video_packet(vp9_256_kf.view_of(), 40_000, true) is .Ok(())
+        assert rec_vp9r.finish(true) is .Ok(())
+        rec_vp9r.close_quiet()
+
+        // 4. M2: Real libaom 128x128 yuv420p10le AV1 via LiveRecorder
+        let av1_10bit: Vec<u8> = [
+            0x12, 0x00, 0x0a, 0x0a, 0x00, 0x00, 0x00, 0x03, 0x37, 0xff, 0xe6, 0xd7,
+            0xca, 0x02, 0x32, 0x17, 0x10, 0x00, 0x90, 0x00, 0x00, 0x00, 0xa0, 0x00,
+            0x20, 0x01, 0xc5, 0x78, 0xa6, 0xff, 0x6d, 0x77, 0xa9, 0xdd, 0xc8, 0x11,
+            0x1a, 0xf0, 0x4a,
+        ]
+        let av1_path = dir.join("m2_av1_10bit.mp4")?
+        let opts_av1 = hydraulics.core.Options.default()
+        opts_av1.record_filename = .Some(av1_path.clone())
+        opts_av1.record_format = .Mp4
+        opts_av1.no_audio = true
+        let rec_av1 = match LiveRecorder.from_options(opts_av1) {
+            .Ok(r) => move r
+            .Err(_) => { assert false; return }
+        }
+        assert rec_av1.on_video_codec(hydraulics.proto.VIDEO_CODEC_AV1) is .Ok(())
+        assert rec_av1.on_video_session(128, 128) is .Ok(())
+        assert rec_av1.on_video_config(av1_10bit.view_of()) is .Ok(())
+        assert rec_av1.write_video_packet(av1_10bit.view_of(), 0, true) is .Ok(())
+        assert rec_av1.finish(true) is .Ok(())
+        rec_av1.close_quiet()
+
+        // 5. B4: Config-less AV1 via LiveRecorder (ZERO separate on_video_config packet; solely first keyframe)
+        let av1_configless_path = dir.join("b4_av1_configless.mp4")?
+        let opts_av1_cl = hydraulics.core.Options.default()
+        opts_av1_cl.record_filename = .Some(av1_configless_path.clone())
+        opts_av1_cl.record_format = .Mp4
+        opts_av1_cl.no_audio = true
+        let rec_av1_cl = match LiveRecorder.from_options(opts_av1_cl) {
+            .Ok(r) => move r
+            .Err(_) => { assert false; return }
+        }
+        assert rec_av1_cl.on_video_codec(hydraulics.proto.VIDEO_CODEC_AV1) is .Ok(())
+        assert rec_av1_cl.on_video_session(128, 128) is .Ok(())
+        assert rec_av1_cl.write_video_packet(av1_10bit.view_of(), 0, true) is .Ok(())
+        assert rec_av1_cl.is_started()
+        assert rec_av1_cl.finish(true) is .Ok(())
+        rec_av1_cl.close_quiet()
+
+        // 6. M1: Real ffmpeg-decodable exact 361-byte Annex-B H.264 IDR starting 00 00 01 65 via LiveRecorder
+        let vcfg_128: Vec<u8> = [
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x1e, 0xdc, 0x20, 0x46, 0xc0,
+            0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xc8, 0x3c,
+            0x58, 0xbe, 0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x0f, 0x2c, 0x80,
+        ]
+        let vidr_128_nal: Vec<u8> = [
+            0x65, 0x88, 0x84, 0x04, 0xbc, 0x46, 0x28, 0x00,
+            0x0a, 0x8b, 0xc7, 0x00, 0x01, 0x28, 0xd8, 0xe0, 0x00, 0x2f, 0xad, 0x27,
+            0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+            0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+            0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+            0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+            0x80,
+        ]
+        // 3B start code + 69B real IDR NAL + 3B start code + 286B H.264 Filler Data NAL (0x0C + 284*0xFF + 0x80) = 361B.
+        let idr_361_buf = std.bytes.Bytes.with_capacity(361)
+        idr_361_buf.push_byte(0x00)
+        idr_361_buf.push_byte(0x00)
+        idr_361_buf.push_byte(0x01)
+        idr_361_buf.push_bytes(vidr_128_nal.view_of())
+        idr_361_buf.push_byte(0x00)
+        idr_361_buf.push_byte(0x00)
+        idr_361_buf.push_byte(0x01)
+        idr_361_buf.push_byte(0x0c)
+        for _ in 0..284 {
+            idr_361_buf.push_byte(0xff)
+        }
+        idr_361_buf.push_byte(0x80)
+        assert idr_361_buf.len() == 361
+        assert std.bytes.load_u32_be(idr_361_buf.view_of(), 0) == 357
+
+        let m1_361_path = dir.join("m1_annexb_361.mp4")?
+        let opts_m1 = hydraulics.core.Options.default()
+        opts_m1.record_filename = .Some(m1_361_path.clone())
+        opts_m1.record_format = .Mp4
+        opts_m1.no_audio = true
+        let rec_m1 = match LiveRecorder.from_options(opts_m1) {
+            .Ok(r) => move r
+            .Err(_) => { assert false; return }
+        }
+        assert rec_m1.on_video_codec(hydraulics.proto.VIDEO_CODEC_H264) is .Ok(())
+        assert rec_m1.on_video_session(128, 128) is .Ok(())
+        assert rec_m1.on_video_config(vcfg_128.view_of()) is .Ok(())
+        assert rec_m1.write_video_packet(idr_361_buf.view_of(), 0, true) is .Ok(())
+        assert rec_m1.finish(true) is .Ok(())
+        rec_m1.close_quiet()
+
+        // If ffprobe & ffmpeg are installed on this host, run real decode & metadata assertions!
+        if !cmd_succeeds("ffprobe", ["-version"]) {
+            assert std.sys.Env.var_non_empty("HYD_REQUIRE_FFPROBE") != .Some("1")
+            return ()
+        }
+
+        // Verify B3 exact packet PTS order (0, 120, 40, 80 ms), 40 ms durations, and 160 ms total duration.
+        let b3_out = std.sys.Process.run(make_test_cmd(
+            "ffprobe",
+            ["-v", "error", "-select_streams", "v:0", "-show_packets", "-show_format", "-of", "json", bf2_path.clone()],
+        ))?
+        let b3_json = b3_out.stdout
+        let c_b3 = std.json.Cursor.new(std.bytes.of_str(b3_json))
+        let pkts_cur = c_b3.field("packets")?
+        let expected_pts: [i64; 4] = [0, 10_800, 3_600, 7_200]
+        let pkt_idx: u64 = 0
+        loop {
+            let elem_opt = pkts_cur.next_elem()?
+            let .Some(pcur) = elem_opt else { break }
+            assert pkt_idx < 4
+            assert pcur.i64_or("pts", -999_999)? == expected_pts[pkt_idx]
+            assert pcur.i64_or("duration", 0)? == 3_600
+            let dts_val = pcur.i64_or("dts", 999_999)?
+            assert dts_val <= expected_pts[pkt_idx]
+            pkt_idx += 1
+        }
+        assert pkt_idx == 4
+        let c_b3_fmt = std.json.Cursor.new(std.bytes.of_str(b3_json))
+        let fmt_cur = c_b3_fmt.field("format")?
+        assert fmt_cur.str_or("duration", "")? == "0.160000"
+
+        // Decode every generated MP4 with ffmpeg -v error -f null - asserting zero decode errors.
+        let decode_paths: [str; 7] = [
+            bf2_path.clone(),
+            eager_path.clone(),
+            vp9_full_path.clone(),
+            vp9_reset_path.clone(),
+            av1_path.clone(),
+            av1_configless_path.clone(),
+            m1_361_path.clone(),
+        ]
+        for p in decode_paths {
+            let dec_out = std.sys.Process.run(make_test_cmd(
+                "ffmpeg",
+                ["-v", "error", "-i", p.clone(), "-f", "null", "-"],
+            ))?
+            assert dec_out.stderr.is_empty()
+        }
+
+        // Verify B4 VP9 full-range reported by ffprobe.
+        let vp9_out = std.sys.Process.run(make_test_cmd(
+            "ffprobe",
+            ["-v", "error", "-select_streams", "v:0", "-show_streams", "-of", "json", vp9_full_path.clone()],
+        ))?
+        assert vp9_out.stdout.contains("\"color_range\": \"pc\"")
+
+        // Verify M2 AV1 10-bit yuv420p10le reported by ffprobe (both explicit config and config-less).
+        let av1_out = std.sys.Process.run(make_test_cmd(
+            "ffprobe",
+            ["-v", "error", "-select_streams", "v:0", "-show_streams", "-of", "json", av1_path.clone()],
+        ))?
+        assert av1_out.stdout.contains("\"pix_fmt\": \"yuv420p10le\"")
+
+        let av1_cl_out = std.sys.Process.run(make_test_cmd(
+            "ffprobe",
+            ["-v", "error", "-select_streams", "v:0", "-show_streams", "-of", "json", av1_configless_path.clone()],
+        ))?
+        assert av1_cl_out.stdout.contains("\"pix_fmt\": \"yuv420p10le\"")
+    }
+}
+
+test "N4 fresh-process doctor --json reports zero FFmpeg loaded when binary exists" {
+    provide { std.sys.Host } {
+        if !(std.sys.Fs.exists("build/hydraulics")?) {
+            return ()
+        }
+        let doc_out = std.sys.Process.run(make_test_cmd("build/hydraulics", ["doctor", "--json"])) catch {
+            std.sys.Nonzero { output } => move output
+            std.sys.IoError { .. } => { assert false; return () }
+        }
+        let c = std.json.Cursor.new(std.bytes.of_str(doc_out.stdout.trim()))
+        assert !c.bool_or("process_ffmpeg_loaded", true)?
+        assert !c.bool_or("ffmpeg_loaded", true)?
+        assert !c.bool_or("video_ffmpeg_loaded", true)?
+        assert !c.bool_or("audio_ffmpeg_loaded", true)?
+        assert !c.bool_or("muxer_ffmpeg_loaded", true)?
+        assert !c.bool_or("sdl3_loaded", true)?
+        assert c.str_or("ffmpeg_license", "x")? == ""
     }
 }

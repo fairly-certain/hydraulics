@@ -12,7 +12,7 @@ SERVER_JAR ?= build/android/hydraulics-server.jar
 BLOOD_BUILD_ENV := $(strip $(if $(BLOOD_CC),BLOOD_CC="$(BLOOD_CC)",) $(if $(BLOOD_CPU),BLOOD_CPU="$(BLOOD_CPU)",) $(if $(BLOOD_JOBS),BLOOD_JOBS="$(BLOOD_JOBS)",) $(if $(BLOOD_THREADS),BLOOD_THREADS="$(BLOOD_THREADS)",))
 
 .DEFAULT_GOAL := typecheck
-.PHONY: check check-contracts test-c test-wl-csd test-png-encode test-hyd1 test-java test-bench typecheck lint test build pgo-build install clean
+.PHONY: check check-contracts test-c test-wl-csd test-png-encode test-macos-metal test-hyd1 test-java test-bench typecheck lint test build pgo-build install clean
 
 check-contracts:
 	python3 scripts/check-contracts.py
@@ -43,7 +43,23 @@ test-png-encode:
 	fi
 	./build/test_png_encode
 
-test-c: test-wl-csd test-png-encode
+test-macos-metal:
+	mkdir -p build
+	@if [ "$$(uname -s)" = "Darwin" ]; then \
+		clang -std=c11 -DHYD_TESTING -Wall -Wextra -Werror -Ipkg/media_native/c \
+			pkg/media_native/c/tests/test_macos_metal.m \
+			pkg/media_native/c/hydraulics_macos_metal.m \
+			-framework Cocoa -framework Metal -framework QuartzCore \
+			-framework VideoToolbox -framework CoreMedia -framework CoreVideo \
+			-framework IOSurface \
+			-o build/test_macos_metal && \
+		./build/test_macos_metal; \
+	else \
+		gcc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -fsyntax-only \
+			-Ipkg/media_native/c pkg/media_native/c/hydraulics_macos_metal_stub.c; \
+	fi
+
+test-c: test-wl-csd test-png-encode test-macos-metal
 
 test-hyd1:
 	mkdir -p build
@@ -407,4 +423,4 @@ install: build
 	fi
 
 clean:
-	rm -f build/hydraulics build/hydraulics-pgo build/test_wl_csd build/test_png_encode build/test_hyd_hyd1
+	rm -f build/hydraulics build/hydraulics-pgo build/test_wl_csd build/test_png_encode build/test_macos_metal build/test_hyd_hyd1

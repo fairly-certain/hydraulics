@@ -1,0 +1,3991 @@
+namespace hydraulics.core
+
+/// Fixed length of the ISO BMFF `ftyp` box emitted by `mp4_write_ftyp`.
+pub const MP4_FTYP_LEN: u64 = 24
+
+/// Fixed byte offset of streaming `mdat` payload bytes (`ftyp` 24B + 16B `free`/`mdat` header).
+pub const MP4_STREAM_DATA_OFFSET: u64 = 40
+
+const U32_MAX_U64: u64 = 0xFFFF_FFFF
+const MDAT_32BIT_MAX_PAYLOAD: u64 = 0xFFFF_FFF7
+const MVHD_TIMESCALE: u64 = 1_000
+const VIDEO_TIMESCALE: u64 = 90_000
+const OPUS_TIMESCALE: u64 = 48_000
+const DEFAULT_VIDEO_DELTA: u64 = 3_000
+const DEFAULT_OPUS_DELTA: u64 = 960
+const DEFAULT_AAC_DELTA: u64 = 1_024
+const DEFAULT_OPUS_PRE_SKIP: u16 = 312
+const DEFAULT_AUDIO_SAMPLE_RATE: u32 = 48_000
+const DEFAULT_AUDIO_CHANNELS: u8 = 2
+const LANG_UND: u16 = 0x55C4
+
+/// Failures returned by the pure-Blood ISO BMFF / MP4 muxer and stream index.
+@derive(Copy, Eq, Show)
+pub enum Mp4Error {
+    InvalidConfig
+    UnsupportedCodec
+    MissingConfig
+    InvalidSample
+    EmptyStream
+    Overflow
+    InvalidState
+}
+
+/// Human-readable message for an `Mp4Error`.
+pub fn Mp4Error.message(e: Mp4Error) -> str {
+    match e {
+        .InvalidConfig => "invalid MP4 codec configuration"
+        .UnsupportedCodec => "unsupported codec for MP4 container"
+        .MissingConfig => "missing codec configuration"
+        .InvalidSample => "invalid media sample"
+        .EmptyStream => "cannot encode empty MP4 stream"
+        .Overflow => "MP4 offset or timestamp overflow"
+        .InvalidState => "invalid MP4 muxer state"
+    }
+}
+
+/// Returns `true` when `codec_id` is disabled (`0`) or a supported MP4 video codec (H.264, H.265, VP9, AV1).
+pub fn mp4_supports_video_codec(codec_id: u32) -> bool {
+    codec_id == hydraulics.proto.CODEC_ID_DISABLED
+        || codec_id == hydraulics.proto.VIDEO_CODEC_H264
+        || codec_id == hydraulics.proto.VIDEO_CODEC_H265
+        || codec_id == hydraulics.proto.VIDEO_CODEC_VP9
+        || codec_id == hydraulics.proto.VIDEO_CODEC_AV1
+}
+
+/// Returns `true` when `codec_id` is disabled (`0`) or a supported MP4 audio codec (AAC, Opus).
+pub fn mp4_supports_audio_codec(codec_id: u32) -> bool {
+    codec_id == hydraulics.proto.CODEC_ID_DISABLED
+        || codec_id == hydraulics.proto.AUDIO_CODEC_AAC
+        || codec_id == hydraulics.proto.AUDIO_CODEC_OPUS
+}
+
+/// Returns `true` when at least one track is enabled and both codec IDs are supported in MP4.
+pub fn mp4_supports_streams(video_codec_id: u32, audio_codec_id: u32) -> bool {
+    (video_codec_id != hydraulics.proto.CODEC_ID_DISABLED
+        || audio_codec_id != hydraulics.proto.CODEC_ID_DISABLED)
+        && mp4_supports_video_codec(video_codec_id)
+        && mp4_supports_audio_codec(audio_codec_id)
+}
+
+/// Appends the canonical 24-byte `ftyp` box (`isom`, minor `0x200`, brands `iso2`, `mp41`).
+pub fn mp4_write_ftyp(mut out: std.bytes.Bytes) {
+    out.push_u32_be(MP4_FTYP_LEN.to_u32())
+    out.push_str("ftyp")
+    out.push_str("isom")
+    out.push_u32_be(0x0000_0200)
+    out.push_str("iso2")
+    out.push_str("mp41")
+}
+
+/// Appends a fixed 16-byte streaming `mdat` header (`free`+32-bit `mdat` up to 4 GiB, 64-bit `mdat` above).
+pub fn mp4_encode_mdat_header_16(mdat_payload_len: u64, mut out: std.bytes.Bytes) fails { Mp4Error } {
+    if mdat_payload_len <= MDAT_32BIT_MAX_PAYLOAD {
+        out.push_u32_be(8)
+        out.push_str("free")
+        out.push_u32_be((mdat_payload_len + 8).to_u32())
+        out.push_str("mdat")
+    } else if mdat_payload_len <= std.u64.MAX - 16 {
+        out.push_u32_be(1)
+        out.push_str("mdat")
+        out.push_u64_be(mdat_payload_len + 16)
+    } else {
+        fail .Overflow
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Checked arithmetic & box helpers
+// ---------------------------------------------------------------------------
+
+priv fn checked_add_u64(a: u64, b: u64) -> u64 fails { Mp4Error } {
+    if a > std.u64.MAX - b {
+        fail .Overflow
+    }
+    a + b
+}
+
+priv fn checked_mul_u64(a: u64, b: u64) -> u64 fails { Mp4Error } {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    if a > std.u64.MAX / b {
+        fail .Overflow
+    }
+    a * b
+}
+
+priv fn us_to_ticks(us: u64, timescale: u64) -> u64 fails { Mp4Error } {
+    let secs = us / 1_000_000
+    let rem_us = us % 1_000_000
+    let whole = checked_mul_u64(secs, timescale)?
+    let frac = checked_mul_u64(rem_us, timescale)? / 1_000_000
+    checked_add_u64(whole, frac)?
+}
+
+priv fn ticks_to_ms(ticks: u64, timescale: u64) -> u64 fails { Mp4Error } {
+    if timescale == 0 {
+        fail .InvalidState
+    }
+    let whole_secs = ticks / timescale
+    let rem_ticks = ticks % timescale
+    let whole_ms = checked_mul_u64(whole_secs, MVHD_TIMESCALE)?
+    let frac_ms = checked_mul_u64(rem_ticks, MVHD_TIMESCALE)? / timescale
+    checked_add_u64(whole_ms, frac_ms)?
+}
+
+priv fn begin_box(mut out: std.bytes.Bytes, fourcc: str) -> u64 {
+    let start = out.len()
+    out.push_u32_be(0)
+    out.push_str(fourcc)
+    start
+}
+
+priv fn end_box(mut out: std.bytes.Bytes, start: u64) fails { Mp4Error } {
+    let end = out.len()
+    if end < start {
+        fail .Overflow
+    }
+    let size = end - start
+    if size > U32_MAX_U64 {
+        fail .Overflow
+    }
+    out.put_u32_be(start, size.to_u32())
+}
+
+priv fn begin_full_box(mut out: std.bytes.Bytes, fourcc: str, version: u8, flags: u32) -> u64 {
+    let start = begin_box(mut out, fourcc)
+    out.push_byte(version)
+    out.push_u24_be(flags & 0x00FF_FFFF)
+    start
+}
+
+priv fn push_zeros(mut out: std.bytes.Bytes, count: u64) {
+    for _ in 0..count {
+        out.push_byte(0)
+    }
+}
+
+priv fn push_unity_matrix(mut out: std.bytes.Bytes) {
+    out.push_u32_be(0x0001_0000)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(0x0001_0000)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(0x4000_0000)
+}
+
+// ---------------------------------------------------------------------------
+// Annex-B / AVCC / HVCC zero-allocation sample conversion
+// ---------------------------------------------------------------------------
+
+priv fn starts_with_annexb(raw: [u8]) -> bool {
+    if raw.len() >= 3 && raw[0] == 0 && raw[1] == 0 && raw[2] == 1 {
+        return true
+    }
+    raw.len() >= 4 && raw[0] == 0 && raw[1] == 0 && raw[2] == 0 && raw[3] == 1
+}
+
+/// Finds the next Annex-B start code at or after `from`.
+/// Returns `.Some((sc_pos, sc_len))` where `sc_len` is 3 or 4.
+priv fn find_annexb_start_code(raw: [u8], from: u64) -> Option<(u64, u64)> {
+    let n = raw.len()
+    let i = from
+    while i + 3 <= n {
+        let b2 = raw[i + 2]
+        if b2 > 1 {
+            i += 3
+        } else if b2 == 1 {
+            if raw[i] == 0 && raw[i + 1] == 0 {
+                return .Some((i, 3))
+            }
+            i += 3
+        } else {
+            if raw[i] == 0 && raw[i + 1] == 0 && i + 4 <= n && raw[i + 3] == 1 {
+                return .Some((i, 4))
+            }
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn should_skip_video_nal(codec_id: u32, first_byte: u8) -> bool {
+    if codec_id == hydraulics.proto.VIDEO_CODEC_H264 {
+        let nal_type = first_byte & 0x1F
+        nal_type == 7 || nal_type == 8 || nal_type == 9
+    } else {
+        let nal_type = (first_byte >> 1) & 0x3F
+        nal_type == 32 || nal_type == 33 || nal_type == 34 || nal_type == 35
+    }
+}
+
+priv fn convert_annexb_to_length_prefixed(
+    codec_id: u32,
+    raw: [u8],
+    mut out: std.bytes.Bytes,
+) -> u64 fails { Mp4Error } {
+    let .Some((first_pos, first_len)) = find_annexb_start_code(raw, 0) else {
+        fail .InvalidSample
+    }
+    let n = raw.len()
+    let nal_start = first_pos + first_len
+    let written: u64 = 0
+    while nal_start < n {
+        let next_sc = find_annexb_start_code(raw, nal_start)
+        let nal_end = match next_sc {
+            .Some((pos, _)) => pos
+            .None => n
+        }
+        if nal_end > nal_start {
+            if !should_skip_video_nal(codec_id, raw[nal_start]) {
+                let nal_len = nal_end - nal_start
+                if nal_len > U32_MAX_U64 {
+                    fail .Overflow
+                }
+                out.push_u32_be(nal_len.to_u32())
+                out.push_bytes(raw[nal_start..nal_end])
+                written = checked_add_u64(written, 4 + nal_len)?
+            }
+        }
+        match next_sc {
+            .Some((pos, sc_len)) => {
+                nal_start = pos + sc_len
+            }
+            .None => {
+                break
+            }
+        }
+    }
+    if written == 0 {
+        fail .InvalidSample
+    }
+    written
+}
+
+priv fn read_nal_len_be(raw: [u8], pos: u64, nal_len_size: u8) -> u64 {
+    if nal_len_size == 1 {
+        raw[pos].to_u64()
+    } else if nal_len_size == 2 {
+        std.bytes.load_u16_be(raw, pos).to_u64()
+    } else {
+        std.bytes.load_u32_be(raw, pos).to_u64()
+    }
+}
+
+priv fn validate_length_prefixed_framing(raw: [u8], nal_len_size: u8, reject_annexb_0001: bool) -> bool {
+    let sz = nal_len_size.to_u64()
+    if sz != 1 && sz != 2 && sz != 4 {
+        return false
+    }
+    let n = raw.len()
+    if n <= sz {
+        return false
+    }
+    if reject_annexb_0001 && sz == 4 && n >= 4 && raw[0] == 0 && raw[1] == 0 && raw[2] == 0 && raw[3] == 1 {
+        return false
+    }
+    let pos: u64 = 0
+    while pos < n {
+        if n - pos < sz {
+            return false
+        }
+        let nal_len = read_nal_len_be(raw, pos, nal_len_size)
+        let avail = n - pos - sz
+        if nal_len == 0 || nal_len > avail {
+            return false
+        }
+        pos += sz + nal_len
+    }
+    pos == n
+}
+
+priv fn convert_length_prefixed_with_size(
+    codec_id: u32,
+    raw: [u8],
+    nal_len_size: u8,
+    mut out: std.bytes.Bytes,
+) -> u64 fails { Mp4Error } {
+    let sz = nal_len_size.to_u64()
+    if sz != 1 && sz != 2 && sz != 4 {
+        fail .InvalidSample
+    }
+    let n = raw.len()
+    let pos: u64 = 0
+    while pos < n {
+        if n - pos < sz {
+            fail .InvalidSample
+        }
+        let nal_len = read_nal_len_be(raw, pos, nal_len_size)
+        let avail = n - pos - sz
+        if nal_len == 0 || nal_len > avail {
+            fail .InvalidSample
+        }
+        pos += sz + nal_len
+    }
+    if pos != n {
+        fail .InvalidSample
+    }
+    let written: u64 = 0
+    let rd: u64 = 0
+    while rd < n {
+        let nal_len = read_nal_len_be(raw, rd, nal_len_size)
+        let nal_start = rd + sz
+        let nal_end = nal_start + nal_len
+        if !should_skip_video_nal(codec_id, raw[nal_start]) {
+            if nal_len > U32_MAX_U64 {
+                fail .Overflow
+            }
+            out.push_u32_be(nal_len.to_u32())
+            out.push_bytes(raw[nal_start..nal_end])
+            written = checked_add_u64(written, 4 + nal_len)?
+        }
+        rd = nal_end
+    }
+    if written == 0 {
+        fail .InvalidSample
+    }
+    written
+}
+
+/// Established wire framing for H.264/H.265 video samples fed into the MP4 muxer.
+@derive(Copy, Eq, Show)
+pub enum VideoInputFraming {
+    Auto
+    AnnexB
+    LengthPrefixed(u8)
+}
+
+/// Converts a video sample into MP4 sample format using an explicit `VideoInputFraming`.
+/// Only `.Auto` performs heuristic detection; `.AnnexB` converts strictly as Annex-B
+/// and `.LengthPrefixed(sz)` converts strictly as `sz`-byte length-prefixed NALs.
+/// Appends to `out` without clearing `out` and performs zero heap allocations when
+/// `out` has spare capacity.
+pub fn mp4_convert_video_sample_with_framing(
+    codec_id: u32,
+    raw: [u8],
+    framing: VideoInputFraming,
+    mut out: std.bytes.Bytes,
+) -> u64 fails { Mp4Error } {
+    if codec_id == hydraulics.proto.VIDEO_CODEC_H264
+        || codec_id == hydraulics.proto.VIDEO_CODEC_H265
+    {
+        if raw.is_empty() {
+            fail .InvalidSample
+        }
+        match framing {
+            .AnnexB => {
+                if starts_with_annexb(raw) {
+                    return convert_annexb_to_length_prefixed(codec_id, raw, mut out)?
+                }
+                fail .InvalidSample
+            }
+            .LengthPrefixed(nal_len_size) => {
+                if nal_len_size != 1 && nal_len_size != 2 && nal_len_size != 4 {
+                    fail .InvalidConfig
+                }
+                if validate_length_prefixed_framing(raw, nal_len_size, false) {
+                    return convert_length_prefixed_with_size(codec_id, raw, nal_len_size, mut out)?
+                }
+                fail .InvalidSample
+            }
+            .Auto => {
+                if validate_length_prefixed_framing(raw, 4, true) {
+                    convert_length_prefixed_with_size(codec_id, raw, 4, mut out)?
+                } else if starts_with_annexb(raw) {
+                    convert_annexb_to_length_prefixed(codec_id, raw, mut out)?
+                } else {
+                    fail .InvalidSample
+                }
+            }
+        }
+    } else if codec_id == hydraulics.proto.VIDEO_CODEC_VP9
+        || codec_id == hydraulics.proto.VIDEO_CODEC_AV1
+    {
+        if raw.is_empty() {
+            fail .InvalidSample
+        }
+        out.push_bytes(raw)
+        raw.len()
+    } else {
+        fail .UnsupportedCodec
+    }
+}
+
+/// Converts a video sample into MP4 sample format using an explicit input NAL length-prefix size
+/// (`1`, `2`, or `4`), or `0` for auto-detection (complete 4-byte length-prefixed framing first,
+/// then Annex-B). Appends to `out` without clearing `out` and performs zero heap allocations when
+/// `out` has spare capacity.
+pub fn mp4_convert_video_sample_with_nal_len(
+    codec_id: u32,
+    raw: [u8],
+    nal_len_size: u8,
+    mut out: std.bytes.Bytes,
+) -> u64 fails { Mp4Error } {
+    let framing = if nal_len_size == 0 {
+        VideoInputFraming.Auto
+    } else if nal_len_size == 1 || nal_len_size == 2 || nal_len_size == 4 {
+        VideoInputFraming.LengthPrefixed(nal_len_size)
+    } else {
+        fail .InvalidConfig
+    }
+    mp4_convert_video_sample_with_framing(codec_id, raw, framing, mut out)?
+}
+
+/// Converts a video sample into MP4 sample format and appends it to `out` without clearing `out`.
+/// Returns the exact number of bytes appended. Performs zero heap allocations when `out` has spare capacity.
+pub fn mp4_convert_video_sample(
+    codec_id: u32,
+    raw: [u8],
+    mut out: std.bytes.Bytes,
+) -> u64 fails { Mp4Error } {
+    mp4_convert_video_sample_with_nal_len(codec_id, raw, 0, mut out)?
+}
+
+/// Converts an audio sample into MP4 sample format (stripping complete ADTS framing for AAC)
+/// and appends it to `out` without clearing `out`. Returns the exact number of bytes appended.
+pub fn mp4_convert_audio_sample(
+    codec_id: u32,
+    raw: [u8],
+    mut out: std.bytes.Bytes,
+) -> u64 fails { Mp4Error } {
+    if raw.is_empty() {
+        fail .InvalidSample
+    }
+    if codec_id == hydraulics.proto.AUDIO_CODEC_AAC {
+        if raw.len() >= 7 && raw[0] == 0xFF && (raw[1] & 0xF0) == 0xF0 {
+            let protection_absent = raw[1] & 1
+            let hdr_len: u64 = if protection_absent != 0 { 7 } else { 9 }
+            let frame_len = ((raw[3].to_u64() & 3) << 11)
+                | (raw[4].to_u64() << 3)
+                | (raw[5].to_u64() >> 5)
+            if frame_len == raw.len() && raw.len() > hdr_len {
+                let payload = raw[hdr_len..raw.len()]
+                out.push_bytes(payload)
+                return payload.len()
+            }
+        }
+        out.push_bytes(raw)
+        raw.len()
+    } else if codec_id == hydraulics.proto.AUDIO_CODEC_OPUS {
+        out.push_bytes(raw)
+        raw.len()
+    } else {
+        fail .UnsupportedCodec
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bitstream reader & RBSP unescaping (codec config parsing only)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct BitCursor {
+    byte_pos: u64
+    bit_pos: u8
+}
+
+priv fn BitCursor.new() -> BitCursor {
+    BitCursor { byte_pos: 0, bit_pos: 0 }
+}
+
+priv fn br_read_bit(data: [u8], mut c: BitCursor) -> Option<u64> {
+    if c.byte_pos >= data.len() {
+        return .None
+    }
+    let shift = 7 - c.bit_pos
+    let bit = ((data[c.byte_pos] >> shift) & 1).to_u64()
+    if c.bit_pos == 7 {
+        c.bit_pos = 0
+        c.byte_pos += 1
+    } else {
+        c.bit_pos += 1
+    }
+    .Some(bit)
+}
+
+priv fn br_read_bits(data: [u8], mut c: BitCursor, count: u8) -> Option<u64> {
+    if count > 64 {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u8 = 0
+    while i < count {
+        let .Some(b) = br_read_bit(data, mut c) else {
+            return .None
+        }
+        val = (val << 1) | b
+        i += 1
+    }
+    .Some(val)
+}
+
+priv fn br_skip_bits(data: [u8], mut c: BitCursor, count: u64) -> bool {
+    if count == 0 {
+        return true
+    }
+    let rem_in_byte: u64 = 8 - c.bit_pos.to_u64()
+    if count < rem_in_byte {
+        c.bit_pos = (c.bit_pos.to_u64() + count).to_u8()
+        return c.byte_pos < data.len()
+    }
+    let left = count - rem_in_byte
+    let byte_skip = 1 + (left / 8)
+    if byte_skip > data.len() || c.byte_pos > data.len() - byte_skip {
+        return false
+    }
+    c.byte_pos += byte_skip
+    c.bit_pos = (left % 8).to_u8()
+    true
+}
+
+priv fn br_read_ue(data: [u8], mut c: BitCursor) -> Option<u64> {
+    let leading_zeros: u8 = 0
+    loop {
+        let .Some(b) = br_read_bit(data, mut c) else {
+            return .None
+        }
+        if b == 1 {
+            break
+        }
+        if leading_zeros >= 31 {
+            return .None
+        }
+        leading_zeros += 1
+    }
+    if leading_zeros == 0 {
+        return .Some(0)
+    }
+    let .Some(suffix) = br_read_bits(data, mut c, leading_zeros) else {
+        return .None
+    }
+    let one: u64 = 1
+    let base = (one << leading_zeros.to_u64()) - 1
+    .Some(base + suffix)
+}
+
+priv fn br_read_av1_uvlc(data: [u8], mut c: BitCursor) -> Option<u64> {
+    let leading_zeros: u8 = 0
+    loop {
+        let .Some(done) = br_read_bit(data, mut c) else {
+            return .None
+        }
+        if done == 1 {
+            break
+        }
+        if leading_zeros >= 32 {
+            return .None
+        }
+        leading_zeros += 1
+    }
+    if leading_zeros >= 32 {
+        return .Some(U32_MAX_U64)
+    }
+    if leading_zeros == 0 {
+        return .Some(0)
+    }
+    let .Some(val) = br_read_bits(data, mut c, leading_zeros) else {
+        return .None
+    }
+    let one: u64 = 1
+    .Some((one << leading_zeros.to_u64()) - 1 + val)
+}
+
+priv fn unescape_rbsp(nal: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(nal.len())
+    let zeros: u8 = 0
+    for i in 0..nal.len() {
+        let b = nal[i]
+        if zeros == 2 && b == 3 {
+            zeros = 0
+            continue
+        }
+        out.push_byte(b)
+        if b == 0 {
+            if zeros < 2 {
+                zeros += 1
+            }
+        } else {
+            zeros = 0
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn clone_slice_to_vec(xs: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(xs.len())
+    b.push_bytes(xs)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn push_param_key_list(mut key: std.bytes.Bytes, tag: u8, nals: Vec<Vec<u8>>) {
+    key.push_byte(tag)
+    key.push_u16_be(nals.len().to_u16())
+    for i in 0..nals.len() {
+        let .Some(nal) = nals.get_view(i) else {
+            continue
+        }
+        let s = nal.view_of()
+        key.push_u16_be(s.len().to_u16())
+        key.push_bytes(s)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// H.264 (`avcC`) parsing & box encoding
+// ---------------------------------------------------------------------------
+
+priv struct H264Params {
+    sps: Vec<Vec<u8>>
+    pps: Vec<Vec<u8>>
+}
+
+priv fn parse_h264_params_from_annexb(data: [u8]) -> H264Params {
+    let sps: Vec<Vec<u8>> = []
+    let pps: Vec<Vec<u8>> = []
+    let .Some((first_pos, first_len)) = find_annexb_start_code(data, 0) else {
+        return H264Params { sps, pps }
+    }
+    let n = data.len()
+    let nal_start = first_pos + first_len
+    while nal_start < n {
+        let next_sc = find_annexb_start_code(data, nal_start)
+        let nal_end = match next_sc {
+            .Some((pos, _)) => pos
+            .None => n
+        }
+        if nal_end > nal_start {
+            let nal_type = data[nal_start] & 0x1F
+            if nal_type == 7 {
+                sps.push(clone_slice_to_vec(data[nal_start..nal_end]))
+            } else if nal_type == 8 {
+                pps.push(clone_slice_to_vec(data[nal_start..nal_end]))
+            }
+        }
+        match next_sc {
+            .Some((pos, sc_len)) => {
+                nal_start = pos + sc_len
+            }
+            .None => {
+                break
+            }
+        }
+    }
+    H264Params { sps, pps }
+}
+
+priv fn parse_avcc_nal_len_size(data: [u8]) -> u8 fails { Mp4Error } {
+    if data.len() < 7 || data[0] != 1 {
+        fail .InvalidConfig
+    }
+    let lsmo = data[4] & 0x03
+    if lsmo == 2 {
+        fail .InvalidConfig
+    }
+    lsmo + 1
+}
+
+priv fn parse_h264_params_from_avcc(data: [u8]) -> H264Params fails { Mp4Error } {
+    if data.len() < 7 || data[0] != 1 {
+        fail .InvalidConfig
+    }
+    let _ = parse_avcc_nal_len_size(data)?
+    let sps: Vec<Vec<u8>> = []
+    let pps: Vec<Vec<u8>> = []
+    let num_sps = (data[5] & 0x1F).to_u64()
+    let pos: u64 = 6
+    for _ in 0..num_sps {
+        if data.len() - pos < 2 {
+            fail .InvalidConfig
+        }
+        let len = std.bytes.load_u16_be(data, pos).to_u64()
+        pos += 2
+        if len == 0 || len > data.len() - pos {
+            fail .InvalidConfig
+        }
+        sps.push(clone_slice_to_vec(data[pos..(pos + len)]))
+        pos += len
+    }
+    if pos >= data.len() {
+        fail .InvalidConfig
+    }
+    let num_pps = data[pos].to_u64()
+    pos += 1
+    for _ in 0..num_pps {
+        if data.len() - pos < 2 {
+            fail .InvalidConfig
+        }
+        let len = std.bytes.load_u16_be(data, pos).to_u64()
+        pos += 2
+        if len == 0 || len > data.len() - pos {
+            fail .InvalidConfig
+        }
+        pps.push(clone_slice_to_vec(data[pos..(pos + len)]))
+        pos += len
+    }
+    H264Params { sps, pps }
+}
+
+priv fn is_h264_high_profile(profile_idc: u64) -> bool {
+    profile_idc == 100
+        || profile_idc == 110
+        || profile_idc == 122
+        || profile_idc == 244
+        || profile_idc == 44
+        || profile_idc == 83
+        || profile_idc == 86
+        || profile_idc == 118
+        || profile_idc == 128
+        || profile_idc == 138
+        || profile_idc == 139
+        || profile_idc == 134
+        || profile_idc == 135
+}
+
+priv fn skip_h264_scaling_list(data: [u8], mut c: BitCursor, size: u64) -> bool {
+    let last_scale: i64 = 8
+    let next_scale: i64 = 8
+    for _ in 0..size {
+        if next_scale != 0 {
+            let .Some(code) = br_read_ue(data, mut c) else {
+                return false
+            }
+            let delta: i64 = if (code & 1) == 1 {
+                ((code + 1) / 2).to_i64()
+            } else {
+                -((code / 2).to_i64())
+            }
+            let sum = last_scale + delta + 256
+            next_scale = ((sum % 256) + 256) % 256
+        }
+        if next_scale != 0 {
+            last_scale = next_scale
+        }
+    }
+    true
+}
+
+priv fn parse_h264_sps_dims(sps_nal: [u8]) -> Option<(u32, u32)> {
+    if sps_nal.len() < 4 {
+        return .None
+    }
+    let rbsp_vec = unescape_rbsp(sps_nal[1..sps_nal.len()])
+    let rbsp = rbsp_vec.view_of()
+    let c = BitCursor.new()
+    let .Some(profile_idc) = br_read_bits(rbsp, mut c, 8) else { return .None }
+    if !br_skip_bits(rbsp, mut c, 16) { return .None }
+    let .Some(_) = br_read_ue(rbsp, mut c) else { return .None }
+
+    let chroma_format_idc: u64 = 1
+    let separate_colour_plane: u64 = 0
+    if is_h264_high_profile(profile_idc) {
+        let .Some(cf) = br_read_ue(rbsp, mut c) else { return .None }
+        chroma_format_idc = cf
+        if chroma_format_idc == 3 {
+            let .Some(scp) = br_read_bit(rbsp, mut c) else { return .None }
+            separate_colour_plane = scp
+        }
+        let .Some(_) = br_read_ue(rbsp, mut c) else { return .None }
+        let .Some(_) = br_read_ue(rbsp, mut c) else { return .None }
+        if !br_skip_bits(rbsp, mut c, 1) { return .None }
+        let .Some(scaling_present) = br_read_bit(rbsp, mut c) else { return .None }
+        if scaling_present != 0 {
+            let list_count: u64 = if chroma_format_idc != 3 { 8 } else { 12 }
+            for i in 0..list_count {
+                let .Some(present) = br_read_bit(rbsp, mut c) else { return .None }
+                if present != 0 {
+                    let sz: u64 = if i < 6 { 16 } else { 64 }
+                    if !skip_h264_scaling_list(rbsp, mut c, sz) { return .None }
+                }
+            }
+        }
+    }
+
+    let .Some(_) = br_read_ue(rbsp, mut c) else { return .None }
+    let .Some(poc_type) = br_read_ue(rbsp, mut c) else { return .None }
+    if poc_type == 0 {
+        let .Some(_) = br_read_ue(rbsp, mut c) else { return .None }
+    } else if poc_type == 1 {
+        if !br_skip_bits(rbsp, mut c, 1) { return .None }
+        let .Some(_) = br_read_ue(rbsp, mut c) else { return .None }
+        let .Some(_) = br_read_ue(rbsp, mut c) else { return .None }
+        let .Some(num_ref) = br_read_ue(rbsp, mut c) else { return .None }
+        for _ in 0..num_ref {
+            let .Some(_) = br_read_ue(rbsp, mut c) else { return .None }
+        }
+    }
+
+    let .Some(_) = br_read_ue(rbsp, mut c) else { return .None }
+    if !br_skip_bits(rbsp, mut c, 1) { return .None }
+    let .Some(pic_width_mbs_m1) = br_read_ue(rbsp, mut c) else { return .None }
+    let .Some(pic_height_map_m1) = br_read_ue(rbsp, mut c) else { return .None }
+    let .Some(frame_mbs_only) = br_read_bit(rbsp, mut c) else { return .None }
+    if frame_mbs_only == 0 {
+        if !br_skip_bits(rbsp, mut c, 1) { return .None }
+    }
+    if !br_skip_bits(rbsp, mut c, 1) { return .None }
+    let .Some(crop_flag) = br_read_bit(rbsp, mut c) else { return .None }
+    let crop_l: u64 = 0
+    let crop_r: u64 = 0
+    let crop_t: u64 = 0
+    let crop_b: u64 = 0
+    if crop_flag != 0 {
+        let .Some(l) = br_read_ue(rbsp, mut c) else { return .None }
+        let .Some(r) = br_read_ue(rbsp, mut c) else { return .None }
+        let .Some(t) = br_read_ue(rbsp, mut c) else { return .None }
+        let .Some(b) = br_read_ue(rbsp, mut c) else { return .None }
+        crop_l = l
+        crop_r = r
+        crop_t = t
+        crop_b = b
+    }
+
+    let raw_w = (pic_width_mbs_m1 + 1) * 16
+    let raw_h = (2 - frame_mbs_only) * (pic_height_map_m1 + 1) * 16
+    let sub_w: u64 = if chroma_format_idc == 1 || chroma_format_idc == 2 { 2 } else { 1 }
+    let sub_h: u64 = if chroma_format_idc == 1 { 2 } else { 1 }
+    let chroma_array = if separate_colour_plane != 0 { 0 } else { chroma_format_idc }
+    let crop_unit_x: u64 = if chroma_array == 0 { 1 } else { sub_w }
+    let crop_unit_y: u64 = if chroma_array == 0 { 2 - frame_mbs_only } else { sub_h * (2 - frame_mbs_only) }
+    let trim_x = (crop_l + crop_r) * crop_unit_x
+    let trim_y = (crop_t + crop_b) * crop_unit_y
+    if trim_x >= raw_w || trim_y >= raw_h {
+        return .None
+    }
+    let w = raw_w - trim_x
+    let h = raw_h - trim_y
+    if w == 0 || h == 0 || w > U32_MAX_U64 || h > U32_MAX_U64 {
+        return .None
+    }
+    .Some((w.to_u32(), h.to_u32()))
+}
+
+priv fn build_h264_config_box(
+    params: H264Params,
+) -> (Vec<u8>, Vec<u8>, Option<(u32, u32)>) fails { Mp4Error } {
+    if params.sps.is_empty() || params.pps.is_empty() {
+        fail .MissingConfig
+    }
+    if params.sps.len() > 31 || params.pps.len() > 255 {
+        fail .InvalidConfig
+    }
+    let .Some(sps0_v) = params.sps.get_view(0) else {
+        fail .MissingConfig
+    }
+    let sps0 = sps0_v.view_of()
+    if sps0.len() < 4 {
+        fail .InvalidConfig
+    }
+    let dims = parse_h264_sps_dims(sps0)
+    let box_buf = std.bytes.Bytes.new()
+    let start = begin_box(mut box_buf, "avcC")
+    box_buf.push_byte(1)
+    box_buf.push_byte(sps0[1])
+    box_buf.push_byte(sps0[2])
+    box_buf.push_byte(sps0[3])
+    box_buf.push_byte(0xFF)
+    box_buf.push_byte((0xE0 | (params.sps.len() & 0x1F)).to_u8())
+    for i in 0..params.sps.len() {
+        let .Some(sv) = params.sps.get_view(i) else {
+            fail .InvalidState
+        }
+        let s = sv.view_of()
+        if s.len() > 0xFFFF {
+            fail .InvalidConfig
+        }
+        box_buf.push_u16_be(s.len().to_u16())
+        box_buf.push_bytes(s)
+    }
+    box_buf.push_byte(params.pps.len().to_u8())
+    for i in 0..params.pps.len() {
+        let .Some(pv) = params.pps.get_view(i) else {
+            fail .InvalidState
+        }
+        let p = pv.view_of()
+        if p.len() > 0xFFFF {
+            fail .InvalidConfig
+        }
+        box_buf.push_u16_be(p.len().to_u16())
+        box_buf.push_bytes(p)
+    }
+    end_box(mut box_buf, start)?
+
+    let key = std.bytes.Bytes.new()
+    push_param_key_list(mut key, 7, params.sps)
+    push_param_key_list(mut key, 8, params.pps)
+    (std.bytes.Bytes.into_vec(move box_buf), std.bytes.Bytes.into_vec(move key), dims)
+}
+
+// ---------------------------------------------------------------------------
+// H.265 (`hvcC`) parsing & box encoding
+// ---------------------------------------------------------------------------
+
+priv struct H265Params {
+    vps: Vec<Vec<u8>>
+    sps: Vec<Vec<u8>>
+    pps: Vec<Vec<u8>>
+}
+
+@derive(Copy)
+priv struct HevcSpsInfo {
+    profile_byte: u8
+    profile_compat_flags: u32
+    constraint_flags: [u8; 6]
+    level_idc: u8
+    chroma_format_idc: u8
+    bit_depth_luma_minus8: u8
+    bit_depth_chroma_minus8: u8
+    max_sub_layers_minus1: u8
+    temporal_id_nesting_flag: u8
+    width: u32
+    height: u32
+}
+
+priv fn parse_h265_params_from_annexb(data: [u8]) -> H265Params {
+    let vps: Vec<Vec<u8>> = []
+    let sps: Vec<Vec<u8>> = []
+    let pps: Vec<Vec<u8>> = []
+    let .Some((first_pos, first_len)) = find_annexb_start_code(data, 0) else {
+        return H265Params { vps, sps, pps }
+    }
+    let n = data.len()
+    let nal_start = first_pos + first_len
+    while nal_start < n {
+        let next_sc = find_annexb_start_code(data, nal_start)
+        let nal_end = match next_sc {
+            .Some((pos, _)) => pos
+            .None => n
+        }
+        if nal_end > nal_start {
+            let nal_type = (data[nal_start] >> 1) & 0x3F
+            if nal_type == 32 {
+                vps.push(clone_slice_to_vec(data[nal_start..nal_end]))
+            } else if nal_type == 33 {
+                sps.push(clone_slice_to_vec(data[nal_start..nal_end]))
+            } else if nal_type == 34 {
+                pps.push(clone_slice_to_vec(data[nal_start..nal_end]))
+            }
+        }
+        match next_sc {
+            .Some((pos, sc_len)) => {
+                nal_start = pos + sc_len
+            }
+            .None => {
+                break
+            }
+        }
+    }
+    H265Params { vps, sps, pps }
+}
+
+priv fn parse_h265_sps_info(sps_nal: [u8]) -> HevcSpsInfo fails { Mp4Error } {
+    if sps_nal.len() < 15 {
+        fail .InvalidConfig
+    }
+    let rbsp_vec = unescape_rbsp(sps_nal[2..sps_nal.len()])
+    let rbsp = rbsp_vec.view_of()
+    let c = BitCursor.new()
+    let .Some(_) = br_read_bits(rbsp, mut c, 4) else { fail .InvalidConfig }
+    let .Some(max_sub_layers_m1) = br_read_bits(rbsp, mut c, 3) else { fail .InvalidConfig }
+    if max_sub_layers_m1 > 6 {
+        fail .InvalidConfig
+    }
+    let .Some(temporal_nested) = br_read_bit(rbsp, mut c) else { fail .InvalidConfig }
+
+    let .Some(profile_space) = br_read_bits(rbsp, mut c, 2) else { fail .InvalidConfig }
+    let .Some(tier_flag) = br_read_bit(rbsp, mut c) else { fail .InvalidConfig }
+    let .Some(profile_idc) = br_read_bits(rbsp, mut c, 5) else { fail .InvalidConfig }
+    let .Some(compat_flags) = br_read_bits(rbsp, mut c, 32) else { fail .InvalidConfig }
+    let constraint: [u8; 6] = [0; 6]
+    for i in 0..6 {
+        let .Some(cb) = br_read_bits(rbsp, mut c, 8) else { fail .InvalidConfig }
+        constraint[i] = cb.to_u8()
+    }
+    let .Some(level_idc) = br_read_bits(rbsp, mut c, 8) else { fail .InvalidConfig }
+
+    let sub_profile_mask: u8 = 0
+    let sub_level_mask: u8 = 0
+    let i: u64 = 0
+    while i < max_sub_layers_m1 {
+        let .Some(sp) = br_read_bit(rbsp, mut c) else { fail .InvalidConfig }
+        let .Some(sl) = br_read_bit(rbsp, mut c) else { fail .InvalidConfig }
+        if sp != 0 {
+            let one_u8: u8 = 1
+            sub_profile_mask = sub_profile_mask | (one_u8 << i.to_u8())
+        }
+        if sl != 0 {
+            let one_u8: u8 = 1
+            sub_level_mask = sub_level_mask | (one_u8 << i.to_u8())
+        }
+        i += 1
+    }
+    if max_sub_layers_m1 > 0 {
+        let pad_bits = (8 - max_sub_layers_m1) * 2
+        if !br_skip_bits(rbsp, mut c, pad_bits) {
+            fail .InvalidConfig
+        }
+    }
+    let j: u64 = 0
+    while j < max_sub_layers_m1 {
+        let bit: u8 = 1
+        let mask = bit << j.to_u8()
+        if (sub_profile_mask & mask) != 0 {
+            if !br_skip_bits(rbsp, mut c, 88) {
+                fail .InvalidConfig
+            }
+        }
+        if (sub_level_mask & mask) != 0 {
+            if !br_skip_bits(rbsp, mut c, 8) {
+                fail .InvalidConfig
+            }
+        }
+        j += 1
+    }
+
+    let .Some(_) = br_read_ue(rbsp, mut c) else { fail .InvalidConfig }
+    let .Some(chroma_fmt) = br_read_ue(rbsp, mut c) else { fail .InvalidConfig }
+    if chroma_fmt > 3 {
+        fail .InvalidConfig
+    }
+    if chroma_fmt == 3 {
+        if !br_skip_bits(rbsp, mut c, 1) {
+            fail .InvalidConfig
+        }
+    }
+    let .Some(pic_w) = br_read_ue(rbsp, mut c) else { fail .InvalidConfig }
+    let .Some(pic_h) = br_read_ue(rbsp, mut c) else { fail .InvalidConfig }
+    let .Some(conf_win) = br_read_bit(rbsp, mut c) else { fail .InvalidConfig }
+    let crop_l: u64 = 0
+    let crop_r: u64 = 0
+    let crop_t: u64 = 0
+    let crop_b: u64 = 0
+    if conf_win != 0 {
+        let .Some(l) = br_read_ue(rbsp, mut c) else { fail .InvalidConfig }
+        let .Some(r) = br_read_ue(rbsp, mut c) else { fail .InvalidConfig }
+        let .Some(t) = br_read_ue(rbsp, mut c) else { fail .InvalidConfig }
+        let .Some(b) = br_read_ue(rbsp, mut c) else { fail .InvalidConfig }
+        crop_l = l
+        crop_r = r
+        crop_t = t
+        crop_b = b
+    }
+    let .Some(bd_luma) = br_read_ue(rbsp, mut c) else { fail .InvalidConfig }
+    let .Some(bd_chroma) = br_read_ue(rbsp, mut c) else { fail .InvalidConfig }
+    if bd_luma > 7 || bd_chroma > 7 {
+        fail .InvalidConfig
+    }
+
+    let sub_w: u64 = if chroma_fmt == 1 || chroma_fmt == 2 { 2 } else { 1 }
+    let sub_h: u64 = if chroma_fmt == 1 { 2 } else { 1 }
+    let trim_x = (crop_l + crop_r) * sub_w
+    let trim_y = (crop_t + crop_b) * sub_h
+    let w = if trim_x < pic_w && (pic_w - trim_x) <= U32_MAX_U64 {
+        (pic_w - trim_x).to_u32()
+    } else if pic_w <= U32_MAX_U64 {
+        pic_w.to_u32()
+    } else {
+        0
+    }
+    let h = if trim_y < pic_h && (pic_h - trim_y) <= U32_MAX_U64 {
+        (pic_h - trim_y).to_u32()
+    } else if pic_h <= U32_MAX_U64 {
+        pic_h.to_u32()
+    } else {
+        0
+    }
+
+    HevcSpsInfo {
+        profile_byte: ((profile_space << 6) | (tier_flag << 5) | profile_idc).to_u8()
+        profile_compat_flags: compat_flags.to_u32()
+        constraint_flags: constraint
+        level_idc: level_idc.to_u8()
+        chroma_format_idc: chroma_fmt.to_u8()
+        bit_depth_luma_minus8: bd_luma.to_u8()
+        bit_depth_chroma_minus8: bd_chroma.to_u8()
+        max_sub_layers_minus1: max_sub_layers_m1.to_u8()
+        temporal_id_nesting_flag: temporal_nested.to_u8()
+        width: w
+        height: h
+    }
+}
+
+priv fn push_hevc_array(mut box_buf: std.bytes.Bytes, nal_type: u8, nals: Vec<Vec<u8>>) fails { Mp4Error } {
+    if nals.is_empty() {
+        return
+    }
+    if nals.len() > 0xFFFF {
+        fail .InvalidConfig
+    }
+    box_buf.push_byte(0x80 | nal_type)
+    box_buf.push_u16_be(nals.len().to_u16())
+    for i in 0..nals.len() {
+        let .Some(nv) = nals.get_view(i) else {
+            fail .InvalidState
+        }
+        let s = nv.view_of()
+        if s.len() > 0xFFFF {
+            fail .InvalidConfig
+        }
+        box_buf.push_u16_be(s.len().to_u16())
+        box_buf.push_bytes(s)
+    }
+}
+
+priv fn build_h265_config_box_from_hvcc(data: [u8]) -> (Vec<u8>, Vec<u8>, Option<(u32, u32)>, u8) fails { Mp4Error } {
+    if data.len() < 23 || data[0] != 1 {
+        fail .InvalidConfig
+    }
+    let raw_lsmo = data[21] & 0x03
+    if raw_lsmo == 2 {
+        fail .InvalidConfig
+    }
+    let orig_nal_len_size = raw_lsmo + 1
+    let num_arrays = data[22].to_u64()
+    let pos: u64 = 23
+    for _ in 0..num_arrays {
+        if data.len() - pos < 3 {
+            fail .InvalidConfig
+        }
+        let num_nals = std.bytes.load_u16_be(data, pos + 1).to_u64()
+        pos += 3
+        for _ in 0..num_nals {
+            if data.len() - pos < 2 {
+                fail .InvalidConfig
+            }
+            let len = std.bytes.load_u16_be(data, pos).to_u64()
+            pos += 2
+            if len == 0 || len > data.len() - pos {
+                fail .InvalidConfig
+            }
+            pos += len
+        }
+    }
+    let norm_b21: u8 = (data[21] & 0xFC) | 0x03
+    let box_buf = std.bytes.Bytes.new()
+    let start = begin_box(mut box_buf, "hvcC")
+    box_buf.push_bytes(data[0..21])
+    box_buf.push_byte(norm_b21)
+    box_buf.push_bytes(data[22..pos])
+    end_box(mut box_buf, start)?
+
+    let key_buf = std.bytes.Bytes.with_capacity(pos)
+    key_buf.push_bytes(data[0..21])
+    key_buf.push_byte(norm_b21)
+    key_buf.push_bytes(data[22..pos])
+    (
+        std.bytes.Bytes.into_vec(move box_buf),
+        std.bytes.Bytes.into_vec(move key_buf),
+        .None,
+        orig_nal_len_size,
+    )
+}
+
+priv fn build_h265_config_box(
+    params: H265Params,
+) -> (Vec<u8>, Vec<u8>, Option<(u32, u32)>) fails { Mp4Error } {
+    if params.sps.is_empty() {
+        fail .MissingConfig
+    }
+    let .Some(sps0_v) = params.sps.get_view(0) else {
+        fail .MissingConfig
+    }
+    let info = parse_h265_sps_info(sps0_v.view_of())?
+    let num_arrays: u8 = 0
+    if !params.vps.is_empty() { num_arrays += 1 }
+    if !params.sps.is_empty() { num_arrays += 1 }
+    if !params.pps.is_empty() { num_arrays += 1 }
+
+    let box_buf = std.bytes.Bytes.new()
+    let start = begin_box(mut box_buf, "hvcC")
+    box_buf.push_byte(1)
+    box_buf.push_byte(info.profile_byte)
+    box_buf.push_u32_be(info.profile_compat_flags)
+    box_buf.push_bytes(info.constraint_flags)
+    box_buf.push_byte(info.level_idc)
+    box_buf.push_u16_be(0xF000)
+    box_buf.push_byte(0xFC)
+    box_buf.push_byte(0xFC | (info.chroma_format_idc & 3))
+    box_buf.push_byte(0xF8 | (info.bit_depth_luma_minus8 & 7))
+    box_buf.push_byte(0xF8 | (info.bit_depth_chroma_minus8 & 7))
+    box_buf.push_u16_be(0)
+    let misc: u8 = ((info.max_sub_layers_minus1 + 1) << 3)
+        | ((info.temporal_id_nesting_flag & 1) << 2)
+        | 3
+    box_buf.push_byte(misc)
+    box_buf.push_byte(num_arrays)
+    push_hevc_array(mut box_buf, 32, params.vps)?
+    push_hevc_array(mut box_buf, 33, params.sps)?
+    push_hevc_array(mut box_buf, 34, params.pps)?
+    end_box(mut box_buf, start)?
+
+    let key = std.bytes.Bytes.new()
+    push_param_key_list(mut key, 32, params.vps)
+    push_param_key_list(mut key, 33, params.sps)
+    push_param_key_list(mut key, 34, params.pps)
+    let dims: Option<(u32, u32)> = if info.width > 0 && info.height > 0 {
+        .Some((info.width, info.height))
+    } else {
+        .None
+    }
+    (std.bytes.Bytes.into_vec(move box_buf), std.bytes.Bytes.into_vec(move key), dims)
+}
+
+// ---------------------------------------------------------------------------
+// VP9 (`vpcC` v1) parsing & box encoding
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Vp9Config {
+    profile: u8
+    level: u8
+    bit_depth: u8
+    chroma_subsampling: u8
+    full_range: u8
+    colour_primaries: u8
+    transfer_characteristics: u8
+    matrix_coefficients: u8
+    width: u32
+    height: u32
+}
+
+priv fn Vp9Config.default() -> Vp9Config {
+    Vp9Config {
+        profile: 0
+        level: 31
+        bit_depth: 8
+        chroma_subsampling: 1
+        full_range: 0
+        colour_primaries: 1
+        transfer_characteristics: 1
+        matrix_coefficients: 1
+        width: 0
+        height: 0
+    }
+}
+
+priv fn vp9_colorspace_to_cicp(color_space: u64) -> (u8, u8, u8) {
+    match color_space {
+        0 => (1, 1, 1)
+        1 => (6, 6, 6)
+        2 => (1, 1, 1)
+        3 => (6, 6, 6)
+        4 => (7, 7, 7)
+        5 => (9, 14, 9)
+        6 => (2, 2, 2)
+        7 => (1, 13, 0)
+        _ => (2, 2, 2)
+    }
+}
+
+priv fn vp9_packed_byte(cfg: Vp9Config) -> u8 {
+    ((cfg.bit_depth & 0x0F) << 4)
+        | ((cfg.chroma_subsampling & 0x07) << 1)
+        | (cfg.full_range & 1)
+}
+
+priv fn vp9_cfg_matches_key(cfg: Vp9Config, key: [u8]) -> bool {
+    key.len() == 6
+        && key[0] == cfg.profile
+        && key[1] == cfg.level
+        && key[2] == vp9_packed_byte(cfg)
+        && key[3] == cfg.colour_primaries
+        && key[4] == cfg.transfer_characteristics
+        && key[5] == cfg.matrix_coefficients
+}
+
+/// Parses VP9 `vpcC` metadata and dimensions exclusively from valid VP9 keyframes.
+/// Returns `.None` for inter-frames, `show_existing_frame`, bad sync codes, or truncated headers.
+priv fn parse_vp9_config_from_frame(raw: [u8]) -> Option<Vp9Config> {
+    if raw.len() < 4 {
+        return .None
+    }
+    let c = BitCursor.new()
+    let .Some(marker) = br_read_bits(raw, mut c, 2) else { return .None }
+    if marker != 2 {
+        return .None
+    }
+    let .Some(profile_lo) = br_read_bit(raw, mut c) else { return .None }
+    let .Some(profile_hi) = br_read_bit(raw, mut c) else { return .None }
+    let profile = ((profile_hi << 1) | profile_lo).to_u8()
+    if profile == 3 {
+        if !br_skip_bits(raw, mut c, 1) { return .None }
+    }
+    let .Some(show_existing) = br_read_bit(raw, mut c) else { return .None }
+    if show_existing != 0 {
+        return .None
+    }
+    let .Some(frame_type) = br_read_bit(raw, mut c) else { return .None }
+    // show_frame (1 bit) + error_resilient_mode (1 bit)
+    if !br_skip_bits(raw, mut c, 2) { return .None }
+    if frame_type != 0 {
+        return .None
+    }
+    let .Some(sync0) = br_read_bits(raw, mut c, 8) else { return .None }
+    let .Some(sync1) = br_read_bits(raw, mut c, 8) else { return .None }
+    let .Some(sync2) = br_read_bits(raw, mut c, 8) else { return .None }
+    if sync0 != 0x49 || sync1 != 0x83 || sync2 != 0x42 {
+        return .None
+    }
+
+    let cfg = Vp9Config.default()
+    cfg.profile = profile
+    if profile >= 2 {
+        let .Some(ten_or_twelve) = br_read_bit(raw, mut c) else { return .None }
+        cfg.bit_depth = if ten_or_twelve != 0 { 12 } else { 10 }
+    }
+    let .Some(color_space) = br_read_bits(raw, mut c, 3) else { return .None }
+    let (cp, tc, mc) = vp9_colorspace_to_cicp(color_space)
+    cfg.colour_primaries = cp
+    cfg.transfer_characteristics = tc
+    cfg.matrix_coefficients = mc
+    if color_space != 7 {
+        let .Some(full_range) = br_read_bit(raw, mut c) else { return .None }
+        cfg.full_range = full_range.to_u8()
+        if profile == 1 || profile == 3 {
+            let .Some(sub_x) = br_read_bit(raw, mut c) else { return .None }
+            let .Some(sub_y) = br_read_bit(raw, mut c) else { return .None }
+            cfg.chroma_subsampling = if sub_x == 1 && sub_y == 1 {
+                1
+            } else if sub_x == 1 && sub_y == 0 {
+                2
+            } else if sub_x == 0 && sub_y == 0 {
+                3
+            } else {
+                1
+            }
+            // reserved_zero in profile 1/3 color_config()
+            let _ = br_read_bit(raw, mut c)
+        } else {
+            cfg.chroma_subsampling = 1
+        }
+    } else {
+        cfg.full_range = 1
+        if profile == 1 || profile == 3 {
+            cfg.chroma_subsampling = 3
+            let _ = br_read_bit(raw, mut c)
+        } else {
+            cfg.chroma_subsampling = 1
+        }
+    }
+    // Optional keyframe frame_size() when present in payload.
+    if br_read_bits(raw, mut c, 16) is .Some(wm1) {
+        if br_read_bits(raw, mut c, 16) is .Some(hm1) {
+            cfg.width = (wm1 + 1).to_u32()
+            cfg.height = (hm1 + 1).to_u32()
+        }
+    }
+    .Some(cfg)
+}
+
+priv fn build_vp9_config_box(cfg: Vp9Config) -> (Vec<u8>, Vec<u8>) fails { Mp4Error } {
+    let box_buf = std.bytes.Bytes.new()
+    let start = begin_full_box(mut box_buf, "vpcC", 1, 0)
+    let packed = vp9_packed_byte(cfg)
+    box_buf.push_byte(cfg.profile)
+    box_buf.push_byte(cfg.level)
+    box_buf.push_byte(packed)
+    box_buf.push_byte(cfg.colour_primaries)
+    box_buf.push_byte(cfg.transfer_characteristics)
+    box_buf.push_byte(cfg.matrix_coefficients)
+    box_buf.push_u16_be(0)
+    end_box(mut box_buf, start)?
+
+    let key = std.bytes.Bytes.with_capacity(6)
+    key.push_byte(cfg.profile)
+    key.push_byte(cfg.level)
+    key.push_byte(packed)
+    key.push_byte(cfg.colour_primaries)
+    key.push_byte(cfg.transfer_characteristics)
+    key.push_byte(cfg.matrix_coefficients)
+    (std.bytes.Bytes.into_vec(move box_buf), std.bytes.Bytes.into_vec(move key))
+}
+
+// ---------------------------------------------------------------------------
+// AV1 (`av1C`) OBU_SEQUENCE_HEADER parsing & box encoding
+// ---------------------------------------------------------------------------
+
+priv struct Av1Config {
+    seq_profile: u8
+    seq_level_idx_0: u8
+    seq_tier_0: u8
+    chroma_flags: u8
+    config_obus: Vec<u8>
+}
+
+priv fn Av1Config.default() -> Av1Config {
+    Av1Config {
+        seq_profile: 0
+        seq_level_idx_0: 0
+        seq_tier_0: 0
+        chroma_flags: 0x0C
+        config_obus: []
+    }
+}
+
+priv fn decode_leb128_u64(data: [u8], pos: u64) -> Option<(u64, u64)> {
+    let val: u64 = 0
+    let shift: u64 = 0
+    let i: u64 = 0
+    while i < 8 && pos + i < data.len() {
+        let b = data[pos + i]
+        let chunk = (b & 0x7F).to_u64()
+        if shift >= 64 || (shift == 63 && chunk > 1) {
+            return .None
+        }
+        val = val | (chunk << shift)
+        if (b & 0x80) == 0 {
+            return .Some((val, i + 1))
+        }
+        shift += 7
+        i += 1
+    }
+    .None
+}
+
+priv fn push_leb128_u64(mut out: std.bytes.Bytes, v: u64) {
+    let rem = v
+    loop {
+        let byte = (rem & 0x7F).to_u8()
+        rem = rem >> 7
+        if rem != 0 {
+            out.push_byte(byte | 0x80)
+        } else {
+            out.push_byte(byte)
+            break
+        }
+    }
+}
+
+priv fn parse_av1_seq_header_payload(payload: [u8], mut cfg: Av1Config) -> bool {
+    let c = BitCursor.new()
+    let .Some(seq_profile) = br_read_bits(payload, mut c, 3) else { return false }
+    if seq_profile > 2 {
+        return false
+    }
+    let .Some(_) = br_read_bit(payload, mut c) else { return false }
+    let .Some(reduced_hdr) = br_read_bit(payload, mut c) else { return false }
+    cfg.seq_profile = seq_profile.to_u8()
+    if reduced_hdr != 0 {
+        let .Some(lvl) = br_read_bits(payload, mut c, 5) else { return false }
+        cfg.seq_level_idx_0 = lvl.to_u8()
+        cfg.seq_tier_0 = 0
+    } else {
+        let .Some(timing_present) = br_read_bit(payload, mut c) else { return false }
+        let dec_model_present: u64 = 0
+        let buf_delay_bits: u64 = 0
+        if timing_present != 0 {
+            if !br_skip_bits(payload, mut c, 64) { return false }
+            let .Some(eq_interval) = br_read_bit(payload, mut c) else { return false }
+            if eq_interval != 0 {
+                let .Some(_) = br_read_av1_uvlc(payload, mut c) else { return false }
+            }
+            let .Some(dmp) = br_read_bit(payload, mut c) else { return false }
+            dec_model_present = dmp
+            if dec_model_present != 0 {
+                let .Some(bdl_m1) = br_read_bits(payload, mut c, 5) else { return false }
+                buf_delay_bits = bdl_m1 + 1
+                if !br_skip_bits(payload, mut c, 42) { return false }
+            }
+        }
+        let .Some(init_delay_present) = br_read_bit(payload, mut c) else { return false }
+        let .Some(op_cnt_m1) = br_read_bits(payload, mut c, 5) else { return false }
+        for i in 0..=op_cnt_m1 {
+            if !br_skip_bits(payload, mut c, 12) { return false }
+            let .Some(lvl) = br_read_bits(payload, mut c, 5) else { return false }
+            let tier: u64 = 0
+            if lvl > 7 {
+                let .Some(t) = br_read_bit(payload, mut c) else { return false }
+                tier = t
+            }
+            if i == 0 {
+                cfg.seq_level_idx_0 = lvl.to_u8()
+                cfg.seq_tier_0 = tier.to_u8()
+            }
+            if dec_model_present != 0 {
+                let .Some(pres) = br_read_bit(payload, mut c) else { return false }
+                if pres != 0 {
+                    if !br_skip_bits(payload, mut c, buf_delay_bits * 2 + 1) { return false }
+                }
+            }
+            if init_delay_present != 0 {
+                let .Some(dp) = br_read_bit(payload, mut c) else { return false }
+                if dp != 0 {
+                    if !br_skip_bits(payload, mut c, 4) { return false }
+                }
+            }
+        }
+    }
+
+    // Common sequence header tail per AV1 spec Section 5.5.1.
+    let .Some(fw_bits_m1) = br_read_bits(payload, mut c, 4) else { return false }
+    let .Some(fh_bits_m1) = br_read_bits(payload, mut c, 4) else { return false }
+    if !br_skip_bits(payload, mut c, fw_bits_m1 + 1) { return false }
+    if !br_skip_bits(payload, mut c, fh_bits_m1 + 1) { return false }
+    if reduced_hdr == 0 {
+        let .Some(frame_id_present) = br_read_bit(payload, mut c) else { return false }
+        if frame_id_present != 0 {
+            // delta_frame_id_length_minus_2 (4) + additional_frame_id_length_minus_1 (3)
+            if !br_skip_bits(payload, mut c, 7) { return false }
+        }
+    }
+    // use_128x128_superblock (1), enable_filter_intra (1), enable_intra_edge_filter (1)
+    if !br_skip_bits(payload, mut c, 3) { return false }
+    if reduced_hdr == 0 {
+        // enable_interintra_compound (1), enable_masked_compound (1),
+        // enable_warped_motion (1), enable_dual_filter (1)
+        if !br_skip_bits(payload, mut c, 4) { return false }
+        let .Some(enable_order_hint) = br_read_bit(payload, mut c) else { return false }
+        if enable_order_hint != 0 {
+            // enable_jnt_comp (1), enable_ref_frame_mvs (1)
+            if !br_skip_bits(payload, mut c, 2) { return false }
+        }
+        let .Some(choose_sct) = br_read_bit(payload, mut c) else { return false }
+        let force_sct: u64 = if choose_sct != 0 {
+            2
+        } else {
+            let .Some(v) = br_read_bit(payload, mut c) else { return false }
+            v
+        }
+        if force_sct > 0 {
+            let .Some(choose_imv) = br_read_bit(payload, mut c) else { return false }
+            if choose_imv == 0 {
+                let .Some(_) = br_read_bit(payload, mut c) else { return false }
+            }
+        }
+        if enable_order_hint != 0 {
+            // order_hint_bits_minus_1 (3)
+            if !br_skip_bits(payload, mut c, 3) { return false }
+        }
+    }
+    // enable_superres (1), enable_cdef (1), enable_restoration (1)
+    if !br_skip_bits(payload, mut c, 3) { return false }
+
+    // color_config() per AV1 spec Section 5.5.2.
+    let .Some(high_bitdepth) = br_read_bit(payload, mut c) else { return false }
+    let twelve_bit: u64 = 0
+    if seq_profile == 2 && high_bitdepth != 0 {
+        let .Some(tb) = br_read_bit(payload, mut c) else { return false }
+        twelve_bit = tb
+    }
+    let bit_depth: u64 = if seq_profile == 2 && high_bitdepth != 0 {
+        if twelve_bit != 0 { 12 } else { 10 }
+    } else if high_bitdepth != 0 {
+        10
+    } else {
+        8
+    }
+    let mono_chrome: u64 = if seq_profile == 1 {
+        0
+    } else {
+        let .Some(mc) = br_read_bit(payload, mut c) else { return false }
+        mc
+    }
+    let .Some(color_desc_present) = br_read_bit(payload, mut c) else { return false }
+    let color_primaries: u64 = 2
+    let transfer_characteristics: u64 = 2
+    let matrix_coefficients: u64 = 2
+    if color_desc_present != 0 {
+        let .Some(cp) = br_read_bits(payload, mut c, 8) else { return false }
+        let .Some(tc) = br_read_bits(payload, mut c, 8) else { return false }
+        let .Some(mc) = br_read_bits(payload, mut c, 8) else { return false }
+        color_primaries = cp
+        transfer_characteristics = tc
+        matrix_coefficients = mc
+    }
+    let subsampling_x: u64 = 1
+    let subsampling_y: u64 = 1
+    let chroma_sample_position: u64 = 0
+    if mono_chrome != 0 {
+        let .Some(_) = br_read_bit(payload, mut c) else { return false }
+        subsampling_x = 1
+        subsampling_y = 1
+        chroma_sample_position = 0
+    } else if color_primaries == 1 && transfer_characteristics == 13 && matrix_coefficients == 0 {
+        subsampling_x = 0
+        subsampling_y = 0
+        chroma_sample_position = 0
+    } else {
+        let .Some(_) = br_read_bit(payload, mut c) else { return false }
+        if seq_profile == 0 {
+            subsampling_x = 1
+            subsampling_y = 1
+        } else if seq_profile == 1 {
+            subsampling_x = 0
+            subsampling_y = 0
+        } else if bit_depth == 12 {
+            let .Some(sx) = br_read_bit(payload, mut c) else { return false }
+            subsampling_x = sx
+            if subsampling_x != 0 {
+                let .Some(sy) = br_read_bit(payload, mut c) else { return false }
+                subsampling_y = sy
+            } else {
+                subsampling_y = 0
+            }
+        } else {
+            subsampling_x = 1
+            subsampling_y = 0
+        }
+        if subsampling_x != 0 && subsampling_y != 0 {
+            let .Some(csp) = br_read_bits(payload, mut c, 2) else { return false }
+            chroma_sample_position = csp
+        } else {
+            chroma_sample_position = 0
+        }
+    }
+    if mono_chrome == 0 {
+        let .Some(_) = br_read_bit(payload, mut c) else { return false }
+    }
+    // film_grain_params_present (1) per AV1 spec Section 5.5.1.
+    let .Some(_) = br_read_bit(payload, mut c) else { return false }
+
+    // trailing_bits() per AV1 spec Section 5.3.4:
+    // trailing_one_bit == 1 followed strictly by zero bits to the exact end of the payload.
+    let .Some(trailing_one) = br_read_bit(payload, mut c) else { return false }
+    if trailing_one != 1 {
+        return false
+    }
+    while c.bit_pos != 0 {
+        let .Some(pad) = br_read_bit(payload, mut c) else { return false }
+        if pad != 0 {
+            return false
+        }
+    }
+    if c.byte_pos != payload.len() {
+        return false
+    }
+    cfg.chroma_flags = (
+        (high_bitdepth << 6)
+        | (twelve_bit << 5)
+        | (mono_chrome << 4)
+        | (subsampling_x << 3)
+        | (subsampling_y << 2)
+        | (chroma_sample_position & 0x03)
+    ).to_u8()
+    true
+}
+
+priv fn parse_av1_config_from_obus(data: [u8]) -> Option<Av1Config> {
+    let n = data.len()
+    let pos: u64 = 0
+    while pos < n {
+        let hdr = data[pos]
+        if (hdr & 0x80) != 0 {
+            return .None
+        }
+        let obu_type = (hdr >> 3) & 0x0F
+        let ext_flag = (hdr >> 2) & 1
+        let has_size = (hdr >> 1) & 1
+        let hdr_len: u64 = 1 + ext_flag.to_u64()
+        if n - pos < hdr_len {
+            return .None
+        }
+        let payload_pos = pos + hdr_len
+        let payload_len: u64 = 0
+        if has_size != 0 {
+            let .Some((sz, consumed)) = decode_leb128_u64(data, payload_pos) else {
+                return .None
+            }
+            payload_pos += consumed
+            if sz > n - payload_pos {
+                return .None
+            }
+            payload_len = sz
+        } else {
+            payload_len = n - payload_pos
+        }
+        let obu_end = payload_pos + payload_len
+        if obu_type == 1 {
+            let cfg = Av1Config.default()
+            let payload = data[payload_pos..obu_end]
+            if !parse_av1_seq_header_payload(payload, mut cfg) {
+                return .None
+            }
+            if has_size != 0 {
+                cfg.config_obus = clone_slice_to_vec(data[pos..obu_end])
+            } else {
+                let obu_buf = std.bytes.Bytes.with_capacity(hdr_len + 4 + payload_len)
+                obu_buf.push_byte(hdr | 0x02)
+                if ext_flag != 0 {
+                    obu_buf.push_byte(data[pos + 1])
+                }
+                push_leb128_u64(mut obu_buf, payload_len)
+                obu_buf.push_bytes(payload)
+                cfg.config_obus = std.bytes.Bytes.into_vec(move obu_buf)
+            }
+            return .Some(cfg)
+        }
+        pos = obu_end
+    }
+    .None
+}
+
+priv fn build_av1_config_box(cfg: Av1Config) -> (Vec<u8>, Vec<u8>) fails { Mp4Error } {
+    let box_buf = std.bytes.Bytes.new()
+    let start = begin_box(mut box_buf, "av1C")
+    box_buf.push_byte(0x81)
+    box_buf.push_byte(((cfg.seq_profile & 0x07) << 5) | (cfg.seq_level_idx_0 & 0x1F))
+    box_buf.push_byte(((cfg.seq_tier_0 & 1) << 7) | (cfg.chroma_flags & 0x7F))
+    box_buf.push_byte(0x00)
+    if !cfg.config_obus.is_empty() {
+        box_buf.push_bytes(cfg.config_obus.view_of())
+    }
+    end_box(mut box_buf, start)?
+
+    let key = std.bytes.Bytes.with_capacity(4 + cfg.config_obus.len())
+    key.push_byte(cfg.seq_profile)
+    key.push_byte(cfg.seq_level_idx_0)
+    key.push_byte(cfg.seq_tier_0)
+    key.push_byte(cfg.chroma_flags)
+    if !cfg.config_obus.is_empty() {
+        key.push_bytes(cfg.config_obus.view_of())
+    }
+    (std.bytes.Bytes.into_vec(move box_buf), std.bytes.Bytes.into_vec(move key))
+}
+
+priv fn build_av1_config_box_from_raw_av1c(data: [u8]) -> (Vec<u8>, Vec<u8>) fails { Mp4Error } {
+    if data.len() < 4 || data[0] != 0x81 {
+        fail .InvalidConfig
+    }
+    let box_buf = std.bytes.Bytes.new()
+    let start = begin_box(mut box_buf, "av1C")
+    box_buf.push_bytes(data)
+    end_box(mut box_buf, start)?
+    (std.bytes.Bytes.into_vec(move box_buf), clone_slice_to_vec(data))
+}
+
+// ---------------------------------------------------------------------------
+// AAC (`esds`) and Opus (`dOps`) config parsing & box encoding
+// ---------------------------------------------------------------------------
+
+priv struct AacConfig {
+    sample_rate: u32
+    channels: u8
+    asc: Vec<u8>
+}
+
+priv fn AacConfig.default() -> AacConfig {
+    AacConfig {
+        sample_rate: DEFAULT_AUDIO_SAMPLE_RATE
+        channels: DEFAULT_AUDIO_CHANNELS
+        asc: [0x11, 0x90]
+    }
+}
+
+priv fn aac_freq_for_index(idx: u64) -> Option<u32> {
+    match idx {
+        0 => .Some(96_000)
+        1 => .Some(88_200)
+        2 => .Some(64_000)
+        3 => .Some(48_000)
+        4 => .Some(44_100)
+        5 => .Some(32_000)
+        6 => .Some(24_000)
+        7 => .Some(22_050)
+        8 => .Some(16_000)
+        9 => .Some(12_000)
+        10 => .Some(11_025)
+        11 => .Some(8_000)
+        12 => .Some(7_350)
+        _ => .None
+    }
+}
+
+priv fn parse_aac_config(asc: [u8]) -> AacConfig fails { Mp4Error } {
+    if asc.len() < 2 {
+        fail .InvalidConfig
+    }
+    let c = BitCursor.new()
+    let .Some(aot) = br_read_bits(asc, mut c, 5) else { fail .InvalidConfig }
+    if aot == 31 {
+        let .Some(_) = br_read_bits(asc, mut c, 6) else { fail .InvalidConfig }
+    }
+    let .Some(freq_idx) = br_read_bits(asc, mut c, 4) else { fail .InvalidConfig }
+    let sample_rate = if freq_idx == 15 {
+        let .Some(sr) = br_read_bits(asc, mut c, 24) else { fail .InvalidConfig }
+        if sr == 0 || sr > U32_MAX_U64 {
+            fail .InvalidConfig
+        }
+        sr.to_u32()
+    } else {
+        let .Some(sr) = aac_freq_for_index(freq_idx) else {
+            fail .InvalidConfig
+        }
+        sr
+    }
+    let .Some(chan_cfg) = br_read_bits(asc, mut c, 4) else { fail .InvalidConfig }
+    let channels: u8 = if chan_cfg >= 1 && chan_cfg <= 6 {
+        chan_cfg.to_u8()
+    } else if chan_cfg == 7 {
+        8
+    } else {
+        DEFAULT_AUDIO_CHANNELS
+    }
+    AacConfig {
+        sample_rate
+        channels
+        asc: clone_slice_to_vec(asc)
+    }
+}
+
+priv fn mp4_descr_len_size(len: u64) -> u64 {
+    if len < 0x80 {
+        1
+    } else if len < 0x4000 {
+        2
+    } else if len < 0x20_0000 {
+        3
+    } else {
+        4
+    }
+}
+
+priv fn push_mp4_descr_len(mut out: std.bytes.Bytes, len: u64) fails { Mp4Error } {
+    if len > 0x0FFF_FFFF {
+        fail .Overflow
+    }
+    if len < 0x80 {
+        out.push_byte(len.to_u8())
+    } else if len < 0x4000 {
+        out.push_byte((0x80 | ((len >> 7) & 0x7F)).to_u8())
+        out.push_byte((len & 0x7F).to_u8())
+    } else if len < 0x20_0000 {
+        out.push_byte((0x80 | ((len >> 14) & 0x7F)).to_u8())
+        out.push_byte((0x80 | ((len >> 7) & 0x7F)).to_u8())
+        out.push_byte((len & 0x7F).to_u8())
+    } else {
+        out.push_byte((0x80 | ((len >> 21) & 0x7F)).to_u8())
+        out.push_byte((0x80 | ((len >> 14) & 0x7F)).to_u8())
+        out.push_byte((0x80 | ((len >> 7) & 0x7F)).to_u8())
+        out.push_byte((len & 0x7F).to_u8())
+    }
+}
+
+priv fn encode_esds_box(mut out: std.bytes.Bytes, asc: [u8]) fails { Mp4Error } {
+    let dsi_body = asc.len()
+    let dsi_total = checked_add_u64(1 + mp4_descr_len_size(dsi_body), dsi_body)?
+    let dcd_body = checked_add_u64(13, dsi_total)?
+    let dcd_total = checked_add_u64(1 + mp4_descr_len_size(dcd_body), dcd_body)?
+    let sl_total: u64 = 3
+    let es_body = checked_add_u64(3 + dcd_total, sl_total)?
+
+    let start = begin_full_box(mut out, "esds", 0, 0)
+    out.push_byte(0x03)
+    push_mp4_descr_len(mut out, es_body)?
+    out.push_u16_be(0x0002)
+    out.push_byte(0x00)
+
+    out.push_byte(0x04)
+    push_mp4_descr_len(mut out, dcd_body)?
+    out.push_byte(0x40)
+    out.push_byte(0x15)
+    out.push_u24_be(0)
+    out.push_u32_be(128_000)
+    out.push_u32_be(128_000)
+
+    out.push_byte(0x05)
+    push_mp4_descr_len(mut out, dsi_body)?
+    out.push_bytes(asc)
+
+    out.push_byte(0x06)
+    out.push_byte(0x01)
+    out.push_byte(0x02)
+    end_box(mut out, start)?
+}
+
+priv struct OpusConfig {
+    channels: u8
+    pre_skip: u16
+    input_sample_rate: u32
+    output_gain: i16
+    mapping_family: u8
+    mapping: Vec<u8>
+}
+
+priv fn OpusConfig.default() -> OpusConfig {
+    OpusConfig {
+        channels: DEFAULT_AUDIO_CHANNELS
+        pre_skip: DEFAULT_OPUS_PRE_SKIP
+        input_sample_rate: DEFAULT_AUDIO_SAMPLE_RATE
+        output_gain: 0
+        mapping_family: 0
+        mapping: []
+    }
+}
+
+priv fn parse_opus_head(data: [u8]) -> OpusConfig fails { Mp4Error } {
+    if data.len() < 19 || !std.bytes.eq(data[0..8], b"OpusHead") {
+        fail .InvalidConfig
+    }
+    if data[8] >= 16 {
+        fail .InvalidConfig
+    }
+    let channels = data[9]
+    if channels == 0 {
+        fail .InvalidConfig
+    }
+    let pre_skip = std.bytes.load_u16_le(data, 10)
+    let input_sample_rate = std.bytes.load_u32_le(data, 12)
+    let output_gain = std.bytes.load_i16_le(data, 16)
+    let mapping_family = data[18]
+    let mapping: Vec<u8> = []
+    if mapping_family != 0 {
+        let need = 21 + channels.to_u64()
+        if data.len() < need {
+            fail .InvalidConfig
+        }
+        mapping = clone_slice_to_vec(data[19..need])
+    }
+    OpusConfig {
+        channels
+        pre_skip
+        input_sample_rate
+        output_gain
+        mapping_family
+        mapping
+    }
+}
+
+priv fn encode_dops_box(mut out: std.bytes.Bytes, cfg: OpusConfig) fails { Mp4Error } {
+    let start = begin_box(mut out, "dOps")
+    out.push_byte(0)
+    out.push_byte(cfg.channels)
+    out.push_u16_be(cfg.pre_skip)
+    out.push_u32_be(cfg.input_sample_rate)
+    let gain_u16: u16 = (cfg.output_gain.to_i32() & 0xFFFF).to_u16()
+    out.push_u16_be(gain_u16)
+    out.push_byte(cfg.mapping_family)
+    if cfg.mapping_family != 0 {
+        out.push_bytes(cfg.mapping.view_of())
+    }
+    end_box(mut out, start)?
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation parameter-set matchers (steady-state ingestion)
+// ---------------------------------------------------------------------------
+
+priv fn h264_annexb_matches_key(raw: [u8], key: [u8]) -> bool {
+    if key.len() < 6 || key[0] != 7 {
+        return false
+    }
+    let num_sps = std.bytes.load_u16_be(key, 1).to_u64()
+    let sps_pos: u64 = 3
+    let scan = sps_pos
+    for _ in 0..num_sps {
+        if key.len() - scan < 2 {
+            return false
+        }
+        let slen = std.bytes.load_u16_be(key, scan).to_u64()
+        scan += 2
+        if slen > key.len() - scan {
+            return false
+        }
+        scan += slen
+    }
+    if key.len() - scan < 3 || key[scan] != 8 {
+        return false
+    }
+    let num_pps = std.bytes.load_u16_be(key, scan + 1).to_u64()
+    let pps_pos = scan + 3
+
+    let .Some((first_pos, first_len)) = find_annexb_start_code(raw, 0) else {
+        return true
+    }
+    let n = raw.len()
+    let nal_start = first_pos + first_len
+    let sps_idx: u64 = 0
+    let pps_idx: u64 = 0
+    while nal_start < n {
+        let next_sc = find_annexb_start_code(raw, nal_start)
+        let nal_end = match next_sc {
+            .Some((pos, _)) => pos
+            .None => n
+        }
+        if nal_end > nal_start {
+            let nal_type = raw[nal_start] & 0x1F
+            if nal_type == 7 {
+                if sps_idx >= num_sps || key.len() - sps_pos < 2 {
+                    return false
+                }
+                let elen = std.bytes.load_u16_be(key, sps_pos).to_u64()
+                sps_pos += 2
+                if elen > key.len() - sps_pos || elen != nal_end - nal_start {
+                    return false
+                }
+                if !std.bytes.eq(key[sps_pos..(sps_pos + elen)], raw[nal_start..nal_end]) {
+                    return false
+                }
+                sps_pos += elen
+                sps_idx += 1
+            } else if nal_type == 8 {
+                if pps_idx >= num_pps || key.len() - pps_pos < 2 {
+                    return false
+                }
+                let elen = std.bytes.load_u16_be(key, pps_pos).to_u64()
+                pps_pos += 2
+                if elen > key.len() - pps_pos || elen != nal_end - nal_start {
+                    return false
+                }
+                if !std.bytes.eq(key[pps_pos..(pps_pos + elen)], raw[nal_start..nal_end]) {
+                    return false
+                }
+                pps_pos += elen
+                pps_idx += 1
+            }
+        }
+        match next_sc {
+            .Some((pos, sc_len)) => {
+                nal_start = pos + sc_len
+            }
+            .None => {
+                break
+            }
+        }
+    }
+    if sps_idx == 0 || pps_idx == 0 {
+        return true
+    }
+    sps_idx == num_sps && pps_idx == num_pps
+}
+
+priv fn h265_annexb_matches_key(raw: [u8], key: [u8]) -> bool {
+    if key.len() < 9 || key[0] != 32 {
+        return false
+    }
+    let num_vps = std.bytes.load_u16_be(key, 1).to_u64()
+    let vps_pos: u64 = 3
+    let scan = vps_pos
+    for _ in 0..num_vps {
+        if key.len() - scan < 2 {
+            return false
+        }
+        let l = std.bytes.load_u16_be(key, scan).to_u64()
+        scan += 2
+        if l > key.len() - scan {
+            return false
+        }
+        scan += l
+    }
+    if key.len() - scan < 3 || key[scan] != 33 {
+        return false
+    }
+    let num_sps = std.bytes.load_u16_be(key, scan + 1).to_u64()
+    let sps_pos = scan + 3
+    scan = sps_pos
+    for _ in 0..num_sps {
+        if key.len() - scan < 2 {
+            return false
+        }
+        let l = std.bytes.load_u16_be(key, scan).to_u64()
+        scan += 2
+        if l > key.len() - scan {
+            return false
+        }
+        scan += l
+    }
+    if key.len() - scan < 3 || key[scan] != 34 {
+        return false
+    }
+    let num_pps = std.bytes.load_u16_be(key, scan + 1).to_u64()
+    let pps_pos = scan + 3
+
+    let .Some((first_pos, first_len)) = find_annexb_start_code(raw, 0) else {
+        return true
+    }
+    let n = raw.len()
+    let nal_start = first_pos + first_len
+    let vps_idx: u64 = 0
+    let sps_idx: u64 = 0
+    let pps_idx: u64 = 0
+    while nal_start < n {
+        let next_sc = find_annexb_start_code(raw, nal_start)
+        let nal_end = match next_sc {
+            .Some((pos, _)) => pos
+            .None => n
+        }
+        if nal_end > nal_start {
+            let nal_type = (raw[nal_start] >> 1) & 0x3F
+            if nal_type == 32 {
+                if vps_idx >= num_vps || key.len() - vps_pos < 2 {
+                    return false
+                }
+                let elen = std.bytes.load_u16_be(key, vps_pos).to_u64()
+                vps_pos += 2
+                if elen > key.len() - vps_pos || elen != nal_end - nal_start {
+                    return false
+                }
+                if !std.bytes.eq(key[vps_pos..(vps_pos + elen)], raw[nal_start..nal_end]) {
+                    return false
+                }
+                vps_pos += elen
+                vps_idx += 1
+            } else if nal_type == 33 {
+                if sps_idx >= num_sps || key.len() - sps_pos < 2 {
+                    return false
+                }
+                let elen = std.bytes.load_u16_be(key, sps_pos).to_u64()
+                sps_pos += 2
+                if elen > key.len() - sps_pos || elen != nal_end - nal_start {
+                    return false
+                }
+                if !std.bytes.eq(key[sps_pos..(sps_pos + elen)], raw[nal_start..nal_end]) {
+                    return false
+                }
+                sps_pos += elen
+                sps_idx += 1
+            } else if nal_type == 34 {
+                if pps_idx >= num_pps || key.len() - pps_pos < 2 {
+                    return false
+                }
+                let elen = std.bytes.load_u16_be(key, pps_pos).to_u64()
+                pps_pos += 2
+                if elen > key.len() - pps_pos || elen != nal_end - nal_start {
+                    return false
+                }
+                if !std.bytes.eq(key[pps_pos..(pps_pos + elen)], raw[nal_start..nal_end]) {
+                    return false
+                }
+                pps_pos += elen
+                pps_idx += 1
+            }
+        }
+        match next_sc {
+            .Some((pos, sc_len)) => {
+                nal_start = pos + sc_len
+            }
+            .None => {
+                break
+            }
+        }
+    }
+    if sps_idx == 0 {
+        return true
+    }
+    vps_idx == num_vps && sps_idx == num_sps && pps_idx == num_pps
+}
+
+priv fn av1_matches_key(raw: [u8], key: [u8]) -> bool {
+    let n = raw.len()
+    let pos: u64 = 0
+    while pos < n {
+        let hdr = raw[pos]
+        if (hdr & 0x80) != 0 {
+            return false
+        }
+        let obu_type = (hdr >> 3) & 0x0F
+        let ext_flag = (hdr >> 2) & 1
+        let has_size = (hdr >> 1) & 1
+        let hdr_len: u64 = 1 + ext_flag.to_u64()
+        if n - pos < hdr_len {
+            return false
+        }
+        let payload_pos = pos + hdr_len
+        let payload_len: u64 = 0
+        if has_size != 0 {
+            let .Some((sz, consumed)) = decode_leb128_u64(raw, payload_pos) else {
+                return false
+            }
+            payload_pos += consumed
+            if sz > n - payload_pos {
+                return false
+            }
+            payload_len = sz
+        } else {
+            payload_len = n - payload_pos
+        }
+        let obu_end = payload_pos + payload_len
+        if obu_type == 1 {
+            if has_size == 0 || key.len() < 4 {
+                return false
+            }
+            return std.bytes.eq(key[4..key.len()], raw[pos..obu_end])
+        }
+        pos = obu_end
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Stream index & `moov` encoding
+// ---------------------------------------------------------------------------
+
+priv struct VideoSampleDesc {
+    width: u32
+    height: u32
+    config_box: Vec<u8>
+    param_key: Vec<u8>
+}
+
+priv struct AudioSampleDesc {
+    aac_config: AacConfig
+    opus_config: OpusConfig
+    param_key: Vec<u8>
+}
+
+priv fn build_opus_param_key(cfg: OpusConfig) -> Vec<u8> {
+    let k = std.bytes.Bytes.with_capacity(9 + cfg.mapping.len())
+    k.push_byte(cfg.channels)
+    k.push_u16_be(cfg.pre_skip)
+    k.push_u32_be(cfg.input_sample_rate)
+    k.push_u16_be((cfg.output_gain.to_i32() & 0xFFFF).to_u16())
+    k.push_byte(cfg.mapping_family)
+    if cfg.mapping_family != 0 && !cfg.mapping.is_empty() {
+        k.push_bytes(cfg.mapping.view_of())
+    }
+    std.bytes.Bytes.into_vec(move k)
+}
+
+priv fn sdesc_has_video_samples(samples: [VideoSample], sdesc_idx: u32) -> bool {
+    let i = samples.len()
+    while i > 0 {
+        i -= 1
+        if samples[i].sdesc_idx == sdesc_idx {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sdesc_has_audio_samples(samples: [AudioSample], sdesc_idx: u32) -> bool {
+    let i = samples.len()
+    while i > 0 {
+        i -= 1
+        if samples[i].sdesc_idx == sdesc_idx {
+            return true
+        }
+    }
+    false
+}
+
+@derive(Copy, Eq, Show)
+priv struct VideoSample {
+    file_offset: u64
+    size: u32
+    pts_us: u64
+    is_keyframe: bool
+    sdesc_idx: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct AudioSample {
+    file_offset: u64
+    size: u32
+    pts_us: u64
+    sdesc_idx: u32
+}
+
+/// Pure-Blood MP4 sample table index supporting streaming (`free`+`mdat` + appended `moov`)
+/// and faststart (`ftyp`+`moov`+`mdat`) recording, mid-stream resolution/config switches,
+/// B-frame reordering (`ctts` + `elst`), automatic `stco`/`co64`, and v0/v1 32/64-bit timestamps.
+pub struct Mp4StreamIndex {
+    priv video_codec_id: u32
+    priv audio_codec_id: u32
+    priv width: u32
+    priv height: u32
+    priv has_origin: bool
+    priv origin_us: u64
+    priv video_framing: VideoInputFraming
+    priv video_sdescs: Vec<VideoSampleDesc>
+    priv active_video_sdesc_idx: u32
+    priv video_samples: Vec<VideoSample>
+    priv audio_sdescs: Vec<AudioSampleDesc>
+    priv active_audio_sdesc_idx: u32
+    priv audio_timescale: u64
+    priv audio_samples: Vec<AudioSample>
+}
+
+/// Creates a new `Mp4StreamIndex` for the given video/audio codec IDs and initial dimensions.
+pub fn Mp4StreamIndex.new(
+    video_codec_id: u32,
+    width: u32,
+    height: u32,
+    audio_codec_id: u32,
+) -> Mp4StreamIndex fails { Mp4Error } {
+    if video_codec_id == hydraulics.proto.CODEC_ID_DISABLED
+        && audio_codec_id == hydraulics.proto.CODEC_ID_DISABLED
+    {
+        fail .InvalidConfig
+    }
+    if !mp4_supports_video_codec(video_codec_id) || !mp4_supports_audio_codec(audio_codec_id) {
+        fail .UnsupportedCodec
+    }
+    let has_v = video_codec_id != hydraulics.proto.CODEC_ID_DISABLED
+    let has_a = audio_codec_id != hydraulics.proto.CODEC_ID_DISABLED
+    let video_sdescs: Vec<VideoSampleDesc> = if has_v { Vec.with_capacity(4) } else { [] }
+    let active_v_idx: u32 = 0
+    if video_codec_id == hydraulics.proto.VIDEO_CODEC_VP9 {
+        let (box_bytes, key) = build_vp9_config_box(Vp9Config.default())?
+        video_sdescs.push(VideoSampleDesc {
+            width
+            height
+            config_box: box_bytes
+            param_key: key
+        })
+        active_v_idx = 1
+    } else if video_codec_id == hydraulics.proto.VIDEO_CODEC_AV1 {
+        let (box_bytes, key) = build_av1_config_box(Av1Config.default())?
+        video_sdescs.push(VideoSampleDesc {
+            width
+            height
+            config_box: box_bytes
+            param_key: key
+        })
+        active_v_idx = 1
+    }
+    let audio_sdescs: Vec<AudioSampleDesc> = if has_a { Vec.with_capacity(4) } else { [] }
+    let active_a_idx: u32 = 0
+    let audio_timescale: u64 = 0
+    if audio_codec_id == hydraulics.proto.AUDIO_CODEC_AAC {
+        let def_aac = AacConfig.default()
+        let key = def_aac.asc.clone()
+        audio_sdescs.push(AudioSampleDesc {
+            aac_config: def_aac
+            opus_config: OpusConfig.default()
+            param_key: key
+        })
+        active_a_idx = 1
+    } else if audio_codec_id == hydraulics.proto.AUDIO_CODEC_OPUS {
+        let def_opus = OpusConfig.default()
+        let key = build_opus_param_key(def_opus)
+        audio_sdescs.push(AudioSampleDesc {
+            aac_config: AacConfig.default()
+            opus_config: def_opus
+            param_key: key
+        })
+        active_a_idx = 1
+        audio_timescale = OPUS_TIMESCALE
+    }
+    Mp4StreamIndex {
+        video_codec_id
+        audio_codec_id
+        width
+        height
+        has_origin: false
+        origin_us: 0
+        video_framing: .Auto
+        video_sdescs
+        active_video_sdesc_idx: active_v_idx
+        video_samples: if has_v { Vec.with_capacity(4096) } else { [] }
+        audio_sdescs
+        active_audio_sdesc_idx: active_a_idx
+        audio_timescale
+        audio_samples: if has_a { Vec.with_capacity(4096) } else { [] }
+    }
+}
+
+/// Returns the established video input framing (`Auto`, `AnnexB`, or `LengthPrefixed(u8)`).
+pub fn Mp4StreamIndex.video_framing(m: Mp4StreamIndex) -> VideoInputFraming {
+    m.video_framing
+}
+
+/// Returns the input NAL length-prefix byte size (`1`, `2`, `4`) from `avcC`/`hvcC`, or `0` for auto/Annex-B.
+pub fn Mp4StreamIndex.input_nal_len_size(m: Mp4StreamIndex) -> u8 {
+    match m.video_framing {
+        .LengthPrefixed(sz) => sz
+        .Auto | .AnnexB => 0
+    }
+}
+
+/// Sets an explicit presentation timestamp origin (microseconds) for track rebasing and `elst` alignment.
+pub fn Mp4StreamIndex.set_pts_origin(mut m: Mp4StreamIndex, origin_us: u64) {
+    m.has_origin = true
+    m.origin_us = origin_us
+}
+
+/// Updates the active video track dimensions, switching or creating an `stsd` entry
+/// when dimensions change mid-stream (including config-less VP9 and AV1).
+pub fn Mp4StreamIndex.set_video_dimensions(
+    mut m: Mp4StreamIndex,
+    width: u32,
+    height: u32,
+) {
+    if width == 0 || height == 0 || m.video_codec_id == hydraulics.proto.CODEC_ID_DISABLED {
+        return
+    }
+    let dims_changed = width != m.width || height != m.height
+    m.width = width
+    m.height = height
+    if !dims_changed || m.video_sdescs.is_empty() {
+        return
+    }
+    let cur_idx: u64 = if m.active_video_sdesc_idx == 0 {
+        0
+    } else {
+        (m.active_video_sdesc_idx - 1).to_u64()
+    }
+    let cur_sdesc = (cur_idx + 1).to_u32()
+    if !sdesc_has_video_samples(m.video_samples.view_of(), cur_sdesc) {
+        if m.video_sdescs.get_view(cur_idx) is .Some(cur) {
+            let box_copy = cur.config_box.clone()
+            let key_copy = cur.param_key.clone()
+            m.video_sdescs[cur_idx] = VideoSampleDesc {
+                width
+                height
+                config_box: box_copy
+                param_key: key_copy
+            }
+            m.active_video_sdesc_idx = cur_sdesc
+        }
+        return
+    }
+    if m.video_sdescs.get_view(cur_idx) is .Some(cur) {
+        let box_copy = cur.config_box.clone()
+        let key_copy = cur.param_key.clone()
+        m.video_sdescs.push(VideoSampleDesc {
+            width
+            height
+            config_box: box_copy
+            param_key: key_copy
+        })
+        m.active_video_sdesc_idx = m.video_sdescs.len().to_u32()
+    }
+}
+
+priv fn install_video_sdesc(
+    mut m: Mp4StreamIndex,
+    width: u32,
+    height: u32,
+    config_box: Vec<u8>,
+    param_key: Vec<u8>,
+) {
+    let eff_w = if width > 0 { width } else { m.width }
+    let eff_h = if height > 0 { height } else { m.height }
+    m.width = eff_w
+    m.height = eff_h
+
+    if m.video_sdescs.is_empty() {
+        m.video_sdescs.push(VideoSampleDesc {
+            width: eff_w
+            height: eff_h
+            config_box: config_box.clone()
+            param_key: param_key.clone()
+        })
+        m.active_video_sdesc_idx = 1
+        return
+    }
+    if m.active_video_sdesc_idx == 0 {
+        m.active_video_sdesc_idx = 1
+    }
+    let cur_idx = (m.active_video_sdesc_idx - 1).to_u64()
+    if m.video_sdescs.get_view(cur_idx) is .Some(cur) {
+        if cur.width == eff_w && cur.height == eff_h && std.bytes.eq(cur.param_key.view_of(), param_key.view_of()) {
+            return
+        }
+    }
+    if !sdesc_has_video_samples(m.video_samples.view_of(), m.active_video_sdesc_idx) {
+        m.video_sdescs[cur_idx] = VideoSampleDesc {
+            width: eff_w
+            height: eff_h
+            config_box: config_box.clone()
+            param_key: param_key.clone()
+        }
+        m.active_video_sdesc_idx = (cur_idx + 1).to_u32()
+        return
+    }
+    m.video_sdescs.push(VideoSampleDesc {
+        width: eff_w
+        height: eff_h
+        config_box: config_box.clone()
+        param_key: param_key.clone()
+    })
+    m.active_video_sdesc_idx = m.video_sdescs.len().to_u32()
+}
+
+/// Installs or updates the video codec configuration and dimensions, adding a new `stsd` entry
+/// when dimensions or parameter sets change after samples have already been recorded.
+pub fn Mp4StreamIndex.set_video_config(
+    mut m: Mp4StreamIndex,
+    width: u32,
+    height: u32,
+    extradata: [u8],
+) fails { Mp4Error } {
+    if m.video_codec_id == hydraulics.proto.CODEC_ID_DISABLED {
+        fail .InvalidConfig
+    }
+    if m.video_codec_id == hydraulics.proto.VIDEO_CODEC_H264 {
+        if extradata.is_empty() {
+            fail .MissingConfig
+        }
+        let is_annexb = starts_with_annexb(extradata)
+        if is_annexb && m.video_framing is .AnnexB && !m.video_sdescs.is_empty() && m.active_video_sdesc_idx > 0 {
+            let cur_idx = (m.active_video_sdesc_idx - 1).to_u64()
+            if m.video_sdescs.get_view(cur_idx) is .Some(cur) {
+                let dims_ok = (width == 0 || width == cur.width) && (height == 0 || height == cur.height)
+                if dims_ok && h264_annexb_matches_key(extradata, cur.param_key.view_of()) {
+                    return
+                }
+            }
+        }
+        let (params, framing) = if is_annexb {
+            (parse_h264_params_from_annexb(extradata), VideoInputFraming.AnnexB)
+        } else {
+            let ls = parse_avcc_nal_len_size(extradata)?
+            (parse_h264_params_from_avcc(extradata)?, VideoInputFraming.LengthPrefixed(ls))
+        }
+        let (box_bytes, key, dims) = build_h264_config_box(params)?
+        m.video_framing = framing
+        let w = if width > 0 {
+            width
+        } else {
+            match dims {
+                .Some((dw, _)) => dw
+                .None => m.width
+            }
+        }
+        let h = if height > 0 {
+            height
+        } else {
+            match dims {
+                .Some((_, dh)) => dh
+                .None => m.height
+            }
+        }
+        install_video_sdesc(mut m, w, h, box_bytes, key)
+    } else if m.video_codec_id == hydraulics.proto.VIDEO_CODEC_H265 {
+        if extradata.is_empty() {
+            fail .MissingConfig
+        }
+        let is_annexb = starts_with_annexb(extradata)
+        if is_annexb && m.video_framing is .AnnexB && !m.video_sdescs.is_empty() && m.active_video_sdesc_idx > 0 {
+            let cur_idx = (m.active_video_sdesc_idx - 1).to_u64()
+            if m.video_sdescs.get_view(cur_idx) is .Some(cur) {
+                let dims_ok = (width == 0 || width == cur.width) && (height == 0 || height == cur.height)
+                if dims_ok && h265_annexb_matches_key(extradata, cur.param_key.view_of()) {
+                    return
+                }
+            }
+        }
+        let (box_bytes, key, dims, framing) = if is_annexb {
+            let params = parse_h265_params_from_annexb(extradata)
+            let (bb, k, d) = build_h265_config_box(params)?
+            (bb, k, d, VideoInputFraming.AnnexB)
+        } else {
+            let (bb, k, d, ls) = build_h265_config_box_from_hvcc(extradata)?
+            (bb, k, d, VideoInputFraming.LengthPrefixed(ls))
+        }
+        m.video_framing = framing
+        let w = if width > 0 {
+            width
+        } else {
+            match dims {
+                .Some((dw, _)) => dw
+                .None => m.width
+            }
+        }
+        let h = if height > 0 {
+            height
+        } else {
+            match dims {
+                .Some((_, dh)) => dh
+                .None => m.height
+            }
+        }
+        install_video_sdesc(mut m, w, h, box_bytes, key)
+    } else if m.video_codec_id == hydraulics.proto.VIDEO_CODEC_VP9 {
+        let cfg = match parse_vp9_config_from_frame(extradata) {
+            .Some(parsed) => parsed
+            .None => return
+        }
+        let w = if width > 0 {
+            width
+        } else if cfg.width > 0 {
+            cfg.width
+        } else {
+            m.width
+        }
+        let h = if height > 0 {
+            height
+        } else if cfg.height > 0 {
+            cfg.height
+        } else {
+            m.height
+        }
+        if !m.video_sdescs.is_empty() && m.active_video_sdesc_idx > 0 {
+            let cur_idx = (m.active_video_sdesc_idx - 1).to_u64()
+            if m.video_sdescs.get_view(cur_idx) is .Some(cur) {
+                if cur.width == w && cur.height == h && vp9_cfg_matches_key(cfg, cur.param_key.view_of()) {
+                    return
+                }
+            }
+        }
+        let (box_bytes, key) = build_vp9_config_box(cfg)?
+        install_video_sdesc(mut m, w, h, box_bytes, key)
+    } else if m.video_codec_id == hydraulics.proto.VIDEO_CODEC_AV1 {
+        let (box_bytes, key) = if !extradata.is_empty() && extradata[0] == 0x81 {
+            build_av1_config_box_from_raw_av1c(extradata)?
+        } else {
+            let .Some(parsed) = parse_av1_config_from_obus(extradata) else {
+                fail .InvalidConfig
+            }
+            build_av1_config_box(parsed)?
+        }
+        install_video_sdesc(mut m, width, height, box_bytes, key)
+    } else {
+        fail .UnsupportedCodec
+    }
+}
+
+/// Installs or updates audio codec extradata (AAC `AudioSpecificConfig` or `OpusHead`).
+/// Rejects timescale changes after audio samples have already been recorded without mutating state.
+pub fn Mp4StreamIndex.set_audio_config(
+    mut m: Mp4StreamIndex,
+    extradata: [u8],
+) fails { Mp4Error } {
+    if m.audio_codec_id == hydraulics.proto.CODEC_ID_DISABLED {
+        fail .InvalidConfig
+    }
+    if extradata.is_empty() {
+        return
+    }
+    let new_desc: AudioSampleDesc = if m.audio_codec_id == hydraulics.proto.AUDIO_CODEC_AAC {
+        let cfg = parse_aac_config(extradata)?
+        let new_ts = cfg.sample_rate.to_u64()
+        if !m.audio_samples.is_empty() && m.audio_timescale != 0 && new_ts != m.audio_timescale {
+            fail .InvalidConfig
+        }
+        let key = cfg.asc.clone()
+        if m.audio_samples.is_empty() {
+            m.audio_timescale = new_ts
+        }
+        AudioSampleDesc {
+            aac_config: cfg
+            opus_config: OpusConfig.default()
+            param_key: key
+        }
+    } else if m.audio_codec_id == hydraulics.proto.AUDIO_CODEC_OPUS {
+        let cfg = parse_opus_head(extradata)?
+        if !m.audio_samples.is_empty() && m.audio_timescale != 0 && m.audio_timescale != OPUS_TIMESCALE {
+            fail .InvalidConfig
+        }
+        let key = build_opus_param_key(cfg)
+        m.audio_timescale = OPUS_TIMESCALE
+        AudioSampleDesc {
+            aac_config: AacConfig.default()
+            opus_config: cfg
+            param_key: key
+        }
+    } else {
+        fail .UnsupportedCodec
+    }
+
+    if m.audio_sdescs.is_empty() {
+        m.audio_sdescs.push(new_desc)
+        m.active_audio_sdesc_idx = 1
+        return
+    }
+    if m.active_audio_sdesc_idx == 0 {
+        m.active_audio_sdesc_idx = 1
+    }
+    let cur_idx = (m.active_audio_sdesc_idx - 1).to_u64()
+    if m.audio_sdescs.get_view(cur_idx) is .Some(cur) {
+        if std.bytes.eq(cur.param_key.view_of(), new_desc.param_key.view_of()) {
+            return
+        }
+    }
+    if !sdesc_has_audio_samples(m.audio_samples.view_of(), m.active_audio_sdesc_idx) {
+        m.audio_sdescs[cur_idx] = new_desc
+        m.active_audio_sdesc_idx = (cur_idx + 1).to_u32()
+        return
+    }
+    for i in 0..m.audio_sdescs.len() {
+        if m.audio_sdescs.get_view(i) is .Some(existing) {
+            if std.bytes.eq(existing.param_key.view_of(), new_desc.param_key.view_of()) {
+                m.active_audio_sdesc_idx = (i + 1).to_u32()
+                return
+            }
+        }
+    }
+    m.audio_sdescs.push(new_desc)
+    m.active_audio_sdesc_idx = m.audio_sdescs.len().to_u32()
+}
+
+/// Scans an incoming video packet for in-band parameter sets or header changes
+/// (H.264 SPS/PPS, H.265 VPS/SPS/PPS, VP9 keyframe header, AV1 `OBU_SEQUENCE_HEADER`).
+/// Performs zero heap allocations in steady state when config bytes are unchanged.
+pub fn Mp4StreamIndex.inspect_video_packet_config(mut m: Mp4StreamIndex, raw: [u8]) {
+    if raw.is_empty() {
+        return
+    }
+    if m.video_codec_id == hydraulics.proto.VIDEO_CODEC_H264 {
+        match m.video_framing {
+            .LengthPrefixed(_) => return
+            .Auto => {
+                if validate_length_prefixed_framing(raw, 4, true) {
+                    return
+                }
+            }
+            .AnnexB => ()
+        }
+        if !starts_with_annexb(raw) {
+            return
+        }
+        if !m.video_sdescs.is_empty() && m.active_video_sdesc_idx > 0 {
+            let cur_idx = (m.active_video_sdesc_idx - 1).to_u64()
+            if m.video_sdescs.get_view(cur_idx) is .Some(cur) {
+                if h264_annexb_matches_key(raw, cur.param_key.view_of()) {
+                    return
+                }
+            }
+        }
+        let params = parse_h264_params_from_annexb(raw)
+        if params.sps.is_empty() || params.pps.is_empty() {
+            return
+        }
+        if (try build_h264_config_box(params)) is .Ok((box_bytes, key, dims)) {
+            m.video_framing = .AnnexB
+            let w = match dims {
+                .Some((dw, _)) => dw
+                .None => m.width
+            }
+            let h = match dims {
+                .Some((_, dh)) => dh
+                .None => m.height
+            }
+            install_video_sdesc(mut m, w, h, box_bytes, key)
+        }
+    } else if m.video_codec_id == hydraulics.proto.VIDEO_CODEC_H265 {
+        match m.video_framing {
+            .LengthPrefixed(_) => return
+            .Auto => {
+                if validate_length_prefixed_framing(raw, 4, true) {
+                    return
+                }
+            }
+            .AnnexB => ()
+        }
+        if !starts_with_annexb(raw) {
+            return
+        }
+        if !m.video_sdescs.is_empty() && m.active_video_sdesc_idx > 0 {
+            let cur_idx = (m.active_video_sdesc_idx - 1).to_u64()
+            if m.video_sdescs.get_view(cur_idx) is .Some(cur) {
+                if h265_annexb_matches_key(raw, cur.param_key.view_of()) {
+                    return
+                }
+            }
+        }
+        let params = parse_h265_params_from_annexb(raw)
+        if params.sps.is_empty() {
+            return
+        }
+        if (try build_h265_config_box(params)) is .Ok((box_bytes, key, dims)) {
+            m.video_framing = .AnnexB
+            let w = match dims {
+                .Some((dw, _)) => dw
+                .None => m.width
+            }
+            let h = match dims {
+                .Some((_, dh)) => dh
+                .None => m.height
+            }
+            install_video_sdesc(mut m, w, h, box_bytes, key)
+        }
+    } else if m.video_codec_id == hydraulics.proto.VIDEO_CODEC_VP9 {
+        let .Some(cfg) = parse_vp9_config_from_frame(raw) else {
+            return
+        }
+        let w = if cfg.width > 0 { cfg.width } else { m.width }
+        let h = if cfg.height > 0 { cfg.height } else { m.height }
+        if !m.video_sdescs.is_empty() && m.active_video_sdesc_idx > 0 {
+            let cur_idx = (m.active_video_sdesc_idx - 1).to_u64()
+            if m.video_sdescs.get_view(cur_idx) is .Some(cur) {
+                if cur.width == w && cur.height == h && vp9_cfg_matches_key(cfg, cur.param_key.view_of()) {
+                    return
+                }
+            }
+        }
+        if (try build_vp9_config_box(cfg)) is .Ok((box_bytes, key)) {
+            install_video_sdesc(mut m, w, h, box_bytes, key)
+        }
+    } else if m.video_codec_id == hydraulics.proto.VIDEO_CODEC_AV1 {
+        if !m.video_sdescs.is_empty() && m.active_video_sdesc_idx > 0 {
+            let cur_idx = (m.active_video_sdesc_idx - 1).to_u64()
+            if m.video_sdescs.get_view(cur_idx) is .Some(cur) {
+                if av1_matches_key(raw, cur.param_key.view_of()) {
+                    return
+                }
+            }
+        }
+        if parse_av1_config_from_obus(raw) is .Some(cfg) {
+            if (try build_av1_config_box(cfg)) is .Ok((box_bytes, key)) {
+                install_video_sdesc(mut m, m.width, m.height, box_bytes, key)
+            }
+        }
+    }
+}
+
+/// Records one video sample located at `file_offset` with byte length `size` and timestamp `pts_us`.
+pub fn Mp4StreamIndex.record_video_sample(
+    mut m: Mp4StreamIndex,
+    file_offset: u64,
+    size: u32,
+    pts_us: u64,
+    is_keyframe: bool,
+) fails { Mp4Error } {
+    if m.video_codec_id == hydraulics.proto.CODEC_ID_DISABLED {
+        fail .InvalidState
+    }
+    if size == 0 {
+        fail .InvalidSample
+    }
+    if checked_add_u64(file_offset, size.to_u64())? == 0 {
+        fail .InvalidSample
+    }
+    let sdesc_idx: u32 = if m.active_video_sdesc_idx == 0 {
+        1
+    } else {
+        m.active_video_sdesc_idx
+    }
+    m.video_samples.push(VideoSample {
+        file_offset
+        size
+        pts_us
+        is_keyframe
+        sdesc_idx
+    })
+}
+
+/// Records one audio sample located at `file_offset` with byte length `size` and timestamp `pts_us`.
+pub fn Mp4StreamIndex.record_audio_sample(
+    mut m: Mp4StreamIndex,
+    file_offset: u64,
+    size: u32,
+    pts_us: u64,
+) fails { Mp4Error } {
+    if m.audio_codec_id == hydraulics.proto.CODEC_ID_DISABLED {
+        fail .InvalidState
+    }
+    if size == 0 {
+        fail .InvalidSample
+    }
+    if checked_add_u64(file_offset, size.to_u64())? == 0 {
+        fail .InvalidSample
+    }
+    if m.audio_timescale == 0 {
+        if m.audio_codec_id == hydraulics.proto.AUDIO_CODEC_OPUS {
+            m.audio_timescale = OPUS_TIMESCALE
+        } else if m.active_audio_sdesc_idx > 0 {
+            let ai = (m.active_audio_sdesc_idx - 1).to_u64()
+            if m.audio_sdescs.get_view(ai) is .Some(sd) {
+                m.audio_timescale = sd.aac_config.sample_rate.to_u64()
+            }
+        }
+    }
+    let sdesc_idx: u32 = if m.active_audio_sdesc_idx == 0 {
+        1
+    } else {
+        m.active_audio_sdesc_idx
+    }
+    m.audio_samples.push(AudioSample {
+        file_offset
+        size
+        pts_us
+        sdesc_idx
+    })
+}
+
+/// Returns total recorded video + audio samples.
+pub fn Mp4StreamIndex.sample_count(m: Mp4StreamIndex) -> u64 {
+    m.video_samples.len() + m.audio_samples.len()
+}
+
+/// Returns recorded video sample count.
+pub fn Mp4StreamIndex.video_sample_count(m: Mp4StreamIndex) -> u64 {
+    m.video_samples.len()
+}
+
+/// Returns recorded audio sample count.
+pub fn Mp4StreamIndex.audio_sample_count(m: Mp4StreamIndex) -> u64 {
+    m.audio_samples.len()
+}
+
+priv struct TimingPlan {
+    offset_ms: u64
+    total_ticks: u64
+    media_dur_ms: u64
+    tkhd_dur_ms: u64
+    media_time: u64
+    stts_counts: Vec<u32>
+    stts_deltas: Vec<u32>
+    ctts_counts: Vec<u32>
+    ctts_offsets: Vec<u32>
+}
+
+priv fn compute_video_timing(
+    samples: [VideoSample],
+    origin_us: u64,
+) -> TimingPlan fails { Mp4Error } {
+    let n = samples.len()
+    if n == 0 || n > U32_MAX_U64 {
+        fail .InvalidState
+    }
+    let stts_counts: Vec<u32> = []
+    let stts_deltas: Vec<u32> = []
+    let ctts_counts: Vec<u32> = []
+    let ctts_offsets: Vec<u32> = []
+    let total_ticks: u64 = 0
+
+    let pts_ticks: Vec<u64> = Vec.with_capacity(n)
+    let has_reorder = false
+    for i in 0..n {
+        let p = samples[i].pts_us
+        let rel_us = if p > origin_us { p - origin_us } else { 0 }
+        let t = us_to_ticks(rel_us, VIDEO_TIMESCALE)?
+        if i > 0 && t < pts_ticks[i - 1] {
+            has_reorder = true
+        }
+        pts_ticks.push(t)
+    }
+
+    if has_reorder {
+        let sorted_pts: Vec<u64> = Vec.with_capacity(n)
+        for i in 0..n {
+            sorted_pts.push(pts_ticks[i])
+        }
+        std.Vec.sort_u64(mut sorted_pts)
+        let base_pts = sorted_pts[0]
+        let prev_s = sorted_pts[0]
+        for i in 1..n {
+            if sorted_pts[i] <= prev_s {
+                sorted_pts[i] = checked_add_u64(prev_s, 1)?
+            }
+            prev_s = sorted_pts[i]
+        }
+        let max_reorder_delay: u64 = 0
+        for i in 0..n {
+            if sorted_pts[i] > pts_ticks[i] {
+                let delay = sorted_pts[i] - pts_ticks[i]
+                if delay > max_reorder_delay {
+                    max_reorder_delay = delay
+                }
+            }
+        }
+        let dts: Vec<u64> = Vec.with_capacity(n)
+        for i in 0..n {
+            dts.push(sorted_pts[i] - base_pts)
+        }
+        let last_pos_delta: u64 = 0
+        for i in 0..n {
+            let delta = if i + 1 < n {
+                dts[i + 1] - dts[i]
+            } else if last_pos_delta > 0 {
+                last_pos_delta
+            } else {
+                DEFAULT_VIDEO_DELTA
+            }
+            if delta == 0 || delta > U32_MAX_U64 {
+                fail .Overflow
+            }
+            last_pos_delta = delta
+            total_ticks = checked_add_u64(total_ticks, delta)?
+            let delta_u32 = delta.to_u32()
+            let len_stts = stts_counts.len()
+            if len_stts > 0 && stts_deltas[len_stts - 1] == delta_u32 {
+                let cur = stts_counts[len_stts - 1]
+                if cur == std.u32.MAX {
+                    fail .Overflow
+                }
+                stts_counts[len_stts - 1] = cur + 1
+            } else {
+                stts_counts.push(1)
+                stts_deltas.push(delta_u32)
+            }
+        }
+        for i in 0..n {
+            let pts_shifted = checked_add_u64(pts_ticks[i] - base_pts, max_reorder_delay)?
+            if pts_shifted < dts[i] {
+                fail .InvalidState
+            }
+            let cts = pts_shifted - dts[i]
+            if cts > U32_MAX_U64 {
+                fail .Overflow
+            }
+            let cts_u32 = cts.to_u32()
+            let len_ctts = ctts_counts.len()
+            if len_ctts > 0 && ctts_offsets[len_ctts - 1] == cts_u32 {
+                let cur = ctts_counts[len_ctts - 1]
+                if cur == std.u32.MAX {
+                    fail .Overflow
+                }
+                ctts_counts[len_ctts - 1] = cur + 1
+            } else {
+                ctts_counts.push(1)
+                ctts_offsets.push(cts_u32)
+            }
+        }
+        let offset_ms = ticks_to_ms(base_pts, VIDEO_TIMESCALE)?
+        let media_dur_ms = ticks_to_ms(total_ticks, VIDEO_TIMESCALE)?
+        let tkhd_dur_ms = checked_add_u64(offset_ms, media_dur_ms)?
+        return TimingPlan {
+            offset_ms
+            total_ticks
+            media_dur_ms
+            tkhd_dur_ms
+            media_time: max_reorder_delay
+            stts_counts
+            stts_deltas
+            ctts_counts
+            ctts_offsets
+        }
+    }
+
+    // Fast path: monotonically non-decreasing PTS (no ctts, no reorder edit list).
+    let base_pts = pts_ticks[0]
+    let offset_ms = ticks_to_ms(base_pts, VIDEO_TIMESCALE)?
+    let ticks: Vec<u64> = Vec.with_capacity(n)
+    let prev_tick: u64 = 0
+    let last_delta: u64 = DEFAULT_VIDEO_DELTA
+    for i in 0..n {
+        let t = pts_ticks[i] - base_pts
+        if i > 0 && t <= prev_tick {
+            t = checked_add_u64(prev_tick, 1)?
+        }
+        ticks.push(t)
+        prev_tick = t
+    }
+    for i in 0..n {
+        let delta = if i + 1 < n {
+            ticks[i + 1] - ticks[i]
+        } else if n >= 2 {
+            last_delta
+        } else {
+            DEFAULT_VIDEO_DELTA
+        }
+        if delta == 0 || delta > U32_MAX_U64 {
+            fail .Overflow
+        }
+        last_delta = delta
+        total_ticks = checked_add_u64(total_ticks, delta)?
+        let delta_u32 = delta.to_u32()
+        let len_stts = stts_counts.len()
+        if len_stts > 0 && stts_deltas[len_stts - 1] == delta_u32 {
+            let cur = stts_counts[len_stts - 1]
+            if cur == std.u32.MAX {
+                fail .Overflow
+            }
+            stts_counts[len_stts - 1] = cur + 1
+        } else {
+            stts_counts.push(1)
+            stts_deltas.push(delta_u32)
+        }
+    }
+    let media_dur_ms = ticks_to_ms(total_ticks, VIDEO_TIMESCALE)?
+    let tkhd_dur_ms = checked_add_u64(offset_ms, media_dur_ms)?
+    TimingPlan {
+        offset_ms
+        total_ticks
+        media_dur_ms
+        tkhd_dur_ms
+        media_time: 0
+        stts_counts
+        stts_deltas
+        ctts_counts
+        ctts_offsets
+    }
+}
+
+priv fn compute_audio_timing(
+    samples: [AudioSample],
+    origin_us: u64,
+    timescale: u64,
+    default_delta: u64,
+    pre_skip: u16,
+) -> TimingPlan fails { Mp4Error } {
+    let n = samples.len()
+    if n == 0 || n > U32_MAX_U64 {
+        fail .InvalidState
+    }
+    let first_pts = samples[0].pts_us
+    let offset_us = if first_pts > origin_us { first_pts - origin_us } else { 0 }
+    let offset_ms = us_to_ticks(offset_us, MVHD_TIMESCALE)?
+    let stts_counts: Vec<u32> = []
+    let stts_deltas: Vec<u32> = []
+    let prev_tick: u64 = 0
+    let last_delta = default_delta
+    let total_ticks: u64 = 0
+
+    let ticks: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let p = samples[i].pts_us
+        let rel_us = if p > first_pts { p - first_pts } else { 0 }
+        let t = us_to_ticks(rel_us, timescale)?
+        if i > 0 && t <= prev_tick {
+            t = checked_add_u64(prev_tick, 1)?
+        }
+        ticks.push(t)
+        prev_tick = t
+    }
+    for i in 0..n {
+        let delta = if i + 1 < n {
+            ticks[i + 1] - ticks[i]
+        } else if n >= 2 {
+            last_delta
+        } else {
+            default_delta
+        }
+        if delta == 0 || delta > U32_MAX_U64 {
+            fail .Overflow
+        }
+        last_delta = delta
+        total_ticks = checked_add_u64(total_ticks, delta)?
+        let delta_u32 = delta.to_u32()
+        let len_stts = stts_counts.len()
+        if len_stts > 0 && stts_deltas[len_stts - 1] == delta_u32 {
+            let cur = stts_counts[len_stts - 1]
+            if cur == std.u32.MAX {
+                fail .Overflow
+            }
+            stts_counts[len_stts - 1] = cur + 1
+        } else {
+            stts_counts.push(1)
+            stts_deltas.push(delta_u32)
+        }
+    }
+    let eff_ticks = if pre_skip > 0 && total_ticks > pre_skip.to_u64() {
+        total_ticks - pre_skip.to_u64()
+    } else {
+        total_ticks
+    }
+    let media_dur_ms = ticks_to_ms(eff_ticks, timescale)?
+    let tkhd_dur_ms = checked_add_u64(offset_ms, media_dur_ms)?
+    TimingPlan {
+        offset_ms
+        total_ticks
+        media_dur_ms
+        tkhd_dur_ms
+        media_time: 0
+        stts_counts
+        stts_deltas
+        ctts_counts: []
+        ctts_offsets: []
+    }
+}
+
+priv fn encode_mvhd(mut out: std.bytes.Bytes, duration_ms: u64, next_track_id: u32) fails { Mp4Error } {
+    let ver: u8 = if duration_ms > U32_MAX_U64 { 1 } else { 0 }
+    let start = begin_full_box(mut out, "mvhd", ver, 0)
+    if ver == 1 {
+        out.push_u64_be(0)
+        out.push_u64_be(0)
+        out.push_u32_be(MVHD_TIMESCALE.to_u32())
+        out.push_u64_be(duration_ms)
+    } else {
+        out.push_u32_be(0)
+        out.push_u32_be(0)
+        out.push_u32_be(MVHD_TIMESCALE.to_u32())
+        out.push_u32_be(duration_ms.to_u32())
+    }
+    out.push_u32_be(0x0001_0000)
+    out.push_u16_be(0x0100)
+    push_zeros(mut out, 10)
+    push_unity_matrix(mut out)
+    push_zeros(mut out, 24)
+    out.push_u32_be(next_track_id)
+    end_box(mut out, start)?
+}
+
+priv fn encode_tkhd(
+    mut out: std.bytes.Bytes,
+    track_id: u32,
+    duration_ms: u64,
+    volume: u16,
+    width: u32,
+    height: u32,
+) fails { Mp4Error } {
+    let ver: u8 = if duration_ms > U32_MAX_U64 { 1 } else { 0 }
+    let start = begin_full_box(mut out, "tkhd", ver, 0x000003)
+    if ver == 1 {
+        out.push_u64_be(0)
+        out.push_u64_be(0)
+        out.push_u32_be(track_id)
+        out.push_u32_be(0)
+        out.push_u64_be(duration_ms)
+    } else {
+        out.push_u32_be(0)
+        out.push_u32_be(0)
+        out.push_u32_be(track_id)
+        out.push_u32_be(0)
+        out.push_u32_be(duration_ms.to_u32())
+    }
+    push_zeros(mut out, 8)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    out.push_u16_be(volume)
+    out.push_u16_be(0)
+    push_unity_matrix(mut out)
+    let w16 = if width > 0xFFFF { 0xFFFF } else { width }
+    let h16 = if height > 0xFFFF { 0xFFFF } else { height }
+    out.push_u32_be(w16 << 16)
+    out.push_u32_be(h16 << 16)
+    end_box(mut out, start)?
+}
+
+priv fn encode_edts(
+    mut out: std.bytes.Bytes,
+    offset_ms: u64,
+    media_dur_ms: u64,
+    media_time: u64,
+) fails { Mp4Error } {
+    if offset_ms == 0 && media_time == 0 {
+        return
+    }
+    let count: u32 = if offset_ms > 0 { 2 } else { 1 }
+    let ver: u8 = if offset_ms > U32_MAX_U64 || media_dur_ms > U32_MAX_U64 || media_time > 0x7FFF_FFFF {
+        1
+    } else {
+        0
+    }
+    let edts = begin_box(mut out, "edts")
+    let elst = begin_full_box(mut out, "elst", ver, 0)
+    out.push_u32_be(count)
+    if offset_ms > 0 {
+        if ver == 1 {
+            out.push_u64_be(offset_ms)
+            out.push_u64_be(std.u64.MAX)
+        } else {
+            out.push_u32_be(offset_ms.to_u32())
+            out.push_u32_be(std.u32.MAX)
+        }
+        out.push_u16_be(1)
+        out.push_u16_be(0)
+    }
+    if ver == 1 {
+        out.push_u64_be(media_dur_ms)
+        out.push_u64_be(media_time)
+    } else {
+        out.push_u32_be(media_dur_ms.to_u32())
+        out.push_u32_be(media_time.to_u32())
+    }
+    out.push_u16_be(1)
+    out.push_u16_be(0)
+    end_box(mut out, elst)?
+    end_box(mut out, edts)?
+}
+
+priv fn encode_mdhd(mut out: std.bytes.Bytes, timescale: u64, duration: u64) fails { Mp4Error } {
+    if timescale > U32_MAX_U64 {
+        fail .Overflow
+    }
+    let ver: u8 = if duration > U32_MAX_U64 { 1 } else { 0 }
+    let start = begin_full_box(mut out, "mdhd", ver, 0)
+    if ver == 1 {
+        out.push_u64_be(0)
+        out.push_u64_be(0)
+        out.push_u32_be(timescale.to_u32())
+        out.push_u64_be(duration)
+    } else {
+        out.push_u32_be(0)
+        out.push_u32_be(0)
+        out.push_u32_be(timescale.to_u32())
+        out.push_u32_be(duration.to_u32())
+    }
+    out.push_u16_be(LANG_UND)
+    out.push_u16_be(0)
+    end_box(mut out, start)?
+}
+
+priv fn encode_hdlr(mut out: std.bytes.Bytes, handler_type: str, name: str) fails { Mp4Error } {
+    let start = begin_full_box(mut out, "hdlr", 0, 0)
+    out.push_u32_be(0)
+    out.push_str(handler_type)
+    push_zeros(mut out, 12)
+    out.push_str(name)
+    out.push_byte(0)
+    end_box(mut out, start)?
+}
+
+priv fn encode_dinf(mut out: std.bytes.Bytes) fails { Mp4Error } {
+    let dinf = begin_box(mut out, "dinf")
+    let dref = begin_full_box(mut out, "dref", 0, 0)
+    out.push_u32_be(1)
+    let url_box = begin_full_box(mut out, "url ", 0, 1)
+    end_box(mut out, url_box)?
+    end_box(mut out, dref)?
+    end_box(mut out, dinf)?
+}
+
+priv fn encode_stts(mut out: std.bytes.Bytes, counts: [u32], deltas: [u32]) fails { Mp4Error } {
+    let n = counts.len()
+    if n > U32_MAX_U64 || n != deltas.len() {
+        fail .InvalidState
+    }
+    let start = begin_full_box(mut out, "stts", 0, 0)
+    out.push_u32_be(n.to_u32())
+    for i in 0..n {
+        out.push_u32_be(counts[i])
+        out.push_u32_be(deltas[i])
+    }
+    end_box(mut out, start)?
+}
+
+priv fn video_sample_entry_fourcc(codec_id: u32) -> str fails { Mp4Error } {
+    if codec_id == hydraulics.proto.VIDEO_CODEC_H264 {
+        "avc1"
+    } else if codec_id == hydraulics.proto.VIDEO_CODEC_H265 {
+        "hvc1"
+    } else if codec_id == hydraulics.proto.VIDEO_CODEC_VP9 {
+        "vp09"
+    } else if codec_id == hydraulics.proto.VIDEO_CODEC_AV1 {
+        "av01"
+    } else {
+        fail .UnsupportedCodec
+    }
+}
+
+priv fn encode_video_trak(
+    m: Mp4StreamIndex,
+    origin_us: u64,
+    offset_shift: u64,
+    track_id: u32,
+    mut out: std.bytes.Bytes,
+) -> u64 fails { Mp4Error } {
+    if m.video_sdescs.is_empty() {
+        fail .MissingConfig
+    }
+    let timing = compute_video_timing(m.video_samples.view_of(), origin_us)?
+    let max_w: u32 = m.width
+    let max_h: u32 = m.height
+    for i in 0..m.video_sdescs.len() {
+        let .Some(sd) = m.video_sdescs.get_view(i) else { fail .InvalidState }
+        if sd.width > max_w { max_w = sd.width }
+        if sd.height > max_h { max_h = sd.height }
+    }
+    let entry_tag = video_sample_entry_fourcc(m.video_codec_id)?
+    let n = m.video_samples.len()
+
+    let trak = begin_box(mut out, "trak")
+    encode_tkhd(mut out, track_id, timing.tkhd_dur_ms, 0, max_w, max_h)?
+    encode_edts(mut out, timing.offset_ms, timing.media_dur_ms, timing.media_time)?
+    let mdia = begin_box(mut out, "mdia")
+    encode_mdhd(mut out, VIDEO_TIMESCALE, timing.total_ticks)?
+    encode_hdlr(mut out, "vide", "VideoHandler")?
+    let minf = begin_box(mut out, "minf")
+    let vmhd = begin_full_box(mut out, "vmhd", 0, 1)
+    push_zeros(mut out, 8)
+    end_box(mut out, vmhd)?
+    encode_dinf(mut out)?
+
+    let stbl = begin_box(mut out, "stbl")
+    // stsd
+    let stsd = begin_full_box(mut out, "stsd", 0, 0)
+    out.push_u32_be(m.video_sdescs.len().to_u32())
+    for i in 0..m.video_sdescs.len() {
+        let .Some(sd) = m.video_sdescs.get_view(i) else { fail .InvalidState }
+        let entry = begin_box(mut out, entry_tag)
+        push_zeros(mut out, 6)
+        out.push_u16_be(1)
+        push_zeros(mut out, 16)
+        let w16 = if sd.width > 0xFFFF { 0xFFFF } else { sd.width }
+        let h16 = if sd.height > 0xFFFF { 0xFFFF } else { sd.height }
+        out.push_u16_be(w16.to_u16())
+        out.push_u16_be(h16.to_u16())
+        out.push_u32_be(0x0048_0000)
+        out.push_u32_be(0x0048_0000)
+        out.push_u32_be(0)
+        out.push_u16_be(1)
+        push_zeros(mut out, 32)
+        out.push_u16_be(0x0018)
+        out.push_u16_be(0xFFFF)
+        out.push_bytes(sd.config_box.view_of())
+        end_box(mut out, entry)?
+    }
+    end_box(mut out, stsd)?
+
+    // stts
+    encode_stts(mut out, timing.stts_counts.view_of(), timing.stts_deltas.view_of())?
+
+    // stss (ISO BMFF interprets omitted stss as all-sync, so reject inter-frame-only tracks)
+    let sync_samples: Vec<u32> = []
+    for i in 0..n {
+        if m.video_samples[i].is_keyframe {
+            sync_samples.push((i + 1).to_u32())
+        }
+    }
+    if sync_samples.is_empty() {
+        fail .InvalidState
+    }
+    let stss = begin_full_box(mut out, "stss", 0, 0)
+    out.push_u32_be(sync_samples.len().to_u32())
+    for i in 0..sync_samples.len() {
+        out.push_u32_be(sync_samples[i])
+    }
+    end_box(mut out, stss)?
+
+    // ctts version 0 (unsigned composition time offsets when B-frames are reordered)
+    if !timing.ctts_counts.is_empty() {
+        let ctts = begin_full_box(mut out, "ctts", 0, 0)
+        out.push_u32_be(timing.ctts_counts.len().to_u32())
+        for i in 0..timing.ctts_counts.len() {
+            out.push_u32_be(timing.ctts_counts[i])
+            out.push_u32_be(timing.ctts_offsets[i])
+        }
+        end_box(mut out, ctts)?
+    }
+
+    // stsc (1 sample per chunk, run-length compressed by sample_description_index)
+    let stsc_first_chunk: Vec<u32> = []
+    let stsc_sdesc_idx: Vec<u32> = []
+    for i in 0..n {
+        let sdesc = m.video_samples[i].sdesc_idx
+        let clen = stsc_sdesc_idx.len()
+        if clen == 0 || stsc_sdesc_idx[clen - 1] != sdesc {
+            stsc_first_chunk.push((i + 1).to_u32())
+            stsc_sdesc_idx.push(sdesc)
+        }
+    }
+    let stsc = begin_full_box(mut out, "stsc", 0, 0)
+    out.push_u32_be(stsc_first_chunk.len().to_u32())
+    for i in 0..stsc_first_chunk.len() {
+        out.push_u32_be(stsc_first_chunk[i])
+        out.push_u32_be(1)
+        out.push_u32_be(stsc_sdesc_idx[i])
+    }
+    end_box(mut out, stsc)?
+
+    // stsz
+    let stsz = begin_full_box(mut out, "stsz", 0, 0)
+    out.push_u32_be(0)
+    out.push_u32_be(n.to_u32())
+    for i in 0..n {
+        out.push_u32_be(m.video_samples[i].size)
+    }
+    end_box(mut out, stsz)?
+
+    // stco or co64
+    let use_co64 = for i in 0..n {
+        let abs_off = checked_add_u64(m.video_samples[i].file_offset, offset_shift)?
+        if abs_off > U32_MAX_U64 {
+            break true
+        }
+    } else {
+        false
+    }
+    if use_co64 {
+        let co64 = begin_full_box(mut out, "co64", 0, 0)
+        out.push_u32_be(n.to_u32())
+        for i in 0..n {
+            let abs_off = checked_add_u64(m.video_samples[i].file_offset, offset_shift)?
+            out.push_u64_be(abs_off)
+        }
+        end_box(mut out, co64)?
+    } else {
+        let stco = begin_full_box(mut out, "stco", 0, 0)
+        out.push_u32_be(n.to_u32())
+        for i in 0..n {
+            let abs_off = checked_add_u64(m.video_samples[i].file_offset, offset_shift)?
+            out.push_u32_be(abs_off.to_u32())
+        }
+        end_box(mut out, stco)?
+    }
+
+    end_box(mut out, stbl)?
+    end_box(mut out, minf)?
+    end_box(mut out, mdia)?
+    end_box(mut out, trak)?
+    timing.tkhd_dur_ms
+}
+
+priv fn encode_audio_trak(
+    m: Mp4StreamIndex,
+    origin_us: u64,
+    offset_shift: u64,
+    track_id: u32,
+    mut out: std.bytes.Bytes,
+) -> u64 fails { Mp4Error } {
+    let is_opus = m.audio_codec_id == hydraulics.proto.AUDIO_CODEC_OPUS
+    let is_aac = m.audio_codec_id == hydraulics.proto.AUDIO_CODEC_AAC
+    if !is_opus && !is_aac {
+        fail .UnsupportedCodec
+    }
+    if m.audio_sdescs.is_empty() {
+        fail .MissingConfig
+    }
+    let first_sd_idx: u64 = if m.audio_samples[0].sdesc_idx == 0 {
+        0
+    } else {
+        (m.audio_samples[0].sdesc_idx - 1).to_u64()
+    }
+    let .Some(first_sd) = m.audio_sdescs.get_view(first_sd_idx) else {
+        fail .InvalidState
+    }
+    let timescale: u64 = if is_opus {
+        OPUS_TIMESCALE
+    } else if m.audio_timescale != 0 {
+        m.audio_timescale
+    } else {
+        first_sd.aac_config.sample_rate.to_u64()
+    }
+    let default_delta: u64 = if is_opus { DEFAULT_OPUS_DELTA } else { DEFAULT_AAC_DELTA }
+    let pre_skip: u16 = if is_opus { first_sd.opus_config.pre_skip } else { 0 }
+    let timing = compute_audio_timing(m.audio_samples.view_of(), origin_us, timescale, default_delta, pre_skip)?
+    let media_time: u64 = if is_opus && timing.total_ticks > pre_skip.to_u64() {
+        pre_skip.to_u64()
+    } else {
+        0
+    }
+    let n = m.audio_samples.len()
+
+    let trak = begin_box(mut out, "trak")
+    encode_tkhd(mut out, track_id, timing.tkhd_dur_ms, 0x0100, 0, 0)?
+    encode_edts(mut out, timing.offset_ms, timing.media_dur_ms, media_time)?
+    let mdia = begin_box(mut out, "mdia")
+    encode_mdhd(mut out, timescale, timing.total_ticks)?
+    encode_hdlr(mut out, "soun", "SoundHandler")?
+    let minf = begin_box(mut out, "minf")
+    let smhd = begin_full_box(mut out, "smhd", 0, 0)
+    push_zeros(mut out, 4)
+    end_box(mut out, smhd)?
+    encode_dinf(mut out)?
+
+    let stbl = begin_box(mut out, "stbl")
+    // stsd (supports multiple compatible entries for mid-stream audio config changes)
+    let stsd = begin_full_box(mut out, "stsd", 0, 0)
+    out.push_u32_be(m.audio_sdescs.len().to_u32())
+    for i in 0..m.audio_sdescs.len() {
+        let .Some(sd) = m.audio_sdescs.get_view(i) else { fail .InvalidState }
+        if is_aac {
+            let entry = begin_box(mut out, "mp4a")
+            push_zeros(mut out, 6)
+            out.push_u16_be(1)
+            push_zeros(mut out, 8)
+            out.push_u16_be(sd.aac_config.channels.to_u16())
+            out.push_u16_be(16)
+            out.push_u16_be(0)
+            out.push_u16_be(0)
+            let sr16: u32 = if sd.aac_config.sample_rate <= 65_535 { sd.aac_config.sample_rate } else { 0 }
+            out.push_u32_be(sr16 << 16)
+            encode_esds_box(mut out, sd.aac_config.asc.view_of())?
+            end_box(mut out, entry)?
+        } else {
+            let entry = begin_box(mut out, "Opus")
+            push_zeros(mut out, 6)
+            out.push_u16_be(1)
+            push_zeros(mut out, 8)
+            out.push_u16_be(sd.opus_config.channels.to_u16())
+            out.push_u16_be(16)
+            out.push_u16_be(0)
+            out.push_u16_be(0)
+            out.push_u32_be(OPUS_TIMESCALE.to_u32() << 16)
+            encode_dops_box(mut out, sd.opus_config)?
+            end_box(mut out, entry)?
+        }
+    }
+    end_box(mut out, stsd)?
+
+    // stts
+    encode_stts(mut out, timing.stts_counts.view_of(), timing.stts_deltas.view_of())?
+
+    // stsc (1 sample per chunk, run-length compressed by sample_description_index)
+    let stsc_first_chunk: Vec<u32> = []
+    let stsc_sdesc_idx: Vec<u32> = []
+    for i in 0..n {
+        let sdesc = m.audio_samples[i].sdesc_idx
+        let clen = stsc_sdesc_idx.len()
+        if clen == 0 || stsc_sdesc_idx[clen - 1] != sdesc {
+            stsc_first_chunk.push((i + 1).to_u32())
+            stsc_sdesc_idx.push(sdesc)
+        }
+    }
+    let stsc = begin_full_box(mut out, "stsc", 0, 0)
+    out.push_u32_be(stsc_first_chunk.len().to_u32())
+    for i in 0..stsc_first_chunk.len() {
+        out.push_u32_be(stsc_first_chunk[i])
+        out.push_u32_be(1)
+        out.push_u32_be(stsc_sdesc_idx[i])
+    }
+    end_box(mut out, stsc)?
+
+    // stsz
+    let stsz = begin_full_box(mut out, "stsz", 0, 0)
+    out.push_u32_be(0)
+    out.push_u32_be(n.to_u32())
+    for i in 0..n {
+        out.push_u32_be(m.audio_samples[i].size)
+    }
+    end_box(mut out, stsz)?
+
+    // stco or co64
+    let use_co64 = for i in 0..n {
+        let abs_off = checked_add_u64(m.audio_samples[i].file_offset, offset_shift)?
+        if abs_off > U32_MAX_U64 {
+            break true
+        }
+    } else {
+        false
+    }
+    if use_co64 {
+        let co64 = begin_full_box(mut out, "co64", 0, 0)
+        out.push_u32_be(n.to_u32())
+        for i in 0..n {
+            let abs_off = checked_add_u64(m.audio_samples[i].file_offset, offset_shift)?
+            out.push_u64_be(abs_off)
+        }
+        end_box(mut out, co64)?
+    } else {
+        let stco = begin_full_box(mut out, "stco", 0, 0)
+        out.push_u32_be(n.to_u32())
+        for i in 0..n {
+            let abs_off = checked_add_u64(m.audio_samples[i].file_offset, offset_shift)?
+            out.push_u32_be(abs_off.to_u32())
+        }
+        end_box(mut out, stco)?
+    }
+
+    // Opus pre-roll sample group (ISO BMFF Opus binding: roll_distance = -1)
+    if is_opus {
+        let sgpd = begin_full_box(mut out, "sgpd", 1, 0)
+        out.push_str("roll")
+        out.push_u32_be(2)
+        out.push_u32_be(1)
+        out.push_u16_be(0xFFFF)
+        end_box(mut out, sgpd)?
+
+        let sbgp = begin_full_box(mut out, "sbgp", 0, 0)
+        out.push_str("roll")
+        out.push_u32_be(1)
+        out.push_u32_be(n.to_u32())
+        out.push_u32_be(1)
+        end_box(mut out, sbgp)?
+    }
+
+    end_box(mut out, stbl)?
+    end_box(mut out, minf)?
+    end_box(mut out, mdia)?
+    end_box(mut out, trak)?
+    timing.tkhd_dur_ms
+}
+
+priv fn compute_effective_origin(m: Mp4StreamIndex) -> u64 {
+    let min_v: Option<u64> = if m.video_samples.is_empty() {
+        .None
+    } else {
+        let mv = m.video_samples[0].pts_us
+        for i in 1..m.video_samples.len() {
+            if m.video_samples[i].pts_us < mv {
+                mv = m.video_samples[i].pts_us
+            }
+        }
+        .Some(mv)
+    }
+    let min_a: Option<u64> = if m.audio_samples.is_empty() {
+        .None
+    } else {
+        let ma = m.audio_samples[0].pts_us
+        for i in 1..m.audio_samples.len() {
+            if m.audio_samples[i].pts_us < ma {
+                ma = m.audio_samples[i].pts_us
+            }
+        }
+        .Some(ma)
+    }
+    let min_sample: u64 = match (min_v, min_a) {
+        (.Some(v), .Some(a)) => std.num.min(v, a)
+        (.Some(v), .None) => v
+        (.None, .Some(a)) => a
+        (.None, .None) => 0
+    }
+    if m.has_origin {
+        std.num.min(m.origin_us, min_sample)
+    } else {
+        min_sample
+    }
+}
+
+priv fn encode_moov_shifted(
+    m: Mp4StreamIndex,
+    offset_shift: u64,
+    mut out: std.bytes.Bytes,
+) fails { Mp4Error } {
+    let has_v = !m.video_samples.is_empty()
+    let has_a = !m.audio_samples.is_empty()
+    if !has_v && !has_a {
+        fail .EmptyStream
+    }
+    let origin_us = compute_effective_origin(m)
+    let next_track_id: u32 = 1 + (if has_v { 1 } else { 0 }) + (if has_a { 1 } else { 0 })
+
+    // Encode tracks into a temporary buffer so mvhd duration is exact before writing moov header.
+    let traks = std.bytes.Bytes.new()
+    let max_dur_ms: u64 = 0
+    let track_id: u32 = 1
+    if has_v {
+        let vdur = encode_video_trak(m, origin_us, offset_shift, track_id, mut traks)?
+        if vdur > max_dur_ms { max_dur_ms = vdur }
+        track_id += 1
+    }
+    if has_a {
+        let adur = encode_audio_trak(m, origin_us, offset_shift, track_id, mut traks)?
+        if adur > max_dur_ms { max_dur_ms = adur }
+    }
+
+    let moov = begin_box(mut out, "moov")
+    encode_mvhd(mut out, max_dur_ms, next_track_id)?
+    out.push_bytes(traks.view_of())
+    end_box(mut out, moov)?
+}
+
+/// Appends the complete `moov` box for all recorded tracks to `out`.
+pub fn Mp4StreamIndex.encode_moov(m: Mp4StreamIndex, mut out: std.bytes.Bytes) fails { Mp4Error } {
+    encode_moov_shifted(m, 0, mut out)?
+}
+
+// ---------------------------------------------------------------------------
+// High-level faststart in-memory MP4 muxer & ring export
+// ---------------------------------------------------------------------------
+
+/// In-memory faststart ISO BMFF / MP4 builder (`ftyp` + `moov` + `mdat`).
+pub struct Mp4Muxer {
+    priv index: Mp4StreamIndex
+    priv mdat: std.bytes.Bytes
+}
+
+/// Creates a new faststart `Mp4Muxer`.
+pub fn Mp4Muxer.new(
+    video_codec_id: u32,
+    width: u32,
+    height: u32,
+    audio_codec_id: u32,
+) -> Mp4Muxer fails { Mp4Error } {
+    Mp4Muxer {
+        index: Mp4StreamIndex.new(video_codec_id, width, height, audio_codec_id)?
+        mdat: std.bytes.Bytes.new()
+    }
+}
+
+priv fn Mp4Muxer.new_with_capacity(
+    video_codec_id: u32,
+    width: u32,
+    height: u32,
+    audio_codec_id: u32,
+    mdat_cap: u64,
+) -> Mp4Muxer fails { Mp4Error } {
+    Mp4Muxer {
+        index: Mp4StreamIndex.new(video_codec_id, width, height, audio_codec_id)?
+        mdat: std.bytes.Bytes.with_capacity(mdat_cap)
+    }
+}
+
+/// Sets an explicit presentation timestamp origin (microseconds).
+pub fn Mp4Muxer.set_pts_origin(mut m: Mp4Muxer, origin_us: u64) {
+    m.index.set_pts_origin(origin_us)
+}
+
+/// Updates the active video track dimensions, switching or creating an `stsd` entry
+/// when dimensions change mid-stream (including config-less VP9 and AV1).
+pub fn Mp4Muxer.set_video_dimensions(mut m: Mp4Muxer, width: u32, height: u32) {
+    m.index.set_video_dimensions(width, height)
+}
+
+/// Installs or updates video codec configuration and dimensions.
+pub fn Mp4Muxer.set_video_config(
+    mut m: Mp4Muxer,
+    width: u32,
+    height: u32,
+    extradata: [u8],
+) fails { Mp4Error } {
+    m.index.set_video_config(width, height, extradata)?
+}
+
+/// Installs audio codec configuration (`AudioSpecificConfig` or `OpusHead`).
+pub fn Mp4Muxer.set_audio_config(mut m: Mp4Muxer, extradata: [u8]) fails { Mp4Error } {
+    m.index.set_audio_config(extradata)?
+}
+
+/// Returns the established video input framing (`Auto`, `AnnexB`, or `LengthPrefixed(u8)`).
+pub fn Mp4Muxer.video_framing(m: Mp4Muxer) -> VideoInputFraming {
+    m.index.video_framing()
+}
+
+/// Converts and appends one video packet into `mdat` and records its sample metadata.
+pub fn Mp4Muxer.push_video_packet(
+    mut m: Mp4Muxer,
+    raw: [u8],
+    pts_us: u64,
+    is_keyframe: bool,
+) fails { Mp4Error } {
+    if m.index.video_codec_id == hydraulics.proto.CODEC_ID_DISABLED {
+        fail .InvalidState
+    }
+    m.index.inspect_video_packet_config(raw)
+    let before = m.mdat.len()
+    let written = match (try mp4_convert_video_sample_with_framing(m.index.video_codec_id, raw, m.index.video_framing, mut m.mdat)) {
+        .Ok(w) => w
+        .Err(e) => {
+            m.mdat.truncate(before)
+            fail e
+        }
+    }
+    if written > U32_MAX_U64 {
+        m.mdat.truncate(before)
+        fail .Overflow
+    }
+    match (try m.index.record_video_sample(before, written.to_u32(), pts_us, is_keyframe)) {
+        .Ok(()) => ()
+        .Err(e) => {
+            m.mdat.truncate(before)
+            fail e
+        }
+    }
+}
+
+/// Converts and appends one audio packet into `mdat` and records its sample metadata.
+pub fn Mp4Muxer.push_audio_packet(mut m: Mp4Muxer, raw: [u8], pts_us: u64) fails { Mp4Error } {
+    if m.index.audio_codec_id == hydraulics.proto.CODEC_ID_DISABLED {
+        fail .InvalidState
+    }
+    let before = m.mdat.len()
+    let written = match (try mp4_convert_audio_sample(m.index.audio_codec_id, raw, mut m.mdat)) {
+        .Ok(w) => w
+        .Err(e) => {
+            m.mdat.truncate(before)
+            fail e
+        }
+    }
+    if written > U32_MAX_U64 {
+        m.mdat.truncate(before)
+        fail .Overflow
+    }
+    match (try m.index.record_audio_sample(before, written.to_u32(), pts_us)) {
+        .Ok(()) => ()
+        .Err(e) => {
+            m.mdat.truncate(before)
+            fail e
+        }
+    }
+}
+
+/// Appends the complete faststart MP4 (`ftyp` + `moov` + `mdat`) into `out` without clearing `out`.
+/// Uses a 2-pass fixpoint so chunk offsets remain exact even if `stco` promotes to `co64`.
+pub fn Mp4Muxer.finish_into(m: Mp4Muxer, mut out: std.bytes.Bytes) fails { Mp4Error } {
+    if m.index.sample_count() == 0 {
+        fail .EmptyStream
+    }
+    let mdat_payload_len = m.mdat.len()
+    let mdat_hdr_len: u64 = if mdat_payload_len <= MDAT_32BIT_MAX_PAYLOAD { 8 } else { 16 }
+
+    let moov_buf = std.bytes.Bytes.new()
+    encode_moov_shifted(m.index, 0, mut moov_buf)?
+    let prev_moov_len = moov_buf.len()
+    let shift = checked_add_u64(checked_add_u64(MP4_FTYP_LEN, prev_moov_len)?, mdat_hdr_len)?
+
+    moov_buf.clear()
+    encode_moov_shifted(m.index, shift, mut moov_buf)?
+    if moov_buf.len() != prev_moov_len {
+        let moov_len_2 = moov_buf.len()
+        let shift_2 = checked_add_u64(checked_add_u64(MP4_FTYP_LEN, moov_len_2)?, mdat_hdr_len)?
+        moov_buf.clear()
+        encode_moov_shifted(m.index, shift_2, mut moov_buf)?
+        if moov_buf.len() != moov_len_2 {
+            fail .InvalidState
+        }
+    }
+
+    let total_need = checked_add_u64(
+        checked_add_u64(MP4_FTYP_LEN, moov_buf.len())?,
+        checked_add_u64(mdat_hdr_len, mdat_payload_len)?,
+    )?
+    out.reserve(total_need)
+    mp4_write_ftyp(mut out)
+    out.push_bytes(moov_buf.view_of())
+    if mdat_hdr_len == 8 {
+        out.push_u32_be((mdat_payload_len + 8).to_u32())
+        out.push_str("mdat")
+    } else {
+        out.push_u32_be(1)
+        out.push_str("mdat")
+        out.push_u64_be(mdat_payload_len + 16)
+    }
+    out.push_bytes(m.mdat.view_of())
+}
+
+/// Builds and returns the complete faststart MP4 bytes as an owned `Vec<u8>`.
+pub fn Mp4Muxer.finish(m: Mp4Muxer) -> Vec<u8> fails { Mp4Error } {
+    let out = std.bytes.Bytes.new()
+    m.finish_into(mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Muxes all retained packets from `ring` into a faststart MP4 appended to `out`
+/// (callers reusing `out` should call `out.clear()` first).
+/// Audio packets earlier than `ring.first_video_pts_us()` are skipped.
+/// Returns the number of media packets written into the MP4.
+pub fn mux_ring_to_mp4(ring: RingRecorder, mut out: std.bytes.Bytes) -> u64 fails { Mp4Error } {
+    if ring.is_empty() {
+        fail .EmptyStream
+    }
+    let vcodec = ring.video_codec_id()
+    let first_vpts = ring.first_video_pts_us()
+    let has_audio_pkt = for i in 0..ring.slot_count() {
+        if ring.slot_at(i) is .Some(sl) {
+            if sl.is_audio {
+                let after_origin = match first_vpts {
+                    .Some(vpts) => sl.pts_us >= vpts
+                    .None => true
+                }
+                if after_origin {
+                    break true
+                }
+            }
+        }
+    } else {
+        false
+    }
+    let acodec = if has_audio_pkt { ring.audio_codec_id() } else { hydraulics.proto.CODEC_ID_DISABLED }
+    if vcodec == hydraulics.proto.CODEC_ID_DISABLED
+        && acodec == hydraulics.proto.CODEC_ID_DISABLED
+    {
+        fail .InvalidConfig
+    }
+    let m = Mp4Muxer.new_with_capacity(
+        vcodec,
+        ring.video_width(),
+        ring.video_height(),
+        acodec,
+        ring.byte_count().saturating_add(1024),
+    )?
+    if first_vpts is .Some(vpts) {
+        m.set_pts_origin(vpts)
+    }
+    let vext = ring.video_extradata()
+    if vcodec != hydraulics.proto.CODEC_ID_DISABLED && !vext.is_empty() {
+        m.set_video_config(ring.video_width(), ring.video_height(), vext)?
+    }
+    let aext = ring.audio_extradata()
+    if acodec != hydraulics.proto.CODEC_ID_DISABLED && !aext.is_empty() {
+        m.set_audio_config(aext)?
+    }
+    let packets_written: u64 = 0
+    for i in 0..ring.slot_count() {
+        let .Some(slot) = ring.slot_at(i) else { continue }
+        let payload = ring.packet_bytes(slot)
+        if payload.is_empty() {
+            continue
+        }
+        if slot.is_audio {
+            if acodec == hydraulics.proto.CODEC_ID_DISABLED {
+                continue
+            }
+            if first_vpts is .Some(vpts) {
+                if slot.pts_us < vpts {
+                    continue
+                }
+            }
+            m.push_audio_packet(payload, slot.pts_us)?
+            packets_written += 1
+        } else {
+            if vcodec == hydraulics.proto.CODEC_ID_DISABLED {
+                continue
+            }
+            m.push_video_packet(payload, slot.pts_us, slot.is_keyframe)?
+            packets_written += 1
+        }
+    }
+    if packets_written == 0 {
+        fail .EmptyStream
+    }
+    m.finish_into(mut out)?
+    packets_written
+}

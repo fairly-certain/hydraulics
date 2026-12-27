@@ -54,6 +54,8 @@ pub extern service AudioSys {
     fn adec_set_extradata(handle: u64, extradata: [u8]) -> i32 = "hyd_adec_set_extradata"
     fn adec_decode(handle: u64, data: [u8], @ptr mut pcm_out: [i16], max_frames: u32) -> i32 = "hyd_adec_decode"
     fn adec_close(handle: u64) = "hyd_adec_close"
+    fn audio_is_ffmpeg_loaded() -> i32 = "hyd_audio_is_ffmpeg_loaded"
+    fn audio_is_sdl3_loaded() -> i32 = "hyd_audio_is_sdl3_loaded"
 
     fn aout_probe_pipewire() -> i32 = "hyd_aout_probe_pipewire"
     fn aout_open(app_name: std.ffi.CStr, requested_backend: u32, target_buffer_ms: u32, @ptr mut out_active_backend: [u32]) -> u64 = "hyd_aout_open"
@@ -93,6 +95,18 @@ priv fn check_audio_rc(rc: i32) fails { AudioError } {
         fail .BufferTooSmall
     }
     fail .Failed { code: rc }
+}
+
+/// Returns `true` if the native audio decoder currently has FFmpeg dynamically loaded.
+/// Never triggers `dlopen`.
+pub fn is_audio_ffmpeg_loaded() -> bool needs { AudioSys } {
+    AudioSys.audio_is_ffmpeg_loaded() != 0
+}
+
+/// Returns `true` if the native audio output currently has SDL3 dynamically loaded.
+/// Never triggers `dlopen`.
+pub fn is_audio_sdl3_loaded() -> bool needs { AudioSys } {
+    AudioSys.audio_is_sdl3_loaded() != 0
 }
 
 /// Probes whether the PipeWire daemon socket is currently reachable.

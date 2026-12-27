@@ -1,0 +1,1566 @@
+namespace hydraulics.core
+
+// Real ffmpeg-encoded H.264 Annex-B 128x128 and 256x256 samples (matching mirror_tests.blood).
+priv fn test_h264_vcfg_128() -> Vec<u8> {
+    [
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x1e, 0xdc, 0x20, 0x46, 0xc0,
+        0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xc8, 0x3c,
+        0x58, 0xbe, 0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x0f, 0x2c, 0x80,
+    ]
+}
+
+priv fn test_h264_idr_128() -> Vec<u8> {
+    [
+        0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x04, 0xbc, 0x46, 0x28, 0x00,
+        0x0a, 0x8b, 0xc7, 0x00, 0x01, 0x28, 0xd8, 0xe0, 0x00, 0x2f, 0xad, 0x27,
+        0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+        0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+        0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+        0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+        0x80,
+    ]
+}
+
+priv fn test_h264_vcfg_256() -> Vec<u8> {
+    [
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x1e, 0xdc, 0x10, 0x08, 0x6c,
+        0x04, 0x40, 0x00, 0x00, 0x03, 0x00, 0x40, 0x00, 0x00, 0x0c, 0x83, 0xc5,
+        0x8b, 0xe0, 0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x0f, 0x2c, 0x80,
+    ]
+}
+
+priv fn test_h264_idr_256() -> Vec<u8> {
+    [
+        0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x04, 0xbc, 0x46, 0x28, 0x00,
+        0x0c, 0xc4, 0xc7, 0x00, 0x01, 0x7d, 0x68, 0xe0, 0x00, 0x22, 0x43, 0x27,
+        0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x27,
+        0x27, 0x27, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+        0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+        0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+        0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+        0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+        0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+        0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+        0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+        0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+        0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+        0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+        0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+        0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+        0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+        0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+        0x75, 0xd7, 0x80,
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Bounded ISO BMFF box hierarchy walker (no raw substring scans)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct BoxSpan {
+    start: u64
+    payload_start: u64
+    end: u64
+}
+
+priv fn root_span(data: [u8]) -> BoxSpan {
+    BoxSpan { start: 0, payload_start: 0, end: data.len() }
+}
+
+priv fn child_span_at(b: BoxSpan, skip: u64) -> BoxSpan {
+    let ps = if b.payload_start + skip <= b.end {
+        b.payload_start + skip
+    } else {
+        b.end
+    }
+    BoxSpan { start: b.start, payload_start: ps, end: b.end }
+}
+
+priv fn parse_box_at(data: [u8], pos: u64, limit: u64) -> Option<BoxSpan> {
+    if pos >= limit || limit - pos < 8 {
+        return .None
+    }
+    let sz32 = std.bytes.load_u32_be(data, pos).to_u64()
+    if sz32 == 1 {
+        if limit - pos < 16 {
+            return .None
+        }
+        let sz64 = std.bytes.load_u64_be(data, pos + 8)
+        if sz64 < 16 || sz64 > limit - pos {
+            return .None
+        }
+        return .Some(BoxSpan { start: pos, payload_start: pos + 16, end: pos + sz64 })
+    }
+    if sz32 == 0 {
+        return .Some(BoxSpan { start: pos, payload_start: pos + 8, end: limit })
+    }
+    if sz32 < 8 || sz32 > limit - pos {
+        return .None
+    }
+    .Some(BoxSpan { start: pos, payload_start: pos + 8, end: pos + sz32 })
+}
+
+priv fn find_all_boxes(data: [u8], parent: BoxSpan, tag: str) -> Vec<BoxSpan> {
+    let out: Vec<BoxSpan> = []
+    if tag.len() != 4 {
+        return out
+    }
+    let tag_bytes: [u8] = tag
+    let pos = parent.payload_start
+    while pos < parent.end {
+        let .Some(b) = parse_box_at(data, pos, parent.end) else {
+            break
+        }
+        if std.bytes.eq(data[(b.start + 4)..(b.start + 8)], tag_bytes) {
+            out.push(b)
+        }
+        pos = b.end
+    }
+    assert pos == parent.end
+    out
+}
+
+priv fn find_box_child(data: [u8], parent: BoxSpan, tag: str) -> Option<BoxSpan> {
+    let found = find_all_boxes(data, parent, tag)
+    if found.is_empty() {
+        .None
+    } else {
+        .Some(found[0])
+    }
+}
+
+priv fn find_box_path(data: [u8], path: [str]) -> Option<BoxSpan> {
+    let cur = root_span(data)
+    for i in 0..path.len() {
+        let .Some(next) = find_box_child(data, cur, path[i]) else {
+            return .None
+        }
+        cur = next
+    }
+    .Some(cur)
+}
+
+priv fn stsd_entries(data: [u8], stsd: BoxSpan) -> Vec<BoxSpan> {
+    assert stsd.end - stsd.payload_start >= 8
+    let count = std.bytes.load_u32_be(data, stsd.payload_start + 4).to_u64()
+    let entries: Vec<BoxSpan> = []
+    let pos = stsd.payload_start + 8
+    while pos < stsd.end {
+        let .Some(b) = parse_box_at(data, pos, stsd.end) else {
+            assert false
+            break
+        }
+        entries.push(b)
+        pos = b.end
+    }
+    assert pos == stsd.end
+    assert entries.len() == count
+    entries
+}
+
+priv fn find_trak_by_handler(data: [u8], moov: BoxSpan, handler: str) -> Option<BoxSpan> {
+    let traks = find_all_boxes(data, moov, "trak")
+    let h_bytes: [u8] = handler
+    for i in 0..traks.len() {
+        let tr = traks[i]
+        let .Some(mdia) = find_box_child(data, tr, "mdia") else { continue }
+        let .Some(hdlr) = find_box_child(data, mdia, "hdlr") else { continue }
+        if hdlr.end - hdlr.payload_start >= 12 {
+            if std.bytes.eq(data[(hdlr.payload_start + 8)..(hdlr.payload_start + 12)], h_bytes) {
+                return .Some(tr)
+            }
+        }
+    }
+    .None
+}
+
+priv fn check_top_level_boxes(data: [u8]) -> Vec<BoxSpan> {
+    let boxes: Vec<BoxSpan> = []
+    let pos: u64 = 0
+    while pos < data.len() {
+        let .Some(b) = parse_box_at(data, pos, data.len()) else {
+            assert false
+            break
+        }
+        boxes.push(b)
+        pos = b.end
+    }
+    assert pos == data.len()
+    boxes
+}
+
+priv fn box_is_type(data: [u8], b: BoxSpan, tag: str) -> bool {
+    tag.len() == 4 && std.bytes.eq(data[(b.start + 4)..(b.start + 8)], tag)
+}
+
+// ---------------------------------------------------------------------------
+// Capability helpers, ftyp, and 16-byte streaming mdat header
+// ---------------------------------------------------------------------------
+
+test "mp4 codec capability helpers and ftyp/mdat headers" {
+    assert mp4_supports_video_codec(0)
+    assert mp4_supports_video_codec(hydraulics.proto.VIDEO_CODEC_H264)
+    assert mp4_supports_video_codec(hydraulics.proto.VIDEO_CODEC_H265)
+    assert mp4_supports_video_codec(hydraulics.proto.VIDEO_CODEC_VP9)
+    assert mp4_supports_video_codec(hydraulics.proto.VIDEO_CODEC_AV1)
+    assert !mp4_supports_video_codec(hydraulics.proto.VIDEO_CODEC_VP8)
+
+    assert mp4_supports_audio_codec(0)
+    assert mp4_supports_audio_codec(hydraulics.proto.AUDIO_CODEC_AAC)
+    assert mp4_supports_audio_codec(hydraulics.proto.AUDIO_CODEC_OPUS)
+    assert !mp4_supports_audio_codec(hydraulics.proto.AUDIO_CODEC_FLAC)
+    assert !mp4_supports_audio_codec(hydraulics.proto.AUDIO_CODEC_RAW)
+
+    assert !mp4_supports_streams(0, 0)
+    assert mp4_supports_streams(hydraulics.proto.VIDEO_CODEC_H264, 0)
+    assert mp4_supports_streams(0, hydraulics.proto.AUDIO_CODEC_OPUS)
+    assert mp4_supports_streams(hydraulics.proto.VIDEO_CODEC_H265, hydraulics.proto.AUDIO_CODEC_AAC)
+    assert !mp4_supports_streams(hydraulics.proto.VIDEO_CODEC_VP8, hydraulics.proto.AUDIO_CODEC_OPUS)
+
+    let hdr = std.bytes.Bytes.new()
+    mp4_write_ftyp(mut hdr)
+    assert hdr.len() == MP4_FTYP_LEN
+    let h = hdr.view_of()
+    assert std.bytes.load_u32_be(h, 0) == 24
+    assert std.bytes.eq(h[4..8], b"ftyp")
+    assert std.bytes.eq(h[8..12], b"isom")
+    assert std.bytes.load_u32_be(h, 12) == 0x0000_0200
+    assert std.bytes.eq(h[16..20], b"iso2")
+    assert std.bytes.eq(h[20..24], b"mp41")
+
+    // < 4 GiB: 8-byte free + 8-byte 32-bit mdat = 16 bytes
+    assert (try mp4_encode_mdat_header_16(100, mut hdr)) is .Ok(())
+    assert hdr.len() == MP4_STREAM_DATA_OFFSET
+    let h2 = hdr.view_of()
+    assert std.bytes.load_u32_be(h2, 24) == 8
+    assert std.bytes.eq(h2[28..32], b"free")
+    assert std.bytes.load_u32_be(h2, 32) == 108
+    assert std.bytes.eq(h2[36..40], b"mdat")
+
+    // > 4 GiB: 16-byte 64-bit mdat
+    let big_hdr = std.bytes.Bytes.new()
+    let big_len: u64 = 0x1_0000_0000
+    assert (try mp4_encode_mdat_header_16(big_len, mut big_hdr)) is .Ok(())
+    assert big_hdr.len() == 16
+    let bh = big_hdr.view_of()
+    assert std.bytes.load_u32_be(bh, 0) == 1
+    assert std.bytes.eq(bh[4..8], b"mdat")
+    assert std.bytes.load_u64_be(bh, 8) == big_len + 16
+
+    // Overflow guard at u64.MAX
+    let ov_hdr = std.bytes.Bytes.new()
+    assert (try mp4_encode_mdat_header_16(std.u64.MAX, mut ov_hdr)) is .Err(.Overflow)
+}
+
+// ---------------------------------------------------------------------------
+// H.264 Annex-B -> AVCC + avcC layout matching mirror_tests.blood
+// ---------------------------------------------------------------------------
+
+test "mp4 H264 Annex-B strips SPS/PPS/AUD and produces exact avcC offsets" {
+    // Mixed 3-byte and 4-byte start codes: AUD (9), SPS (7), PPS (8), IDR (5), SEI (6)
+    let mixed: Vec<u8> = [
+        0x00, 0x00, 0x01, 0x09, 0x10,
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x1e,
+        0x00, 0x00, 0x01, 0x68, 0xce, 0x0f,
+        0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84,
+        0x00, 0x00, 0x01, 0x06, 0x05, 0xaa,
+    ]
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_byte(0xFE)
+    let n = match (try mp4_convert_video_sample(hydraulics.proto.VIDEO_CODEC_H264, mixed.view_of(), mut out)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert n == 14
+    assert out.len() == 15
+    let bs = out.view_of()
+    assert bs[0] == 0xFE
+    // IDR NAL (3B) + SEI NAL (3B)
+    assert std.bytes.load_u32_be(bs, 1) == 3
+    assert std.bytes.eq(bs[5..8], b"\x65\x88\x84")
+    assert std.bytes.load_u32_be(bs, 8) == 3
+    assert std.bytes.eq(bs[12..15], b"\x06\x05\xaa")
+
+    // Already length-prefixed AVCC sample filtering out SPS/PPS/AUD
+    let avcc_in: Vec<u8> = [
+        0x00, 0x00, 0x00, 0x02, 0x09, 0x10,
+        0x00, 0x00, 0x00, 0x03, 0x65, 0x88, 0x99,
+    ]
+    let avcc_out = std.bytes.Bytes.with_capacity(32)
+    let an = match (try mp4_convert_video_sample(hydraulics.proto.VIDEO_CODEC_H264, avcc_in.view_of(), mut avcc_out)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert an == 7
+    assert std.bytes.load_u32_be(avcc_out.view_of(), 0) == 3
+    assert std.bytes.eq(avcc_out.view_of()[4..7], b"\x65\x88\x99")
+
+    // Build complete H.264 MP4 with real ffmpeg 256x256 sample and assert mirror_tests.blood offsets
+    let vcfg_256 = test_h264_vcfg_256()
+    let vidr_256 = test_h264_idr_256()
+    let m = match (try Mp4Muxer.new(hydraulics.proto.VIDEO_CODEC_H264, 256, 256, 0)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert (try m.set_video_config(256, 256, vcfg_256.view_of())) is .Ok(())
+    assert (try m.push_video_packet(vidr_256.view_of(), 2_033_333, true)) is .Ok(())
+    let mp4 = match (try m.finish()) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    let mv = mp4.view_of()
+
+    let tops = check_top_level_boxes(mv)
+    assert tops.len() == 3
+    assert box_is_type(mv, tops[0], "ftyp")
+    assert box_is_type(mv, tops[1], "moov")
+    assert box_is_type(mv, tops[2], "mdat")
+
+    let .Some(stsd) = find_box_path(mv, ["moov", "trak", "mdia", "minf", "stbl", "stsd"]) else { assert false; return }
+    let entries = stsd_entries(mv, stsd)
+    assert entries.len() == 1
+    assert box_is_type(mv, entries[0], "avc1")
+    let .Some(avcc) = find_box_child(mv, child_span_at(entries[0], 78), "avcC") else { assert false; return }
+    let ap = avcc.payload_start
+    assert mv[ap] == 1
+    assert mv[ap + 1] == 0x42
+    assert mv[ap + 2] == 0xc0
+    assert mv[ap + 3] == 0x1e
+    assert mv[ap + 4] == 0xFF
+    assert mv[ap + 5] == 0xE1
+    let sps_len = std.bytes.load_u16_be(mv, ap + 6).to_u64()
+    assert sps_len == 22
+    assert std.bytes.eq(mv[(ap + 8)..(ap + 8 + sps_len)], vcfg_256.view_of()[4..26])
+    let pps_cnt_off = ap + 8 + sps_len
+    assert mv[pps_cnt_off] == 1
+    let pps_len = std.bytes.load_u16_be(mv, pps_cnt_off + 1).to_u64()
+    assert pps_len == 5
+    assert std.bytes.eq(mv[(pps_cnt_off + 3)..(pps_cnt_off + 3 + pps_len)], vcfg_256.view_of()[30..35])
+
+    // Verify stco points directly at the mdat payload start
+    let .Some(stco) = find_box_path(mv, ["moov", "trak", "mdia", "minf", "stbl", "stco"]) else { assert false; return }
+    assert std.bytes.load_u32_be(mv, stco.payload_start + 4) == 1
+    let sample_off = std.bytes.load_u32_be(mv, stco.payload_start + 8).to_u64()
+    assert sample_off == tops[2].payload_start
+    assert std.bytes.load_u32_be(mv, sample_off).to_u64() == vidr_256.len() - 4
+}
+
+// ---------------------------------------------------------------------------
+// H.264 mid-stream resolution switch: 128x128 -> 256x256
+// ---------------------------------------------------------------------------
+
+test "mp4 H264 mid-stream resolution switch emits 2 stsd entries, 2 avcC boxes, and stsc 1 -> 2" {
+    let vcfg_128 = test_h264_vcfg_128()
+    let vidr_128 = test_h264_idr_128()
+    let vcfg_256 = test_h264_vcfg_256()
+    let vidr_256 = test_h264_idr_256()
+
+    let m = match (try Mp4Muxer.new(hydraulics.proto.VIDEO_CODEC_H264, 128, 128, 0)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert (try m.set_video_config(128, 128, vcfg_128.view_of())) is .Ok(())
+    assert (try m.push_video_packet(vidr_128.view_of(), 1_000_000, true)) is .Ok(())
+    assert (try m.push_video_packet(vidr_128.view_of(), 1_033_333, false)) is .Ok(())
+
+    // Switch resolution to 256x256 mid-stream
+    assert (try m.set_video_config(256, 256, vcfg_256.view_of())) is .Ok(())
+    assert (try m.push_video_packet(vidr_256.view_of(), 1_066_666, true)) is .Ok(())
+    assert (try m.push_video_packet(vidr_256.view_of(), 1_100_000, false)) is .Ok(())
+
+    let mp4 = match (try m.finish()) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    let mv = mp4.view_of()
+    let _ = check_top_level_boxes(mv)
+    let .Some(stbl) = find_box_path(mv, ["moov", "trak", "mdia", "minf", "stbl"]) else { assert false; return }
+    let .Some(stsd) = find_box_child(mv, stbl, "stsd") else { assert false; return }
+    let entries = stsd_entries(mv, stsd)
+    assert entries.len() == 2
+    assert box_is_type(mv, entries[0], "avc1")
+    assert box_is_type(mv, entries[1], "avc1")
+    let .Some(avcc0) = find_box_child(mv, child_span_at(entries[0], 78), "avcC") else { assert false; return }
+    let .Some(avcc1) = find_box_child(mv, child_span_at(entries[1], 78), "avcC") else { assert false; return }
+
+    // Verify stsc switches sample_description_index from 1 (chunk 1) to 2 (chunk 3)
+    let .Some(stsc) = find_box_child(mv, stbl, "stsc") else { assert false; return }
+    let sc = stsc.payload_start
+    assert std.bytes.load_u32_be(mv, sc + 4) == 2
+    assert std.bytes.load_u32_be(mv, sc + 8) == 1
+    assert std.bytes.load_u32_be(mv, sc + 12) == 1
+    assert std.bytes.load_u32_be(mv, sc + 16) == 1
+    assert std.bytes.load_u32_be(mv, sc + 20) == 3
+    assert std.bytes.load_u32_be(mv, sc + 24) == 1
+    assert std.bytes.load_u32_be(mv, sc + 28) == 2
+
+    // Verify stss lists 1-indexed keyframes [1, 3]
+    let .Some(stss) = find_box_child(mv, stbl, "stss") else { assert false; return }
+    let ss = stss.payload_start
+    assert std.bytes.load_u32_be(mv, ss + 4) == 2
+    assert std.bytes.load_u32_be(mv, ss + 8) == 1
+    assert std.bytes.load_u32_be(mv, ss + 12) == 3
+
+    // Verify both SPS payloads are inside their respective avcC boxes
+    let sps_128 = vcfg_128.view_of()[4..26]
+    let sps_256 = vcfg_256.view_of()[4..26]
+    assert std.bytes.eq(mv[(avcc0.payload_start + 8)..(avcc0.payload_start + 30)], sps_128)
+    assert std.bytes.eq(mv[(avcc1.payload_start + 8)..(avcc1.payload_start + 30)], sps_256)
+
+    // Also verify in-band SPS/PPS dimension extraction updates stsd automatically without explicit set_video_config
+    let inband = match (try Mp4Muxer.new(hydraulics.proto.VIDEO_CODEC_H264, 0, 0, 0)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    let pkt1 = std.bytes.Bytes.new()
+    pkt1.push_bytes(vcfg_128.view_of())
+    pkt1.push_bytes(vidr_128.view_of())
+    let pkt2 = std.bytes.Bytes.new()
+    pkt2.push_bytes(vcfg_256.view_of())
+    pkt2.push_bytes(vidr_256.view_of())
+    assert (try inband.push_video_packet(pkt1.view_of(), 0, true)) is .Ok(())
+    assert (try inband.push_video_packet(pkt2.view_of(), 33_333, true)) is .Ok(())
+    let ib_mp4 = match (try inband.finish()) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    let ibv = ib_mp4.view_of()
+    let .Some(ib_stsd) = find_box_path(ibv, ["moov", "trak", "mdia", "minf", "stbl", "stsd"]) else { assert false; return }
+    let ib_entries = stsd_entries(ibv, ib_stsd)
+    assert ib_entries.len() == 2
+    assert find_box_child(ibv, child_span_at(ib_entries[0], 78), "avcC").is_some()
+    assert find_box_child(ibv, child_span_at(ib_entries[1], 78), "avcC").is_some()
+    assert std.bytes.load_u16_be(ibv, ib_entries[0].payload_start + 24) == 128
+    assert std.bytes.load_u16_be(ibv, ib_entries[0].payload_start + 26) == 128
+    assert std.bytes.load_u16_be(ibv, ib_entries[1].payload_start + 24) == 256
+    assert std.bytes.load_u16_be(ibv, ib_entries[1].payload_start + 26) == 256
+}
+
+// ---------------------------------------------------------------------------
+// H.265 RBSP/SPS parsing -> hvcC box
+// ---------------------------------------------------------------------------
+
+test "mp4 H265 Annex-B parses SPS profile/tier/level/chroma/bitdepth into hvcC" {
+    // Minimal synthetic HEVC VPS (32), SPS (33: Main profile=1, level=93, chroma=1 4:2:0, 128x128, 8-bit), PPS (34)
+    let hevc_cfg: Vec<u8> = [
+        // VPS (nal type 32 -> (32 << 1) = 0x40)
+        0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0c, 0x01,
+        // SPS (nal type 33 -> 0x42, layer_id=0, tid=1 -> 0x01)
+        0x00, 0x00, 0x00, 0x01, 0x42, 0x01,
+        // sps_vps_id(4)=0, max_sub_layers_minus1(3)=0, temporal_id_nesting_flag(1)=1 -> 0x01
+        0x01,
+        // profile_space(2)=0, tier(1)=0, profile_idc(5)=1 (Main) -> 0x01
+        0x01,
+        // profile_compatibility_flags (32 bits) = 0x6000_0000
+        0x60, 0x00, 0x00, 0x00,
+        // constraint_indicator_flags (48 bits) = B0 00 00 00 00 00
+        0xB0, 0x00, 0x00, 0x00, 0x00, 0x00,
+        // general_level_idc = 93 (0x5D, Level 3.1)
+        0x5D,
+        // Bitstream tail (sps_id=ue(0):1, chroma_fmt=ue(1):010, pic_w=ue(128):000000010000001, pic_h=ue(128):000000010000001, conf_win=0, bd_luma=ue(0):1, bd_chroma=ue(0):1):
+        // 1 010 0000 | 0001 0000 | 001 00000 | 001 00000 | 01 0 1 1 1 00
+        0xA0, 0x10, 0x20, 0x20, 0x5C,
+        // PPS (nal type 34 -> 0x44)
+        0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xc0, 0x73,
+    ]
+    let hevc_idr: Vec<u8> = [
+        // AUD (type 35 -> 0x46) should be stripped
+        0x00, 0x00, 0x01, 0x46, 0x01, 0x50,
+        // IDR_W_RADL (type 19 -> 0x26) should be kept
+        0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xaa, 0xbb, 0xcc,
+    ]
+    let m = match (try Mp4Muxer.new(hydraulics.proto.VIDEO_CODEC_H265, 128, 128, 0)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert (try m.set_video_config(128, 128, hevc_cfg.view_of())) is .Ok(())
+    assert (try m.push_video_packet(hevc_idr.view_of(), 0, true)) is .Ok(())
+    let mp4 = match (try m.finish()) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    let mv = mp4.view_of()
+    let tops = check_top_level_boxes(mv)
+    assert tops.len() == 3
+
+    let .Some(stsd) = find_box_path(mv, ["moov", "trak", "mdia", "minf", "stbl", "stsd"]) else { assert false; return }
+    let entries = stsd_entries(mv, stsd)
+    assert entries.len() == 1
+    assert box_is_type(mv, entries[0], "hvc1")
+    let .Some(hvcc) = find_box_child(mv, child_span_at(entries[0], 78), "hvcC") else { assert false; return }
+    let hp = hvcc.payload_start
+    assert mv[hp] == 1
+    assert mv[hp + 1] == 0x01
+    assert std.bytes.load_u32_be(mv, hp + 2) == 0x6000_0000
+    assert mv[hp + 6] == 0xB0
+    assert mv[hp + 12] == 0x5D
+    assert std.bytes.load_u16_be(mv, hp + 13) == 0xF000
+    assert mv[hp + 15] == 0xFC
+    assert mv[hp + 16] == 0xFD
+    assert mv[hp + 17] == 0xF8
+    assert mv[hp + 18] == 0xF8
+    // lengthSizeMinusOne=3, temporalIdNested=1, numTemporalLayers=1 -> (1<<3)|(1<<2)|3 = 0x0F
+    assert mv[hp + 21] == 0x0F
+    assert mv[hp + 22] == 3
+    assert mv[hp + 23] == (0x80 | 32)
+
+    // Verify AUD was stripped and IDR slice written in mdat
+    let mdat_payload = tops[2].payload_start
+    assert std.bytes.load_u32_be(mv, mdat_payload) == 5
+    assert std.bytes.eq(mv[(mdat_payload + 4)..(mdat_payload + 9)], b"\x26\x01\xaa\xbb\xcc")
+}
+
+// ---------------------------------------------------------------------------
+// VP9 (config-less vpcC v1) & AV1 (out-of-band and in-band av1C)
+// ---------------------------------------------------------------------------
+
+test "mp4 VP9 config-less mux emits vp09 and vpcC v1 box" {
+    // Minimal VP9 keyframe header: marker=10, profile=00, show_existing=0, frame_type=0, show=1, err=0 -> 0x82, sync=49 83 42
+    let vp9_frame: Vec<u8> = [0x82, 0x49, 0x83, 0x42, 0x00, 0x01, 0x02, 0x03]
+    let m = match (try Mp4Muxer.new(hydraulics.proto.VIDEO_CODEC_VP9, 640, 360, 0)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert (try m.push_video_packet(vp9_frame.view_of(), 0, true)) is .Ok(())
+    let mp4 = match (try m.finish()) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    let mv = mp4.view_of()
+    let _ = check_top_level_boxes(mv)
+    let .Some(stsd) = find_box_path(mv, ["moov", "trak", "mdia", "minf", "stbl", "stsd"]) else { assert false; return }
+    let entries = stsd_entries(mv, stsd)
+    assert entries.len() == 1
+    assert box_is_type(mv, entries[0], "vp09")
+    let .Some(vpcc) = find_box_child(mv, child_span_at(entries[0], 78), "vpcC") else { assert false; return }
+    assert vpcc.end - vpcc.start == 20
+    let vp = vpcc.payload_start
+    assert mv[vp] == 1
+    assert mv[vp + 1] == 0
+    assert mv[vp + 4] == 0
+    assert mv[vp + 5] == 31
+    assert mv[vp + 6] == 0x82
+    assert mv[vp + 7] == 1
+    assert mv[vp + 8] == 1
+    assert mv[vp + 9] == 1
+    assert std.bytes.load_u16_be(mv, vp + 10) == 0
+}
+
+test "mp4 AV1 extracts OBU_SEQUENCE_HEADER both out-of-band and in-band into av1C" {
+    // Complete AV1 reduced-still-picture OBU_SEQUENCE_HEADER:
+    // seq_profile=0, still=1, reduced=1, level=8, 320x240, 8-bit 4:2:0, csp=0
+    let seq_obu: Vec<u8> = [0x0A, 0x07, 0x1A, 0x21, 0xE7, 0xFD, 0xE0, 0x00, 0x40]
+    // Append a minimal frame OBU (type 6 -> 0x32, size=2, payload 0xde 0xad)
+    let frame_inband: Vec<u8> = [
+        0x0A, 0x07, 0x1A, 0x21, 0xE7, 0xFD, 0xE0, 0x00, 0x40,
+        0x32, 0x02, 0xDE, 0xAD,
+    ]
+
+    // Out-of-band config
+    let m1 = match (try Mp4Muxer.new(hydraulics.proto.VIDEO_CODEC_AV1, 320, 240, 0)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert (try m1.set_video_config(320, 240, seq_obu.view_of())) is .Ok(())
+    assert (try m1.push_video_packet(frame_inband.view_of()[9..13], 0, true)) is .Ok(())
+    let mp4_1 = match (try m1.finish()) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    let v1 = mp4_1.view_of()
+    let _ = check_top_level_boxes(v1)
+    let .Some(stsd1) = find_box_path(v1, ["moov", "trak", "mdia", "minf", "stbl", "stsd"]) else { assert false; return }
+    let e1 = stsd_entries(v1, stsd1)
+    assert e1.len() == 1
+    assert box_is_type(v1, e1[0], "av01")
+    let .Some(av1c1) = find_box_child(v1, child_span_at(e1[0], 78), "av1C") else { assert false; return }
+    let a1 = av1c1.payload_start
+    assert v1[a1] == 0x81
+    assert v1[a1 + 1] == 0x08
+    assert v1[a1 + 2] == 0x0C
+    assert v1[a1 + 3] == 0x00
+    assert std.bytes.eq(v1[(a1 + 4)..(a1 + 4 + seq_obu.len())], seq_obu.view_of())
+
+    // In-band config-less extraction
+    let m2 = match (try Mp4Muxer.new(hydraulics.proto.VIDEO_CODEC_AV1, 320, 240, 0)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert (try m2.push_video_packet(frame_inband.view_of(), 0, true)) is .Ok(())
+    let mp4_2 = match (try m2.finish()) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    let v2 = mp4_2.view_of()
+    let _ = check_top_level_boxes(v2)
+    let .Some(stsd2) = find_box_path(v2, ["moov", "trak", "mdia", "minf", "stbl", "stsd"]) else { assert false; return }
+    let e2 = stsd_entries(v2, stsd2)
+    assert e2.len() == 1
+    let .Some(av1c2) = find_box_child(v2, child_span_at(e2[0], 78), "av1C") else { assert false; return }
+    let a2 = av1c2.payload_start
+    assert v2[a2] == 0x81
+    assert v2[a2 + 1] == 0x08
+    assert v2[a2 + 2] == 0x0C
+    assert std.bytes.eq(v2[(a2 + 4)..(a2 + 4 + seq_obu.len())], seq_obu.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// AAC (esds + ADTS stripping) & Opus (OpusHead LE -> dOps BE + 48kHz timescale)
+// ---------------------------------------------------------------------------
+
+test "mp4 AAC parses 44.1kHz ASC into esds and strips complete ADTS headers" {
+    // ADTS 7-byte header (protection_absent=1) with total frame_len = 11 (7 + 4 payload bytes)
+    let adts: Vec<u8> = [0xFF, 0xF1, 0x50, 0x80, 0x01, 0x7F, 0xFC, 0x21, 0x22, 0x23, 0x24]
+    let out = std.bytes.Bytes.with_capacity(32)
+    let n = match (try mp4_convert_audio_sample(hydraulics.proto.AUDIO_CODEC_AAC, adts.view_of(), mut out)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert n == 4
+    assert std.bytes.eq(out.view_of(), b"\x21\x22\x23\x24")
+
+    // Raw AAC without ADTS passes through intact
+    let raw_aac: Vec<u8> = [0x21, 0x00, 0x49, 0x90]
+    let out_raw = std.bytes.Bytes.with_capacity(16)
+    let nr = match (try mp4_convert_audio_sample(hydraulics.proto.AUDIO_CODEC_AAC, raw_aac.view_of(), mut out_raw)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert nr == 4
+    assert std.bytes.eq(out_raw.view_of(), raw_aac.view_of())
+
+    // Audio-only 44.1kHz stereo AAC-LC ASC: [0x12, 0x10] (AOT=2, freq_idx=4 -> 44100, chan=2)
+    let asc_441: Vec<u8> = [0x12, 0x10]
+    let m = match (try Mp4Muxer.new(0, 0, 0, hydraulics.proto.AUDIO_CODEC_AAC)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert (try m.set_audio_config(asc_441.view_of())) is .Ok(())
+    assert (try m.push_audio_packet(adts.view_of(), 0)) is .Ok(())
+    assert (try m.push_audio_packet(raw_aac.view_of(), 23_220)) is .Ok(())
+    let mp4 = match (try m.finish()) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    let mv = mp4.view_of()
+    let _ = check_top_level_boxes(mv)
+
+    let .Some(mdhd) = find_box_path(mv, ["moov", "trak", "mdia", "mdhd"]) else { assert false; return }
+    assert std.bytes.load_u32_be(mv, mdhd.payload_start + 12) == 44_100
+    let .Some(stsd) = find_box_path(mv, ["moov", "trak", "mdia", "minf", "stbl", "stsd"]) else { assert false; return }
+    let entries = stsd_entries(mv, stsd)
+    assert entries.len() == 1
+    assert box_is_type(mv, entries[0], "mp4a")
+    let mp4a_p = entries[0].payload_start
+    assert std.bytes.load_u16_be(mv, mp4a_p + 16) == 2
+    assert std.bytes.load_u32_be(mv, mp4a_p + 24) == (44_100 << 16)
+    let .Some(esds) = find_box_child(mv, child_span_at(entries[0], 28), "esds") else { assert false; return }
+    assert mv[esds.payload_start + 4] == 0x03
+    // Locate ASC bytes [0x12, 0x10] inside esds bounds
+    let found_asc = false
+    for k in esds.payload_start..=(esds.end - 2) {
+        if mv[k] == 0x12 && mv[k + 1] == 0x10 {
+            found_asc = true
+        }
+    }
+    assert found_asc
+}
+
+test "mp4 Opus converts little-endian OpusHead to big-endian dOps at 48kHz timescale" {
+    // Non-palindromic values to catch endianness bugs:
+    // channels=2, pre_skip=0x0138 (312 LE: 38 01), input_sr=44100 (0x0000AC44 LE: 44 AC 00 00),
+    // output_gain=-256 (0xFF00 LE: 00 FF), mapping_family=0
+    let opus_head: Vec<u8> = [
+        0x4F, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64,
+        0x01, 0x02,
+        0x38, 0x01,
+        0x44, 0xAC, 0x00, 0x00,
+        0x00, 0xFF,
+        0x00,
+    ]
+    let apkt: Vec<u8> = [0xfc, 0x01, 0x02, 0x03, 0x04]
+    let m = match (try Mp4Muxer.new(0, 0, 0, hydraulics.proto.AUDIO_CODEC_OPUS)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert (try m.set_audio_config(opus_head.view_of())) is .Ok(())
+    assert (try m.push_audio_packet(apkt.view_of(), 0)) is .Ok(())
+    assert (try m.push_audio_packet(apkt.view_of(), 20_000)) is .Ok(())
+    let mp4 = match (try m.finish()) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    let mv = mp4.view_of()
+    let _ = check_top_level_boxes(mv)
+
+    let .Some(mdhd) = find_box_path(mv, ["moov", "trak", "mdia", "mdhd"]) else { assert false; return }
+    assert std.bytes.load_u32_be(mv, mdhd.payload_start + 12) == 48_000
+
+    let .Some(stbl) = find_box_path(mv, ["moov", "trak", "mdia", "minf", "stbl"]) else { assert false; return }
+    let .Some(stsd) = find_box_child(mv, stbl, "stsd") else { assert false; return }
+    let entries = stsd_entries(mv, stsd)
+    assert entries.len() == 1
+    assert box_is_type(mv, entries[0], "Opus")
+    let .Some(dops) = find_box_child(mv, child_span_at(entries[0], 28), "dOps") else { assert false; return }
+    assert dops.end - dops.start == 19
+    let dp = dops.payload_start
+    assert mv[dp] == 0
+    assert mv[dp + 1] == 2
+    assert std.bytes.load_u16_be(mv, dp + 2) == 312
+    assert std.bytes.load_u32_be(mv, dp + 4) == 44_100
+    assert std.bytes.load_u16_be(mv, dp + 8) == 0xFF00
+    assert mv[dp + 10] == 0
+
+    // Verify Opus pre-roll sample group boxes exist
+    assert find_box_child(mv, stbl, "sgpd").is_some()
+    assert find_box_child(mv, stbl, "sbgp").is_some()
+}
+
+// ---------------------------------------------------------------------------
+// 64-bit co64 chunk offset encoding & RingRecorder roundtrip
+// ---------------------------------------------------------------------------
+
+test "mp4 stream index promotes stco to co64 when chunk offsets exceed 32 bits" {
+    let vcfg = test_h264_vcfg_128()
+    let idx = match (try Mp4StreamIndex.new(hydraulics.proto.VIDEO_CODEC_H264, 128, 128, 0)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert (try idx.set_video_config(128, 128, vcfg.view_of())) is .Ok(())
+    let high_off: u64 = 0x1_0000_0040
+    assert (try idx.record_video_sample(high_off, 100, 0, true)) is .Ok(())
+    assert (try idx.record_video_sample(high_off + 100, 80, 33_333, false)) is .Ok(())
+    assert idx.sample_count() == 2
+    assert idx.video_sample_count() == 2
+    assert idx.audio_sample_count() == 0
+
+    let moov = std.bytes.Bytes.new()
+    assert (try idx.encode_moov(mut moov)) is .Ok(())
+    let mv = moov.view_of()
+    let .Some(stbl) = find_box_path(mv, ["moov", "trak", "mdia", "minf", "stbl"]) else { assert false; return }
+    assert find_box_child(mv, stbl, "stco").is_none()
+    let .Some(co64) = find_box_child(mv, stbl, "co64") else { assert false; return }
+    let cp = co64.payload_start
+    assert std.bytes.load_u32_be(mv, cp + 4) == 2
+    assert std.bytes.load_u64_be(mv, cp + 8) == high_off
+    assert std.bytes.load_u64_be(mv, cp + 16) == high_off + 100
+}
+
+test "mux_ring_to_mp4 produces valid interleaved faststart H264 + Opus MP4" {
+    let ring = RingRecorder.new(16_384, 5_000_000, 64)
+    let vcfg = test_h264_vcfg_128()
+    let idr = test_h264_idr_128()
+    let opus_head: Vec<u8> = [
+        0x4F, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64,
+        0x01, 0x02, 0x38, 0x01, 0x80, 0xBB, 0x00, 0x00,
+        0x00, 0x00, 0x00,
+    ]
+    let apkt = Vec.filled<u8>(24, 0xfc)
+    ring.set_video_config(hydraulics.proto.VIDEO_CODEC_H264, 128, 128)
+    ring.set_audio_config(hydraulics.proto.AUDIO_CODEC_OPUS)
+    assert ring.set_video_extradata(vcfg.view_of())
+    assert ring.set_audio_extradata(opus_head.view_of())
+    assert ring.push_video_packet(idr.view_of(), 1_000_000, true)
+    assert ring.push_audio_packet(apkt.view_of(), 1_010_000)
+    assert ring.push_video_packet(idr.view_of(), 1_033_333, true)
+    assert ring.push_audio_packet(apkt.view_of(), 1_030_000)
+
+    let out = std.bytes.Bytes.new()
+    let count = match (try mux_ring_to_mp4(ring, mut out)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert count == 4
+    let mv = out.view_of()
+    let tops = check_top_level_boxes(mv)
+    assert tops.len() == 3
+    assert box_is_type(mv, tops[0], "ftyp")
+    assert box_is_type(mv, tops[1], "moov")
+    assert box_is_type(mv, tops[2], "mdat")
+    let traks = find_all_boxes(mv, tops[1], "trak")
+    assert traks.len() == 2
+    let .Some(vtrak) = find_trak_by_handler(mv, tops[1], "vide") else { assert false; return }
+    let .Some(atrak) = find_trak_by_handler(mv, tops[1], "soun") else { assert false; return }
+    let .Some(vmdia) = find_box_child(mv, vtrak, "mdia") else { assert false; return }
+    let .Some(vminf) = find_box_child(mv, vmdia, "minf") else { assert false; return }
+    let .Some(vstbl) = find_box_child(mv, vminf, "stbl") else { assert false; return }
+    let .Some(vstsd) = find_box_child(mv, vstbl, "stsd") else { assert false; return }
+    let ventries = stsd_entries(mv, vstsd)
+    assert ventries.len() == 1
+    assert find_box_child(mv, child_span_at(ventries[0], 78), "avcC").is_some()
+    let .Some(amdia) = find_box_child(mv, atrak, "mdia") else { assert false; return }
+    let .Some(aminf) = find_box_child(mv, amdia, "minf") else { assert false; return }
+    let .Some(astbl) = find_box_child(mv, aminf, "stbl") else { assert false; return }
+    let .Some(astsd) = find_box_child(mv, astbl, "stsd") else { assert false; return }
+    let aentries = stsd_entries(mv, astsd)
+    assert aentries.len() == 1
+    assert find_box_child(mv, child_span_at(aentries[0], 28), "dOps").is_some()
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation hot path budget test & error handling
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn run_mp4_convert_zero_alloc(
+    h264_pkt: [u8],
+    opus_pkt: [u8],
+    mut vout: std.bytes.Bytes,
+    mut aout: std.bytes.Bytes,
+) -> u64 fails { Mp4Error } {
+    let total: u64 = 0
+    for _ in 0..8 {
+        vout.clear()
+        aout.clear()
+        total += mp4_convert_video_sample(hydraulics.proto.VIDEO_CODEC_H264, h264_pkt, mut vout)?
+        total += mp4_convert_audio_sample(hydraulics.proto.AUDIO_CODEC_OPUS, opus_pkt, mut aout)?
+    }
+    total
+}
+
+test "mp4 steady-state sample conversion allocates zero heap memory with preallocated Bytes" {
+    let idr = test_h264_idr_128()
+    let apkt = Vec.filled<u8>(48, 0xfc)
+    let vout = std.bytes.Bytes.with_capacity(idr.len() + 64)
+    let aout = std.bytes.Bytes.with_capacity(apkt.len() + 64)
+    let total = match (try run_mp4_convert_zero_alloc(idr.view_of(), apkt.view_of(), mut vout, mut aout)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert total == 8 * ((idr.len() + apkt.len()))
+}
+
+test "mp4 rejects invalid codecs, empty streams, garbage samples, and overflows" {
+    assert (try Mp4Muxer.new(0, 0, 0, 0)) is .Err(.InvalidConfig)
+    assert (try Mp4Muxer.new(hydraulics.proto.VIDEO_CODEC_VP8, 64, 64, 0)) is .Err(.UnsupportedCodec)
+    assert (try Mp4Muxer.new(0, 0, 0, hydraulics.proto.AUDIO_CODEC_FLAC)) is .Err(.UnsupportedCodec)
+
+    let empty_m = match (try Mp4Muxer.new(hydraulics.proto.VIDEO_CODEC_VP9, 64, 64, 0)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert (try empty_m.finish()) is .Err(.EmptyStream)
+
+    let empty_ring = RingRecorder.new(1_024, 5_000_000, 8)
+    let eb = std.bytes.Bytes.new()
+    assert (try mux_ring_to_mp4(empty_ring, mut eb)) is .Err(.EmptyStream)
+
+    let out = std.bytes.Bytes.with_capacity(64)
+    let garbage: Vec<u8> = [0x01, 0x02, 0x03, 0x04, 0x05]
+    assert (try mp4_convert_video_sample(hydraulics.proto.VIDEO_CODEC_H264, garbage.view_of(), mut out)) is .Err(.InvalidSample)
+    let only_sps: Vec<u8> = [0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x1e]
+    assert (try mp4_convert_video_sample(hydraulics.proto.VIDEO_CODEC_H264, only_sps.view_of(), mut out)) is .Err(.InvalidSample)
+    assert (try mp4_convert_audio_sample(hydraulics.proto.AUDIO_CODEC_OPUS, [], mut out)) is .Err(.InvalidSample)
+
+    // Missing H.264 config fails on encode_moov
+    let no_cfg = match (try Mp4StreamIndex.new(hydraulics.proto.VIDEO_CODEC_H264, 128, 128, 0)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert (try no_cfg.record_video_sample(0, 64, 0, true)) is .Ok(())
+    let moov = std.bytes.Bytes.new()
+    assert (try no_cfg.encode_moov(mut moov)) is .Err(.MissingConfig)
+
+    // Overflow guard on file_offset + size
+    assert (try no_cfg.record_video_sample(std.u64.MAX - 4, 16, 33_333, false)) is .Err(.Overflow)
+
+    // Error messages are non-empty
+    assert !Mp4Error.message(.InvalidConfig).is_empty()
+    assert !Mp4Error.message(.UnsupportedCodec).is_empty()
+    assert !Mp4Error.message(.MissingConfig).is_empty()
+    assert !Mp4Error.message(.InvalidSample).is_empty()
+    assert !Mp4Error.message(.EmptyStream).is_empty()
+    assert !Mp4Error.message(.Overflow).is_empty()
+    assert !Mp4Error.message(.InvalidState).is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// Microbenchmark & anti-DCE companion test
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn mp4_bench_fnv_u64(h: u64, v: u64) -> u64 {
+    (h ^ v) * 0x100000001b3
+}
+
+priv fn mp4_bench_checksum(data: [u8], packets: u64, seed: u64) -> u64 {
+    let h = mp4_bench_fnv_u64(seed, packets)
+    let n = data.len()
+    h = mp4_bench_fnv_u64(h, n)
+    if n >= 8 {
+        // Fold ftyp header
+        h = mp4_bench_fnv_u64(h, std.bytes.load_u64_le(data, 0))
+        h = mp4_bench_fnv_u64(h, std.bytes.load_u64_le(data, 16))
+        // Fold moov and mdat regions across the entire output buffer
+        let step: u64 = if n > 128 { n / 32 } else { 8 }
+        let off: u64 = 24
+        while off + 8 <= n {
+            h = mp4_bench_fnv_u64(h, std.bytes.load_u64_le(data, off))
+            off += step
+        }
+        if n >= 48 {
+            h = mp4_bench_fnv_u64(h, std.bytes.load_u64_le(data, n - 48))
+        }
+        h = mp4_bench_fnv_u64(h, std.bytes.load_u64_le(data, n - 8))
+    }
+    h
+}
+
+priv fn make_mp4_bench_ring(idr_byte: u8, audio_byte: u8) -> RingRecorder {
+    let ring = RingRecorder.new(65_536, 15_000_000, 256)
+    let vcfg = test_h264_vcfg_128()
+    let idr = test_h264_idr_128()
+    idr[idr.len() - 2] = idr_byte
+    let opus_head: Vec<u8> = [
+        0x4F, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64,
+        0x01, 0x02, 0x38, 0x01, 0x80, 0xBB, 0x00, 0x00,
+        0x00, 0x00, 0x00,
+    ]
+    let apkt = Vec.filled<u8>(40, audio_byte)
+    ring.set_video_config(hydraulics.proto.VIDEO_CODEC_H264, 128, 128)
+    ring.set_audio_config(hydraulics.proto.AUDIO_CODEC_OPUS)
+    assert ring.set_video_extradata(vcfg.view_of())
+    assert ring.set_audio_extradata(opus_head.view_of())
+    for g in 0..4 {
+        let base_pts = g * 1_000_000
+        assert ring.push_video_packet(idr.view_of(), base_pts, true)
+        assert ring.push_audio_packet(apkt.view_of(), base_pts + 10_000)
+        assert ring.push_video_packet(idr.view_of(), base_pts + 33_333, false)
+        assert ring.push_audio_packet(apkt.view_of(), base_pts + 30_000)
+        assert ring.push_video_packet(idr.view_of(), base_pts + 66_666, false)
+        assert ring.push_audio_packet(apkt.view_of(), base_pts + 50_000)
+    }
+    ring
+}
+
+pub fn bench_mp4_mux_ring(mut b: std.perf.Bencher) -> u64 {
+    let ring = make_mp4_bench_ring(0x5d, 0xfc)
+    let out = std.bytes.Bytes.with_capacity(16_384)
+    let h: u64 = 0xcbf29ce484222325
+    while b.step() {
+        out.clear()
+        let count = match (try mux_ring_to_mp4(ring, mut out)) {
+            .Ok(v) => v
+            .Err(_) => 0
+        }
+        h = mp4_bench_checksum(out.view_of(), count, h)
+    }
+    h
+}
+
+test "mp4 bench checksum changes when video or audio payload bytes mutate" {
+    let r1 = make_mp4_bench_ring(0x5d, 0xfc)
+    let r2 = make_mp4_bench_ring(0x9a, 0xfc)
+    let r3 = make_mp4_bench_ring(0x5d, 0x33)
+
+    let o1 = std.bytes.Bytes.with_capacity(16_384)
+    let o2 = std.bytes.Bytes.with_capacity(16_384)
+    let o3 = std.bytes.Bytes.with_capacity(16_384)
+
+    let c1 = match (try mux_ring_to_mp4(r1, mut o1)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    let c2 = match (try mux_ring_to_mp4(r2, mut o2)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    let c3 = match (try mux_ring_to_mp4(r3, mut o3)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert c1 == 24 && c2 == 24 && c3 == 24
+
+    let s1 = mp4_bench_checksum(o1.view_of(), c1, 0xcbf29ce484222325)
+    let s2 = mp4_bench_checksum(o2.view_of(), c2, 0xcbf29ce484222325)
+    let s3 = mp4_bench_checksum(o3.view_of(), c3, 0xcbf29ce484222325)
+    assert s1 != 0 && s1 != 0xcbf29ce484222325
+    assert s1 != s2
+    assert s1 != s3
+}
+
+// ---------------------------------------------------------------------------
+// Wave 2 Astra regression tests (B1, B3, B4, M1, M2, M3, M7)
+// ---------------------------------------------------------------------------
+
+test "mp4 B1 rejects inter-frame-only video track instead of omitting stss" {
+    let vcfg = test_h264_vcfg_128()
+    let vidr = test_h264_idr_128()
+
+    let idx = match (try Mp4StreamIndex.new(hydraulics.proto.VIDEO_CODEC_H264, 128, 128, 0)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert (try idx.set_video_config(128, 128, vcfg.view_of())) is .Ok(())
+    assert (try idx.record_video_sample(40, 64, 0, false)) is .Ok(())
+    assert (try idx.record_video_sample(104, 64, 33_333, false)) is .Ok(())
+    let moov = std.bytes.Bytes.new()
+    assert (try idx.encode_moov(mut moov)) is .Err(.InvalidState)
+
+    let m = match (try Mp4Muxer.new(hydraulics.proto.VIDEO_CODEC_H264, 128, 128, 0)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert (try m.set_video_config(128, 128, vcfg.view_of())) is .Ok(())
+    assert (try m.push_video_packet(vidr.view_of(), 0, false)) is .Ok(())
+    assert (try m.finish()) is .Err(.InvalidState)
+}
+
+test "mp4 B3 reordered B-frames emit stts, ctts v0, and elst with exact timings" {
+    let vcfg = test_h264_vcfg_128()
+    let vidr = test_h264_idr_128()
+    let m = match (try Mp4Muxer.new(hydraulics.proto.VIDEO_CODEC_H264, 128, 128, 0)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert (try m.set_video_config(128, 128, vcfg.view_of())) is .Ok(())
+    // Decode-order PTS pattern: 0, 120, 40, 80 ms (at 90 kHz: 0, 10800, 3600, 7200 ticks)
+    assert (try m.push_video_packet(vidr.view_of(), 0, true)) is .Ok(())
+    assert (try m.push_video_packet(vidr.view_of(), 120_000, false)) is .Ok(())
+    assert (try m.push_video_packet(vidr.view_of(), 40_000, false)) is .Ok(())
+    assert (try m.push_video_packet(vidr.view_of(), 80_000, false)) is .Ok(())
+
+    let mp4 = match (try m.finish()) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    let mv = mp4.view_of()
+    let _ = check_top_level_boxes(mv)
+
+    let .Some(mvhd) = find_box_path(mv, ["moov", "mvhd"]) else { assert false; return }
+    assert std.bytes.load_u32_be(mv, mvhd.payload_start + 16) == 160
+
+    let .Some(tkhd) = find_box_path(mv, ["moov", "trak", "tkhd"]) else { assert false; return }
+    assert std.bytes.load_u32_be(mv, tkhd.payload_start + 20) == 160
+
+    let .Some(elst) = find_box_path(mv, ["moov", "trak", "edts", "elst"]) else { assert false; return }
+    let ep = elst.payload_start
+    assert mv[ep] == 0
+    assert std.bytes.load_u32_be(mv, ep + 4) == 1
+    assert std.bytes.load_u32_be(mv, ep + 8) == 160
+    assert std.bytes.load_u32_be(mv, ep + 12) == 3600
+
+    let .Some(mdhd) = find_box_path(mv, ["moov", "trak", "mdia", "mdhd"]) else { assert false; return }
+    assert std.bytes.load_u32_be(mv, mdhd.payload_start + 16) == 14_400
+
+    let .Some(stbl) = find_box_path(mv, ["moov", "trak", "mdia", "minf", "stbl"]) else { assert false; return }
+    let .Some(stts) = find_box_child(mv, stbl, "stts") else { assert false; return }
+    let st = stts.payload_start
+    assert std.bytes.load_u32_be(mv, st + 4) == 1
+    assert std.bytes.load_u32_be(mv, st + 8) == 4
+    assert std.bytes.load_u32_be(mv, st + 12) == 3600
+
+    let .Some(ctts) = find_box_child(mv, stbl, "ctts") else { assert false; return }
+    let ct = ctts.payload_start
+    assert mv[ct] == 0
+    assert std.bytes.load_u32_be(mv, ct + 4) == 3
+    assert std.bytes.load_u32_be(mv, ct + 8) == 1
+    assert std.bytes.load_u32_be(mv, ct + 12) == 3600
+    assert std.bytes.load_u32_be(mv, ct + 16) == 1
+    assert std.bytes.load_u32_be(mv, ct + 20) == 10_800
+    assert std.bytes.load_u32_be(mv, ct + 24) == 2
+    assert std.bytes.load_u32_be(mv, ct + 28) == 0
+
+    // Pre-origin PTS + duplicate PTS stay ordered without clamping/underflow
+    let m2 = match (try Mp4Muxer.new(hydraulics.proto.VIDEO_CODEC_H264, 128, 128, 0)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert (try m2.set_video_config(128, 128, vcfg.view_of())) is .Ok(())
+    m2.set_pts_origin(50_000)
+    assert (try m2.push_video_packet(vidr.view_of(), 80_000, true)) is .Ok(())
+    assert (try m2.push_video_packet(vidr.view_of(), 40_000, false)) is .Ok(())
+    assert (try m2.push_video_packet(vidr.view_of(), 40_000, false)) is .Ok(())
+    let mp4_2 = match (try m2.finish()) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    let mv2 = mp4_2.view_of()
+    let _ = check_top_level_boxes(mv2)
+    assert find_box_path(mv2, ["moov", "trak", "mdia", "minf", "stbl", "ctts"]).is_some()
+}
+
+test "mp4 B4 VP9 preserves full-range keyframe config across inter-frames and handles dimension resets" {
+    // VP9 profile 0 keyframe: marker=10, prof=00, show_existing=0, frame_type=0, show=1, err=0 -> 0x82
+    // sync=49 83 42; color_space=010 (BT.709), full_range=1 -> 0x50
+    let vp9_kf_full: Vec<u8> = [0x82, 0x49, 0x83, 0x42, 0x50, 0x00, 0x01, 0x02]
+    // VP9 inter-frame: marker=10, prof=00, show_existing=0, frame_type=1, show=1, err=0 -> 0x86
+    let vp9_inter: Vec<u8> = [0x86, 0x11, 0x22, 0x33, 0x44, 0x55]
+
+    let m = match (try Mp4Muxer.new(hydraulics.proto.VIDEO_CODEC_VP9, 128, 128, 0)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert (try m.push_video_packet(vp9_kf_full.view_of(), 0, true)) is .Ok(())
+    assert (try m.push_video_packet(vp9_inter.view_of(), 33_333, false)) is .Ok(())
+    let mp4_a = match (try m.finish()) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    let mva = mp4_a.view_of()
+    let _ = check_top_level_boxes(mva)
+    let .Some(stsda) = find_box_path(mva, ["moov", "trak", "mdia", "minf", "stbl", "stsd"]) else { assert false; return }
+    let ea = stsd_entries(mva, stsda)
+    assert ea.len() == 1
+    let .Some(vpcca) = find_box_child(mva, child_span_at(ea[0], 78), "vpcC") else { assert false; return }
+    // bit_depth=8, chroma=1 (4:2:0), full_range=1 -> (8<<4)|(1<<1)|1 = 0x83
+    assert mva[vpcca.payload_start + 6] == 0x83
+    assert mva[vpcca.payload_start + 7] == 1
+    assert mva[vpcca.payload_start + 8] == 1
+    assert mva[vpcca.payload_start + 9] == 1
+
+    // (b) 128x128 -> 256x256 VP9 reset with set_video_dimensions emits 2 stsd entries and stsc transition
+    let m2 = match (try Mp4Muxer.new(hydraulics.proto.VIDEO_CODEC_VP9, 128, 128, 0)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert (try m2.push_video_packet(vp9_kf_full.view_of(), 0, true)) is .Ok(())
+    m2.set_video_dimensions(256, 256)
+    assert (try m2.push_video_packet(vp9_kf_full.view_of(), 33_333, true)) is .Ok(())
+    let mp4_b = match (try m2.finish()) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    let mvb = mp4_b.view_of()
+    let _ = check_top_level_boxes(mvb)
+    let .Some(stblb) = find_box_path(mvb, ["moov", "trak", "mdia", "minf", "stbl"]) else { assert false; return }
+    let .Some(stsdb) = find_box_child(mvb, stblb, "stsd") else { assert false; return }
+    let eb = stsd_entries(mvb, stsdb)
+    assert eb.len() == 2
+    assert std.bytes.load_u16_be(mvb, eb[0].payload_start + 24) == 128
+    assert std.bytes.load_u16_be(mvb, eb[0].payload_start + 26) == 128
+    assert std.bytes.load_u16_be(mvb, eb[1].payload_start + 24) == 256
+    assert std.bytes.load_u16_be(mvb, eb[1].payload_start + 26) == 256
+    let .Some(stscb) = find_box_child(mvb, stblb, "stsc") else { assert false; return }
+    assert std.bytes.load_u32_be(mvb, stscb.payload_start + 4) == 2
+    assert std.bytes.load_u32_be(mvb, stscb.payload_start + 16) == 1
+    assert std.bytes.load_u32_be(mvb, stscb.payload_start + 20) == 2
+    assert std.bytes.load_u32_be(mvb, stscb.payload_start + 28) == 2
+}
+
+test "mp4 M1 preserves 256-byte length-prefixed H264 NAL and normalizes 2-byte hvcC" {
+    // 4-byte length prefix 0x00000100 (256 bytes) must NOT be misread as 3-byte Annex-B start code 00 00 01.
+    let nal256 = std.bytes.Bytes.with_capacity(260)
+    nal256.push_u32_be(256)
+    nal256.push_byte(0x65)
+    for _ in 0..255 {
+        nal256.push_byte(0xAA)
+    }
+    let out256 = std.bytes.Bytes.with_capacity(300)
+    let w256 = match (try mp4_convert_video_sample(hydraulics.proto.VIDEO_CODEC_H264, nal256.view_of(), mut out256)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert w256 == 260
+    assert std.bytes.load_u32_be(out256.view_of(), 0) == 256
+    assert out256.view_of()[4] == 0x65
+
+    // 2-byte lengthSizeMinusOne (value 1 -> nal_len_size 2) in hvcC must normalize to 3 in emitted box
+    // and convert 2-byte length-prefixed HEVC samples into 4-byte BE length prefixes.
+    let hvcc_2b: Vec<u8> = [
+        0x01, 0x01, 0x60, 0x00, 0x00, 0x00,
+        0xB0, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x5D, 0xF0, 0x00, 0xFC, 0xFD, 0xF8,
+        0xF8, 0x00, 0x00,
+        // byte 21: numTemporalLayers=1, temporalIdNested=1, lengthSizeMinusOne=1 (2-byte lengths) -> 0x0D
+        0x0D,
+        0x01,
+        0xA1, 0x00, 0x01, 0x00, 0x04, 0x42, 0x01, 0x01, 0x01,
+    ]
+    let idx = match (try Mp4StreamIndex.new(hydraulics.proto.VIDEO_CODEC_H265, 128, 128, 0)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert (try idx.set_video_config(128, 128, hvcc_2b.view_of())) is .Ok(())
+    assert idx.input_nal_len_size() == 2
+
+    let hevc_2b_pkt: Vec<u8> = [0x00, 0x05, 0x26, 0x01, 0xAA, 0xBB, 0xCC]
+    let out_h = std.bytes.Bytes.with_capacity(32)
+    let wh = match (try mp4_convert_video_sample_with_nal_len(
+        hydraulics.proto.VIDEO_CODEC_H265,
+        hevc_2b_pkt.view_of(),
+        idx.input_nal_len_size(),
+        mut out_h,
+    )) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert wh == 9
+    assert std.bytes.load_u32_be(out_h.view_of(), 0) == 5
+    assert std.bytes.eq(out_h.view_of()[4..9], b"\x26\x01\xAA\xBB\xCC")
+
+    assert (try idx.record_video_sample(40, wh.to_u32(), 0, true)) is .Ok(())
+    let moov = std.bytes.Bytes.new()
+    assert (try idx.encode_moov(mut moov)) is .Ok(())
+    let mv = moov.view_of()
+    let .Some(stsd) = find_box_path(mv, ["moov", "trak", "mdia", "minf", "stbl", "stsd"]) else { assert false; return }
+    let entries = stsd_entries(mv, stsd)
+    let .Some(hvcc) = find_box_child(mv, child_span_at(entries[0], 78), "hvcC") else { assert false; return }
+    assert mv[hvcc.payload_start + 21] == 0x0F
+}
+
+test "mp4 M2 parses AV1 10-bit yuv420p10le color_config and rejects truncated sequence header" {
+    // Full AV1 Sequence Header OBU: seq_profile=0, level=8, tier=0, high_bitdepth=1, mono=0, 4:2:0, csp=0
+    let seq_10bit: Vec<u8> = [0x0A, 0x08, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x62, 0x02]
+    let frame_obu: Vec<u8> = [0x32, 0x02, 0xBE, 0xEF]
+    let m = match (try Mp4Muxer.new(hydraulics.proto.VIDEO_CODEC_AV1, 64, 64, 0)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert (try m.set_video_config(64, 64, seq_10bit.view_of())) is .Ok(())
+    assert (try m.push_video_packet(frame_obu.view_of(), 0, true)) is .Ok(())
+    let mp4 = match (try m.finish()) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    let mv = mp4.view_of()
+    let _ = check_top_level_boxes(mv)
+    let .Some(stsd) = find_box_path(mv, ["moov", "trak", "mdia", "minf", "stbl", "stsd"]) else { assert false; return }
+    let entries = stsd_entries(mv, stsd)
+    let .Some(av1c) = find_box_child(mv, child_span_at(entries[0], 78), "av1C") else { assert false; return }
+    assert mv[av1c.payload_start] == 0x81
+    assert mv[av1c.payload_start + 1] == 0x08
+    assert mv[av1c.payload_start + 2] == 0x4C
+
+    // Truncated Sequence Header OBU must fail with InvalidConfig
+    let trunc_obu: Vec<u8> = [0x0A, 0x02, 0x1A, 0x00]
+    let m_bad = match (try Mp4Muxer.new(hydraulics.proto.VIDEO_CODEC_AV1, 64, 64, 0)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert (try m_bad.set_video_config(64, 64, trunc_obu.view_of())) is .Err(.InvalidConfig)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_mp4_ingest_zero_alloc(
+    mut idx: Mp4StreamIndex,
+    idr_with_cfg: [u8],
+    inter_frame: [u8],
+    mut out: std.bytes.Bytes,
+) -> u64 fails { Mp4Error } {
+    let total: u64 = 0
+    for i in 0..8 {
+        out.clear()
+        idx.inspect_video_packet_config(idr_with_cfg)
+        let w1 = mp4_convert_video_sample_with_framing(
+            hydraulics.proto.VIDEO_CODEC_H264,
+            idr_with_cfg,
+            idx.video_framing(),
+            mut out,
+        )?
+        idx.record_video_sample(40 + total, w1.to_u32(), i * 66_666, true)?
+        total += w1
+
+        out.clear()
+        idx.inspect_video_packet_config(inter_frame)
+        let w2 = mp4_convert_video_sample_with_framing(
+            hydraulics.proto.VIDEO_CODEC_H264,
+            inter_frame,
+            idx.video_framing(),
+            mut out,
+        )?
+        idx.record_video_sample(40 + total, w2.to_u32(), i * 66_666 + 33_333, false)?
+        total += w2
+    }
+    total
+}
+
+test "mp4 M3 steady-state ingestion with identical in-band SPS/PPS allocates zero heap memory" {
+    let vcfg = test_h264_vcfg_128()
+    let idr = test_h264_idr_128()
+    let idr_with_cfg = std.bytes.Bytes.with_capacity(vcfg.len() + idr.len())
+    idr_with_cfg.push_bytes(vcfg.view_of())
+    idr_with_cfg.push_bytes(idr.view_of())
+
+    let idx = match (try Mp4StreamIndex.new(hydraulics.proto.VIDEO_CODEC_H264, 128, 128, 0)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert (try idx.set_video_config(128, 128, vcfg.view_of())) is .Ok(())
+    let out = std.bytes.Bytes.with_capacity(idr_with_cfg.len() + 64)
+    let total = match (try run_mp4_ingest_zero_alloc(mut idx, idr_with_cfg.view_of(), idr.view_of(), mut out)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert idx.video_sample_count() == 16
+    assert total == 16 * idr.len()
+}
+
+test "mp4 M7 supports compatible audio config switches and rejects sample-rate changes mid-stream" {
+    // AAC-LC 48 kHz mono: AOT=2 (00010), freq_idx=3 (0011), chan=1 (0001) -> [0x11, 0x88]
+    let asc_48k_mono: Vec<u8> = [0x11, 0x88]
+    // AAC-LC 48 kHz stereo: [0x11, 0x90]
+    let asc_48k_stereo: Vec<u8> = [0x11, 0x90]
+    // AAC-LC 44.1 kHz stereo: [0x12, 0x10]
+    let asc_441_stereo: Vec<u8> = [0x12, 0x10]
+    let apkt: Vec<u8> = [0x21, 0x00, 0x49, 0x90]
+
+    let m = match (try Mp4Muxer.new(0, 0, 0, hydraulics.proto.AUDIO_CODEC_AAC)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert (try m.set_audio_config(asc_48k_mono.view_of())) is .Ok(())
+    assert (try m.push_audio_packet(apkt.view_of(), 0)) is .Ok(())
+    // Compatible switch: same 48 kHz timescale, channel count changes 1 -> 2
+    assert (try m.set_audio_config(asc_48k_stereo.view_of())) is .Ok(())
+    assert (try m.push_audio_packet(apkt.view_of(), 21_333)) is .Ok(())
+    // Incompatible switch: 48 kHz -> 44.1 kHz after samples recorded must fail without mutating state
+    assert (try m.set_audio_config(asc_441_stereo.view_of())) is .Err(.InvalidConfig)
+    assert (try m.push_audio_packet(apkt.view_of(), 42_666)) is .Ok(())
+
+    let mp4 = match (try m.finish()) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    let mv = mp4.view_of()
+    let _ = check_top_level_boxes(mv)
+    let .Some(mdhd) = find_box_path(mv, ["moov", "trak", "mdia", "mdhd"]) else { assert false; return }
+    assert std.bytes.load_u32_be(mv, mdhd.payload_start + 12) == 48_000
+    let .Some(stbl) = find_box_path(mv, ["moov", "trak", "mdia", "minf", "stbl"]) else { assert false; return }
+    let .Some(stsd) = find_box_child(mv, stbl, "stsd") else { assert false; return }
+    let entries = stsd_entries(mv, stsd)
+    assert entries.len() == 2
+    assert std.bytes.load_u16_be(mv, entries[0].payload_start + 16) == 1
+    assert std.bytes.load_u16_be(mv, entries[1].payload_start + 16) == 2
+    let .Some(stsc) = find_box_child(mv, stbl, "stsc") else { assert false; return }
+    assert std.bytes.load_u32_be(mv, stsc.payload_start + 4) == 2
+    assert std.bytes.load_u32_be(mv, stsc.payload_start + 8) == 1
+    assert std.bytes.load_u32_be(mv, stsc.payload_start + 16) == 1
+    assert std.bytes.load_u32_be(mv, stsc.payload_start + 20) == 2
+    assert std.bytes.load_u32_be(mv, stsc.payload_start + 28) == 2
+}
+
+test "mp4 real ffmpeg fixtures: libx264 -bf 2, libvpx-vp9 full-range reset, and libaom 10-bit AV1" {
+    // 1. Real libx264 -bf 2 25fps 128x128 stream (PTS: 0, 120, 40, 80 ms).
+    let bf2_avcc: Vec<u8> = [
+        0x01, 0x4d, 0x40, 0x0b, 0xff, 0xe1, 0x00, 0x16, 0x67, 0x4d, 0x40, 0x0b,
+        0xe9, 0x84, 0x08, 0xd8, 0x08, 0x80, 0x00, 0x00, 0x03, 0x00, 0x80, 0x00,
+        0x00, 0x19, 0x07, 0x8a, 0x14, 0x9c, 0x01, 0x00, 0x05, 0x68, 0xef, 0x8f,
+        0x2c, 0x80,
+    ]
+    let bf2_f0_idr: Vec<u8> = [
+        0x00, 0x00, 0x00, 0x33, 0x65, 0x88, 0x84, 0x00, 0x67, 0xff, 0xfe, 0xdf,
+        0x32, 0xf8, 0x14, 0xcd, 0xc5, 0x89, 0xce, 0xcc, 0x80, 0x5c, 0x9e, 0x94,
+        0xc2, 0x5c, 0x76, 0x37, 0x17, 0x72, 0xac, 0x52, 0xfc, 0xd9, 0xe1, 0x6d,
+        0xb6, 0x82, 0x5f, 0x23, 0x93, 0x52, 0xda, 0xca, 0x40, 0xef, 0xe0, 0x00,
+        0x2f, 0x80, 0x48, 0x09, 0x61, 0xfa, 0x41,
+    ]
+    let bf2_f1_p: Vec<u8> = [
+        0x00, 0x00, 0x00, 0x0b, 0x41, 0x9a, 0x26, 0x31, 0x0a, 0xff, 0xfe, 0x38,
+        0x40, 0x16, 0x90,
+    ]
+    let bf2_f2_b: Vec<u8> = [
+        0x00, 0x00, 0x00, 0x08, 0x01, 0x9e, 0x42, 0x88, 0x57, 0xff, 0x01, 0x31,
+    ]
+    let bf2_f3_b: Vec<u8> = [
+        0x00, 0x00, 0x00, 0x08, 0x01, 0x9e, 0x44, 0x88, 0x57, 0xff, 0x01, 0x31,
+    ]
+    let mb = match (try Mp4Muxer.new(hydraulics.proto.VIDEO_CODEC_H264, 128, 128, 0)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert (try mb.set_video_config(128, 128, bf2_avcc.view_of())) is .Ok(())
+    assert (try mb.push_video_packet(bf2_f0_idr.view_of(), 0, true)) is .Ok(())
+    assert (try mb.push_video_packet(bf2_f1_p.view_of(), 120_000, false)) is .Ok(())
+    assert (try mb.push_video_packet(bf2_f2_b.view_of(), 40_000, false)) is .Ok(())
+    assert (try mb.push_video_packet(bf2_f3_b.view_of(), 80_000, false)) is .Ok(())
+    let mp4_bf2 = match (try mb.finish()) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    let mvb = mp4_bf2.view_of()
+    let _ = check_top_level_boxes(mvb)
+    let .Some(elst_b) = find_box_path(mvb, ["moov", "trak", "edts", "elst"]) else { assert false; return }
+    assert std.bytes.load_u32_be(mvb, elst_b.payload_start + 8) == 160
+    assert std.bytes.load_u32_be(mvb, elst_b.payload_start + 12) == 3600
+    let .Some(ctts_b) = find_box_path(mvb, ["moov", "trak", "mdia", "minf", "stbl", "ctts"]) else { assert false; return }
+    assert std.bytes.load_u32_be(mvb, ctts_b.payload_start + 12) == 3600
+    assert std.bytes.load_u32_be(mvb, ctts_b.payload_start + 20) == 10_800
+
+    // 2. Real libvpx-vp9 full-range BT.709 128x128 keyframe + inter-frame, plus 256x256 reset.
+    let vp9_128_kf: Vec<u8> = [
+        0x82, 0x49, 0x83, 0x42, 0x50, 0x07, 0xf0, 0x07, 0xf6, 0x00, 0x38, 0x24,
+        0x1c, 0x18, 0x4a, 0x00, 0x00, 0x30, 0x60, 0x00, 0x00, 0x13, 0xbf, 0xff,
+        0xf8, 0x73, 0x10, 0x00, 0x08, 0xff, 0xff, 0xff, 0xf7, 0x14, 0xdb, 0xff,
+        0xff, 0xff, 0xfe, 0xac, 0x75, 0x91, 0x1b, 0xb0,
+    ]
+    let vp9_128_inter: Vec<u8> = [
+        0x86, 0x00, 0x40, 0x92, 0x9c, 0x00, 0x50, 0x00, 0x00, 0x03, 0x20, 0x00,
+        0x00, 0x5a, 0x04, 0x80,
+    ]
+    let vp9_256_kf: Vec<u8> = [
+        0x82, 0x49, 0x83, 0x42, 0x50, 0x0f, 0xf0, 0x0f, 0xf6, 0x00, 0x38, 0x24,
+        0x1c, 0x18, 0x4a, 0x00, 0x00, 0x50, 0x61, 0xf6, 0x30, 0x00, 0x00, 0x67,
+        0x0e, 0x35, 0x3f, 0xff, 0xff, 0xff, 0xf5, 0x1d, 0x87, 0xff, 0xff, 0xff,
+        0x57, 0xc7, 0x51, 0x52, 0x87, 0x82, 0xfc, 0xe0, 0x63, 0x50,
+    ]
+    let mv9 = match (try Mp4Muxer.new(hydraulics.proto.VIDEO_CODEC_VP9, 128, 128, 0)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert (try mv9.push_video_packet(vp9_128_kf.view_of(), 0, true)) is .Ok(())
+    assert (try mv9.push_video_packet(vp9_128_inter.view_of(), 40_000, false)) is .Ok(())
+    let mp4_vp9_a = match (try mv9.finish()) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    let vp9a = mp4_vp9_a.view_of()
+    let .Some(stsd9a) = find_box_path(vp9a, ["moov", "trak", "mdia", "minf", "stbl", "stsd"]) else { assert false; return }
+    let e9a = stsd_entries(vp9a, stsd9a)
+    assert e9a.len() == 1
+    let .Some(vpcc9a) = find_box_child(vp9a, child_span_at(e9a[0], 78), "vpcC") else { assert false; return }
+    assert vp9a[vpcc9a.payload_start + 6] == 0x83
+
+    let mv9r = match (try Mp4Muxer.new(hydraulics.proto.VIDEO_CODEC_VP9, 128, 128, 0)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert (try mv9r.push_video_packet(vp9_128_kf.view_of(), 0, true)) is .Ok(())
+    assert (try mv9r.push_video_packet(vp9_128_inter.view_of(), 40_000, false)) is .Ok(())
+    mv9r.set_video_dimensions(256, 256)
+    assert (try mv9r.push_video_packet(vp9_256_kf.view_of(), 80_000, true)) is .Ok(())
+    let mp4_vp9_r = match (try mv9r.finish()) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    let vp9r = mp4_vp9_r.view_of()
+    let .Some(stsd9r) = find_box_path(vp9r, ["moov", "trak", "mdia", "minf", "stbl", "stsd"]) else { assert false; return }
+    let e9r = stsd_entries(vp9r, stsd9r)
+    assert e9r.len() == 2
+    assert std.bytes.load_u16_be(vp9r, e9r[0].payload_start + 24) == 128
+    assert std.bytes.load_u16_be(vp9r, e9r[1].payload_start + 24) == 256
+
+    // 3. Real libaom-av1 128x128 yuv420p10le bitstream -> av1C byte 2 == 0x4C matching ffmpeg.
+    let av1_10bit: Vec<u8> = [
+        0x12, 0x00, 0x0a, 0x0a, 0x00, 0x00, 0x00, 0x03, 0x37, 0xff, 0xe6, 0xd7,
+        0xca, 0x02, 0x32, 0x17, 0x10, 0x00, 0x90, 0x00, 0x00, 0x00, 0xa0, 0x00,
+        0x20, 0x01, 0xc5, 0x78, 0xa6, 0xff, 0x6d, 0x77, 0xa9, 0xdd, 0xc8, 0x11,
+        0x1a, 0xf0, 0x4a,
+    ]
+    let ma1 = match (try Mp4Muxer.new(hydraulics.proto.VIDEO_CODEC_AV1, 128, 128, 0)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert (try ma1.push_video_packet(av1_10bit.view_of(), 0, true)) is .Ok(())
+    let mp4_av1 = match (try ma1.finish()) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    let mva1 = mp4_av1.view_of()
+    let _ = check_top_level_boxes(mva1)
+    let .Some(stsda1) = find_box_path(mva1, ["moov", "trak", "mdia", "minf", "stbl", "stsd"]) else { assert false; return }
+    let ea1 = stsd_entries(mva1, stsda1)
+    assert ea1.len() == 1
+    let .Some(av1c_box) = find_box_child(mva1, child_span_at(ea1[0], 78), "av1C") else { assert false; return }
+    assert mva1[av1c_box.payload_start] == 0x81
+    assert mva1[av1c_box.payload_start + 1] == 0x00
+    assert mva1[av1c_box.payload_start + 2] == 0x4C
+}
+
+test "mp4 M1 Annex-B framing handles exact 361-byte IDR starting 00 00 01 65 without misreading as length-prefixed" {
+    let vcfg = test_h264_vcfg_128()
+
+    // Exact 361-byte single-NAL Annex-B H.264 IDR: 3-byte start code (00 00 01) + 358-byte IDR NAL starting with 0x65.
+    // Note: bytes 0..4 are 0x00000165 == 357 == 361 - 4, which would fool naive 4-byte length-prefix auto-detection.
+    let idr_361 = std.bytes.Bytes.with_capacity(361)
+    idr_361.push_byte(0x00)
+    idr_361.push_byte(0x00)
+    idr_361.push_byte(0x01)
+    let base_idr = test_h264_idr_128()
+    // Copy the 69-byte real IDR NAL (starting with 0x65) and pad to 358 bytes total NAL payload (3 + 358 = 361).
+    idr_361.push_bytes(base_idr.view_of()[4..base_idr.len()])
+    while idr_361.len() < 361 {
+        idr_361.push_byte(0x55)
+    }
+    assert idr_361.len() == 361
+    assert std.bytes.load_u32_be(idr_361.view_of(), 0) == 357
+
+    let m = match (try Mp4Muxer.new(hydraulics.proto.VIDEO_CODEC_H264, 128, 128, 0)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert m.video_framing() == .Auto
+    assert (try m.set_video_config(128, 128, vcfg.view_of())) is .Ok(())
+    assert m.video_framing() == .AnnexB
+    assert (try m.push_video_packet(idr_361.view_of(), 0, true)) is .Ok(())
+    let mp4 = match (try m.finish()) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    let mv = mp4.view_of()
+    let tops = check_top_level_boxes(mv)
+    assert tops.len() == 3
+    let .Some(stsz) = find_box_path(mv, ["moov", "trak", "mdia", "minf", "stbl", "stsz"]) else { assert false; return }
+    assert std.bytes.load_u32_be(mv, stsz.payload_start + 8) == 1
+    // Converted output MUST be 4-byte length (358) + 358-byte NAL = 362 bytes (not 361 with 0x65 eaten!).
+    assert std.bytes.load_u32_be(mv, stsz.payload_start + 12) == 362
+    let mdat_p = tops[2].payload_start
+    assert std.bytes.load_u32_be(mv, mdat_p) == 358
+    assert mv[mdat_p + 4] == 0x65
+    assert mv[mdat_p + 5] == 0x88
+
+    // Strict .AnnexB framing rejects non-Annex-B length-prefixed packets.
+    let lp_only: Vec<u8> = [0x00, 0x00, 0x00, 0x04, 0x65, 0x88, 0x84, 0x80]
+    let reject_out = std.bytes.Bytes.with_capacity(32)
+    assert (try mp4_convert_video_sample_with_framing(
+        hydraulics.proto.VIDEO_CODEC_H264,
+        lp_only.view_of(),
+        .AnnexB,
+        mut reject_out,
+    )) is .Err(.InvalidSample)
+
+    // avcC config records .LengthPrefixed(4) explicitly.
+    let bf2_avcc: Vec<u8> = [
+        0x01, 0x4d, 0x40, 0x0b, 0xff, 0xe1, 0x00, 0x16, 0x67, 0x4d, 0x40, 0x0b,
+        0xe9, 0x84, 0x08, 0xd8, 0x08, 0x80, 0x00, 0x00, 0x03, 0x00, 0x80, 0x00,
+        0x00, 0x19, 0x07, 0x8a, 0x14, 0x9c, 0x01, 0x00, 0x05, 0x68, 0xef, 0x8f,
+        0x2c, 0x80,
+    ]
+    let m_lp = match (try Mp4Muxer.new(hydraulics.proto.VIDEO_CODEC_H264, 128, 128, 0)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert (try m_lp.set_video_config(128, 128, bf2_avcc.view_of())) is .Ok(())
+    assert m_lp.video_framing() == .LengthPrefixed(4)
+}
+
+test "mp4 M2 rejects malformed AV1 sequence header trailing bits and extra trailing bytes" {
+    // Real libaom-av1 128x128 yuv420p10le sequence header OBU (valid final byte is 0x02 = 0b0000_0010).
+    let valid_seq: Vec<u8> = [
+        0x0a, 0x0a, 0x00, 0x00, 0x00, 0x03, 0x37, 0xff, 0xe6, 0xd7, 0xca, 0x02,
+    ]
+    let m_ok = match (try Mp4Muxer.new(hydraulics.proto.VIDEO_CODEC_AV1, 128, 128, 0)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert (try m_ok.set_video_config(128, 128, valid_seq.view_of())) is .Ok(())
+
+    // Mutate final byte 0x02 -> 0x00 (missing trailing_one_bit == 1) -> must fail with InvalidConfig.
+    let bad_zero_tail = valid_seq.clone()
+    bad_zero_tail[bad_zero_tail.len() - 1] = 0x00
+    let m_bad0 = match (try Mp4Muxer.new(hydraulics.proto.VIDEO_CODEC_AV1, 128, 128, 0)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert (try m_bad0.set_video_config(128, 128, bad_zero_tail.view_of())) is .Err(.InvalidConfig)
+
+    // Mutate final byte 0x02 -> 0x03 (non-zero trailing padding bit after trailing_one_bit) -> InvalidConfig.
+    let bad_pad_tail = valid_seq.clone()
+    bad_pad_tail[bad_pad_tail.len() - 1] = 0x03
+    let m_bad1 = match (try Mp4Muxer.new(hydraulics.proto.VIDEO_CODEC_AV1, 128, 128, 0)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert (try m_bad1.set_video_config(128, 128, bad_pad_tail.view_of())) is .Err(.InvalidConfig)
+
+    // Extra unconsumed trailing zero byte (OBU size 10 -> 11 with appended 0x00) -> InvalidConfig.
+    let extra_byte: Vec<u8> = [
+        0x0a, 0x0b, 0x00, 0x00, 0x00, 0x03, 0x37, 0xff, 0xe6, 0xd7, 0xca, 0x02, 0x00,
+    ]
+    let m_bad2 = match (try Mp4Muxer.new(hydraulics.proto.VIDEO_CODEC_AV1, 128, 128, 0)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert (try m_bad2.set_video_config(128, 128, extra_byte.view_of())) is .Err(.InvalidConfig)
+}

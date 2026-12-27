@@ -1086,3 +1086,33 @@ test "cli wave 3 record-ring, logcat, app-state, and replay flags" {
         .Err(_) => assert false,
     }
 }
+
+test "cli backend alias and metal video backend options" {
+    assert expect_ok(parse_argv(["--backend=sdl3"]))?.video_backend == .Sdl3
+    assert expect_ok(parse_argv(["--backend=metal"]))?.video_backend == .Metal
+    assert expect_ok(parse_argv(["--video-backend=metal"]))?.video_backend == .Metal
+    assert expect_ok(parse_argv(["--video-backend=macos-metal"]))?.video_backend == .Metal
+    assert expect_err(parse_argv(["--backend=bogus"]))
+}
+
+test "cli record-format auto/aac, videotoolbox hwdec, and otg metal rejection" {
+    let auto_mp4 = expect_ok(parse_argv(["--record=out.mp4", "--record-format=auto"]))?
+    assert auto_mp4.record_format == .Mp4
+
+    let aac_only = expect_ok(parse_argv([
+        "--record=out.aac",
+        "--record-format=aac",
+        "--no-video",
+        "--audio-codec=aac",
+    ]))?
+    assert aac_only.record_format == .Aac
+    assert aac_only.no_video
+    assert aac_only.audio_codec == .Aac
+
+    let vt = expect_ok(parse_argv(["--hwdec=videotoolbox"]))?
+    assert vt.hwdec == .VideoToolbox
+
+    assert expect_err(parse_argv(["--record=out.mp4", "--record-format=bogus"]))
+    assert expect_err(parse_argv(["--otg", "--video-backend=metal"]))
+    assert expect_err(parse_argv(["--otg", "--backend=metal"]))
+}

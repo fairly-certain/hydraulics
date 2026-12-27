@@ -27,6 +27,7 @@ Package {
                 "c/hydraulics_sdl3.c",
                 "c/hydraulics_audio.c",
                 "c/hydraulics_io.c",
+                "c/hydraulics_macos_metal_stub.c",
             ]
             include_dirs: ["c", "c/protocols", "c/sysroot_inc"]
             c_flags: ["-std=c11", "-D_GNU_SOURCE", "-I/usr/include/pipewire-0.3", "-I/usr/include/spa-0.2"]
@@ -39,10 +40,12 @@ Package {
                 "c/hydraulics_sdl3.c",
                 "c/hydraulics_audio.c",
                 "c/hydraulics_io.c",
+                "c/hydraulics_macos_metal.m",
             ]
             include_dirs: ["c"]
             c_flags: ["-std=c11", "-I/opt/homebrew/include", "-I/usr/local/include"]
             libs: ["dl", "m"]
+            frameworks: ["Cocoa", "Metal", "QuartzCore", "VideoToolbox", "CoreMedia", "CoreVideo", "IOSurface"]
         }
     } }
 }

@@ -72,6 +72,10 @@ int32_t hyd_vdec_reset(uint64_t handle);
 
 void hyd_vdec_close(uint64_t handle);
 
+/* Returns 1 if libavcodec/libavutil is currently dynamically loaded in this
+ * process by the video decoder, or 0 otherwise. Never triggers dlopen(). */
+int32_t hyd_vdec_is_ffmpeg_loaded(void);
+
 /* Self-test verifying SIMD NV12/YUV420P->BGRA8 accuracy against scalar fallback. */
 int32_t hyd_vdec_self_test_simd(void);
 

@@ -19,6 +19,7 @@ pub enum HwDecMode {
 pub enum VideoBackend {
     Auto
     VulkanWayland
+    MacOsMetal
     Sdl3Fallback
     Headless
 }
@@ -198,6 +199,78 @@ pub fn format_summary_json(s: TelemetrySummary, backend: str, steady_allocs: u64
     w.field_u64("total_p50_us", s.total_p50_us)
     w.field_u64("total_p95_us", s.total_p95_us)
     w.field_u64("total_p99_us", s.total_p99_us)
+    w.end_object()
+    w.finish()
+}
+
+/// Runtime native dependency and recording muxer telemetry snapshot.
+@derive(Copy, Eq, Show)
+pub struct TelemetryDeps {
+    pub ffmpeg_loaded: bool
+    pub video_ffmpeg_loaded: bool
+    pub audio_ffmpeg_loaded: bool
+    pub muxer_ffmpeg_loaded: bool
+    pub sdl3_loaded: bool
+    pub video_sdl3_loaded: bool
+    pub audio_sdl3_loaded: bool
+}
+
+/// Formats a telemetry summary as a single JSON object string including runtime `ffmpeg_loaded`.
+pub fn format_summary_json_with_ffmpeg(
+    s: TelemetrySummary,
+    backend: str,
+    steady_allocs: u64,
+    ffmpeg_loaded: bool,
+) -> str {
+    let w = std.json.Writer.with_capacity(288)
+    w.begin_object()
+    w.field_str("backend", backend)
+    w.field_u64("frames", s.frames)
+    w.field_u64("dropped", s.dropped)
+    w.field_u64("steady_allocs", steady_allocs)
+    w.field_u64("decode_p50_us", s.decode_p50_us)
+    w.field_u64("decode_p95_us", s.decode_p95_us)
+    w.field_u64("decode_p99_us", s.decode_p99_us)
+    w.field_u64("present_p50_us", s.present_p50_us)
+    w.field_u64("present_p95_us", s.present_p95_us)
+    w.field_u64("total_p50_us", s.total_p50_us)
+    w.field_u64("total_p95_us", s.total_p95_us)
+    w.field_u64("total_p99_us", s.total_p99_us)
+    w.field_bool("ffmpeg_loaded", ffmpeg_loaded)
+    w.end_object()
+    w.finish()
+}
+
+/// Formats a telemetry summary as JSON with per-subsystem FFmpeg/SDL3 loader flags and recording muxer.
+pub fn format_summary_json_with_deps(
+    s: TelemetrySummary,
+    backend: str,
+    steady_allocs: u64,
+    deps: TelemetryDeps,
+    recording_muxer: str,
+) -> str {
+    let w = std.json.Writer.with_capacity(448)
+    w.begin_object()
+    w.field_str("backend", backend)
+    w.field_u64("frames", s.frames)
+    w.field_u64("dropped", s.dropped)
+    w.field_u64("steady_allocs", steady_allocs)
+    w.field_u64("decode_p50_us", s.decode_p50_us)
+    w.field_u64("decode_p95_us", s.decode_p95_us)
+    w.field_u64("decode_p99_us", s.decode_p99_us)
+    w.field_u64("present_p50_us", s.present_p50_us)
+    w.field_u64("present_p95_us", s.present_p95_us)
+    w.field_u64("total_p50_us", s.total_p50_us)
+    w.field_u64("total_p95_us", s.total_p95_us)
+    w.field_u64("total_p99_us", s.total_p99_us)
+    w.field_bool("ffmpeg_loaded", deps.ffmpeg_loaded)
+    w.field_bool("video_ffmpeg_loaded", deps.video_ffmpeg_loaded)
+    w.field_bool("audio_ffmpeg_loaded", deps.audio_ffmpeg_loaded)
+    w.field_bool("muxer_ffmpeg_loaded", deps.muxer_ffmpeg_loaded)
+    w.field_bool("sdl3_loaded", deps.sdl3_loaded)
+    w.field_bool("video_sdl3_loaded", deps.video_sdl3_loaded)
+    w.field_bool("audio_sdl3_loaded", deps.audio_sdl3_loaded)
+    w.field_str("recording_muxer", recording_muxer)
     w.end_object()
     w.finish()
 }

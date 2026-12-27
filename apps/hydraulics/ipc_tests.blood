@@ -110,6 +110,7 @@ test "ipc json formatters produce valid newline-terminated JSON objects" {
         width: 1080
         height: 2400
         codec: "h264"
+        backend: "videotoolbox+macos-metal"
         fps: 60
         bitrate_bps: 8_000_000
         decode_p50_us: 1200
@@ -118,7 +119,15 @@ test "ipc json formatters produce valid newline-terminated JSON objects" {
         dropped: 3
         suspended: false
         recording: true
+        recording_muxer: "pure_blood_mp4"
         audio: true
+        ffmpeg_loaded: false
+        video_ffmpeg_loaded: false
+        audio_ffmpeg_loaded: false
+        muxer_ffmpeg_loaded: false
+        sdl3_loaded: false
+        video_sdl3_loaded: false
+        audio_sdl3_loaded: false
     }
     let st_json = format_ipc_stats_json(st)
     assert st_json.ends_with("\n")
@@ -130,13 +139,64 @@ test "ipc json formatters produce valid newline-terminated JSON objects" {
     assert cs.u64_or("width", 0)? == 1080
     assert cs.u64_or("fps", 0)? == 60
     assert cs.u64_or("bitrate_bps", 0)? == 8_000_000
+    assert cs.str_or("backend", "")? == "videotoolbox+macos-metal"
     assert cs.bool_or("recording", false)?
+    assert cs.str_or("recording_muxer", "")? == "pure_blood_mp4"
     assert cs.bool_or("audio", false)?
+    assert !cs.bool_or("ffmpeg_loaded", true)?
+    assert !cs.bool_or("video_ffmpeg_loaded", true)?
+    assert !cs.bool_or("audio_ffmpeg_loaded", true)?
+    assert !cs.bool_or("muxer_ffmpeg_loaded", true)?
+    assert !cs.bool_or("sdl3_loaded", true)?
+    assert !cs.bool_or("video_sdl3_loaded", true)?
+    assert !cs.bool_or("audio_sdl3_loaded", true)?
+    assert parse_ipc_command("{\"op\":\"status\"}") == .Stats
+    assert parse_ipc_command("{\"op\":\"info\"}") == .Stats
 
     let ev_json = format_ipc_event_stats_json(st)
     assert ev_json.ends_with("\n")
     let cv = std.json.Cursor.new(std.bytes.of_str(ev_json.trim()))
     assert cv.str_or("event", "")? == "stats"
+    assert !cv.bool_or("video_sdl3_loaded", true)?
+    assert !cv.bool_or("audio_sdl3_loaded", true)?
+
+    // M5: verify video_sdl3_loaded and audio_sdl3_loaded serialize independently in stats/status/info and push events.
+    let st_asym = IpcStats {
+        serial: "emulator-5554"
+        peer: "macbook"
+        pid: 43
+        width: 1080
+        height: 2400
+        codec: "h264"
+        backend: "vulkan+wayland"
+        fps: 60
+        bitrate_bps: 8_000_000
+        decode_p50_us: 1000
+        present_p50_us: 500
+        total_p50_us: 1500
+        dropped: 0
+        suspended: false
+        recording: false
+        recording_muxer: "none"
+        audio: true
+        ffmpeg_loaded: false
+        video_ffmpeg_loaded: false
+        audio_ffmpeg_loaded: false
+        muxer_ffmpeg_loaded: false
+        sdl3_loaded: true
+        video_sdl3_loaded: false
+        audio_sdl3_loaded: true
+    }
+    let st_asym_json = format_ipc_stats_json(st_asym)
+    let csa = std.json.Cursor.new(std.bytes.of_str(st_asym_json.trim()))
+    assert csa.bool_or("sdl3_loaded", false)?
+    assert !csa.bool_or("video_sdl3_loaded", true)?
+    assert csa.bool_or("audio_sdl3_loaded", false)?
+    let ev_asym_json = format_ipc_event_stats_json(st_asym)
+    let cva = std.json.Cursor.new(std.bytes.of_str(ev_asym_json.trim()))
+    assert cva.bool_or("sdl3_loaded", false)?
+    assert !cva.bool_or("video_sdl3_loaded", true)?
+    assert cva.bool_or("audio_sdl3_loaded", false)?
 
     let snap_json = format_ipc_snapshot_json("/tmp/x.png", 128, 128, 4096, 3, IpcSnapshotFlags { cropped: false, annotated: false })
     assert snap_json.ends_with("\n")

@@ -1,0 +1,444 @@
+namespace hydraulics.media.native
+
+/// Returned by `win_present_vt_frame` when `nextDrawable` is `nil` (frame skipped).
+pub const METAL_PRESENT_SKIPPED: i32 = 1
+
+/// Returned by `vt_decode_packet` when VideoToolbox session initialisation fails.
+pub const METAL_ERR_SESSION_INIT: i32 = -10
+
+/// Returned by `hyd_macos_win_*` functions called off the macOS main thread.
+pub const METAL_ERR_WRONG_THREAD: i32 = -11
+
+/// Errors returned by `MacOsVtDecoder` and `MacOsMetalWindow` operations.
+@derive(Copy, Eq, Show)
+pub enum MacOsMetalError {
+    Unavailable
+    InvalidArg
+    InvalidHandle
+    InteriorNul
+    DecodeFailed
+    SessionInitFailed
+    WrongThread
+    Failed { code: i32 }
+}
+
+/// Foreign C/Objective-C shim backed by native macOS `VideoToolbox`, `CoreMedia`,
+/// `Cocoa`, `Metal`, and `IOSurface` (stubbed on non-macOS platforms).
+pub extern service MacOsMetalSys {
+    fn probe() -> i32 = "hyd_macos_metal_probe"
+    fn vt_open(codec_id: u32) -> u64 = "hyd_macos_vt_open"
+    fn vt_decode_packet(handle: u64, @ptr data: [u8], len: u64, pts_us: i64, is_config: i32, mut out_metrics: FrameMetrics) -> i32 = "hyd_macos_vt_decode_packet"
+    fn vt_reset(handle: u64) -> i32 = "hyd_macos_vt_reset"
+    fn vt_snapshot_rgba(handle: u64, @ptr mut out_rgba: [u8], out_cap: u64, mut out_w: u32, mut out_h: u32) -> i32 = "hyd_macos_vt_snapshot_rgba"
+    fn vt_close(handle: u64) = "hyd_macos_vt_close"
+    fn win_prepare_sized(width: u32, height: u32, borderless: u32, @ptr mut out_present_backend: [u32]) -> u64 = "hyd_macos_win_prepare_sized"
+    fn win_open_ex(title: std.ffi.CStr, width: u32, height: u32, borderless: u32, @ptr mut out_present_backend: [u32]) -> u64 = "hyd_macos_win_open_ex"
+    fn win_map(handle: u64, title: std.ffi.CStr, width: u32, height: u32) -> i32 = "hyd_macos_win_map"
+    fn win_present_vt_frame(win_handle: u64, vt_handle: u64, mut out_metrics: FrameMetrics) -> i32 = "hyd_macos_win_present_vt_frame"
+    fn win_set_icon_rgba(handle: u64, @ptr rgba: [u8], width: u32, height: u32) -> i32 = "hyd_macos_win_set_icon_rgba"
+    fn win_poll_events(handle: u64, @ptr mut out_events: [InputEvent], max_events: u32) -> i32 = "hyd_macos_win_poll_events"
+    fn win_is_suspended(handle: u64) -> i32 = "hyd_macos_win_is_suspended"
+    fn win_set_title(handle: u64, title: std.ffi.CStr) -> i32 = "hyd_macos_win_set_title"
+    fn win_raise_window(handle: u64) -> i32 = "hyd_macos_win_raise_window"
+    fn win_set_fullscreen(handle: u64, fullscreen: i32) -> i32 = "hyd_macos_win_set_fullscreen"
+    fn win_set_relative_mouse(handle: u64, enabled: i32) -> i32 = "hyd_macos_win_set_relative_mouse"
+    fn win_set_orientation(handle: u64, orientation: u32) -> i32 = "hyd_macos_win_set_orientation"
+    fn win_pop_drop_path(handle: u64, @ptr mut out_buf: [u8], cap: u32) -> i32 = "hyd_macos_win_pop_drop_path"
+    fn win_get_clipboard(handle: u64, @ptr mut out_buf: [u8], cap: u32) -> i32 = "hyd_macos_win_get_clipboard"
+    fn win_set_clipboard(handle: u64, text: std.ffi.CStr) -> i32 = "hyd_macos_win_set_clipboard"
+    fn win_close(handle: u64) = "hyd_macos_win_close"
+}
+
+/// Returns `true` when running on macOS with a usable Metal device.
+pub fn probe_macos_metal() -> bool needs { MacOsMetalSys } {
+    MacOsMetalSys.probe() > 0
+}
+
+priv fn check_metal_status(rc: i32) fails { MacOsMetalError } {
+    if rc == 0 {
+        return
+    }
+    if rc == -1 {
+        fail .InvalidHandle
+    }
+    if rc == -2 {
+        fail .InvalidArg
+    }
+    if rc == METAL_ERR_SESSION_INIT {
+        fail .SessionInitFailed
+    }
+    if rc == METAL_ERR_WRONG_THREAD {
+        fail .WrongThread
+    }
+    fail .Failed { code: rc }
+}
+
+priv fn valid_metal_dim(width: u32, height: u32) -> bool {
+    width > 0 && height > 0 && width <= 16384 && height <= 16384
+}
+
+/// Owned handle to a native macOS VideoToolbox hardware decoder (H.264 / H.265).
+pub linear struct MacOsVtDecoder {
+    priv handle: u64
+}
+
+/// Opens a VideoToolbox decoder for `codec_id` (`VIDEO_CODEC_H264` or `VIDEO_CODEC_H265`).
+pub fn MacOsVtDecoder.open(codec_id: u32) -> MacOsVtDecoder needs { MacOsMetalSys } fails { MacOsMetalError } {
+    let h = MacOsMetalSys.vt_open(codec_id)
+    if h == 0 {
+        fail .Unavailable
+    }
+    MacOsVtDecoder { handle: h }
+}
+
+/// Returns whether this decoder still owns an open native handle.
+pub fn MacOsVtDecoder.is_open(d: MacOsVtDecoder) -> bool {
+    d.handle != 0
+}
+
+/// Returns the opaque native decoder handle (`0` once closed).
+pub fn MacOsVtDecoder.raw_handle(d: MacOsVtDecoder) -> u64 {
+    d.handle
+}
+
+/// Returns the active decode backend tag (`DEC_VIDEOTOOLBOX`).
+pub fn MacOsVtDecoder.active_backend(_d: MacOsVtDecoder) -> u32 {
+    DEC_VIDEOTOOLBOX
+}
+
+/// Decodes one Annex-B H.264 or H.265 packet synchronously; returns `.Some(metrics)` when a frame is ready.
+pub fn MacOsVtDecoder.decode_packet(
+    d: MacOsVtDecoder,
+    data: [u8],
+    pts_us: i64,
+    is_config: bool
+) -> Option<FrameMetrics> needs { MacOsMetalSys } fails { MacOsMetalError } {
+    if d.handle == 0 {
+        fail .InvalidHandle
+    }
+    let metrics = empty_frame_metrics()
+    let cfg_flag: i32 = if is_config { 1 } else { 0 }
+    let rc = MacOsMetalSys.vt_decode_packet(d.handle, data, data.len(), pts_us, cfg_flag, mut metrics)
+    if rc == METAL_ERR_SESSION_INIT {
+        fail .SessionInitFailed
+    }
+    if rc < 0 {
+        fail .DecodeFailed
+    }
+    if rc > 0 {
+        return .Some(metrics)
+    }
+    .None
+}
+
+/// Tears down the VideoToolbox session and clears cached parameter sets and latest frame.
+pub fn MacOsVtDecoder.reset(d: MacOsVtDecoder) needs { MacOsMetalSys } fails { MacOsMetalError } {
+    if d.handle == 0 {
+        fail .InvalidHandle
+    }
+    if MacOsMetalSys.vt_reset(d.handle) < 0 {
+        fail .DecodeFailed
+    }
+}
+
+/// Captures the latest decoded frame as tightly packed RGBA8 (`w * h * 4` bytes, A=255).
+pub fn MacOsVtDecoder.snapshot_rgba(
+    d: MacOsVtDecoder,
+) -> Result<(Vec<u8>, u32, u32), str> needs { MacOsMetalSys } {
+    if d.handle == 0 {
+        return .Err("decoder is closed")
+    }
+    let w: u32 = 0
+    let h: u32 = 0
+    let probe: Vec<u8> = []
+    let probe_rc = MacOsMetalSys.vt_snapshot_rgba(d.handle, mut probe, 0, mut w, mut h)
+    if w == 0 || h == 0 {
+        return .Err("no decoded frame available for snapshot (rc=$probe_rc)")
+    }
+    if !valid_metal_dim(w, h) {
+        return .Err("invalid snapshot dimensions ${w}x${h}")
+    }
+    let need = w.to_u64() * h.to_u64() * 4
+    let buf: Vec<u8> = Vec.filled(need, 0)
+    let out_w: u32 = 0
+    let out_h: u32 = 0
+    let rc = MacOsMetalSys.vt_snapshot_rgba(d.handle, mut buf, need, mut out_w, mut out_h)
+    if rc < 0 || out_w == 0 || out_h == 0 {
+        return .Err("snapshot capture failed (rc=$rc)")
+    }
+    let actual_need = out_w.to_u64() * out_h.to_u64() * 4
+    if actual_need != need {
+        return .Err("snapshot dimensions changed during capture (${w}x${h} -> ${out_w}x${out_h})")
+    }
+    .Ok((move buf, out_w, out_h))
+}
+
+/// Explicitly closes the VideoToolbox decoder and releases native resources.
+pub fn MacOsVtDecoder.close(move d: MacOsVtDecoder) needs { MacOsMetalSys } {
+    let MacOsVtDecoder { handle } = d
+    if handle != 0 {
+        MacOsMetalSys.vt_close(handle)
+    }
+}
+
+/// Managed native macOS `NSWindow` + `CAMetalLayer` zero-copy presenter with explicit `.close()` cleanup.
+pub linear struct MacOsMetalWindow {
+    priv handle: u64
+    priv present_backend: u32
+}
+
+/// Opens a resizable HiDPI native Cocoa/Metal window, borderless when `borderless` is true.
+pub fn MacOsMetalWindow.open_with_borderless(title: str, width: u32, height: u32, borderless: bool) -> MacOsMetalWindow needs { MacOsMetalSys } fails { MacOsMetalError } {
+    if !valid_metal_dim(width, height) {
+        fail .InvalidArg
+    }
+    let backend: Vec<u32> = [PRESENT_NONE]
+    let flag: u32 = if borderless { 1 } else { 0 }
+    let handle = provide { std.mem.Arena } {
+        let c_title = std.ffi.CStr.from_str(title) catch {
+            std.Malformed { .. } => fail .InteriorNul
+        }
+        MacOsMetalSys.win_open_ex(c_title, width, height, flag, mut backend)
+    }
+    if handle == 0 {
+        fail .Unavailable
+    }
+    MacOsMetalWindow {
+        handle: handle
+        present_backend: backend[0]
+    }
+}
+
+/// Opens a resizable HiDPI native Cocoa/Metal window.
+pub fn MacOsMetalWindow.open(title: str, width: u32, height: u32) -> MacOsMetalWindow needs { MacOsMetalSys } fails { MacOsMetalError } {
+    MacOsMetalWindow.open_with_borderless(title, width, height, false)?
+}
+
+/// Creates a hidden placeholder native Cocoa/Metal window and compiles the Metal pipeline early.
+pub fn MacOsMetalWindow.prepare(borderless: bool) -> MacOsMetalWindow needs { MacOsMetalSys } fails { MacOsMetalError } {
+    MacOsMetalWindow.prepare_sized(0, 0, borderless)?
+}
+
+/// Creates a hidden native Cocoa/Metal window pre-sized to `(width, height)` when non-zero.
+pub fn MacOsMetalWindow.prepare_sized(width: u32, height: u32, borderless: bool) -> MacOsMetalWindow needs { MacOsMetalSys } fails { MacOsMetalError } {
+    let backend: Vec<u32> = [PRESENT_NONE]
+    let flag: u32 = if borderless { 1 } else { 0 }
+    let handle = MacOsMetalSys.win_prepare_sized(width, height, flag, mut backend)
+    if handle == 0 {
+        fail .Unavailable
+    }
+    MacOsMetalWindow {
+        handle: handle
+        present_backend: backend[0]
+    }
+}
+
+/// Updates title and size on a prepared window, displays it, and enables event polling.
+pub fn MacOsMetalWindow.map(win: MacOsMetalWindow, title: str, width: u32, height: u32) needs { MacOsMetalSys } fails { MacOsMetalError } {
+    if win.handle == 0 {
+        fail .InvalidHandle
+    }
+    if !valid_metal_dim(width, height) {
+        fail .InvalidArg
+    }
+    let rc = provide { std.mem.Arena } {
+        let c_title = std.ffi.CStr.from_str(title) catch {
+            std.Malformed { .. } => fail .InteriorNul
+        }
+        MacOsMetalSys.win_map(win.handle, c_title, width, height)
+    }
+    check_metal_status(rc)?
+}
+
+/// Returns whether this window still owns an open native handle.
+pub fn MacOsMetalWindow.is_open(w: MacOsMetalWindow) -> bool {
+    w.handle != 0
+}
+
+/// Returns the underlying opaque native handle (`0` once closed).
+pub fn MacOsMetalWindow.handle(w: MacOsMetalWindow) -> u64 {
+    w.handle
+}
+
+/// Returns the `PRESENT_*` backend tag reported by the native shim.
+pub fn MacOsMetalWindow.present_backend(w: MacOsMetalWindow) -> u32 {
+    w.present_backend
+}
+
+/// Returns whether this window is currently minimized or occluded.
+pub fn MacOsMetalWindow.is_suspended(w: MacOsMetalWindow) -> bool needs { MacOsMetalSys } {
+    if w.handle == 0 {
+        return false
+    }
+    MacOsMetalSys.win_is_suspended(w.handle) > 0
+}
+
+/// Presents the latest VideoToolbox IOSurface frame zero-copy through `CAMetalLayer`.
+/// Returns `.Some(metrics)` when a Metal command buffer was committed, or `.None` when
+/// `nextDrawable` was unavailable and the presentation was skipped.
+pub fn MacOsMetalWindow.present_vt_frame(w: MacOsMetalWindow, dec: MacOsVtDecoder) -> Option<FrameMetrics> needs { MacOsMetalSys } fails { MacOsMetalError } {
+    if w.handle == 0 {
+        fail .InvalidHandle
+    }
+    let vh = dec.raw_handle()
+    if vh == 0 {
+        fail .InvalidArg
+    }
+    let metrics = empty_frame_metrics()
+    let rc = MacOsMetalSys.win_present_vt_frame(w.handle, vh, mut metrics)
+    if rc == METAL_PRESENT_SKIPPED {
+        return .None
+    }
+    if rc == 0 {
+        return .Some(metrics)
+    }
+    check_metal_status(rc)?
+    .None
+}
+
+/// Sets the application dock icon from tightly packed RGBA8 pixels (`width * height * 4` bytes).
+pub fn MacOsMetalWindow.set_icon_rgba(w: MacOsMetalWindow, rgba: [u8], width: u32, height: u32) needs { MacOsMetalSys } fails { MacOsMetalError } {
+    if w.handle == 0 {
+        fail .InvalidHandle
+    }
+    if !valid_metal_dim(width, height) {
+        fail .InvalidArg
+    }
+    let need_bytes = width.to_u64() * height.to_u64() * 4
+    if rgba.len() < need_bytes {
+        fail .InvalidArg
+    }
+    let rc = MacOsMetalSys.win_set_icon_rgba(w.handle, rgba, width, height)
+    check_metal_status(rc)?
+}
+
+/// Polls pending AppKit events into `out_events`, returning the event count written.
+pub fn MacOsMetalWindow.poll_events(w: MacOsMetalWindow, mut out_events: [InputEvent]) -> u64 needs { MacOsMetalSys } fails { MacOsMetalError } {
+    if w.handle == 0 {
+        fail .InvalidHandle
+    }
+    if out_events.is_empty() {
+        return 0
+    }
+    let max_u64 = std.num.min(out_events.len(), 0x7FFF_FFFF)
+    let rc = MacOsMetalSys.win_poll_events(w.handle, mut out_events, max_u64.to_u32())
+    if rc < 0 {
+        check_metal_status(rc)?
+    }
+    rc.to_u64()
+}
+
+/// Updates the window title (UTF-8, must not contain NUL bytes).
+pub fn MacOsMetalWindow.set_title(w: MacOsMetalWindow, title: str) needs { MacOsMetalSys } fails { MacOsMetalError } {
+    if w.handle == 0 {
+        fail .InvalidHandle
+    }
+    let rc = provide { std.mem.Arena } {
+        let c_title = std.ffi.CStr.from_str(title) catch {
+            std.Malformed { .. } => fail .InteriorNul
+        }
+        MacOsMetalSys.win_set_title(w.handle, c_title)
+    }
+    check_metal_status(rc)?
+}
+
+/// Raises the window above other windows and requests focus.
+pub fn MacOsMetalWindow.raise(w: MacOsMetalWindow) needs { MacOsMetalSys } fails { MacOsMetalError } {
+    if w.handle == 0 {
+        fail .InvalidHandle
+    }
+    let rc = MacOsMetalSys.win_raise_window(w.handle)
+    check_metal_status(rc)?
+}
+
+/// Enables or disables native fullscreen mode.
+pub fn MacOsMetalWindow.set_fullscreen(w: MacOsMetalWindow, fullscreen: bool) needs { MacOsMetalSys } fails { MacOsMetalError } {
+    if w.handle == 0 {
+        fail .InvalidHandle
+    }
+    let flag: i32 = if fullscreen { 1 } else { 0 }
+    let rc = MacOsMetalSys.win_set_fullscreen(w.handle, flag)
+    check_metal_status(rc)?
+}
+
+/// Enables or disables relative mouse mode.
+pub fn MacOsMetalWindow.set_relative_mouse(w: MacOsMetalWindow, enabled: bool) needs { MacOsMetalSys } fails { MacOsMetalError } {
+    if w.handle == 0 {
+        fail .InvalidHandle
+    }
+    let flag: i32 = if enabled { 1 } else { 0 }
+    let rc = MacOsMetalSys.win_set_relative_mouse(w.handle, flag)
+    check_metal_status(rc)?
+}
+
+/// Sets client-side D4 orientation (`0..=7`, matching `hydraulics.core.Orientation.to_u8()`).
+pub fn MacOsMetalWindow.set_orientation(w: MacOsMetalWindow, orientation: u32) needs { MacOsMetalSys } fails { MacOsMetalError } {
+    if w.handle == 0 {
+        fail .InvalidHandle
+    }
+    if orientation >= 8 {
+        fail .InvalidArg
+    }
+    let rc = MacOsMetalSys.win_set_orientation(w.handle, orientation)
+    check_metal_status(rc)?
+}
+
+/// Pops the next dropped UTF-8 file path from the window's drag-and-drop queue.
+pub fn MacOsMetalWindow.pop_drop_path(w: MacOsMetalWindow) -> Option<str> needs { MacOsMetalSys } fails { MacOsMetalError } {
+    if w.handle == 0 {
+        fail .InvalidHandle
+    }
+    let cap: u32 = 4096
+    let buf: Vec<u8> = Vec.filled(cap.to_u64(), 0)
+    let rc = MacOsMetalSys.win_pop_drop_path(w.handle, mut buf, cap)
+    if rc < 0 {
+        check_metal_status(rc)?
+    }
+    if rc == 0 {
+        return .None
+    }
+    let n = rc.to_u64()
+    let s = std.text.from_utf8_slice(buf.view_of()[0..n]) catch {
+        std.Malformed { .. } => fail .Failed { code: -3 }
+    }
+    .Some(s)
+}
+
+/// Reads UTF-8 text from the macOS general pasteboard up to `max_bytes` bytes (including NUL room).
+pub fn MacOsMetalWindow.get_clipboard(w: MacOsMetalWindow, max_bytes: u32) -> str needs { MacOsMetalSys } fails { MacOsMetalError, std.Malformed } {
+    if w.handle == 0 {
+        fail .InvalidHandle
+    }
+    if max_bytes == 0 || max_bytes > 0x7FFF_FFFF {
+        fail .InvalidArg
+    }
+    let buf: Vec<u8> = Vec.filled(max_bytes.to_u64(), 0)
+    let rc = MacOsMetalSys.win_get_clipboard(w.handle, mut buf, max_bytes)
+    if rc < 0 {
+        check_metal_status(rc)?
+    }
+    let n = rc.to_u64()
+    std.text.from_utf8_slice(buf.view_of()[0..n])?
+}
+
+/// Writes UTF-8 text to the macOS general pasteboard (must not contain NUL bytes).
+pub fn MacOsMetalWindow.set_clipboard(w: MacOsMetalWindow, text: str) needs { MacOsMetalSys } fails { MacOsMetalError } {
+    if w.handle == 0 {
+        fail .InvalidHandle
+    }
+    let rc = provide { std.mem.Arena } {
+        let c_text = std.ffi.CStr.from_str(text) catch {
+            std.Malformed { .. } => fail .InteriorNul
+        }
+        MacOsMetalSys.win_set_clipboard(w.handle, c_text)
+    }
+    check_metal_status(rc)?
+}
+
+/// Explicitly closes the native Cocoa/Metal window and releases resources.
+pub fn MacOsMetalWindow.close(move w: MacOsMetalWindow) needs { MacOsMetalSys } {
+    let MacOsMetalWindow { handle, present_backend: _ } = w
+    if handle != 0 {
+        MacOsMetalSys.win_close(handle)
+    }
+}

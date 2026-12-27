@@ -16,6 +16,7 @@ pub enum Sdl3Error {
 /// Foreign C shim backed by dynamically loaded `libSDL3.so.0` / `libSDL3.dylib`.
 pub extern service Sdl3Sys {
     fn probe_version() -> i32 = "hyd_sdl3_probe_version"
+    fn is_loaded() -> i32 = "hyd_sdl3_is_loaded"
     fn open(title: std.ffi.CStr, width: u32, height: u32, @ptr mut out_present_backend: [u32]) -> u64 = "hyd_sdl3_open"
     fn open_ex(title: std.ffi.CStr, width: u32, height: u32, borderless: u32, @ptr mut out_present_backend: [u32]) -> u64 = "hyd_sdl3_open_ex"
     fn prepare(borderless: u32, @ptr mut out_present_backend: [u32]) -> u64 = "hyd_sdl3_prepare"
@@ -73,6 +74,12 @@ pub fn empty_frame_metrics() -> FrameMetrics {
 /// Probes the dynamically loaded SDL3 runtime version, returning `0` if unavailable.
 pub fn probe_sdl3_version() -> i32 needs { Sdl3Sys } {
     Sdl3Sys.probe_version()
+}
+
+/// Returns `true` if the native SDL3 window backend currently has `libSDL3` dynamically loaded.
+/// Never triggers `dlopen`.
+pub fn is_video_sdl3_loaded() -> bool needs { Sdl3Sys } {
+    Sdl3Sys.is_loaded() != 0
 }
 
 priv fn check_status(rc: i32) fails { Sdl3Error } {

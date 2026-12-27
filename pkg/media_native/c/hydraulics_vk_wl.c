@@ -1293,6 +1293,13 @@ fail:
     return 0;
 }
 
+int32_t hyd_vdec_is_ffmpeg_loaded(void) {
+    pthread_mutex_lock(&g_av.mu);
+    int32_t loaded = (g_av.lib_codec != NULL || g_av.lib_util != NULL) ? 1 : 0;
+    pthread_mutex_unlock(&g_av.mu);
+    return loaded;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Hardware Video Decoder                                                     */
 /* -------------------------------------------------------------------------- */

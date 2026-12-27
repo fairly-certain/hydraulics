@@ -70,6 +70,11 @@ int32_t hyd_rec_write_packet(uint64_t handle, int32_t is_audio,
  * output file, and frees all FFmpeg resources. Returns 0 or HYD_IO_ERR_*. */
 int32_t hyd_rec_close(uint64_t handle);
 
+/* Returns 1 if libavformat/libavcodec/libavutil is currently dynamically loaded
+ * in this process by the container recorder/muxer, or 0 otherwise. Never
+ * triggers dlopen(). */
+int32_t hyd_rec_is_ffmpeg_loaded(void);
+
 /* Probes the runtime FFmpeg libavcodec license string via dlopen and copies the
  * NUL-terminated string into `out_buf`. Returns byte length excluding NUL
  * (> 0) when available, or 0 if unavailable or `out_cap` is too small. */
@@ -285,6 +290,13 @@ int32_t hyd_ipc_path_exists_nofollow(const char *path);
  * mode 0600) inside a verified non-symlink directory owned by geteuid().
  * Returns 0 on success, HYD_IO_ERR_EXISTS on EEXIST, or HYD_IO_ERR_*. */
 int32_t hyd_ipc_create_private_file_0600(const char *path);
+
+/* Atomically creates a new private regular file (`O_CREAT|O_EXCL|O_NOFOLLOW`,
+ * mode 0600 with explicit fchmod(0600)) for CLI/live recording staging.
+ * Works in user-owned and shared temp directories (e.g. /tmp) without
+ * following a trailing symlink or exposing 0644 under umask 022.
+ * Returns 0 on success, HYD_IO_ERR_EXISTS on EEXIST, or HYD_IO_ERR_*. */
+int32_t hyd_rec_create_private_file_0600(const char *path);
 
 /* Atomically publishes `src_path` to `dst_path` using linkat() + unlinkat()
  * without overwriting any existing file or symlink (no-clobber). Both parent

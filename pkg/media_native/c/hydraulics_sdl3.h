@@ -13,6 +13,10 @@ extern "C" {
  * SDL 3.2+), or 0 if SDL3 is unavailable. */
 int32_t hyd_sdl3_probe_version(void);
 
+/* Returns 1 if libSDL3 is currently dynamically loaded in this process by the
+ * SDL3 window backend, or 0 otherwise. Never triggers dlopen(). */
+int32_t hyd_sdl3_is_loaded(void);
+
 /* Initializes SDL_INIT_VIDEO | SDL_INIT_GAMEPAD (gamepad best-effort), creates
  * a resizable HiDPI window and renderer, enables text input, and writes
  * HYD_PRESENT_SDL3 to out_present_backend if non-NULL. Returns a non-zero

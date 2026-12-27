@@ -356,7 +356,7 @@ pub fn encode_and_write_snapshot(
     .Ok(written)
 }
 
-/// Snapshot of live session statistics shared between `stats` responses and push events.
+/// Snapshot of live session statistics shared between `stats` / `status` / `info` responses and push events.
 @derive(Eq, Show)
 pub struct IpcStats {
     pub serial: str
@@ -365,6 +365,7 @@ pub struct IpcStats {
     pub width: u32
     pub height: u32
     pub codec: str
+    pub backend: str
     pub fps: u64
     pub bitrate_bps: u32
     pub decode_p50_us: u64
@@ -373,7 +374,15 @@ pub struct IpcStats {
     pub dropped: u64
     pub suspended: bool
     pub recording: bool
+    pub recording_muxer: str
     pub audio: bool
+    pub ffmpeg_loaded: bool
+    pub video_ffmpeg_loaded: bool
+    pub audio_ffmpeg_loaded: bool
+    pub muxer_ffmpeg_loaded: bool
+    pub sdl3_loaded: bool
+    pub video_sdl3_loaded: bool
+    pub audio_sdl3_loaded: bool
 }
 
 /// Set-of-Mark box and label pill passed over local session IPC for fast overlay rendering.
@@ -864,7 +873,7 @@ priv fn parse_ipc_json_command(cmd: str) -> IpcCommand {
         }
         "ping" => .Ping { json_reply: true }
         "quit" => .Quit
-        "stats" => .Stats
+        "stats" | "status" | "info" => .Stats
         "snapshot" => {
             if !has_path || !is_valid_ipc_path(path) {
                 return .Invalid { json_reply: true, reason: "invalid or missing snapshot path" }
@@ -1074,6 +1083,7 @@ priv fn write_stats_fields(mut w: std.json.Writer, st: IpcStats) {
     w.field_u64("width", st.width.to_u64())
     w.field_u64("height", st.height.to_u64())
     w.field_str("codec", st.codec)
+    w.field_str("backend", st.backend)
     w.field_u64("fps", st.fps)
     w.field_u64("bitrate_bps", st.bitrate_bps.to_u64())
     w.field_u64("decode_p50_us", st.decode_p50_us)
@@ -1082,11 +1092,19 @@ priv fn write_stats_fields(mut w: std.json.Writer, st: IpcStats) {
     w.field_u64("dropped", st.dropped)
     w.field_bool("suspended", st.suspended)
     w.field_bool("recording", st.recording)
+    w.field_str("recording_muxer", st.recording_muxer)
     w.field_bool("audio", st.audio)
+    w.field_bool("ffmpeg_loaded", st.ffmpeg_loaded)
+    w.field_bool("video_ffmpeg_loaded", st.video_ffmpeg_loaded)
+    w.field_bool("audio_ffmpeg_loaded", st.audio_ffmpeg_loaded)
+    w.field_bool("muxer_ffmpeg_loaded", st.muxer_ffmpeg_loaded)
+    w.field_bool("sdl3_loaded", st.sdl3_loaded)
+    w.field_bool("video_sdl3_loaded", st.video_sdl3_loaded)
+    w.field_bool("audio_sdl3_loaded", st.audio_sdl3_loaded)
 }
 
 pub fn format_ipc_stats_json(st: IpcStats) -> str {
-    let w = std.json.Writer.with_capacity(320)
+    let w = std.json.Writer.with_capacity(512)
     w.begin_object()
     w.field_bool("ok", true)
     write_stats_fields(mut w, st)
@@ -1096,7 +1114,7 @@ pub fn format_ipc_stats_json(st: IpcStats) -> str {
 }
 
 pub fn format_ipc_event_stats_json(st: IpcStats) -> str {
-    let w = std.json.Writer.with_capacity(320)
+    let w = std.json.Writer.with_capacity(512)
     w.begin_object()
     w.field_str("event", "stats")
     write_stats_fields(mut w, st)

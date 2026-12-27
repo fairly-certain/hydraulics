@@ -761,6 +761,13 @@ static void destroy_ctx_resources(HydSdl3Ctx *ctx, bool quit_sdl) {
     free(ctx);
 }
 
+int32_t hyd_sdl3_is_loaded(void) {
+    pthread_mutex_lock(&g_sdl_mu);
+    int32_t loaded = (g_sdl.lib != NULL) ? 1 : 0;
+    pthread_mutex_unlock(&g_sdl_mu);
+    return loaded;
+}
+
 int32_t hyd_sdl3_probe_version(void) {
     pthread_mutex_lock(&g_sdl_mu);
     if (!ensure_sdl3_loaded_locked(false)) {

@@ -298,6 +298,7 @@ pub enum RenderFit {
 pub enum VideoBackend {
     Auto
     Vulkan
+    Metal
     Sdl3
 }
 

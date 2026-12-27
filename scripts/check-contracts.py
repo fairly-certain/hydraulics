@@ -519,8 +519,11 @@ def check_header_hygiene() -> list[str]:
         errors.append(f"header hygiene: missing C source(s): {', '.join(missing)}")
         return errors
 
-    # Explicitly forbid gitignored wayland-protocols/ includes across all C sources.
-    for c_file in sorted((ROOT / "pkg/media_native/c").glob("*.[ch]")):
+    # Explicitly forbid gitignored wayland-protocols/ includes across all C/ObjC sources.
+    for c_file in sorted(
+        list((ROOT / "pkg/media_native/c").glob("*.[ch]"))
+        + list((ROOT / "pkg/media_native/c").glob("*.m"))
+    ):
         txt = c_file.read_text(encoding="utf-8", errors="ignore")
         for lineno, line in enumerate(txt.splitlines(), 1):
             if re.search(r'^\s*#\s*include\s+[<"]wayland-protocols/', line):
@@ -575,6 +578,7 @@ def check_header_hygiene() -> list[str]:
                 *extra_inc,
                 "-fsyntax-only",
                 *sources,
+                "pkg/media_native/c/hydraulics_macos_metal_stub.c",
             ]
         else:
             compiler = shutil.which("clang") or shutil.which("cc")
@@ -603,6 +607,28 @@ def check_header_hygiene() -> list[str]:
             errors.append(f"header hygiene failed ({label}):\n{detail}")
         else:
             print(f"[check-contracts] C header hygiene OK ({label})")
+
+        if sys.platform == "darwin":
+            objc_src = "pkg/media_native/c/hydraulics_macos_metal.m"
+            if (ROOT / objc_src).is_file():
+                objc_cmd = [
+                    compiler,
+                    "-std=c11",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-Ipkg/media_native/c",
+                    "-fsyntax-only",
+                    objc_src,
+                ]
+                objc_proc = subprocess.run(objc_cmd, cwd=ROOT, capture_output=True, text=True)
+                if objc_proc.returncode != 0:
+                    detail = (objc_proc.stderr or objc_proc.stdout).strip()
+                    errors.append(f"macOS ObjC hygiene failed ({objc_src}):\n{detail}")
+                else:
+                    print(f"[check-contracts] macOS ObjC hygiene OK ({objc_src})")
+            else:
+                errors.append(f"macOS ObjC hygiene: missing {objc_src}")
 
         hyd1_c = "android/server/c/hyd_hyd1.c"
         if (ROOT / hyd1_c).is_file():

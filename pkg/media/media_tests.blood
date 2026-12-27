@@ -31,9 +31,11 @@ priv fn record_batch_zero_alloc(mut tracker: TelemetryTracker) {
 test "backend and pixel format enums support equality and display" {
     assert HwDecMode.VulkanVideo != HwDecMode.Software
     assert VideoBackend.VulkanWayland != VideoBackend.Sdl3Fallback
+    assert VideoBackend.MacOsMetal != VideoBackend.VulkanWayland
     assert AudioBackend.PipeWire != AudioBackend.Null
     assert PixelFormat.Nv12 != PixelFormat.VulkanExternal
     assert std.text.show(HwDecMode.VulkanVideo) == "HwDecMode.VulkanVideo"
+    assert std.text.show(VideoBackend.MacOsMetal) == "VideoBackend.MacOsMetal"
     assert std.text.show(VideoBackend.Headless) == "VideoBackend.Headless"
     assert std.text.show(AudioBackend.PipeWire) == "AudioBackend.PipeWire"
     assert std.text.show(PixelFormat.Rgba8) == "PixelFormat.Rgba8"
@@ -175,6 +177,63 @@ test "format_summary_json emits valid escaped JSON with every field" {
     assert c.field("total_p50_us")?.as_u64()? == 640
     assert c.field("total_p95_us")?.as_u64()? == 1290
     assert c.field("total_p99_us")?.as_u64()? == 1710
+}
+
+test "format_summary_json_with_ffmpeg emits ffmpeg_loaded boolean" {
+    let summary = TelemetrySummary {
+        frames: 60
+        dropped: 1
+        decode_p50_us: 300
+        decode_p95_us: 600
+        decode_p99_us: 900
+        present_p50_us: 150
+        present_p95_us: 350
+        total_p50_us: 450
+        total_p95_us: 950
+        total_p99_us: 1250
+    }
+    let json_false = format_summary_json_with_ffmpeg(summary, "macos-metal", 0, false)
+    let c_false = std.json.Cursor.new(std.bytes.of_str(json_false))
+    assert c_false.field("backend")?.as_str()? == "macos-metal"
+    assert c_false.field("frames")?.as_u64()? == 60
+    assert c_false.field("dropped")?.as_u64()? == 1
+    assert c_false.field("steady_allocs")?.as_u64()? == 0
+    assert c_false.field("decode_p50_us")?.as_u64()? == 300
+    assert c_false.field("decode_p95_us")?.as_u64()? == 600
+    assert c_false.field("decode_p99_us")?.as_u64()? == 900
+    assert c_false.field("present_p50_us")?.as_u64()? == 150
+    assert c_false.field("present_p95_us")?.as_u64()? == 350
+    assert c_false.field("total_p50_us")?.as_u64()? == 450
+    assert c_false.field("total_p95_us")?.as_u64()? == 950
+    assert c_false.field("total_p99_us")?.as_u64()? == 1250
+    assert !c_false.field("ffmpeg_loaded")?.as_bool()?
+
+    let json_true = format_summary_json_with_ffmpeg(summary, "sdl3", 2, true)
+    let c_true = std.json.Cursor.new(std.bytes.of_str(json_true))
+    assert c_true.field("backend")?.as_str()? == "sdl3"
+    assert c_true.field("steady_allocs")?.as_u64()? == 2
+    assert c_true.field("ffmpeg_loaded")?.as_bool()?
+
+    let deps = TelemetryDeps {
+        ffmpeg_loaded: true
+        video_ffmpeg_loaded: false
+        audio_ffmpeg_loaded: true
+        muxer_ffmpeg_loaded: false
+        sdl3_loaded: true
+        video_sdl3_loaded: false
+        audio_sdl3_loaded: true
+    }
+    let json_deps = format_summary_json_with_deps(summary, "macos-metal", 0, deps, "pure_blood_mp4")
+    let c_deps = std.json.Cursor.new(std.bytes.of_str(json_deps))
+    assert c_deps.field("backend")?.as_str()? == "macos-metal"
+    assert c_deps.field("ffmpeg_loaded")?.as_bool()?
+    assert !c_deps.field("video_ffmpeg_loaded")?.as_bool()?
+    assert c_deps.field("audio_ffmpeg_loaded")?.as_bool()?
+    assert !c_deps.field("muxer_ffmpeg_loaded")?.as_bool()?
+    assert c_deps.field("sdl3_loaded")?.as_bool()?
+    assert !c_deps.field("video_sdl3_loaded")?.as_bool()?
+    assert c_deps.field("audio_sdl3_loaded")?.as_bool()?
+    assert c_deps.field("recording_muxer")?.as_str()? == "pure_blood_mp4"
 }
 
 test "telemetry percentiles are monotonic across random sequences" (seed: u64) {

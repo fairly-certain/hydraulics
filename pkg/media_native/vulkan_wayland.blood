@@ -63,6 +63,8 @@ pub extern service VkWlSys {
 
     fn vdec_close(handle: u64) = "hyd_vdec_close"
 
+    fn vdec_is_ffmpeg_loaded() -> i32 = "hyd_vdec_is_ffmpeg_loaded"
+
     fn vdec_self_test_simd() -> i32 = "hyd_vdec_self_test_simd"
     fn vk_self_test_pipeline_cache(tmp_dir: std.ffi.CStr) -> i32 = "hyd_vk_self_test_pipeline_cache"
     fn wl_self_test_suspended() -> i32 = "hyd_wl_self_test_suspended"
@@ -158,6 +160,12 @@ pub fn probe_vk_caps() -> VkCaps needs { VkWlSys } fails { VkWlError } {
         fail .ProbeFailed
     }
     caps
+}
+
+/// Returns `true` if the native video decoder currently has FFmpeg dynamically loaded.
+/// Never triggers `dlopen`.
+pub fn is_vdec_ffmpeg_loaded() -> bool needs { VkWlSys } {
+    VkWlSys.vdec_is_ffmpeg_loaded() != 0
 }
 
 /// Owned handle to a native FFmpeg hardware/software video decoder.

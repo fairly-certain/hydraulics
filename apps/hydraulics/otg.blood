@@ -123,6 +123,78 @@ priv fn hid_mouse_button_bit(btn: hydraulics.core.HostMouseButton) -> u8 {
     }
 }
 
+priv linear enum OtgWindow {
+    None
+    Wayland(hydraulics.media.native.WaylandWindow)
+    Sdl3(hydraulics.media.native.Sdl3Window)
+}
+
+priv fn OtgWindow.close(move w: OtgWindow) needs {
+    hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.Sdl3Sys,
+} {
+    match move w {
+        .None => ()
+        .Wayland(win) => win.close()
+        .Sdl3(win) => win.close()
+    }
+}
+
+priv fn open_otg_window(
+    options: hydraulics.core.Options,
+    title: str,
+    win_w: u32,
+    win_h: u32,
+    mut poller: std.sys.Poller,
+) -> Result<(OtgWindow, i32), str> needs {
+    std.sys.Env,
+    std.sys.Poll,
+    std.sys.Fs,
+    std.sys.Stdio,
+    hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.Sdl3Sys,
+    hydraulics.media.native.IoSinkSys,
+} {
+    if std.os.target() is .Linux && !(options.video_backend is .Sdl3) {
+        match try hydraulics.media.native.WaylandWindow.open_with_options(title, win_w, win_h, options.window_borderless) {
+            .Ok(wl_win) => {
+                if !(options.display_orientation is .Orient0) {
+                    if (try wl_win.set_orientation(options.display_orientation.to_u8().to_u32())) is .Err(e) {
+                        std.sys.Stdio.eprintln("[hydraulics] warn: failed setting Wayland orientation: ${e}")
+                    }
+                }
+                if options.fullscreen {
+                    if (try wl_win.set_fullscreen(true)) is .Err(e) {
+                        std.sys.Stdio.eprintln("[hydraulics] warn: failed entering fullscreen: ${e}")
+                    }
+                }
+                let wl_fd = wl_win.fd()
+                let read_interest = std.sys.Interest.of(.Readable)
+                if wl_fd >= 0 {
+                    if (try std.sys.Poll.register(mut poller, wl_fd, std.sys.Token { raw: TOK_WAYLAND }, read_interest)) is .Err(e) {
+                        std.sys.Stdio.eprintln("[hydraulics] warn: failed registering Wayland fd: ${e}")
+                        return .Ok((.Wayland(move wl_win), -1))
+                    }
+                }
+                return .Ok((.Wayland(move wl_win), wl_fd))
+            }
+            .Err(e) => {
+                if options.video_backend is .Vulkan {
+                    return .Err("failed opening Vulkan/Wayland window (--video-backend=vulkan): ${e}")
+                }
+                std.sys.Stdio.eprintln("[hydraulics] warn: Wayland window open failed (${e}), falling back to SDL3")
+            }
+        }
+    }
+    let sdl_win = open_sdl3_window_with_icon(title, win_w, win_h, options.fullscreen, options.window_borderless)?
+    if !(options.display_orientation is .Orient0) {
+        if (try sdl_win.set_orientation(options.display_orientation.to_u8().to_u32())) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] warn: failed setting SDL3 orientation: ${e}")
+        }
+    }
+    .Ok((.Sdl3(move sdl_win), -1))
+}
+
 /// Runs pure AOA2 HID over direct USB (`--otg`), bypassing the ADB server entirely.
 pub fn run_otg(
     options: hydraulics.core.Options,
@@ -139,6 +211,10 @@ pub fn run_otg(
 } {
     if options.no_window {
         std.sys.Stdio.eprintln("[hydraulics] error: --otg requires an input window unless interactive")
+        return 2
+    }
+    if options.video_backend is .Metal {
+        std.sys.Stdio.eprintln("[hydraulics] error: OTG mode: --video-backend=metal is not supported; use --video-backend=auto or --video-backend=sdl3")
         return 2
     }
 
@@ -217,7 +293,7 @@ pub fn run_otg(
         .Some(t) => if !t.is_empty() { t.clone() } else { "hydraulics (OTG)" }
         .None => "hydraulics (OTG)"
     }
-    let window: ActiveWindow = .None
+    let window: OtgWindow = .None
     let wl_fd: i32 = -1
     defer {
         if wl_fd >= 0 {
@@ -225,9 +301,9 @@ pub fn run_otg(
         }
         window.close()
     }
-    match open_window_for_session(options, title, OTG_WIN_W, OTG_WIN_H, mut poller) {
+    match open_otg_window(options, title, OTG_WIN_W, OTG_WIN_H, mut poller) {
         .Ok((opened_win, opened_fd)) => {
-            ActiveWindow.close(std.mem.replace(mut window, move opened_win))
+            OtgWindow.close(std.mem.replace(mut window, move opened_win))
             wl_fd = opened_fd
         }
         .Err(msg) => {
@@ -243,13 +319,13 @@ pub fn run_otg(
                 if (try win.set_relative_pointer(true)) is .Err(e) {
                     std.sys.Stdio.eprintln("[hydraulics] warn: failed enabling Wayland relative pointer for --otg: ${e}")
                 }
-                ActiveWindow.close(std.mem.replace(mut window, .Wayland(move win)))
+                OtgWindow.close(std.mem.replace(mut window, .Wayland(move win)))
             }
             .Sdl3(win) => {
                 if (try win.set_relative_mouse(true)) is .Err(e) {
                     std.sys.Stdio.eprintln("[hydraulics] warn: failed enabling SDL3 relative mouse for --otg: ${e}")
                 }
-                ActiveWindow.close(std.mem.replace(mut window, .Sdl3(move win)))
+                OtgWindow.close(std.mem.replace(mut window, .Sdl3(move win)))
             }
             .None => ()
         }
@@ -301,7 +377,7 @@ pub fn run_otg(
                             0
                         }
                     }
-                    ActiveWindow.close(std.mem.replace(mut window, .Wayland(move win)))
+                    OtgWindow.close(std.mem.replace(mut window, .Wayland(move win)))
                     c
                 }
                 .Sdl3(win) => {
@@ -313,7 +389,7 @@ pub fn run_otg(
                             0
                         }
                     }
-                    ActiveWindow.close(std.mem.replace(mut window, .Sdl3(move win)))
+                    OtgWindow.close(std.mem.replace(mut window, .Sdl3(move win)))
                     c
                 }
             }

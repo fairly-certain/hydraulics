@@ -291,41 +291,27 @@ fail:
     return 0;
 }
 
+int32_t hyd_rec_is_ffmpeg_loaded(void) {
+    pthread_mutex_lock(&g_av.mu);
+    int32_t loaded = (g_av.lib_format != NULL || g_av.lib_codec != NULL || g_av.lib_util != NULL) ? 1 : 0;
+    pthread_mutex_unlock(&g_av.mu);
+    return loaded;
+}
+
 int32_t hyd_probe_ffmpeg_license(char *out_buf, uint32_t out_cap) {
     if (!out_buf || out_cap < 2u) {
         return 0;
     }
     out_buf[0] = '\0';
 
+    /* Never call dlopen() here: doctor and telemetry must not load FFmpeg as a
+     * side effect of probing its licence string. Only report the licence when
+     * libavcodec is already loaded in this process. */
     void *lib = NULL;
-    int owns_lib = 0;
     pthread_mutex_lock(&g_av.mu);
     lib = g_av.lib_codec;
     pthread_mutex_unlock(&g_av.mu);
 
-    if (!lib) {
-#if defined(__APPLE__)
-        static const char *const k_candidates[] = {
-            "libavcodec." AV_STRINGIFY(LIBAVCODEC_VERSION_MAJOR) ".dylib",
-            "/opt/homebrew/lib/libavcodec." AV_STRINGIFY(LIBAVCODEC_VERSION_MAJOR) ".dylib",
-            "/usr/local/lib/libavcodec." AV_STRINGIFY(LIBAVCODEC_VERSION_MAJOR) ".dylib",
-            "libavcodec.dylib",
-            "/opt/homebrew/lib/libavcodec.dylib",
-            "/usr/local/lib/libavcodec.dylib",
-            NULL,
-        };
-        lib = hyd_dlopen_av_checked(
-            k_candidates, "avcodec_version", LIBAVCODEC_VERSION_MAJOR);
-        if (lib != NULL) {
-            owns_lib = 1;
-        }
-#else
-        lib = dlopen("libavcodec.so." AV_STRINGIFY(LIBAVCODEC_VERSION_MAJOR), RTLD_LAZY | RTLD_LOCAL);
-        if (lib != NULL) {
-            owns_lib = 1;
-        }
-#endif
-    }
     if (!lib) {
         return 0;
     }
@@ -343,10 +329,6 @@ int32_t hyd_probe_ffmpeg_license(char *out_buf, uint32_t out_cap) {
                 result = (int32_t)len;
             }
         }
-    }
-
-    if (owns_lib) {
-        dlclose(lib);
     }
     return result;
 }
@@ -946,7 +928,10 @@ int32_t hyd_rec_close(uint64_t handle) {
     }
     if (rec->ctx) {
         if (rec->ctx->pb) {
-            g_av.avio_closep(&rec->ctx->pb);
+            int close_rc = g_av.avio_closep(&rec->ctx->pb);
+            if (close_rc < 0 && rc == 0) {
+                rc = HYD_IO_ERR_FAILED;
+            }
         }
         g_av.avformat_free_context(rec->ctx);
     }
@@ -2390,6 +2375,31 @@ int32_t hyd_ipc_create_private_file_0600(const char *path) {
         return HYD_IO_ERR_FAILED;
     }
     close(dir_fd);
+    return 0;
+}
+
+int32_t hyd_rec_create_private_file_0600(const char *path) {
+    if (!path || path[0] == '\0') {
+        return HYD_IO_ERR_INVALID_ARG;
+    }
+    size_t len = strlen(path);
+    if (len == 0u || path[len - 1u] == '/') {
+        return HYD_IO_ERR_FAILED;
+    }
+    int fd = open(path, O_CREAT | O_EXCL | O_NOFOLLOW | O_WRONLY | O_CLOEXEC, 0600);
+    int open_err = errno;
+    if (fd < 0) {
+        if (open_err == EEXIST) {
+            return HYD_IO_ERR_EXISTS;
+        }
+        return HYD_IO_ERR_FAILED;
+    }
+    int mode_rc = fchmod(fd, 0600);
+    close(fd);
+    if (mode_rc != 0) {
+        (void)unlink(path);
+        return HYD_IO_ERR_FAILED;
+    }
     return 0;
 }
 

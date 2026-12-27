@@ -26,12 +26,17 @@ const CLIPBOARD_MAX_BYTES_WITH_NUL: u32 = 262_131
 pub linear enum ActiveDecoder {
     None
     Open(hydraulics.media.native.VideoDecoder)
+    MacOsVt(hydraulics.media.native.MacOsVtDecoder)
 }
 
-pub fn ActiveDecoder.close(move d: ActiveDecoder) needs { hydraulics.media.native.VkWlSys } {
+pub fn ActiveDecoder.close(move d: ActiveDecoder) needs {
+    hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.MacOsMetalSys,
+} {
     match move d {
         .None => ()
         .Open(dec) => dec.close()
+        .MacOsVt(dec) => dec.close()
     }
 }
 
@@ -82,6 +87,7 @@ pub fn decode_and_write_v4l2(
     pts_us: u64,
 ) -> Result<(), str> needs {
     hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.MacOsMetalSys,
     hydraulics.media.native.IoSinkSys,
 } {
     match move std.mem.replace(mut dec_state, .None) {
@@ -95,6 +101,10 @@ pub fn decode_and_write_v4l2(
             ActiveDecoder.close(std.mem.replace(mut dec_state, .Open(move dec)))
             res
         }
+        .MacOsVt(dec) => {
+            ActiveDecoder.close(std.mem.replace(mut dec_state, .MacOsVt(move dec)))
+            .Err("V4L2 sink is unsupported with native macOS VideoToolbox decoder")
+        }
     }
 }
 
@@ -102,14 +112,51 @@ pub linear enum ActiveWindow {
     None
     Wayland(hydraulics.media.native.WaylandWindow)
     Sdl3(hydraulics.media.native.Sdl3Window)
+    MacOsMetal(hydraulics.media.native.MacOsMetalWindow)
 }
 
-pub fn ActiveWindow.close(move w: ActiveWindow) needs { hydraulics.media.native.VkWlSys, hydraulics.media.native.Sdl3Sys } {
+pub fn ActiveWindow.close(move w: ActiveWindow) needs {
+    hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.Sdl3Sys,
+    hydraulics.media.native.MacOsMetalSys,
+} {
     match move w {
         .None => ()
         .Wayland(win) => win.close()
         .Sdl3(win) => win.close()
+        .MacOsMetal(win) => win.close()
     }
+}
+
+priv fn is_polled_window(window: ActiveWindow) -> bool {
+    window is .Sdl3(_) || window is .MacOsMetal(_)
+}
+
+priv fn codec_supports_macos_vt(codec_id: u32) -> bool {
+    codec_id == hydraulics.proto.VIDEO_CODEC_H264
+        || codec_id == hydraulics.proto.VIDEO_CODEC_H265
+}
+
+priv fn should_use_macos_native(options: hydraulics.core.Options, codec_id: u32) -> bool {
+    if !(std.os.target() is .MacOs) {
+        return false
+    }
+    if options.v4l2_sink is .Some(_) {
+        return false
+    }
+    match options.video_backend {
+        .Sdl3 | .Vulkan => false
+        .Metal | .Auto => codec_supports_macos_vt(codec_id) && !(options.hwdec is .Disabled)
+    }
+}
+
+priv fn format_telemetry_backend(dec_tag: u32, pres_tag: u32) -> str {
+    if pres_tag == hydraulics.media.native.PRESENT_MACOS_METAL
+        && dec_tag == hydraulics.media.native.DEC_VIDEOTOOLBOX
+    {
+        return "Metal+VideoToolbox"
+    }
+    "${dec_backend_label(dec_tag)}+${present_backend_label(pres_tag)}"
 }
 
 pub fn hwdec_to_native(mode: hydraulics.core.HwdecMode) -> u32 {
@@ -138,6 +185,7 @@ priv fn present_backend_label(tag: u32) -> str {
         hydraulics.media.native.PRESENT_VULKAN_WAYLAND => "Vulkan-Wayland"
         hydraulics.media.native.PRESENT_WAYLAND_SHM => "Wayland-SHM"
         hydraulics.media.native.PRESENT_SDL3 => "SDL3"
+        hydraulics.media.native.PRESENT_MACOS_METAL => "Metal"
         hydraulics.media.native.PRESENT_HEADLESS => "Headless"
         _ => "Unknown"
     }
@@ -590,6 +638,7 @@ priv fn read_host_clipboard(window: ActiveWindow) -> Option<str> needs {
     std.sys.Stdio,
     hydraulics.media.native.VkWlSys,
     hydraulics.media.native.Sdl3Sys,
+    hydraulics.media.native.MacOsMetalSys,
 } {
     match window {
         .None => .None
@@ -629,6 +678,47 @@ priv fn read_host_clipboard(window: ActiveWindow) -> Option<str> needs {
             }
             .Some(text)
         }
+        .MacOsMetal(win) => {
+            let text = win.get_clipboard(CLIPBOARD_MAX_BYTES_WITH_NUL) catch {
+                hydraulics.media.native.MacOsMetalError.Unavailable => {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: macOS clipboard unavailable")
+                    return .None
+                }
+                hydraulics.media.native.MacOsMetalError.InvalidArg => {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: macOS clipboard invalid arg")
+                    return .None
+                }
+                hydraulics.media.native.MacOsMetalError.InvalidHandle => {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: macOS clipboard invalid handle")
+                    return .None
+                }
+                hydraulics.media.native.MacOsMetalError.InteriorNul => {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: macOS clipboard interior NUL")
+                    return .None
+                }
+                hydraulics.media.native.MacOsMetalError.DecodeFailed => {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: macOS clipboard decode error")
+                    return .None
+                }
+                hydraulics.media.native.MacOsMetalError.SessionInitFailed => {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: macOS clipboard session init error")
+                    return .None
+                }
+                hydraulics.media.native.MacOsMetalError.WrongThread => {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: macOS clipboard wrong thread")
+                    return .None
+                }
+                hydraulics.media.native.MacOsMetalError.Failed { code } => {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: macOS clipboard failed (code=$code)")
+                    return .None
+                }
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: macOS clipboard contains invalid UTF-8")
+                    return .None
+                }
+            }
+            .Some(text)
+        }
     }
 }
 
@@ -636,6 +726,7 @@ priv fn write_host_clipboard(window: ActiveWindow, text: str) -> bool needs {
     std.sys.Stdio,
     hydraulics.media.native.VkWlSys,
     hydraulics.media.native.Sdl3Sys,
+    hydraulics.media.native.MacOsMetalSys,
 } {
     match window {
         .None => false
@@ -653,6 +744,13 @@ priv fn write_host_clipboard(window: ActiveWindow, text: str) -> bool needs {
                 false
             }
         }
+        .MacOsMetal(win) => match try win.set_clipboard(text) {
+            .Ok(()) => true
+            .Err(e) => {
+                std.sys.Stdio.eprintln("[hydraulics] warn: failed writing macOS clipboard: ${e}")
+                false
+            }
+        }
     }
 }
 
@@ -662,6 +760,7 @@ priv fn set_window_orientation(
 ) -> Result<(), str> needs {
     hydraulics.media.native.VkWlSys,
     hydraulics.media.native.Sdl3Sys,
+    hydraulics.media.native.MacOsMetalSys,
 } {
     let raw = orient.to_u8().to_u32()
     match window {
@@ -674,6 +773,10 @@ priv fn set_window_orientation(
             .Ok(()) => .Ok(())
             .Err(e) => .Err("sdl3 set_orientation failed: ${e}")
         }
+        .MacOsMetal(win) => match try win.set_orientation(raw) {
+            .Ok(()) => .Ok(())
+            .Err(e) => .Err("macos metal set_orientation failed: ${e}")
+        }
     }
 }
 
@@ -681,6 +784,7 @@ priv fn pop_window_drop_path(window: ActiveWindow) -> Option<str> needs {
     std.sys.Stdio,
     hydraulics.media.native.VkWlSys,
     hydraulics.media.native.Sdl3Sys,
+    hydraulics.media.native.MacOsMetalSys,
 } {
     match window {
         .None => .None
@@ -695,6 +799,13 @@ priv fn pop_window_drop_path(window: ActiveWindow) -> Option<str> needs {
             .Ok(opt) => opt
             .Err(e) => {
                 std.sys.Stdio.eprintln("[hydraulics] warn: sdl3 pop_drop_path failed: ${e}")
+                .None
+            }
+        }
+        .MacOsMetal(win) => match try win.pop_drop_path() {
+            .Ok(opt) => opt
+            .Err(e) => {
+                std.sys.Stdio.eprintln("[hydraulics] warn: macos metal pop_drop_path failed: ${e}")
                 .None
             }
         }
@@ -1280,7 +1391,7 @@ priv fn handle_recorder_error(
     mut exit_code: u8,
     mut stop_loop: bool,
     msg: str,
-) -> bool needs { std.sys.Stdio, hydraulics.media.native.IoSinkSys } {
+) -> bool needs { std.sys.Fs, std.sys.Stdio, hydraulics.media.native.IoSinkSys } {
     if recorder_is_ipc {
         std.sys.Stdio.eprintln("[hydraulics] warn: IPC recording stopped after error: $msg")
         LiveRecorder.close_quiet(std.mem.replace(mut recorder, LiveRecorder.disabled()))
@@ -1301,6 +1412,7 @@ priv fn build_ipc_stats(
     width: u32,
     height: u32,
     codec: str,
+    backend: str,
     mut fps_counter: hydraulics.client.FpsCounter,
     now_ns: u64,
     bitrate_bps: u32,
@@ -1308,14 +1420,21 @@ priv fn build_ipc_stats(
     dropped_total: u64,
     suspended: bool,
     recording: bool,
+    recording_muxer: str,
     audio: bool,
-) -> IpcStats {
+) -> IpcStats needs {
+    hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.IoSinkSys,
+    hydraulics.media.native.AudioSys,
+    hydraulics.media.native.Sdl3Sys,
+} {
     let _ = fps_counter.advance(now_ns)
     let summary = telemetry.summarize()
     let fps_val: u64 = match fps_counter.last_sample() {
         .Some(s) => s.rendered_per_second
         .None => fps_counter.rendered()
     }
+    let loader = hydraulics.media.native.query_loader_flags()
     IpcStats {
         serial: serial.clone()
         peer: session_peer.clone()
@@ -1323,6 +1442,7 @@ priv fn build_ipc_stats(
         width
         height
         codec: codec.clone()
+        backend: backend.clone()
         fps: fps_val
         bitrate_bps
         decode_p50_us: summary.decode_p50_us
@@ -1331,7 +1451,15 @@ priv fn build_ipc_stats(
         dropped: if dropped_total > summary.dropped { dropped_total } else { summary.dropped }
         suspended
         recording
+        recording_muxer: recording_muxer.clone()
         audio
+        ffmpeg_loaded: loader.ffmpeg_loaded
+        video_ffmpeg_loaded: loader.video_ffmpeg_loaded
+        audio_ffmpeg_loaded: loader.audio_ffmpeg_loaded
+        muxer_ffmpeg_loaded: loader.muxer_ffmpeg_loaded
+        sdl3_loaded: loader.sdl3_loaded
+        video_sdl3_loaded: loader.video_sdl3_loaded
+        audio_sdl3_loaded: loader.audio_sdl3_loaded
     }
 }
 
@@ -1718,73 +1846,105 @@ pub fn dump_ring_to_file(
     } else {
         0
     }
-    let rec = hydraulics.media.native.Recorder.open(
-        tmp_path,
-        fmt,
-        vcodec,
-        ring.video_width(),
-        ring.video_height(),
-        acodec,
-    ) catch {
-        e => {
-            remove_ring_tmp_quiet(tmp_path)
-            return format_ipc_err_code_json("io_error", false, "failed opening muxer: ${e.message()}")
-        }
-    }
-    let mux_err: Option<str> = .None
-    let vext = ring.video_extradata()
-    if !vext.is_empty() {
-        if (try rec.set_video_config(vext)) is .Err(e) {
-            mux_err = .Some("failed setting video config: ${e.message()}")
-        }
-    }
-    if mux_err is .None && acodec != 0 {
-        let aext = ring.audio_extradata()
-        if !aext.is_empty() {
-            if (try rec.set_audio_config(aext)) is .Err(e) {
-                mux_err = .Some("failed setting audio config: ${e.message()}")
-            }
-        }
-    }
-    if mux_err is .None {
-        if (try rec.set_pts_origin(first_vpts.to_i64())) is .Err(e) {
-            mux_err = .Some("failed setting pts origin: ${e.message()}")
-        }
-    }
     let packets_written: u64 = 0
-    if mux_err is .None {
-        for i in 0..slot_count {
-            let .Some(slot) = ring.slot_at(i) else { continue }
-            if slot.is_audio && slot.pts_us < first_vpts {
-                continue
+    if !is_mkv && hydraulics.core.mp4_supports_streams(vcodec, acodec) {
+        let mp4_buf = std.bytes.Bytes.with_capacity(ring.byte_count().saturating_add(65_536))
+        packets_written = hydraulics.core.mux_ring_to_mp4(ring, mut mp4_buf) catch {
+            e => {
+                remove_ring_tmp_quiet(tmp_path)
+                return format_ipc_err_code_json("io_error", false, "failed muxing MP4 ring: ${e.message()}")
             }
-            if slot.is_audio && acodec == 0 {
-                continue
-            }
-            let payload = ring.packet_bytes(slot)
-            if payload.is_empty() {
-                continue
-            }
-            let kind = if slot.is_audio {
-                hydraulics.media.native.PacketKind.Audio
-            } else {
-                hydraulics.media.native.PacketKind.Video { keyframe: slot.is_keyframe }
-            }
-            if (try rec.write_packet(kind, payload, slot.pts_us.to_i64())) is .Err(e) {
-                mux_err = .Some("failed writing packet: ${e.message()}")
-                break
-            }
-            packets_written += 1
         }
-    }
-    let close_res = try hydraulics.media.native.Recorder.close(move rec)
-    if mux_err is .Some(msg) {
-        remove_ring_tmp_quiet(tmp_path)
-        return format_ipc_err_code_json("io_error", false, msg)
-    }
-    if close_res is .Err(e) {
-        remove_ring_tmp_quiet(tmp_path)
-        return format_ipc_err_code_json("io_error", false, "failed finalizing muxer: ${e.message()}")
+        let fd = std.sys.Fs.open(tmp_path, .WriteOnlyNoFollow) catch {
+            e => {
+                remove_ring_tmp_quiet(tmp_path)
+                return format_ipc_err_code_json("io_error", false, "failed opening temp ring file: ${e}")
+            }
+        }
+        let write_err: Option<str> = match try std.sys.Fs.write_all(fd, mp4_buf.view_of()) {
+            .Ok(()) => .None
+            .Err(e) => .Some("failed writing MP4 ring file: ${e}")
+        }
+        let close_res = try std.sys.Fs.close(move fd)
+        if write_err is .Some(msg) {
+            remove_ring_tmp_quiet(tmp_path)
+            return format_ipc_err_code_json("io_error", false, msg)
+        }
+        if close_res is .Err(e) {
+            remove_ring_tmp_quiet(tmp_path)
+            return format_ipc_err_code_json("io_error", false, "failed closing MP4 ring file: ${e}")
+        }
+    } else {
+        if !is_mkv {
+            std.sys.Stdio.eprintln("[hydraulics] warn: ring export '$path' falls back to FFmpeg libavformat (unsupported MP4 stream combination video=${codec_label(vcodec)} audio=${codec_label(acodec)})")
+        }
+        let rec = hydraulics.media.native.Recorder.open(
+            tmp_path,
+            fmt,
+            vcodec,
+            ring.video_width(),
+            ring.video_height(),
+            acodec,
+        ) catch {
+            e => {
+                remove_ring_tmp_quiet(tmp_path)
+                return format_ipc_err_code_json("io_error", false, "failed opening muxer: ${e.message()}")
+            }
+        }
+        let mux_err: Option<str> = .None
+        let vext = ring.video_extradata()
+        if !vext.is_empty() {
+            if (try rec.set_video_config(vext)) is .Err(e) {
+                mux_err = .Some("failed setting video config: ${e.message()}")
+            }
+        }
+        if mux_err is .None && acodec != 0 {
+            let aext = ring.audio_extradata()
+            if !aext.is_empty() {
+                if (try rec.set_audio_config(aext)) is .Err(e) {
+                    mux_err = .Some("failed setting audio config: ${e.message()}")
+                }
+            }
+        }
+        if mux_err is .None {
+            if (try rec.set_pts_origin(first_vpts.to_i64())) is .Err(e) {
+                mux_err = .Some("failed setting pts origin: ${e.message()}")
+            }
+        }
+        if mux_err is .None {
+            for i in 0..slot_count {
+                let .Some(slot) = ring.slot_at(i) else { continue }
+                if slot.is_audio && slot.pts_us < first_vpts {
+                    continue
+                }
+                if slot.is_audio && acodec == 0 {
+                    continue
+                }
+                let payload = ring.packet_bytes(slot)
+                if payload.is_empty() {
+                    continue
+                }
+                let kind = if slot.is_audio {
+                    hydraulics.media.native.PacketKind.Audio
+                } else {
+                    hydraulics.media.native.PacketKind.Video { keyframe: slot.is_keyframe }
+                }
+                if (try rec.write_packet(kind, payload, slot.pts_us.to_i64())) is .Err(e) {
+                    mux_err = .Some("failed writing packet: ${e.message()}")
+                    break
+                }
+                packets_written += 1
+            }
+        }
+        let close_res = try hydraulics.media.native.Recorder.close(move rec)
+        if mux_err is .Some(msg) {
+            remove_ring_tmp_quiet(tmp_path)
+            return format_ipc_err_code_json("io_error", false, msg)
+        }
+        if close_res is .Err(e) {
+            remove_ring_tmp_quiet(tmp_path)
+            return format_ipc_err_code_json("io_error", false, "failed finalizing muxer: ${e.message()}")
+        }
     }
     if (try hydraulics.media.native.ipc_chmod_0600(tmp_path)) is .Err(e) {
         remove_ring_tmp_quiet(tmp_path)
@@ -1842,6 +2002,7 @@ priv fn dispatch_ipc_v2_command(
     mut decoder: ActiveDecoder,
     device_title: str,
     has_decoded_frame: bool,
+    active_dec_tag: u32,
     mut active_pres_tag: u32,
     session_w: u32,
     session_h: u32,
@@ -1882,6 +2043,8 @@ priv fn dispatch_ipc_v2_command(
     std.sys.Stdio,
     hydraulics.media.native.VkWlSys,
     hydraulics.media.native.Sdl3Sys,
+    hydraulics.media.native.MacOsMetalSys,
+    hydraulics.media.native.AudioSys,
     hydraulics.media.native.IoSinkSys,
 } {
     let should_pump_wl = false
@@ -1932,6 +2095,7 @@ priv fn dispatch_ipc_v2_command(
                 session_w,
                 session_h,
                 codec_name,
+                format_telemetry_backend(active_dec_tag, active_pres_tag),
                 mut fps_counter,
                 std.sys.Clock.now(),
                 current_bitrate_bps,
@@ -1939,6 +2103,7 @@ priv fn dispatch_ipc_v2_command(
                 dropped_total,
                 window_is_suspended(window),
                 recorder.is_enabled(),
+                recorder.muxer_name(),
                 audio_available && audio_pipe.is_enabled() && !audio_muted,
             )
             ipc_reply_str(mut ipc_server, mut poller, format_ipc_stats_json(st))
@@ -1953,6 +2118,11 @@ priv fn dispatch_ipc_v2_command(
                     .Open(dec) => {
                         let res = dec.snapshot_rgba()
                         ActiveDecoder.close(std.mem.replace(mut decoder, .Open(move dec)))
+                        res
+                    }
+                    .MacOsVt(dec) => {
+                        let res = dec.snapshot_rgba()
+                        ActiveDecoder.close(std.mem.replace(mut decoder, .MacOsVt(move dec)))
                         res
                     }
                 }
@@ -2334,7 +2504,7 @@ priv fn dispatch_ipc_v2_command(
                 rec_opts.record_filename = .Some(path.clone())
                 rec_opts.record_format = .Auto
                 rec_opts.no_audio = !audio_available || acodec_id == 0
-                match LiveRecorder.from_options(rec_opts) {
+                match LiveRecorder.from_options_no_clobber(rec_opts) {
                     .Ok(new_rec) => {
                         let prime_err: Option<str> = .None
                         if new_rec.on_video_codec(vcodec_id) is .Err(m) {
@@ -2435,11 +2605,13 @@ priv fn dispatch_ipc_v2_command(
 priv fn window_is_suspended(window: ActiveWindow) -> bool needs {
     hydraulics.media.native.VkWlSys,
     hydraulics.media.native.Sdl3Sys,
+    hydraulics.media.native.MacOsMetalSys,
 } {
     match window {
         .None => false
         .Wayland(win) => win.is_suspended()
         .Sdl3(win) => win.is_suspended()
+        .MacOsMetal(win) => win.is_suspended()
     }
 }
 
@@ -2502,6 +2674,7 @@ priv fn apply_input_actions(
     std.sys.Stdio,
     hydraulics.media.native.VkWlSys,
     hydraulics.media.native.Sdl3Sys,
+    hydraulics.media.native.MacOsMetalSys,
 } {
     for action in move actions {
         match move action {
@@ -2546,6 +2719,10 @@ priv fn apply_input_actions(
                         .Err(e) => .Err("${e}")
                     }
                     .Sdl3(win) => match try win.set_fullscreen(target) {
+                        .Ok(()) => .Ok(())
+                        .Err(e) => .Err("${e}")
+                    }
+                    .MacOsMetal(win) => match try win.set_fullscreen(target) {
                         .Ok(()) => .Ok(())
                         .Err(e) => .Err("${e}")
                     }
@@ -2696,6 +2873,7 @@ priv fn pump_window_events(
     std.sys.Stdio,
     hydraulics.media.native.VkWlSys,
     hydraulics.media.native.Sdl3Sys,
+    hydraulics.media.native.MacOsMetalSys,
 } {
     let is_wayland = window is .Wayland(_)
     let needs_represent = false
@@ -2715,6 +2893,14 @@ priv fn pump_window_events(
                 .Ok(n) => n
                 .Err(e) => {
                     std.sys.Stdio.eprintln("[hydraulics] warn: sdl3 poll_events failed: ${e}")
+                    stop_loop = true
+                    return had_input
+                }
+            }
+            .MacOsMetal(win) => match try win.poll_events(mut ev_buf.items.slice_mut(0, INPUT_EVENT_BATCH)) {
+                .Ok(n) => n
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: macos metal poll_events failed: ${e}")
                     stop_loop = true
                     return had_input
                 }
@@ -3557,6 +3743,320 @@ priv fn PreparedWayland.close(move p: PreparedWayland) needs { hydraulics.media.
     }
 }
 
+priv linear enum PreparedMacOsMetal {
+    None
+    Ready(hydraulics.media.native.MacOsMetalWindow)
+}
+
+priv fn PreparedMacOsMetal.close(move p: PreparedMacOsMetal) needs { hydraulics.media.native.MacOsMetalSys } {
+    match move p {
+        .None => ()
+        .Ready(w) => w.close()
+    }
+}
+
+priv fn open_macos_metal_window_with_icon(
+    options: hydraulics.core.Options,
+    title: str,
+    win_w: u32,
+    win_h: u32,
+) -> Result<(ActiveWindow, i32), str> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    hydraulics.media.native.MacOsMetalSys,
+    hydraulics.media.native.IoSinkSys,
+} {
+    let win = hydraulics.media.native.MacOsMetalWindow.open_with_borderless(title, win_w, win_h, options.window_borderless) catch {
+        e => return .Err("failed opening macOS Metal window: ${e}")
+    }
+    if try_load_hydraulics_icon() is .Some(icon) {
+        if (try win.set_icon_rgba(icon.rgba, icon.width, icon.height)) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] warn: failed setting macOS window icon: ${e}")
+        }
+    }
+    if !(options.display_orientation is .Orient0) {
+        if (try win.set_orientation(options.display_orientation.to_u8().to_u32())) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] warn: failed setting macOS Metal orientation: ${e}")
+        }
+    }
+    if options.fullscreen {
+        if (try win.set_fullscreen(true)) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] warn: failed entering fullscreen: ${e}")
+        }
+    }
+    .Ok((.MacOsMetal(move win), -1))
+}
+
+priv fn finalize_prepared_macos_metal(
+    options: hydraulics.core.Options,
+    move metal_win: hydraulics.media.native.MacOsMetalWindow,
+    title: str,
+    win_w: u32,
+    win_h: u32,
+) -> Result<(ActiveWindow, i32), str> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    hydraulics.media.native.MacOsMetalSys,
+    hydraulics.media.native.IoSinkSys,
+} {
+    if try_load_hydraulics_icon() is .Some(icon) {
+        if (try metal_win.set_icon_rgba(icon.rgba, icon.width, icon.height)) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] warn: failed setting macOS window icon: ${e}")
+        }
+    }
+    match try metal_win.map(title, win_w, win_h) {
+        .Ok(()) => {
+            if !(options.display_orientation is .Orient0) {
+                if (try metal_win.set_orientation(options.display_orientation.to_u8().to_u32())) is .Err(e) {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: failed setting macOS Metal orientation: ${e}")
+                }
+            }
+            if options.fullscreen {
+                if (try metal_win.set_fullscreen(true)) is .Err(e) {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: failed entering fullscreen: ${e}")
+                }
+            }
+            return .Ok((.MacOsMetal(move metal_win), -1))
+        }
+        .Err(e) => {
+            metal_win.close()
+            std.sys.Stdio.eprintln("[hydraulics] warn: macOS Metal window map failed (${e}), reopening")
+        }
+    }
+    open_macos_metal_window_with_icon(options, title, win_w, win_h)
+}
+
+priv fn open_mirror_decoder(
+    options: hydraulics.core.Options,
+    vcodec: u32,
+    req_hwdec: u32,
+) -> Result<(ActiveDecoder, u32), str> needs {
+    std.sys.Stdio,
+    hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.MacOsMetalSys,
+} {
+    if should_use_macos_native(options, vcodec) {
+        if hydraulics.media.native.probe_macos_metal() {
+            match try hydraulics.media.native.MacOsVtDecoder.open(vcodec) {
+                .Ok(vt_dec) => {
+                    let tag = vt_dec.active_backend()
+                    return .Ok((.MacOsVt(move vt_dec), tag))
+                }
+                .Err(e) => {
+                    if options.video_backend is .Metal {
+                        return .Err("failed opening native macOS VideoToolbox decoder (--video-backend=metal) for ${codec_label(vcodec)}: ${e}")
+                    }
+                    std.sys.Stdio.eprintln("[hydraulics] warn: native VideoToolbox decoder open failed (${e}), falling back to SDL3/FFmpeg")
+                }
+            }
+        } else if options.video_backend is .Metal {
+            return .Err("native macOS Metal backend unavailable (--video-backend=metal)")
+        }
+    } else if options.video_backend is .Metal {
+        if !(std.os.target() is .MacOs) {
+            return .Err("--video-backend=metal is only supported on macOS")
+        }
+        if options.hwdec is .Disabled {
+            return .Err("--video-backend=metal requires VideoToolbox hardware decoding (incompatible with --hwdec=disabled)")
+        }
+        return .Err("--video-backend=metal only supports H.264 and H.265 codecs (got ${codec_label(vcodec)})")
+    }
+    let dec = hydraulics.media.native.VideoDecoder.open(vcodec, req_hwdec) catch {
+        e => return .Err("failed opening video decoder for ${codec_label(vcodec)}: ${e}"),
+    }
+    let tag = dec.active_backend()
+    .Ok((.Open(move dec), tag))
+}
+
+/// Action taken when macOS VideoToolbox session initialisation fails.
+@derive(Copy, Eq, Show)
+pub enum MetalVtFailureAction {
+    FallbackToSdl3
+    FailClosed
+    WarnAndContinue
+}
+
+/// Decides how to react to a VideoToolbox session initialisation failure:
+/// - Explicit `--video-backend=metal`: always fail closed immediately.
+/// - Automatic selection (`--video-backend=auto`) before the first presented frame:
+///   tear down Metal and seamlessly fall back to SDL3 + FFmpeg.
+/// - After the first frame has already been presented: warn and keep running.
+pub fn decide_metal_vt_init_failure(
+    requested: hydraulics.core.VideoBackend,
+    first_frame_emitted: bool,
+) -> MetalVtFailureAction {
+    if requested is .Metal {
+        .FailClosed
+    } else if requested is .Auto && !first_frame_emitted {
+        .FallbackToSdl3
+    } else {
+        .WarnAndContinue
+    }
+}
+
+/// Result of `decode_and_present_frame`, distinguishing real committed presentations,
+/// skipped Metal drawables (`nextDrawable == nil`), and VideoToolbox session-init failures.
+@derive(Eq, Show)
+priv enum DecodePresentOutcome {
+    Presented { width: u32, height: u32, dec_tag: u32, pres_tag: u32 }
+    NoFrame
+    SkippedDrawable
+    VtSessionInitFailed(str)
+    Error(str)
+}
+
+priv fn warm_macos_vt_config(
+    mut dec_state: ActiveDecoder,
+    extradata: [u8],
+) -> Result<(), str> needs {
+    std.sys.Stdio,
+    hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.MacOsMetalSys,
+} {
+    if extradata.is_empty() {
+        return .Ok(())
+    }
+    match move std.mem.replace(mut dec_state, .None) {
+        .None => .Ok(())
+        .Open(dec) => {
+            ActiveDecoder.close(std.mem.replace(mut dec_state, .Open(move dec)))
+            .Ok(())
+        }
+        .MacOsVt(dec) => {
+            let res: Result<(), str> = match try dec.decode_packet(extradata, 0, true) {
+                .Ok(_) => .Ok(())
+                .Err(hydraulics.media.native.MacOsMetalError.SessionInitFailed) => {
+                    .Err("VideoToolbox session initialisation failed on video config")
+                }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: VideoToolbox config warm failed: ${e}")
+                    .Ok(())
+                }
+            }
+            ActiveDecoder.close(std.mem.replace(mut dec_state, .MacOsVt(move dec)))
+            res
+        }
+    }
+}
+
+/// Tears down the native macOS Metal decoder and window, opens the SDL3 + FFmpeg fallback,
+/// and replays any cached video config packet so streaming continues seamlessly.
+priv fn fallback_metal_to_sdl3(
+    options: hydraulics.core.Options,
+    mut decoder: ActiveDecoder,
+    mut window: ActiveWindow,
+    mut prepared_metal: PreparedMacOsMetal,
+    mut active_dec_tag: u32,
+    mut active_pres_tag: u32,
+    vcodec: u32,
+    req_hwdec: u32,
+    device_title: str,
+    win_w: u32,
+    win_h: u32,
+    session_ready: bool,
+    cached_video_cfg: [u8],
+    reason: str,
+) -> Result<(), str> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.Sdl3Sys,
+    hydraulics.media.native.MacOsMetalSys,
+    hydraulics.media.native.IoSinkSys,
+} {
+    std.sys.Stdio.eprintln("[hydraulics] warn: $reason; falling back from macOS Metal to SDL3/FFmpeg")
+    ActiveDecoder.close(std.mem.replace(mut decoder, .None))
+    PreparedMacOsMetal.close(std.mem.replace(mut prepared_metal, .None))
+    ActiveWindow.close(std.mem.replace(mut window, .None))
+
+    let dec = hydraulics.media.native.VideoDecoder.open(vcodec, req_hwdec) catch {
+        e => return .Err("failed opening fallback SDL3/FFmpeg video decoder for ${codec_label(vcodec)}: ${e}"),
+    }
+    if !cached_video_cfg.is_empty() {
+        if (try dec.decode_packet(cached_video_cfg, 0, true)) is .Err(e) {
+            std.sys.Stdio.eprintln("[hydraulics] warn: fallback decoder config replay failed: ${e}")
+        }
+    }
+    active_dec_tag = dec.active_backend()
+    ActiveDecoder.close(std.mem.replace(mut decoder, .Open(move dec)))
+
+    if session_ready && win_w > 0 && win_h > 0 {
+        let sdl_win = open_sdl3_window_with_icon(
+            device_title,
+            win_w,
+            win_h,
+            options.fullscreen,
+            options.window_borderless,
+        )?
+        if !(options.display_orientation is .Orient0) {
+            if (try sdl_win.set_orientation(options.display_orientation.to_u8().to_u32())) is .Err(e) {
+                std.sys.Stdio.eprintln("[hydraulics] warn: failed setting SDL3 orientation: ${e}")
+            }
+        }
+        active_pres_tag = sdl_win.present_backend()
+        ActiveWindow.close(std.mem.replace(mut window, .Sdl3(move sdl_win)))
+        write_line("INFO: Renderer: ${present_backend_label(active_pres_tag)} (fallback)")
+    }
+    .Ok(())
+}
+
+priv fn open_mirror_window_for_session(
+    options: hydraulics.core.Options,
+    mut prepared_wl: PreparedWayland,
+    mut prepared_sdl3: PreparedSdl3,
+    mut prepared_metal: PreparedMacOsMetal,
+    mut decoder: ActiveDecoder,
+    mut active_dec_tag: u32,
+    vcodec: u32,
+    req_hwdec: u32,
+    title: str,
+    win_w: u32,
+    win_h: u32,
+    mut poller: std.sys.Poller,
+) -> Result<(ActiveWindow, i32), str> needs {
+    std.sys.Env,
+    std.sys.Poll,
+    std.sys.Fs,
+    std.sys.Stdio,
+    hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.Sdl3Sys,
+    hydraulics.media.native.MacOsMetalSys,
+    hydraulics.media.native.IoSinkSys,
+} {
+    if decoder is .MacOsVt(_) {
+        let metal_res: Result<(ActiveWindow, i32), str> = match move std.mem.replace(mut prepared_metal, .None) {
+            .Ready(m_win) => finalize_prepared_macos_metal(options, move m_win, title, win_w, win_h)
+            .None => open_macos_metal_window_with_icon(options, title, win_w, win_h)
+        }
+        match move metal_res {
+            .Ok(pair) => return .Ok(move pair)
+            .Err(msg) => {
+                if options.video_backend is .Metal {
+                    return .Err(msg)
+                }
+                std.sys.Stdio.eprintln("[hydraulics] warn: $msg; falling back to SDL3/FFmpeg")
+                let dec = hydraulics.media.native.VideoDecoder.open(vcodec, req_hwdec) catch {
+                    e => return .Err("failed opening fallback video decoder for ${codec_label(vcodec)}: ${e}"),
+                }
+                active_dec_tag = dec.active_backend()
+                ActiveDecoder.close(std.mem.replace(mut decoder, .Open(move dec)))
+            }
+        }
+    } else {
+        PreparedMacOsMetal.close(std.mem.replace(mut prepared_metal, .None))
+    }
+    match move std.mem.replace(mut prepared_wl, .None) {
+        .Ready(wl_win) => finalize_prepared_wayland(options, move wl_win, title, win_w, win_h, mut poller)
+        .None => match move std.mem.replace(mut prepared_sdl3, .None) {
+            .Ready(sdl_win) => finalize_prepared_sdl3(options, move sdl_win, title, win_w, win_h)
+            .None => open_window_for_session(options, title, win_w, win_h, mut poller)
+        }
+    }
+}
+
 priv linear enum PreparedSdl3 {
     None
     Ready(hydraulics.media.native.Sdl3Window)
@@ -3720,6 +4220,7 @@ priv fn window_backend_tag(window: ActiveWindow) -> u32 {
         .None => hydraulics.media.native.PRESENT_NONE
         .Wayland(win) => win.present_backend()
         .Sdl3(win) => win.present_backend()
+        .MacOsMetal(win) => win.present_backend()
     }
 }
 
@@ -3727,6 +4228,7 @@ pub fn reset_active_decoder(
     mut dec_state: ActiveDecoder,
 ) -> Result<u32, str> needs {
     hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.MacOsMetalSys,
 } {
     match move std.mem.replace(mut dec_state, .None) {
         .None => .Ok(hydraulics.media.native.DEC_NONE)
@@ -3738,6 +4240,14 @@ pub fn reset_active_decoder(
             ActiveDecoder.close(std.mem.replace(mut dec_state, .Open(move dec)))
             r
         }
+        .MacOsVt(dec) => {
+            let r = match try dec.reset() {
+                .Ok(()) => .Ok(dec.active_backend())
+                .Err(e) => .Err("VideoToolbox decoder reset failed: ${e}")
+            }
+            ActiveDecoder.close(std.mem.replace(mut dec_state, .MacOsVt(move dec)))
+            r
+        }
     }
 }
 
@@ -3747,6 +4257,7 @@ priv fn present_last_frame(
 ) -> Result<u32, str> needs {
     hydraulics.media.native.VkWlSys,
     hydraulics.media.native.Sdl3Sys,
+    hydraulics.media.native.MacOsMetalSys,
 } {
     match move std.mem.replace(mut dec_state, .None) {
         .None => .Ok(window_backend_tag(window))
@@ -3769,8 +4280,36 @@ priv fn present_last_frame(
                     ActiveWindow.close(std.mem.replace(mut window, .Sdl3(move win)))
                     r
                 }
+                .MacOsMetal(win) => {
+                    ActiveWindow.close(std.mem.replace(mut window, .MacOsMetal(move win)))
+                    .Err("mismatched VideoDecoder with macOS Metal window")
+                }
             }
             ActiveDecoder.close(std.mem.replace(mut dec_state, .Open(move dec)))
+            res
+        }
+        .MacOsVt(dec) => {
+            let res: Result<u32, str> = match move std.mem.replace(mut window, .None) {
+                .None => .Ok(hydraulics.media.native.PRESENT_NONE)
+                .MacOsMetal(win) => {
+                    let r = match try win.present_vt_frame(dec) {
+                        .Ok(.Some(m)) => .Ok(if m.present_backend != hydraulics.media.native.PRESENT_NONE { m.present_backend } else { win.present_backend() })
+                        .Ok(.None) => .Ok(win.present_backend())
+                        .Err(e) => .Err("macos metal re-present failed: ${e}")
+                    }
+                    ActiveWindow.close(std.mem.replace(mut window, .MacOsMetal(move win)))
+                    r
+                }
+                .Wayland(win) => {
+                    ActiveWindow.close(std.mem.replace(mut window, .Wayland(move win)))
+                    .Err("mismatched VideoToolbox decoder with Wayland window")
+                }
+                .Sdl3(win) => {
+                    ActiveWindow.close(std.mem.replace(mut window, .Sdl3(move win)))
+                    .Err("mismatched VideoToolbox decoder with SDL3 window")
+                }
+            }
+            ActiveDecoder.close(std.mem.replace(mut dec_state, .MacOsVt(move dec)))
             res
         }
     }
@@ -3789,11 +4328,12 @@ priv fn decode_and_present_with_decoder(
     t_pkt_ready_ns: u64,
     mut telemetry: hydraulics.media.TelemetryTracker,
     mut dropped_total: u64,
-) -> Result<Option<(u32, u32, u32, u32)>, str> needs {
+) -> DecodePresentOutcome needs {
     std.sys.Clock,
     std.sys.Stdio,
     hydraulics.media.native.VkWlSys,
     hydraulics.media.native.Sdl3Sys,
+    hydraulics.media.native.MacOsMetalSys,
     hydraulics.media.native.IoSinkSys,
 } {
     let t_dec_start = std.sys.Clock.now()
@@ -3801,11 +4341,11 @@ priv fn decode_and_present_with_decoder(
         e => {
             telemetry.record_drop()
             dropped_total += 1
-            return .Err("decode_packet failed: ${e}")
+            return .Error("decode_packet failed: ${e}")
         }
     }
     let .Some(dec_metrics) = dec_opt else {
-        return .Ok(.None)
+        return .NoFrame
     }
     has_decoded_frame = true
     if !(v4l2_state is .None) {
@@ -3818,7 +4358,7 @@ priv fn decode_and_present_with_decoder(
         active_dec_tag = dec_tag
     }
     if display_paused {
-        return .Ok(.None)
+        return .NoFrame
     }
     let pres_res: Result<Option<hydraulics.media.native.FrameMetrics>, str> = match move std.mem.replace(mut window, .None) {
         .None => {
@@ -3850,11 +4390,17 @@ priv fn decode_and_present_with_decoder(
             ActiveWindow.close(std.mem.replace(mut window, .Sdl3(move win)))
             r
         }
+        .MacOsMetal(win) => {
+            ActiveWindow.close(std.mem.replace(mut window, .MacOsMetal(move win)))
+            telemetry.record_drop()
+            dropped_total += 1
+            .Err("mismatched VideoDecoder with macOS Metal window")
+        }
     }
     let pres_metrics = match move pres_res {
         .Ok(.Some(m)) => m
-        .Ok(.None) => return .Ok(.None)
-        .Err(msg) => return .Err(msg.clone()),
+        .Ok(.None) => return .NoFrame
+        .Err(msg) => return .Error(msg.clone()),
     }
     let t_after_present = std.sys.Clock.now()
     let recv_to_decode_us = if t_dec_start > t_pkt_ready_ns {
@@ -3882,7 +4428,123 @@ priv fn decode_and_present_with_decoder(
     } else {
         window_backend_tag(window)
     }
-    .Ok(.Some((out_w, out_h, dec_tag, pres_tag)))
+    .Presented { width: out_w, height: out_h, dec_tag, pres_tag }
+}
+
+priv fn decode_and_present_with_macos_vt(
+    mut dec: hydraulics.media.native.MacOsVtDecoder,
+    mut window: ActiveWindow,
+    payload: [u8],
+    pts_us: u64,
+    is_config: bool,
+    display_paused: bool,
+    mut has_decoded_frame: bool,
+    mut active_dec_tag: u32,
+    t_pkt_ready_ns: u64,
+    mut telemetry: hydraulics.media.TelemetryTracker,
+    mut dropped_total: u64,
+) -> DecodePresentOutcome needs {
+    std.sys.Clock,
+    hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.Sdl3Sys,
+    hydraulics.media.native.MacOsMetalSys,
+} {
+    let t_dec_start = std.sys.Clock.now()
+    let dec_opt = dec.decode_packet(payload, pts_us.to_i64(), is_config) catch {
+        hydraulics.media.native.MacOsMetalError.SessionInitFailed => {
+            telemetry.record_drop()
+            dropped_total += 1
+            return .VtSessionInitFailed("VideoToolbox session initialisation failed")
+        }
+        e => {
+            telemetry.record_drop()
+            dropped_total += 1
+            return .Error("VideoToolbox decode_packet failed: ${e}")
+        }
+    }
+    let .Some(dec_metrics) = dec_opt else {
+        return .NoFrame
+    }
+    has_decoded_frame = true
+    let dec_tag = if dec_metrics.dec_backend != hydraulics.media.native.DEC_NONE {
+        dec_metrics.dec_backend
+    } else {
+        hydraulics.media.native.DEC_VIDEOTOOLBOX
+    }
+    active_dec_tag = dec_tag
+    if display_paused {
+        return .NoFrame
+    }
+    let skipped = false
+    let pres_res: Result<Option<hydraulics.media.native.FrameMetrics>, str> = match move std.mem.replace(mut window, .None) {
+        .None => {
+            telemetry.record_drop()
+            dropped_total += 1
+            .Ok(.None)
+        }
+        .MacOsMetal(win) => {
+            let r = match try win.present_vt_frame(dec) {
+                .Ok(.Some(m)) => .Ok(.Some(m))
+                .Ok(.None) => {
+                    skipped = true
+                    telemetry.record_drop()
+                    dropped_total += 1
+                    .Ok(.None)
+                }
+                .Err(e) => {
+                    telemetry.record_drop()
+                    dropped_total += 1
+                    .Err("macos metal present failed: ${e}")
+                }
+            }
+            ActiveWindow.close(std.mem.replace(mut window, .MacOsMetal(move win)))
+            r
+        }
+        .Wayland(win) => {
+            ActiveWindow.close(std.mem.replace(mut window, .Wayland(move win)))
+            telemetry.record_drop()
+            dropped_total += 1
+            .Err("mismatched VideoToolbox decoder with Wayland window")
+        }
+        .Sdl3(win) => {
+            ActiveWindow.close(std.mem.replace(mut window, .Sdl3(move win)))
+            telemetry.record_drop()
+            dropped_total += 1
+            .Err("mismatched VideoToolbox decoder with SDL3 window")
+        }
+    }
+    let pres_metrics = match move pres_res {
+        .Ok(.Some(m)) => m
+        .Ok(.None) => return if skipped { .SkippedDrawable } else { .NoFrame }
+        .Err(msg) => return .Error(msg.clone()),
+    }
+    let t_after_present = std.sys.Clock.now()
+    let recv_to_decode_us = if t_dec_start > t_pkt_ready_ns {
+        (t_dec_start - t_pkt_ready_ns) / 1_000
+    } else {
+        0
+    }
+    let wall_total_us = if t_after_present > t_pkt_ready_ns {
+        (t_after_present - t_pkt_ready_ns) / 1_000
+    } else {
+        0
+    }
+    let sum_us = dec_metrics.decode_us.saturating_add(pres_metrics.upload_present_us)
+    let total_host_us = std.num.max(wall_total_us, sum_us)
+    telemetry.record(hydraulics.media.TelemetrySample {
+        recv_to_decode_us
+        decode_us: dec_metrics.decode_us
+        present_us: pres_metrics.upload_present_us
+        total_host_us
+    })
+    let out_w = if pres_metrics.width > 0 { pres_metrics.width } else { dec_metrics.width }
+    let out_h = if pres_metrics.height > 0 { pres_metrics.height } else { dec_metrics.height }
+    let pres_tag = if pres_metrics.present_backend != hydraulics.media.native.PRESENT_NONE {
+        pres_metrics.present_backend
+    } else {
+        window_backend_tag(window)
+    }
+    .Presented { width: out_w, height: out_h, dec_tag, pres_tag }
 }
 
 priv fn decode_and_present_frame(
@@ -3898,15 +4560,16 @@ priv fn decode_and_present_frame(
     t_pkt_ready_ns: u64,
     mut telemetry: hydraulics.media.TelemetryTracker,
     mut dropped_total: u64,
-) -> Result<Option<(u32, u32, u32, u32)>, str> needs {
+) -> DecodePresentOutcome needs {
     std.sys.Clock,
     std.sys.Stdio,
     hydraulics.media.native.VkWlSys,
     hydraulics.media.native.Sdl3Sys,
+    hydraulics.media.native.MacOsMetalSys,
     hydraulics.media.native.IoSinkSys,
 } {
     match move std.mem.replace(mut dec_state, .None) {
-        .None => .Ok(.None)
+        .None => .NoFrame
         .Open(dec) => {
             let res = decode_and_present_with_decoder(
                 mut dec,
@@ -3923,6 +4586,23 @@ priv fn decode_and_present_frame(
                 mut dropped_total,
             )
             ActiveDecoder.close(std.mem.replace(mut dec_state, .Open(move dec)))
+            res
+        }
+        .MacOsVt(dec) => {
+            let res = decode_and_present_with_macos_vt(
+                mut dec,
+                mut window,
+                payload,
+                pts_us,
+                is_config,
+                display_paused,
+                mut has_decoded_frame,
+                mut active_dec_tag,
+                t_pkt_ready_ns,
+                mut telemetry,
+                mut dropped_total,
+            )
+            ActiveDecoder.close(std.mem.replace(mut dec_state, .MacOsVt(move dec)))
             res
         }
     }
@@ -3945,6 +4625,7 @@ priv fn raise_active_window(
     std.sys.Stdio,
     hydraulics.media.native.VkWlSys,
     hydraulics.media.native.Sdl3Sys,
+    hydraulics.media.native.MacOsMetalSys,
 } {
     match window {
         .Sdl3(win) => {
@@ -3952,6 +4633,16 @@ priv fn raise_active_window(
                 .Ok(()) => .Activated
                 .Err(e) => {
                     std.sys.Stdio.eprintln("[hydraulics] warn: sdl3 raise failed: ${e}")
+                    .Failed
+                }
+            }
+            (win.present_backend(), outcome)
+        }
+        .MacOsMetal(win) => {
+            let outcome: FocusOutcome = match try win.raise() {
+                .Ok(()) => .Activated
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("[hydraulics] warn: macos metal raise failed: ${e}")
                     .Failed
                 }
             }
@@ -4025,6 +4716,7 @@ pub fn run_mirror(
     std.sys.Stdio,
     hydraulics.media.native.VkWlSys,
     hydraulics.media.native.Sdl3Sys,
+    hydraulics.media.native.MacOsMetalSys,
     hydraulics.media.native.AudioSys,
     hydraulics.media.native.IoSinkSys,
     hydraulics.media.native.UsbSys,
@@ -4037,6 +4729,17 @@ pub fn run_mirror(
     }
     if !options.peer.is_empty() && options.direct_usb {
         return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, "--peer and --direct-usb cannot be used together", 2)
+    }
+    if options.video_backend is .Metal {
+        if !(std.os.target() is .MacOs) {
+            return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, "--video-backend=metal is only supported on macOS", 2)
+        }
+        if options.hwdec is .Disabled {
+            return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, "--video-backend=metal requires VideoToolbox hardware decoding (incompatible with --hwdec=disabled)", 2)
+        }
+        if !codec_supports_macos_vt(video_codec_id(options.video_codec)) {
+            return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, "--video-backend=metal only supports H.264 and H.265 codecs", 2)
+        }
     }
 
     if options.direct_usb && options.peer.is_empty() {
@@ -4104,6 +4807,7 @@ priv fn run_mirror_on(
     std.sys.Stdio,
     hydraulics.media.native.VkWlSys,
     hydraulics.media.native.Sdl3Sys,
+    hydraulics.media.native.MacOsMetalSys,
     hydraulics.media.native.AudioSys,
     hydraulics.media.native.IoSinkSys,
 } {
@@ -4205,6 +4909,9 @@ priv fn run_mirror_on(
     let prepared_sdl3: PreparedSdl3 = .None
     defer prepared_sdl3.close()
 
+    let prepared_metal: PreparedMacOsMetal = .None
+    defer prepared_metal.close()
+
     let prewarmed_dec: ActiveDecoder = .None
     defer prewarmed_dec.close()
     let prewarmed_vcodec: u32 = 0
@@ -4264,25 +4971,49 @@ priv fn run_mirror_on(
                     }
                 }
             }
-            // Pre-warm Wayland/libdecor/Vulkan (or SDL3) AND VideoDecoder on the main thread
-            // in parallel with JAR read/SHA-256, daemon attach/launch, and HYD1 handshake.
-            if std.os.target() is .Linux && !(options.video_backend is .Sdl3) {
-                if (try hydraulics.media.native.WaylandWindow.prepare(options.window_borderless)) is .Ok(wl_win) {
-                    PreparedWayland.close(std.mem.replace(mut prepared_wl, .Ready(move wl_win)))
-                }
-            } else if !options.no_window && !options.no_playback && !options.no_video_playback {
+            // Pre-warm Wayland/libdecor/Vulkan, native macOS Metal+VideoToolbox, or SDL3+VideoDecoder
+            // on the main thread in parallel with JAR read/SHA-256, daemon attach/launch, and HYD1 handshake.
+            let prewarmed_macos_native = false
+            if should_use_macos_native(options, requested_vcodec)
+                && !options.no_window
+                && !options.no_playback
+                && !options.no_video_playback
+                && hydraulics.media.native.probe_macos_metal()
+            {
                 let (pre_w, pre_h): (u32, u32) = match cached_geom_opt {
                     .Some(g) => compute_initial_window_size(options, g.width, g.height)
                     .None => (0, 0)
                 }
-                if (try hydraulics.media.native.Sdl3Window.prepare_sized(pre_w, pre_h, options.window_borderless)) is .Ok(sdl_win) {
-                    PreparedSdl3.close(std.mem.replace(mut prepared_sdl3, .Ready(move sdl_win)))
+                if (try hydraulics.media.native.MacOsMetalWindow.prepare_sized(pre_w, pre_h, options.window_borderless)) is .Ok(m_win) {
+                    if (try hydraulics.media.native.MacOsVtDecoder.open(requested_vcodec)) is .Ok(vt_dec) {
+                        prewarmed_vcodec = requested_vcodec
+                        prewarmed_macos_native = true
+                        PreparedMacOsMetal.close(std.mem.replace(mut prepared_metal, .Ready(move m_win)))
+                        ActiveDecoder.close(std.mem.replace(mut prewarmed_dec, .MacOsVt(move vt_dec)))
+                    } else {
+                        m_win.close()
+                    }
                 }
             }
-            if !options.no_video && !options.no_playback && !options.no_video_playback {
-                if (try hydraulics.media.native.VideoDecoder.open(requested_vcodec, req_hwdec)) is .Ok(pre_dec) {
-                    prewarmed_vcodec = requested_vcodec
-                    ActiveDecoder.close(std.mem.replace(mut prewarmed_dec, .Open(move pre_dec)))
+            if !prewarmed_macos_native && !(options.video_backend is .Metal) {
+                if std.os.target() is .Linux && !(options.video_backend is .Sdl3) {
+                    if (try hydraulics.media.native.WaylandWindow.prepare(options.window_borderless)) is .Ok(wl_win) {
+                        PreparedWayland.close(std.mem.replace(mut prepared_wl, .Ready(move wl_win)))
+                    }
+                } else if !options.no_window && !options.no_playback && !options.no_video_playback {
+                    let (pre_w, pre_h): (u32, u32) = match cached_geom_opt {
+                        .Some(g) => compute_initial_window_size(options, g.width, g.height)
+                        .None => (0, 0)
+                    }
+                    if (try hydraulics.media.native.Sdl3Window.prepare_sized(pre_w, pre_h, options.window_borderless)) is .Ok(sdl_win) {
+                        PreparedSdl3.close(std.mem.replace(mut prepared_sdl3, .Ready(move sdl_win)))
+                    }
+                }
+                if !options.no_video && !options.no_playback && !options.no_video_playback {
+                    if (try hydraulics.media.native.VideoDecoder.open(requested_vcodec, req_hwdec)) is .Ok(pre_dec) {
+                        prewarmed_vcodec = requested_vcodec
+                        ActiveDecoder.close(std.mem.replace(mut prewarmed_dec, .Open(move pre_dec)))
+                    }
                 }
             }
             if conn_waker_opt is .Some(_) {
@@ -4336,6 +5067,7 @@ priv fn run_mirror_on(
                     let moved_rec = std.mem.replace(mut recorder, LiveRecorder.disabled())
                     let moved_wl = std.mem.replace(mut prepared_wl, .None)
                     let moved_sdl3 = std.mem.replace(mut prepared_sdl3, .None)
+                    let moved_metal = std.mem.replace(mut prepared_metal, .None)
                     let moved_dec = std.mem.replace(mut prewarmed_dec, .None)
                     if move std.mem.replace(mut conn_waker_opt, .None) is .Some(w) {
                         std.sys.Waker.release(move w)
@@ -4355,6 +5087,7 @@ priv fn run_mirror_on(
                         sig_watcher_opt,
                         move moved_wl,
                         move moved_sdl3,
+                        move moved_metal,
                         move moved_dec,
                         prewarmed_vcodec,
                     )
@@ -4470,6 +5203,11 @@ priv fn run_mirror_on(
             preopened_codec_id = prewarmed_vcodec
             ActiveDecoder.close(std.mem.replace(mut decoder, .Open(move pre_dec)))
         }
+        .MacOsVt(pre_dec) => {
+            active_dec_tag = pre_dec.active_backend()
+            preopened_codec_id = prewarmed_vcodec
+            ActiveDecoder.close(std.mem.replace(mut decoder, .MacOsVt(move pre_dec)))
+        }
         .None => ()
     }
     let expected_cid = requested_vcodec
@@ -4564,16 +5302,35 @@ priv fn run_mirror_on(
                 }
             }
             if !repaired {
-                // Pre-open VideoDecoder and Wayland/libdecor/Vulkan on main thread in parallel
+                // Pre-open decoder and window backend on main thread in parallel
                 // with reverse setup, shell launch, Android ART boot, and ADB socket connection.
-                if decoder is .None {
+                if decoder is .None && prepared_wl is .None && prepared_sdl3 is .None && prepared_metal is .None {
+                    if should_use_macos_native(options, expected_cid)
+                        && !options.no_window
+                        && !options.no_playback
+                        && !options.no_video_playback
+                        && hydraulics.media.native.probe_macos_metal()
+                    {
+                        if (try hydraulics.media.native.MacOsMetalWindow.prepare(options.window_borderless)) is .Ok(m_win) {
+                            if (try hydraulics.media.native.MacOsVtDecoder.open(expected_cid)) is .Ok(vt_dec) {
+                                active_dec_tag = vt_dec.active_backend()
+                                preopened_codec_id = expected_cid
+                                PreparedMacOsMetal.close(std.mem.replace(mut prepared_metal, .Ready(move m_win)))
+                                ActiveDecoder.close(std.mem.replace(mut decoder, .MacOsVt(move vt_dec)))
+                            } else {
+                                m_win.close()
+                            }
+                        }
+                    }
+                }
+                if decoder is .None && !(options.video_backend is .Metal) {
                     if (try hydraulics.media.native.VideoDecoder.open(expected_cid, req_hwdec)) is .Ok(pre_dec) {
                         active_dec_tag = pre_dec.active_backend()
                         preopened_codec_id = expected_cid
                         ActiveDecoder.close(std.mem.replace(mut decoder, .Open(move pre_dec)))
                     }
                 }
-                if prepared_wl is .None && prepared_sdl3 is .None {
+                if prepared_wl is .None && prepared_sdl3 is .None && prepared_metal is .None && !(options.video_backend is .Metal) {
                     if std.os.target() is .Linux && !(options.video_backend is .Sdl3) {
                         if (try hydraulics.media.native.WaylandWindow.prepare(options.window_borderless)) is .Ok(wl_win) {
                             PreparedWayland.close(std.mem.replace(mut prepared_wl, .Ready(move wl_win)))
@@ -4920,7 +5677,7 @@ priv fn run_mirror_on(
             exit_code = 1
             break
         }
-        let is_sdl_active = window is .Sdl3(_)
+        let is_sdl_active = is_polled_window(window)
         let sdl_suspended = if is_sdl_active {
             display_paused || window_is_suspended(window)
         } else {
@@ -5115,16 +5872,18 @@ priv fn run_mirror_on(
                                 preopened_codec_id = 0
                             } else {
                                 preopened_codec_id = 0
-                                let dec = hydraulics.media.native.VideoDecoder.open(cid, req_hwdec) catch {
-                                    e => {
-                                        std.sys.Stdio.eprintln("[hydraulics] error: failed opening video decoder for ${codec_label(cid)}: ${e}")
+                                match open_mirror_decoder(options, cid, req_hwdec) {
+                                    .Ok((dec, dtag)) => {
+                                        active_dec_tag = dtag
+                                        ActiveDecoder.close(std.mem.replace(mut decoder, move dec))
+                                    }
+                                    .Err(msg) => {
+                                        std.sys.Stdio.eprintln("[hydraulics] error: $msg")
                                         exit_code = 1
                                         stop_loop = true
                                         break
                                     }
                                 }
-                                active_dec_tag = dec.active_backend()
-                                ActiveDecoder.close(std.mem.replace(mut decoder, .Open(move dec)))
                             }
                             has_decoded_frame = false
                             if ring_state.enabled {
@@ -5156,13 +5915,20 @@ priv fn run_mirror_on(
                                 let (init_w, init_h) = compute_initial_window_size(options, width, height)
                                 win_w = init_w
                                 win_h = init_h
-                                let opened_res: Result<(ActiveWindow, i32), str> = match move std.mem.replace(mut prepared_wl, .None) {
-                                    .Ready(wl_win) => finalize_prepared_wayland(options, move wl_win, device_title, win_w, win_h, mut poller)
-                                    .None => match move std.mem.replace(mut prepared_sdl3, .None) {
-                                        .Ready(sdl_win) => finalize_prepared_sdl3(options, move sdl_win, device_title, win_w, win_h)
-                                        .None => open_window_for_session(options, device_title, win_w, win_h, mut poller)
-                                    }
-                                }
+                                let opened_res = open_mirror_window_for_session(
+                                    options,
+                                    mut prepared_wl,
+                                    mut prepared_sdl3,
+                                    mut prepared_metal,
+                                    mut decoder,
+                                    mut active_dec_tag,
+                                    vcodec_id,
+                                    req_hwdec,
+                                    device_title,
+                                    win_w,
+                                    win_h,
+                                    mut poller,
+                                )
                                 match opened_res {
                                     .Ok((opened_win, opened_fd)) => {
                                         active_pres_tag = window_backend_tag(opened_win)
@@ -5287,6 +6053,42 @@ priv fn run_mirror_on(
                                         break
                                     }
                                 }
+                                if warm_macos_vt_config(mut decoder, video_stream.payload.view_of()) is .Err(msg) {
+                                    match decide_metal_vt_init_failure(options.video_backend, first_frame_emitted) {
+                                        .FailClosed => {
+                                            std.sys.Stdio.eprintln("[hydraulics] error: $msg (--video-backend=metal)")
+                                            exit_code = 1
+                                            stop_loop = true
+                                            break
+                                        }
+                                        .FallbackToSdl3 => {
+                                            if fallback_metal_to_sdl3(
+                                                options,
+                                                mut decoder,
+                                                mut window,
+                                                mut prepared_metal,
+                                                mut active_dec_tag,
+                                                mut active_pres_tag,
+                                                vcodec_id,
+                                                req_hwdec,
+                                                device_title,
+                                                win_w,
+                                                win_h,
+                                                session_ready,
+                                                last_video_cfg.view_of(),
+                                                msg,
+                                            ) is .Err(fb_msg) {
+                                                std.sys.Stdio.eprintln("[hydraulics] error: $fb_msg")
+                                                exit_code = 1
+                                                stop_loop = true
+                                                break
+                                            }
+                                        }
+                                        .WarnAndContinue => {
+                                            std.sys.Stdio.eprintln("[hydraulics] warn: $msg")
+                                        }
+                                    }
+                                }
                                 continue
                             }
                             if !config {
@@ -5307,7 +6109,7 @@ priv fn run_mirror_on(
                                     }
                                 }
                             }
-                            match decode_and_present_frame(
+                            let outcome = decode_and_present_frame(
                                 mut decoder,
                                 mut window,
                                 mut v4l2_sink,
@@ -5320,8 +6122,62 @@ priv fn run_mirror_on(
                                 t_pkt_ready,
                                 mut telemetry,
                                 mut v1_dropped_total,
-                            ) {
-                                .Ok(.Some((fw, fh, dec_tag, pres_tag))) => {
+                            )
+                            let final_outcome: DecodePresentOutcome = match outcome {
+                                .VtSessionInitFailed(msg) => {
+                                    match decide_metal_vt_init_failure(options.video_backend, first_frame_emitted) {
+                                        .FailClosed => {
+                                            std.sys.Stdio.eprintln("[hydraulics] error: $msg (--video-backend=metal)")
+                                            exit_code = 1
+                                            stop_loop = true
+                                            break
+                                        }
+                                        .FallbackToSdl3 => {
+                                            match fallback_metal_to_sdl3(
+                                                options,
+                                                mut decoder,
+                                                mut window,
+                                                mut prepared_metal,
+                                                mut active_dec_tag,
+                                                mut active_pres_tag,
+                                                vcodec_id,
+                                                req_hwdec,
+                                                device_title,
+                                                win_w,
+                                                win_h,
+                                                session_ready,
+                                                last_video_cfg.view_of(),
+                                                msg,
+                                            ) {
+                                                .Ok(()) => decode_and_present_frame(
+                                                    mut decoder,
+                                                    mut window,
+                                                    mut v4l2_sink,
+                                                    video_stream.payload.view_of(),
+                                                    pts_us,
+                                                    config,
+                                                    display_paused,
+                                                    mut has_decoded_frame,
+                                                    mut active_dec_tag,
+                                                    t_pkt_ready,
+                                                    mut telemetry,
+                                                    mut v1_dropped_total,
+                                                )
+                                                .Err(fb_msg) => {
+                                                    std.sys.Stdio.eprintln("[hydraulics] error: $fb_msg")
+                                                    exit_code = 1
+                                                    stop_loop = true
+                                                    break
+                                                }
+                                            }
+                                        }
+                                        .WarnAndContinue => .Error(msg),
+                                    }
+                                }
+                                other => other,
+                            }
+                            match final_outcome {
+                                .Presented { width: fw, height: fh, dec_tag, pres_tag } => {
                                     got_video_this_iter = true
                                     active_dec_tag = dec_tag
                                     active_pres_tag = pres_tag
@@ -5349,8 +6205,8 @@ priv fn run_mirror_on(
                                         }
                                     }
                                 }
-                                .Ok(.None) => ()
-                                .Err(msg) => {
+                                .NoFrame | .SkippedDrawable => ()
+                                .Error(msg) | .VtSessionInitFailed(msg) => {
                                     std.sys.Stdio.eprintln("[hydraulics] warn: $msg")
                                 }
                             }
@@ -5408,7 +6264,7 @@ priv fn run_mirror_on(
         if !stop_loop && !(window is .None) {
             let should_pump_window = if window is .Wayland(_) {
                 wayland_ready || window_opened_this_iter || video_backlog_pending
-            } else if window is .Sdl3(_) {
+            } else if is_polled_window(window) {
                 window_opened_this_iter
                     || video_backlog_pending
                     || (!options.no_control && !sdl_suspended && got_video_this_iter)
@@ -5448,7 +6304,7 @@ priv fn run_mirror_on(
                     mut exit_code,
                     mut stop_loop,
                 )
-                if window is .Sdl3(_) {
+                if is_polled_window(window) {
                     sdl_pumped_this_iter = true
                     let post_ns = std.sys.Clock.now()
                     let post_suspended = display_paused || window_is_suspended(window)
@@ -5504,6 +6360,7 @@ priv fn run_mirror_on(
                     mut decoder,
                     device_title,
                     has_decoded_frame,
+                    active_dec_tag,
                     mut active_pres_tag,
                     session_w,
                     session_h,
@@ -5536,7 +6393,7 @@ priv fn run_mirror_on(
                     mut exit_code,
                     mut stop_loop,
                 )
-                if pump_wl && !(window is .Sdl3(_) && sdl_pumped_this_iter) {
+                if pump_wl && !(is_polled_window(window) && sdl_pumped_this_iter) {
                     let got_input = pump_window_events(
                         mut window,
                         mut decoder,
@@ -5568,7 +6425,7 @@ priv fn run_mirror_on(
                         mut exit_code,
                         mut stop_loop,
                     )
-                    if window is .Sdl3(_) {
+                    if is_polled_window(window) {
                         let post_ns = std.sys.Clock.now()
                         let post_suspended = display_paused || window_is_suspended(window)
                         next_sdl_poll_ns = next_sdl_poll_deadline(
@@ -5607,6 +6464,7 @@ priv fn run_mirror_on(
                     session_w,
                     session_h,
                     if vcodec_id != 0 { codec_label(vcodec_id) } else { codec_label(video_codec_id(options.video_codec)) },
+                    format_telemetry_backend(active_dec_tag, active_pres_tag),
                     mut fps_counter,
                     stat_now,
                     current_bitrate_bps,
@@ -5614,6 +6472,7 @@ priv fn run_mirror_on(
                     v1_dropped_total,
                     window_is_suspended(window),
                     recorder.is_enabled(),
+                    recorder.muxer_name(),
                     audio_open && !options.no_audio && audio_pipe.is_enabled() && !audio_muted,
                 )
                 let ev_json = format_ipc_event_stats_json(st)
@@ -5781,6 +6640,7 @@ priv fn run_mirror_on(
             std.sys.Stdio.eprintln("[hydraulics] warn: failed powering off device on close: ${e}")
         }
     }
+    let rec_muxer_label = recorder.muxer_name()
     if recorder.finish(clean_ok) is .Err(msg) {
         if recorder_is_ipc {
             std.sys.Stdio.eprintln("[hydraulics] warn: IPC recording finalize failed: $msg")
@@ -5793,8 +6653,24 @@ priv fn run_mirror_on(
     let summary = telemetry.summarize()
     let steady_unmeasured = !steady_armed && summary.frames > 0
     if options.telemetry {
-        let backend_name = "${dec_backend_label(active_dec_tag)}+${present_backend_label(active_pres_tag)}"
-        let raw_json = hydraulics.media.format_summary_json(summary, backend_name, steady_allocs)
+        let backend_name = format_telemetry_backend(active_dec_tag, active_pres_tag)
+        let loader = hydraulics.media.native.query_loader_flags()
+        let deps = hydraulics.media.TelemetryDeps {
+            ffmpeg_loaded: loader.ffmpeg_loaded
+            video_ffmpeg_loaded: loader.video_ffmpeg_loaded
+            audio_ffmpeg_loaded: loader.audio_ffmpeg_loaded
+            muxer_ffmpeg_loaded: loader.muxer_ffmpeg_loaded
+            sdl3_loaded: loader.sdl3_loaded
+            video_sdl3_loaded: loader.video_sdl3_loaded
+            audio_sdl3_loaded: loader.audio_sdl3_loaded
+        }
+        let raw_json = hydraulics.media.format_summary_json_with_deps(
+            summary,
+            backend_name,
+            steady_allocs,
+            deps,
+            rec_muxer_label,
+        )
         let json = if steady_unmeasured {
             raw_json.replace("\"steady_allocs\":0,", "\"steady_allocs\":null,")
         } else {
@@ -5825,6 +6701,7 @@ priv fn run_mirror_hyd1(
     sig_watcher_opt: Option<std.sys.SignalWatcher>,
     move prepared_wl: PreparedWayland,
     move prepared_sdl3: PreparedSdl3,
+    move prepared_metal: PreparedMacOsMetal,
     move prewarmed_dec: ActiveDecoder,
     requested_vcodec: u32,
 ) -> u8 needs {
@@ -5840,12 +6717,14 @@ priv fn run_mirror_hyd1(
     std.sys.Stdio,
     hydraulics.media.native.VkWlSys,
     hydraulics.media.native.Sdl3Sys,
+    hydraulics.media.native.MacOsMetalSys,
     hydraulics.media.native.AudioSys,
     hydraulics.media.native.IoSinkSys,
 } {
     defer recorder.close_quiet()
     defer prepared_wl.close()
     defer prepared_sdl3.close()
+    defer prepared_metal.close()
     defer prewarmed_dec.close()
     let Hyd1ConnectedSession { fd: hyd_fd, hello, warm_hit, jar_sha256: _, state: _, cache_hit: _ } = conn
     let control_fd_opt: Option<std.os.Fd> = .Some(move hyd_fd)
@@ -5894,9 +6773,17 @@ priv fn run_mirror_hyd1(
     let active_dec_tag: u32 = hydraulics.media.native.DEC_NONE
     match move std.mem.replace(mut prewarmed_dec, .None) {
         .Open(pre_dec) => {
-            if vcodec == requested_vcodec {
+            if vcodec == requested_vcodec && !should_use_macos_native(options, vcodec) {
                 active_dec_tag = pre_dec.active_backend()
                 ActiveDecoder.close(std.mem.replace(mut decoder, .Open(move pre_dec)))
+            } else {
+                pre_dec.close()
+            }
+        }
+        .MacOsVt(pre_dec) => {
+            if vcodec == requested_vcodec && should_use_macos_native(options, vcodec) {
+                active_dec_tag = pre_dec.active_backend()
+                ActiveDecoder.close(std.mem.replace(mut decoder, .MacOsVt(move pre_dec)))
             } else {
                 pre_dec.close()
             }
@@ -5904,14 +6791,16 @@ priv fn run_mirror_hyd1(
         .None => ()
     }
     if decoder is .None {
-        let dec = hydraulics.media.native.VideoDecoder.open(vcodec, req_hwdec) catch {
-            e => {
-                std.sys.Stdio.eprintln("[hydraulics] error: failed opening video decoder for ${codec_label(vcodec)}: ${e}")
+        match open_mirror_decoder(options, vcodec, req_hwdec) {
+            .Ok((dec, dtag)) => {
+                active_dec_tag = dtag
+                ActiveDecoder.close(std.mem.replace(mut decoder, move dec))
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
                 return 1
             }
         }
-        active_dec_tag = dec.active_backend()
-        ActiveDecoder.close(std.mem.replace(mut decoder, .Open(move dec)))
     }
 
     if recorder.on_video_codec(vcodec) is .Err(msg) {
@@ -6148,13 +7037,20 @@ priv fn run_mirror_hyd1(
         let (init_w, init_h) = compute_initial_window_size(options, session_w, session_h)
         win_w = init_w
         win_h = init_h
-        let opened_res: Result<(ActiveWindow, i32), str> = match move std.mem.replace(mut prepared_wl, .None) {
-            .Ready(wl_win) => finalize_prepared_wayland(options, move wl_win, device_title, win_w, win_h, mut poller)
-            .None => match move std.mem.replace(mut prepared_sdl3, .None) {
-                .Ready(sdl_win) => finalize_prepared_sdl3(options, move sdl_win, device_title, win_w, win_h)
-                .None => open_window_for_session(options, device_title, win_w, win_h, mut poller)
-            }
-        }
+        let opened_res = open_mirror_window_for_session(
+            options,
+            mut prepared_wl,
+            mut prepared_sdl3,
+            mut prepared_metal,
+            mut decoder,
+            mut active_dec_tag,
+            vcodec,
+            req_hwdec,
+            device_title,
+            win_w,
+            win_h,
+            mut poller,
+        )
         match opened_res {
             .Ok((opened_win, opened_fd)) => {
                 active_pres_tag = window_backend_tag(opened_win)
@@ -6213,7 +7109,7 @@ priv fn run_mirror_hyd1(
         let vsize = hydraulics.core.Size { width: session_w, height: session_h }
         input_state.set_geometry(fit, vsize, orient)
         session_ready = true
-        if window is .Sdl3(_) {
+        if is_polled_window(window) {
             next_sdl_poll_ns = start_ns.saturating_add(
                 sdl_poll_interval_ns(options.no_control, false, false),
             )
@@ -6288,7 +7184,7 @@ priv fn run_mirror_hyd1(
             }
             next_ping_ns = now_ns.saturating_add(HYD1_PING_INTERVAL_NS)
         }
-        let is_sdl_active = window is .Sdl3(_)
+        let is_sdl_active = is_polled_window(window)
         let sdl_suspended = was_suspended || display_paused
         let sdl_interval_ns: u64 = if is_sdl_active {
             sdl_poll_interval_ns(
@@ -6516,13 +7412,20 @@ priv fn run_mirror_hyd1(
                                     let (init_w, init_h) = compute_initial_window_size(options, session_w, session_h)
                                     win_w = init_w
                                     win_h = init_h
-                                    let opened_res: Result<(ActiveWindow, i32), str> = match move std.mem.replace(mut prepared_wl, .None) {
-                                        .Ready(wl_win) => finalize_prepared_wayland(options, move wl_win, device_title, win_w, win_h, mut poller)
-                                        .None => match move std.mem.replace(mut prepared_sdl3, .None) {
-                                            .Ready(sdl_win) => finalize_prepared_sdl3(options, move sdl_win, device_title, win_w, win_h)
-                                            .None => open_window_for_session(options, device_title, win_w, win_h, mut poller)
-                                        }
-                                    }
+                                    let opened_res = open_mirror_window_for_session(
+                                        options,
+                                        mut prepared_wl,
+                                        mut prepared_sdl3,
+                                        mut prepared_metal,
+                                        mut decoder,
+                                        mut active_dec_tag,
+                                        vcodec,
+                                        req_hwdec,
+                                        device_title,
+                                        win_w,
+                                        win_h,
+                                        mut poller,
+                                    )
                                     match opened_res {
                                         .Ok((opened_win, opened_fd)) => {
                                             active_pres_tag = window_backend_tag(opened_win)
@@ -6685,6 +7588,42 @@ priv fn run_mirror_hyd1(
                                     break
                                 }
                             }
+                            if warm_macos_vt_config(mut decoder, es_raw) is .Err(msg) {
+                                match decide_metal_vt_init_failure(options.video_backend, first_frame_emitted) {
+                                    .FailClosed => {
+                                        std.sys.Stdio.eprintln("[hydraulics] error: $msg (--video-backend=metal)")
+                                        exit_code = 1
+                                        stop_loop = true
+                                        break
+                                    }
+                                    .FallbackToSdl3 => {
+                                        if fallback_metal_to_sdl3(
+                                            options,
+                                            mut decoder,
+                                            mut window,
+                                            mut prepared_metal,
+                                            mut active_dec_tag,
+                                            mut active_pres_tag,
+                                            vcodec,
+                                            req_hwdec,
+                                            device_title,
+                                            win_w,
+                                            win_h,
+                                            session_ready,
+                                            last_video_cfg.view_of(),
+                                            msg,
+                                        ) is .Err(fb_msg) {
+                                            std.sys.Stdio.eprintln("[hydraulics] error: $fb_msg")
+                                            exit_code = 1
+                                            stop_loop = true
+                                            break
+                                        }
+                                    }
+                                    .WarnAndContinue => {
+                                        std.sys.Stdio.eprintln("[hydraulics] warn: $msg")
+                                    }
+                                }
+                            }
                             continue
                         }
                         if meta.encode_done_mono_us >= meta.capture_mono_us {
@@ -6711,7 +7650,7 @@ priv fn run_mirror_hyd1(
                                 }
                             }
                         }
-                        match decode_and_present_frame(
+                        let hyd1_outcome = decode_and_present_frame(
                             mut decoder,
                             mut window,
                             mut v4l2_sink,
@@ -6724,8 +7663,62 @@ priv fn run_mirror_hyd1(
                             t_pkt_ready,
                             mut telemetry,
                             mut dropped_total,
-                        ) {
-                            .Ok(.Some((fw, fh, dec_tag, pres_tag))) => {
+                        )
+                        let hyd1_final_outcome: DecodePresentOutcome = match hyd1_outcome {
+                            .VtSessionInitFailed(msg) => {
+                                match decide_metal_vt_init_failure(options.video_backend, first_frame_emitted) {
+                                    .FailClosed => {
+                                        std.sys.Stdio.eprintln("[hydraulics] error: $msg (--video-backend=metal)")
+                                        exit_code = 1
+                                        stop_loop = true
+                                        break
+                                    }
+                                    .FallbackToSdl3 => {
+                                        match fallback_metal_to_sdl3(
+                                            options,
+                                            mut decoder,
+                                            mut window,
+                                            mut prepared_metal,
+                                            mut active_dec_tag,
+                                            mut active_pres_tag,
+                                            vcodec,
+                                            req_hwdec,
+                                            device_title,
+                                            win_w,
+                                            win_h,
+                                            session_ready,
+                                            last_video_cfg.view_of(),
+                                            msg,
+                                        ) {
+                                            .Ok(()) => decode_and_present_frame(
+                                                mut decoder,
+                                                mut window,
+                                                mut v4l2_sink,
+                                                pkt_view,
+                                                meta.pts_us,
+                                                false,
+                                                display_paused,
+                                                mut has_decoded_frame,
+                                                mut active_dec_tag,
+                                                t_pkt_ready,
+                                                mut telemetry,
+                                                mut dropped_total,
+                                            )
+                                            .Err(fb_msg) => {
+                                                std.sys.Stdio.eprintln("[hydraulics] error: $fb_msg")
+                                                exit_code = 1
+                                                stop_loop = true
+                                                break
+                                            }
+                                        }
+                                    }
+                                    .WarnAndContinue => .Error(msg),
+                                }
+                            }
+                            other => other,
+                        }
+                        match hyd1_final_outcome {
+                            .Presented { width: fw, height: fh, dec_tag, pres_tag } => {
                                 got_video_this_iter = true
                                 active_dec_tag = dec_tag
                                 active_pres_tag = pres_tag
@@ -6755,8 +7748,8 @@ priv fn run_mirror_hyd1(
                                     }
                                 }
                             }
-                            .Ok(.None) => ()
-                            .Err(msg) => std.sys.Stdio.eprintln("[hydraulics] warn: $msg")
+                            .NoFrame | .SkippedDrawable => ()
+                            .Error(msg) | .VtSessionInitFailed(msg) => std.sys.Stdio.eprintln("[hydraulics] warn: $msg")
                         }
                         if video_batch_budget_exhausted(batch_video_frames, std.sys.Clock.now().saturating_sub(batch_start_ns)) {
                             batch_budget_hit = true
@@ -6982,7 +7975,7 @@ priv fn run_mirror_hyd1(
         if !stop_loop && !(window is .None) {
             let should_pump_window = if window is .Wayland(_) {
                 wayland_ready || window_opened_this_iter || video_backlog_pending
-            } else if window is .Sdl3(_) {
+            } else if is_polled_window(window) {
                 window_opened_this_iter
                     || video_backlog_pending
                     || (!options.no_control && !sdl_suspended && got_video_this_iter)
@@ -7022,7 +8015,7 @@ priv fn run_mirror_hyd1(
                     mut exit_code,
                     mut stop_loop,
                 )
-                if window is .Sdl3(_) {
+                if is_polled_window(window) {
                     sdl_pumped_this_iter = true
                     let post_ns = std.sys.Clock.now()
                     let post_suspended = display_paused || window_is_suspended(window)
@@ -7153,6 +8146,7 @@ priv fn run_mirror_hyd1(
                     mut decoder,
                     device_title,
                     has_decoded_frame,
+                    active_dec_tag,
                     mut active_pres_tag,
                     session_w,
                     session_h,
@@ -7185,7 +8179,7 @@ priv fn run_mirror_hyd1(
                     mut exit_code,
                     mut stop_loop,
                 )
-                if pump_wl && !(window is .Sdl3(_) && sdl_pumped_this_iter) {
+                if pump_wl && !(is_polled_window(window) && sdl_pumped_this_iter) {
                     let got_input = pump_window_events(
                         mut window,
                         mut decoder,
@@ -7217,7 +8211,7 @@ priv fn run_mirror_hyd1(
                         mut exit_code,
                         mut stop_loop,
                     )
-                    if window is .Sdl3(_) {
+                    if is_polled_window(window) {
                         let post_ns = std.sys.Clock.now()
                         let post_suspended = display_paused || window_is_suspended(window)
                         next_sdl_poll_ns = next_sdl_poll_deadline(
@@ -7256,6 +8250,7 @@ priv fn run_mirror_hyd1(
                     session_w,
                     session_h,
                     codec_label(vcodec),
+                    format_telemetry_backend(active_dec_tag, active_pres_tag),
                     mut fps_counter,
                     stat_now,
                     current_bitrate_bps,
@@ -7263,6 +8258,7 @@ priv fn run_mirror_hyd1(
                     dropped_total,
                     window_is_suspended(window),
                     recorder.is_enabled(),
+                    recorder.muxer_name(),
                     audio_enabled && audio_pipe.is_enabled() && !audio_muted,
                 )
                 let ev_json = format_ipc_event_stats_json(st)
@@ -7291,6 +8287,7 @@ priv fn run_mirror_hyd1(
             std.sys.Stdio.eprintln("[hydraulics] warn: failed powering off device on close: $msg")
         }
     }
+    let rec_muxer_label = recorder.muxer_name()
     if recorder.finish(clean_ok) is .Err(msg) {
         if recorder_is_ipc {
             std.sys.Stdio.eprintln("[hydraulics] warn: IPC recording finalize failed: $msg")
@@ -7303,8 +8300,24 @@ priv fn run_mirror_hyd1(
     let summary = telemetry.summarize()
     let steady_unmeasured = !steady_armed && summary.frames > 0
     if options.telemetry {
-        let backend_name = "${dec_backend_label(active_dec_tag)}+${present_backend_label(active_pres_tag)}"
-        let raw_json = hydraulics.media.format_summary_json(summary, backend_name, steady_allocs)
+        let backend_name = format_telemetry_backend(active_dec_tag, active_pres_tag)
+        let loader = hydraulics.media.native.query_loader_flags()
+        let deps = hydraulics.media.TelemetryDeps {
+            ffmpeg_loaded: loader.ffmpeg_loaded
+            video_ffmpeg_loaded: loader.video_ffmpeg_loaded
+            audio_ffmpeg_loaded: loader.audio_ffmpeg_loaded
+            muxer_ffmpeg_loaded: loader.muxer_ffmpeg_loaded
+            sdl3_loaded: loader.sdl3_loaded
+            video_sdl3_loaded: loader.video_sdl3_loaded
+            audio_sdl3_loaded: loader.audio_sdl3_loaded
+        }
+        let raw_json = hydraulics.media.format_summary_json_with_deps(
+            summary,
+            backend_name,
+            steady_allocs,
+            deps,
+            rec_muxer_label,
+        )
         let json = if steady_unmeasured {
             raw_json.replace("\"steady_allocs\":0,", "\"steady_allocs\":null,")
         } else {

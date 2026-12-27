@@ -466,6 +466,7 @@ priv fn parse_video_backend(s: str) -> Result<VideoBackend, str> {
     match s {
         "auto" => .Ok(.Auto)
         "vulkan" | "vulkan-wayland" => .Ok(.Vulkan)
+        "metal" | "macos-metal" => .Ok(.Metal)
         "sdl3" => .Ok(.Sdl3)
         _ => .Err("unsupported video backend: $s")
     }
@@ -805,11 +806,15 @@ priv fn apply_long_option(
         }
         "record-format" => {
             let raw = take_value(args, mut idx, move eq_val, "--record-format")?
-            let fmt = record_format_by_name(raw)
-            if fmt == .Auto {
-                return .Err("unsupported record format: $raw")
+            if raw == "auto" {
+                opts.record_format = .Auto
+            } else {
+                let fmt = record_format_by_name(raw)
+                if fmt == .Auto {
+                    return .Err("unsupported record format: $raw")
+                }
+                opts.record_format = fmt
             }
-            opts.record_format = fmt
         }
         "render-fit" => { opts.render_fit = parse_render_fit(take_value(args, mut idx, move eq_val, "--render-fit")?)? }
         "require-audio" => {
@@ -929,7 +934,7 @@ priv fn apply_long_option(
             }
             opts.server_jar = .Some(path)
         }
-        "video-backend" => {
+        "video-backend" | "backend" => {
             opts.video_backend = parse_video_backend(take_value(args, mut idx, move eq_val, "--video-backend")?)?
         }
         "audio-backend" => {
@@ -2640,6 +2645,9 @@ priv fn validate_and_resolve(mut opts: Options) -> Result<(), str> {
         if opts.power_off_on_close { return .Err("OTG mode: cannot power off on close") }
         if opts.display_id != 0 { return .Err("OTG mode: cannot select display") }
         if has_v4l2 { return .Err("OTG mode: cannot sink to V4L2 device") }
+        if opts.video_backend == .Metal {
+            return .Err("OTG mode: --video-backend=metal is not supported; use --video-backend=auto or --video-backend=sdl3")
+        }
     }
 
     if opts.keyboard_mode != .Sdk {

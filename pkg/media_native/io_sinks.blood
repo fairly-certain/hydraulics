@@ -168,6 +168,7 @@ pub shareable extern service IoSinkSys {
         is_keyframe: i32
     ) -> i32 = "hyd_rec_write_packet"
     fn rec_close(handle: u64) -> i32 = "hyd_rec_close"
+    fn rec_is_ffmpeg_loaded() -> i32 = "hyd_rec_is_ffmpeg_loaded"
     fn probe_ffmpeg_license(@ptr mut out_buf: [u8], out_cap: u32) -> i32 = "hyd_probe_ffmpeg_license"
 
     fn v4l2_open(dev_path: std.ffi.CStr, width: u32, height: u32) -> u64 = "hyd_v4l2_open"
@@ -198,6 +199,7 @@ pub shareable extern service IoSinkSys {
     fn ipc_read_private_file_0600(path: std.ffi.CStr, @ptr mut out_buf: [u8], out_cap: u32) -> i32 = "hyd_ipc_read_private_file_0600"
     fn ipc_path_exists_nofollow(path: std.ffi.CStr) -> i32 = "hyd_ipc_path_exists_nofollow"
     fn ipc_create_private_file_0600(path: std.ffi.CStr) -> i32 = "hyd_ipc_create_private_file_0600"
+    fn rec_create_private_file_0600(path: std.ffi.CStr) -> i32 = "hyd_rec_create_private_file_0600"
     fn ipc_publish_no_clobber(src_path: std.ffi.CStr, dst_path: std.ffi.CStr) -> i32 = "hyd_ipc_publish_no_clobber"
     fn resolve_exe_dir(@ptr mut out_buf: [u8], out_cap: u32) -> i32 = "hyd_resolve_exe_dir"
     fn resolve_cwd(@ptr mut out_buf: [u8], out_cap: u32) -> i32 = "hyd_resolve_cwd"
@@ -986,6 +988,12 @@ pub fn current_working_dir() -> Option<str> needs { IoSinkSys } {
     }
 }
 
+/// Returns `true` if the native container recorder currently has FFmpeg dynamically loaded.
+/// Never triggers `dlopen`.
+pub fn is_rec_ffmpeg_loaded() -> bool needs { IoSinkSys } {
+    IoSinkSys.rec_is_ffmpeg_loaded() != 0
+}
+
 /// Probes runtime `libavcodec` license text via `dlopen`, returning `""` when unavailable.
 pub fn probe_ffmpeg_license() -> str needs { IoSinkSys } {
     let buf: [u8; 256] = [0; 256]
@@ -1119,6 +1127,26 @@ pub fn ipc_create_private_file_0600(path: str) -> bool needs { IoSinkSys } fails
             std.Malformed { .. } => fail .InteriorNul
         }
         IoSinkSys.ipc_create_private_file_0600(c_path)
+    }
+    if rc == IO_ERR_EXISTS {
+        return false
+    }
+    check_io_status(rc)?
+    true
+}
+
+/// Atomically creates a private `0600` regular file (`O_CREAT|O_EXCL|O_NOFOLLOW`) for
+/// recording staging (works in both user-owned and shared temp directories like `/tmp`).
+/// Returns `true` if created, `false` if the target already exists (`EEXIST`).
+pub fn rec_create_private_file_0600(path: str) -> bool needs { IoSinkSys } fails { IoSinkError } {
+    if path.is_empty() {
+        fail .InvalidArg
+    }
+    let rc = provide { std.mem.Arena } {
+        let c_path = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => fail .InteriorNul
+        }
+        IoSinkSys.rec_create_private_file_0600(c_path)
     }
     if rc == IO_ERR_EXISTS {
         return false

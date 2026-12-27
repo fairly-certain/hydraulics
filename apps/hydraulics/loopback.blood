@@ -1653,6 +1653,7 @@ pub fn run_loopback(
     std.sys.Clock,
     std.sys.Stdio,
     hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.MacOsMetalSys,
     hydraulics.media.native.AudioSys,
     hydraulics.media.native.IoSinkSys,
     hydraulics.media.native.UsbSys,
@@ -1787,6 +1788,7 @@ priv fn run_loopback_on(
     std.sys.Clock,
     std.sys.Stdio,
     hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.MacOsMetalSys,
     hydraulics.media.native.AudioSys,
     hydraulics.media.native.IoSinkSys,
 } {

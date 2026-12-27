@@ -56,6 +56,7 @@ enum HydPresentBackend {
     HYD_PRESENT_WAYLAND_SHM = 2,
     HYD_PRESENT_SDL3 = 3,
     HYD_PRESENT_HEADLESS = 4,
+    HYD_PRESENT_MACOS_METAL = 5,
 };
 
 typedef struct HydInputEvent {

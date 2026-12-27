@@ -37,6 +37,7 @@ pub const PRESENT_VULKAN_WAYLAND: u32 = 1
 pub const PRESENT_WAYLAND_SHM: u32 = 2
 pub const PRESENT_SDL3: u32 = 3
 pub const PRESENT_HEADLESS: u32 = 4
+pub const PRESENT_MACOS_METAL: u32 = 5
 
 /// C-ABI input event mirroring `struct HydInputEvent`.
 @repr(C)
@@ -85,4 +86,46 @@ pub struct FrameMetrics {
     pub decode_us: u64
     pub upload_present_us: u64
     pub frame_index: u64
+}
+
+/// Returns `true` if any native video decoder, container muxer, or audio decoder
+/// currently has FFmpeg (`libavcodec`/`libavformat`/`libavutil`) dynamically loaded.
+pub fn is_ffmpeg_loaded() -> bool needs { VkWlSys, IoSinkSys, AudioSys } {
+    is_vdec_ffmpeg_loaded() || is_rec_ffmpeg_loaded() || is_audio_ffmpeg_loaded()
+}
+
+/// Returns `true` if either the native SDL3 window backend or audio output
+/// currently has `libSDL3` dynamically loaded. Never triggers `dlopen`.
+pub fn is_sdl3_loaded() -> bool needs { Sdl3Sys, AudioSys } {
+    is_video_sdl3_loaded() || is_audio_sdl3_loaded()
+}
+
+/// Exact per-subsystem dynamic library load state (zero `dlopen` side effects).
+@derive(Copy, Eq, Show)
+pub struct LoaderFlags {
+    pub ffmpeg_loaded: bool
+    pub video_ffmpeg_loaded: bool
+    pub audio_ffmpeg_loaded: bool
+    pub muxer_ffmpeg_loaded: bool
+    pub sdl3_loaded: bool
+    pub video_sdl3_loaded: bool
+    pub audio_sdl3_loaded: bool
+}
+
+/// Queries exact per-subsystem dynamic library load state without triggering `dlopen`.
+pub fn query_loader_flags() -> LoaderFlags needs { VkWlSys, IoSinkSys, AudioSys, Sdl3Sys } {
+    let video_ff = is_vdec_ffmpeg_loaded()
+    let audio_ff = is_audio_ffmpeg_loaded()
+    let muxer_ff = is_rec_ffmpeg_loaded()
+    let video_sdl = is_video_sdl3_loaded()
+    let audio_sdl = is_audio_sdl3_loaded()
+    LoaderFlags {
+        ffmpeg_loaded: video_ff || audio_ff || muxer_ff
+        video_ffmpeg_loaded: video_ff
+        audio_ffmpeg_loaded: audio_ff
+        muxer_ffmpeg_loaded: muxer_ff
+        sdl3_loaded: video_sdl || audio_sdl
+        video_sdl3_loaded: video_sdl
+        audio_sdl3_loaded: audio_sdl
+    }
 }

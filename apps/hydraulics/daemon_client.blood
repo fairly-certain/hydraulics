@@ -7024,6 +7024,8 @@ pub fn run_hyd1_headless(
     std.sys.Clock,
     std.sys.Stdio,
     hydraulics.media.native.VkWlSys,
+    hydraulics.media.native.Sdl3Sys,
+    hydraulics.media.native.MacOsMetalSys,
     hydraulics.media.native.AudioSys,
     hydraulics.media.native.IoSinkSys,
     hydraulics.media.native.UsbSys,
@@ -7613,6 +7615,7 @@ pub fn run_hyd1_headless(
         }
     }
     let clean_stop = exit_code == 0
+    let rec_muxer_label = recorder.muxer_name()
     if recorder.finish(clean_stop) is .Err(msg) {
         std.sys.Stdio.eprintln("[hydraulics] error: $msg")
         exit_code = 1
@@ -7635,7 +7638,23 @@ pub fn run_hyd1_headless(
     }
     let steady_unmeasured = !steady_armed && media_packets > 0
     if options.telemetry {
-        let raw_json = hydraulics.media.format_summary_json(summary, "hyd1-headless", steady_allocs)
+        let loader = hydraulics.media.native.query_loader_flags()
+        let deps = hydraulics.media.TelemetryDeps {
+            ffmpeg_loaded: loader.ffmpeg_loaded
+            video_ffmpeg_loaded: loader.video_ffmpeg_loaded
+            audio_ffmpeg_loaded: loader.audio_ffmpeg_loaded
+            muxer_ffmpeg_loaded: loader.muxer_ffmpeg_loaded
+            sdl3_loaded: loader.sdl3_loaded
+            video_sdl3_loaded: loader.video_sdl3_loaded
+            audio_sdl3_loaded: loader.audio_sdl3_loaded
+        }
+        let raw_json = hydraulics.media.format_summary_json_with_deps(
+            summary,
+            "hyd1-headless",
+            steady_allocs,
+            deps,
+            rec_muxer_label,
+        )
         let json = if steady_unmeasured {
             raw_json.replace("\"steady_allocs\":0,", "\"steady_allocs\":null,")
         } else {
