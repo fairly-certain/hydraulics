@@ -449,15 +449,15 @@ pub fn apply_som_boxes_to_rgba(
         rects.push(b.lh)
         colors.push(b.color)
         let off = labels_buf.len()
-        let lbytes = std.bytes.of_str(b.label)
-        if lbytes.len() > IPC_MAX_SOM_LABEL_BYTES {
+        let lbytes_len = b.label.len()
+        if lbytes_len > IPC_MAX_SOM_LABEL_BYTES {
             return .Err("SoM label exceeds $IPC_MAX_SOM_LABEL_BYTES bytes")
         }
-        for j in 0..lbytes.len() {
-            labels_buf.push(lbytes[j])
+        for j in 0..lbytes_len {
+            labels_buf.push(b.label.byte(j))
         }
         label_offsets.push(off.to_u32())
-        label_lens.push(lbytes.len().to_u32())
+        label_lens.push(lbytes_len.to_u32())
     }
     hydraulics.media.native.som_draw_rgba(
         mut rgba,
@@ -699,8 +699,7 @@ priv fn parse_ipc_som_boxes(mut c: std.json.Cursor) -> Result<Vec<IpcSomBox>, st
 }
 
 priv fn parse_ipc_json_command(cmd: str) -> IpcCommand {
-    let raw = std.bytes.of_str(cmd)
-    let c = std.json.Cursor.new(raw.view_of())
+    let c = std.json.Cursor.new(cmd)
     let cmd_name = ""
     let has_cmd = false
     let token = ""
@@ -1411,7 +1410,7 @@ pub fn SessionIpcServer.promote_to_subscriber(
     deregister_quiet(mut poller, cfd)
     let promoted = false
     if s.subscribers.len() >= IPC_MAX_SUBSCRIBERS {
-        let err_tx = std.bytes.Bytes.from_vec(std.bytes.of_str(format_ipc_err_json("too many subscribers")))
+        let err_tx = std.text.into_bytes(format_ipc_err_json("too many subscribers"))
         let _ = send_all_nonblocking(cfd, err_tx)
         std.sys.Net.close_quiet(move cfd)
     } else {
@@ -1733,10 +1732,10 @@ pub fn SessionIpcServer.take_client_for_async(
 /// `WouldBlock`) and closes the fd cleanly.
 pub fn send_async_ipc_reply_and_close(
     move fd: std.os.Fd,
-    reply_str: str,
+    move reply_str: str,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     defer std.sys.Net.close_quiet(move fd)
-    let tx = std.bytes.Bytes.from_vec(std.bytes.of_str(reply_str))
+    let tx = std.text.into_bytes(move reply_str)
     if tx.is_empty() {
         return
     }
@@ -1807,7 +1806,7 @@ pub fn SessionIpcServer.close(
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
     let SessionIpcServer { path, serial, peer, pid, listener, listener_registered, client, subscribers, cmd_buf: _, client_deadline_ns: _, client_total_deadline_ns: _ } = s
     if !subscribers.is_empty() {
-        let closing_tx = std.bytes.Bytes.from_vec(std.bytes.of_str(format_ipc_event_closing_json(serial, peer, pid)))
+        let closing_tx = std.text.into_bytes(format_ipc_event_closing_json(serial, peer, pid))
         subscribers.drain_with({ move sfd =>
             let _ = send_all_nonblocking(sfd, closing_tx)
             std.sys.Net.close_quiet(move sfd)
@@ -1987,7 +1986,7 @@ pub fn focus_serial_cmd(serial: str, peer_override: str, json_output: bool) -> u
 
     let deadline_ns = std.sys.Clock.now().saturating_add(FOCUS_TIMEOUT_NS)
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
-    let req = std.bytes.Bytes.from_vec(std.bytes.of_str(resolve_focus_request()))
+    let req = std.text.into_bytes(resolve_focus_request())
     let sent: u64 = 0
     while sent < req.len() {
         let step: Result<u64, std.sys.IoError> = try {

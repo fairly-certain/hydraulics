@@ -31,7 +31,7 @@ resolve_path() {
 usage() {
     cat <<'EOF'
 Usage: scripts/release-tarball.sh [options]
-  --target <linux_amd64|darwin_arm64>  Override host auto-detected target
+  --target <linux_amd64|linux_arm64|darwin_arm64>  Override host auto-detected target
   --out-dir <dir>                      Output directory (default: dist)
   --bin <path>                         Path to hydraulics binary (default: build/hydraulics)
   --server-jar <path>                  Path to hydraulics-server.jar (default: build/android/hydraulics-server.jar)
@@ -92,6 +92,7 @@ if [ -z "${TARGET}" ]; then
     ARCH_NAME="$(uname -m)"
     case "${OS_NAME}:${ARCH_NAME}" in
         Linux:x86_64|Linux:amd64) TARGET="linux_amd64" ;;
+        Linux:aarch64|Linux:arm64) TARGET="linux_arm64" ;;
         Darwin:arm64|Darwin:aarch64) TARGET="darwin_arm64" ;;
         *)
             echo "Unsupported host platform ${OS_NAME}:${ARCH_NAME}; pass --target explicitly" >&2
@@ -101,9 +102,9 @@ if [ -z "${TARGET}" ]; then
 fi
 
 case "${TARGET}" in
-    linux_amd64|darwin_arm64) ;;
+    linux_amd64|linux_arm64|darwin_arm64) ;;
     *)
-        echo "Unsupported target '${TARGET}' (expected linux_amd64 or darwin_arm64)" >&2
+        echo "Unsupported target '${TARGET}' (expected linux_amd64, linux_arm64, or darwin_arm64)" >&2
         exit 2
         ;;
 esac
@@ -167,8 +168,9 @@ if [ -f "${SERVER_JAR}" ]; then
 fi
 
 TAR_ITEMS=(LICENSE THIRD_PARTY_NOTICES.md hydraulics)
-if [ "${TARGET}" = "linux_amd64" ]; then
-    cat > "${STAGE_DIR}/hydraulics.desktop" <<'EOF'
+case "${TARGET}" in
+    linux_amd64|linux_arm64)
+        cat > "${STAGE_DIR}/hydraulics.desktop" <<'EOF'
 [Desktop Entry]
 Type=Application
 Name=Hydraulics
@@ -179,9 +181,10 @@ StartupWMClass=hydraulics
 Categories=Utility;
 NoDisplay=true
 EOF
-    chmod 644 "${STAGE_DIR}/hydraulics.desktop"
-    TAR_ITEMS+=(hydraulics.desktop)
-fi
+        chmod 644 "${STAGE_DIR}/hydraulics.desktop"
+        TAR_ITEMS+=(hydraulics.desktop)
+        ;;
+esac
 if [ -f "${STAGE_DIR}/share/hydraulics/hydraulics-server.jar" ]; then
     TAR_ITEMS+=(share/hydraulics/hydraulics-server.jar)
 fi

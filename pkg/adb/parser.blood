@@ -1,12 +1,21 @@
 namespace hydraulics.adb
 
 const DEVICES_HEADER: [u8; 24] = b"List of devices attached"
-const ADB_SERVER_PREFIX: [u8; 10] = b"adb server"
-const MODEL_PREFIX: [u8; 6] = b"model:"
-const PERMISSIONS_WORD: [u8; 11] = b"permissions"
 const TLS_CONNECT_NEEDLE: [u8; 15] = b"adb-tls-connect"
-const EMULATOR_PREFIX: [u8; 9] = b"emulator-"
+const SPACE_WLAN_NEEDLE: [u8; 5] = b" wlan"
 const WLAN_PREFIX: [u8; 4] = b"wlan"
+
+// Little-endian packed ASCII constants for zero-loop token matching.
+const ADB_SERVER_0_8: u64 = 0x7672657320626461
+const ADB_SERVER_2_10: u64 = 0x7265767265732062
+const MODEL_0_4: u32 = 0x65646f6d
+const MODEL_2_6: u32 = 0x3a6c6564
+const PERMISSIONS_0_8: u64 = 0x697373696d726570
+const PERMISSIONS_3_11: u64 = 0x736e6f697373696d
+const EMULATOR_0_8: u64 = 0x726f74616c756d65
+const TLS_CONNECT_0_8: u64 = 0x2d736c742d626461
+const TLS_CONNECT_7_15: u64 = 0x7463656e6e6f632d
+const WLAN_0_4: u32 = 0x6e616c77
 
 /// Byte range `[start, end)` within an input buffer.
 @derive(Copy, Eq, Show)
@@ -45,69 +54,96 @@ pub struct Device {
     pub device_type: DeviceType
 }
 
-@inline
-priv fn bytes_eq_at(data: [u8], start: u64, end: u64, needle: [u8]) -> bool {
-    let n = needle.len()
-    if end - start != n {
-        return false
+@derive(Copy)
+priv enum ParsedState {
+    Device
+    Offline
+    Unauthorized
+    NoPermissions
+    Bootloader
+    Recovery
+    Sideload
+    Authorizing
+    Connecting
+    Rescue
+    Host
+    Detached
+}
+
+priv struct ParsedDeviceLine {
+    span: DeviceSpan
+    state_kind: ParsedState
+}
+
+@inline(always)
+priv fn state_str(kind: ParsedState) -> str {
+    match kind {
+        .Device => "device",
+        .Offline => "offline",
+        .Unauthorized => "unauthorized",
+        .NoPermissions => "no permissions",
+        .Bootloader => "bootloader",
+        .Recovery => "recovery",
+        .Sideload => "sideload",
+        .Authorizing => "authorizing",
+        .Connecting => "connecting",
+        .Rescue => "rescue",
+        .Host => "host",
+        .Detached => "detached",
     }
-    for i in 0..n {
-        if data[start + i] != needle[i] {
-            return false
-        }
-    }
-    true
 }
 
 @inline
 priv fn bytes_starts_with_at(data: [u8], start: u64, end: u64, prefix: [u8]) -> bool {
-    let n = prefix.len()
-    if end - start < n {
+    let limit = if end <= data.len() { end } else { data.len() }
+    if start > limit || limit - start < prefix.len() {
         return false
     }
-    for i in 0..n {
-        if data[start + i] != prefix[i] {
-            return false
-        }
-    }
-    true
+    std.bytes.starts_with(data[start..limit], prefix)
 }
 
-priv fn bytes_contains_byte_at(data: [u8], start: u64, end: u64, target: u8) -> bool {
-    for i in start..end {
-        if data[i] == target {
-            return true
-        }
-    }
-    false
-}
-
-priv fn bytes_contains_at(data: [u8], start: u64, end: u64, needle: [u8]) -> bool {
-    let n = needle.len()
-    if end - start < n {
+@inline
+priv fn contains_tls_connect(data: [u8], start: u64, end: u64) -> bool {
+    let limit = if end <= data.len() { end } else { data.len() }
+    if start > limit || limit - start < TLS_CONNECT_NEEDLE.len() {
         return false
     }
-    let last = end - n
-    let first = needle[0]
-    loop (i: u64 = start) {
-        if i > last {
-            break false
+    let n = limit - start
+    if n < 32 {
+        let last = limit - TLS_CONNECT_NEEDLE.len()
+        loop (i: u64 = start) {
+            if i > last {
+                break false
+            }
+            if data[i] == 'a'
+                && std.bytes.load_u64_le(data, i) == TLS_CONNECT_0_8
+                && std.bytes.load_u64_le(data, i + 7) == TLS_CONNECT_7_15
+            {
+                break true
+            }
+            continue(i + 1)
         }
-        if data[i] == first && bytes_starts_with_at(data, i, end, needle) {
-            break true
-        }
-        continue(i + 1)
+    } else {
+        std.bytes.find(data, start, limit, TLS_CONNECT_NEEDLE) < limit
     }
 }
 
 priv fn classify_serial_at(data: [u8], start: u64, end: u64) -> DeviceType {
-    if bytes_starts_with_at(data, start, end, EMULATOR_PREFIX) {
+    let limit = if end <= data.len() { end } else { data.len() }
+    if start > limit {
+        return .Usb
+    }
+    let n = limit - start
+    if n >= 9
+        && std.bytes.load_u64_le(data, start) == EMULATOR_0_8
+        && data[start + 8] == '-'
+    {
         return .Emulator
     }
-    if bytes_contains_at(data, start, end, TLS_CONNECT_NEEDLE) {
+    if contains_tls_connect(data, start, limit) {
         return .Mdns
     }
-    if bytes_contains_byte_at(data, start, end, ':') {
+    if std.bytes.find_byte(data, start, limit, ':') < limit {
         return .TcpIp
     }
     .Usb
@@ -117,18 +153,45 @@ priv fn classify_serial_at(data: [u8], start: u64, end: u64) -> DeviceType {
 /// Matches `sc_adb_device_get_type`: `emulator-` maps to `.Emulator`,
 /// `adb-tls-connect` maps to `.Mdns`, and serials containing `:` map to `.TcpIp`.
 pub fn classify_serial(serial: str) -> DeviceType {
-    classify_serial_at(serial, 0, serial.len())
+    let data: [u8] = serial
+    classify_serial_at(data, 0, data.len())
 }
 
 @inline
 priv fn find_line_end(data: [u8], start: u64) -> u64 {
     let total = data.len()
-    loop (i: u64 = start) {
-        if i >= total || data[i] == '\n' {
-            break i
-        }
-        continue(i + 1)
+    if start >= total {
+        return total
     }
+    std.bytes.find_byte(data, start, total, '\n')
+}
+
+@inline
+priv fn find_after_header(data: [u8]) -> Option<u64> {
+    let total = data.len()
+    let hdr_len = DEVICES_HEADER.len()
+    if total < hdr_len {
+        return .None
+    }
+    let pos: u64 = 0
+    while pos < total {
+        let idx = std.bytes.find(data, pos, total, DEVICES_HEADER)
+        if idx >= total {
+            return .None
+        }
+        let after = idx + hdr_len
+        if idx == 0 || data[idx - 1] == '\n' {
+            let nl = if after <= total {
+                std.bytes.find_byte(data, after, total, '\n')
+            } else {
+                total
+            }
+            return .Some(if nl < total { nl + 1 } else { total })
+        }
+        // `DEVICES_HEADER` contains no `\n`, so no match overlapping it can start a line.
+        pos = if after <= total { after } else { total }
+    }
+    .None
 }
 
 @inline
@@ -148,7 +211,7 @@ priv fn rstrip_ws(data: [u8], start: u64, end: u64) -> u64 {
             break i
         }
         let b = data[i - 1]
-        if b != ' ' && b != '\t' {
+        if b > ' ' || (b != ' ' && b != '\t') {
             break i
         }
         continue(i - 1)
@@ -163,7 +226,7 @@ priv fn locate_last_token(data: [u8], line_start: u64, cur_end: u64) -> ByteSpan
             break i
         }
         let b = data[i - 1]
-        if b == ' ' || b == '\t' {
+        if b <= ' ' && (b == ' ' || b == '\t') {
             break i
         }
         continue(i - 1)
@@ -171,77 +234,283 @@ priv fn locate_last_token(data: [u8], line_start: u64, cur_end: u64) -> ByteSpan
     ByteSpan { start: tok_start, end: tok_end }
 }
 
-priv fn is_device_state(data: [u8], start: u64, end: u64) -> bool {
-    let n = end - start
-    if n < 4 || n > 12 {
-        return false
-    }
-    // Dispatch on length and first byte to match all 11 AOSP states with minimal comparisons.
-    let c0 = data[start]
+@inline
+priv fn classify_device_state(data: [u8], start: u64, n: u64) -> Option<ParsedState> {
+    // Dispatch on length with unaligned integer comparisons to match all 11 single-word AOSP states.
     match n {
-        6 => c0 == 'd' && bytes_eq_at(data, start, end, b"device")
-            || c0 == 'r' && bytes_eq_at(data, start, end, b"rescue"),
-        12 => c0 == 'u' && bytes_eq_at(data, start, end, b"unauthorized"),
-        7 => c0 == 'o' && bytes_eq_at(data, start, end, b"offline"),
-        10 => c0 == 'b' && bytes_eq_at(data, start, end, b"bootloader")
-            || c0 == 'c' && bytes_eq_at(data, start, end, b"connecting"),
-        4 => c0 == 'h' && bytes_eq_at(data, start, end, b"host"),
-        8 => c0 == 'r' && bytes_eq_at(data, start, end, b"recovery")
-            || c0 == 's' && bytes_eq_at(data, start, end, b"sideload")
-            || c0 == 'd' && bytes_eq_at(data, start, end, b"detached"),
-        11 => c0 == 'a' && bytes_eq_at(data, start, end, b"authorizing"),
-        _ => false,
+        6 => {
+            let w0 = std.bytes.load_u32_le(data, start)
+            if w0 == 0x69766564 && std.bytes.load_u32_le(data, start + 2) == 0x65636976 {
+                .Some(.Device)
+            } else if w0 == 0x63736572 && std.bytes.load_u32_le(data, start + 2) == 0x65756373 {
+                .Some(.Rescue)
+            } else {
+                .None
+            }
+        }
+        12 => {
+            if std.bytes.load_u64_le(data, start) == 0x726f687475616e75
+                && std.bytes.load_u64_le(data, start + 4) == 0x64657a69726f6874
+            {
+                .Some(.Unauthorized)
+            } else {
+                .None
+            }
+        }
+        7 => {
+            if std.bytes.load_u32_le(data, start) == 0x6c66666f
+                && std.bytes.load_u32_le(data, start + 3) == 0x656e696c
+            {
+                .Some(.Offline)
+            } else {
+                .None
+            }
+        }
+        10 => {
+            let w0 = std.bytes.load_u64_le(data, start)
+            if w0 == 0x64616f6c746f6f62
+                && std.bytes.load_u64_le(data, start + 2) == 0x726564616f6c746f
+            {
+                .Some(.Bootloader)
+            } else if w0 == 0x697463656e6e6f63
+                && std.bytes.load_u64_le(data, start + 2) == 0x676e697463656e6e
+            {
+                .Some(.Connecting)
+            } else {
+                .None
+            }
+        }
+        4 => {
+            if std.bytes.load_u32_le(data, start) == 0x74736f68 {
+                .Some(.Host)
+            } else {
+                .None
+            }
+        }
+        8 => {
+            let w0 = std.bytes.load_u64_le(data, start)
+            if w0 == 0x797265766f636572 {
+                .Some(.Recovery)
+            } else if w0 == 0x64616f6c65646973 {
+                .Some(.Sideload)
+            } else if w0 == 0x6465686361746564 {
+                .Some(.Detached)
+            } else {
+                .None
+            }
+        }
+        11 => {
+            if std.bytes.load_u64_le(data, start) == 0x7a69726f68747561
+                && std.bytes.load_u64_le(data, start + 3) == 0x676e697a69726f68
+            {
+                .Some(.Authorizing)
+            } else {
+                .None
+            }
+        }
+        _ => .None,
     }
 }
 
-priv fn is_permissions_token(data: [u8], start: u64, end: u64) -> bool {
-    let n = end - start
-    if n == 11 {
-        return bytes_eq_at(data, start, end, PERMISSIONS_WORD)
-    }
-    if n == 12 && data[end - 1] == ';' {
-        return bytes_eq_at(data, start, end - 1, PERMISSIONS_WORD)
-    }
-    false
+@inline
+priv fn is_permissions_bytes(data: [u8], start: u64) -> bool {
+    std.bytes.load_u64_le(data, start) == PERMISSIONS_0_8
+        && std.bytes.load_u64_le(data, start + 3) == PERMISSIONS_3_11
 }
 
-priv fn parse_device_line(data: [u8], line_start: u64, line_end: u64) -> Option<DeviceSpan> {
+@derive(Copy)
+priv struct TailScan {
+    all_kv: bool
+    model: Option<ByteSpan>
+}
+
+/// Scans every whitespace-separated trailing token in `[from, end)`.
+/// Returns `all_kv = true` iff `[from, end)` contains no embedded tabs and every
+/// space-separated token of state-eligible length (`4..=12`) contains `':'` (since every
+/// recognized ADB state token, including `permissions`/`permissions;`, has length `4..=12`
+/// and never contains `':'`, this guarantees no state token can appear further right and
+/// keeps the fast path 100% equivalent to the rightmost-state backward parser), while
+/// capturing the leftmost `model:` token matching backward overwrite semantics.
+@inline(always)
+priv fn scan_kv_tail_and_model(data: [u8], from: u64, end: u64) -> TailScan {
+    if from >= end {
+        return TailScan { all_kv: true, model: .None }
+    }
+    if std.bytes.find_byte(data, from, end, '\t') < end {
+        return TailScan { all_kv: false, model: .None }
+    }
+    let model: Option<ByteSpan> = .None
+    // `from` points to the separator byte after `<state>`; with no `'\t'` in `[from, end)`, it is `' '`.
+    let i = if data[from] == ' ' { from + 1 } else { from }
+    while i < end {
+        if data[i] == ' ' {
+            i += 1
+            continue
+        }
+        let tok_end = std.bytes.find_byte(data, i, end, ' ')
+        let tok_len = tok_end - i
+        if model is .None
+            && tok_len >= 6
+            && data[i] == 'm'
+            && std.bytes.load_u32_le(data, i) == MODEL_0_4
+            && std.bytes.load_u32_le(data, i + 2) == MODEL_2_6
+        {
+            model = .Some(ByteSpan { start: i + 6, end: tok_end })
+        } else if tok_len >= 4 && tok_len <= 12 {
+            let has_colon = loop (c: u64 = i) {
+                if c >= tok_end {
+                    break false
+                }
+                if data[c] == ':' {
+                    break true
+                }
+                continue(c + 1)
+            }
+            if !has_colon {
+                return TailScan { all_kv: false, model: .None }
+            }
+        }
+        if tok_end >= end {
+            break
+        }
+        i = tok_end + 1
+    }
+    TailScan { all_kv: true, model }
+}
+
+@inline(always)
+priv fn parse_device_line_parsed(data: [u8], line_start: u64, line_end: u64) -> Option<ParsedDeviceLine> {
     if line_start >= line_end {
         return .None
     }
+    let first = data[line_start]
     // Skip adb daemon startup noise lines.
-    if data[line_start] == '*' {
+    if first == '*' {
         return .None
     }
-    if bytes_starts_with_at(data, line_start, line_end, ADB_SERVER_PREFIX) {
+    if first == 'a'
+        && line_end - line_start >= 10
+        && std.bytes.load_u64_le(data, line_start) == ADB_SERVER_0_8
+        && std.bytes.load_u64_le(data, line_start + 2) == ADB_SERVER_2_10
+    {
         return .None
     }
 
-    // Parse backwards so serials containing spaces remain unambiguous.
+    // Fast path for standard ADB `<serial>\t<state> [k:v ...]` lines.
+    // Only hits when the trailing slice is empty or every trailing token contains `':'`,
+    // which guarantees no state token can appear further right (100% equivalent to backward scan).
+    let tab = std.bytes.find_byte(data, line_start, line_end, '\t')
+    if tab < line_end && tab > line_start {
+        let st_start = loop (i: u64 = tab + 1) {
+            if i >= line_end {
+                break i
+            }
+            let b = data[i]
+            if b > ' ' || (b != ' ' && b != '\t') {
+                break i
+            }
+            continue(i + 1)
+        }
+        let st_end = token_end_ws(data, st_start, line_end)
+        let st_len = st_end - st_start
+        if st_len >= 4 && st_len <= 12 {
+            if classify_device_state(data, st_start, st_len) is .Some(kind) {
+                let tail = if st_end == line_end {
+                    TailScan { all_kv: true, model: .None }
+                } else {
+                    scan_kv_tail_and_model(data, st_end, line_end)
+                }
+                if tail.all_kv {
+                    let serial_end = rstrip_ws(data, line_start, tab)
+                    if serial_end > line_start {
+                        return .Some(ParsedDeviceLine {
+                            span: DeviceSpan {
+                                serial: ByteSpan { start: line_start, end: serial_end }
+                                state: ByteSpan { start: st_start, end: st_end }
+                                model: tail.model
+                                device_type: classify_serial_at(data, line_start, serial_end)
+                            }
+                            state_kind: kind
+                        })
+                    }
+                    return .None
+                }
+            }
+        } else if st_len == 2
+            && data[st_start] == 'n'
+            && data[st_start + 1] == 'o'
+            && st_end < line_end
+            && data[st_end] == ' '
+        {
+            let p_start = st_end + 1
+            let p_end = token_end_ws(data, p_start, line_end)
+            let p_len = p_end - p_start
+            if (p_len == 11 || (p_len == 12 && data[p_end - 1] == ';'))
+                && is_permissions_bytes(data, p_start)
+            {
+                let tail = if p_end == line_end {
+                    TailScan { all_kv: true, model: .None }
+                } else {
+                    scan_kv_tail_and_model(data, p_end, line_end)
+                }
+                if tail.all_kv {
+                    let eff_end = if p_len == 12 { p_end - 1 } else { p_end }
+                    let serial_end = rstrip_ws(data, line_start, tab)
+                    if serial_end > line_start {
+                        return .Some(ParsedDeviceLine {
+                            span: DeviceSpan {
+                                serial: ByteSpan { start: line_start, end: serial_end }
+                                state: ByteSpan { start: st_start, end: eff_end }
+                                model: tail.model
+                                device_type: classify_serial_at(data, line_start, serial_end)
+                            }
+                            state_kind: .NoPermissions
+                        })
+                    }
+                    return .None
+                }
+            }
+        }
+    }
+
+    // Fallback: parse backwards so space-separated serials containing spaces remain unambiguous.
     let model: Option<ByteSpan> = .None
     let state_start: u64 = 0
     let state_end: u64 = 0
+    let state_kind: ParsedState = .Device
     let found = loop (cur_end: u64 = line_end) {
         let tok = locate_last_token(data, line_start, cur_end)
         if tok.start == tok.end {
             break false
         }
-        if bytes_starts_with_at(data, tok.start, tok.end, MODEL_PREFIX) {
+        let tok_len = tok.end - tok.start
+        if tok_len >= 6
+            && std.bytes.load_u32_le(data, tok.start) == MODEL_0_4
+            && std.bytes.load_u32_le(data, tok.start + 2) == MODEL_2_6
+        {
             model = .Some(ByteSpan { start: tok.start + 6, end: tok.end })
-        } else if is_device_state(data, tok.start, tok.end) {
-            state_start = tok.start
-            state_end = tok.end
-            break true
-        } else if is_permissions_token(data, tok.start, tok.end) {
-            let eff_end = if data[tok.end - 1] == ';' { tok.end - 1 } else { tok.end }
-            if tok.start - line_start >= 4
-                && data[tok.start - 3] == 'n'
-                && data[tok.start - 2] == 'o'
-                && data[tok.start - 1] == ' '
-                && (data[tok.start - 4] == ' ' || data[tok.start - 4] == '\t')
-            {
-                state_start = tok.start - 3
-                state_end = eff_end
+        } else if tok_len >= 4 && tok_len <= 12 {
+            if data[tok.start] == 'p' {
+                if (tok_len == 11 || (tok_len == 12 && data[tok.end - 1] == ';'))
+                    && is_permissions_bytes(data, tok.start)
+                {
+                    let eff_end = if tok_len == 12 { tok.end - 1 } else { tok.end }
+                    if tok.start - line_start >= 4
+                        && data[tok.start - 3] == 'n'
+                        && data[tok.start - 2] == 'o'
+                        && data[tok.start - 1] == ' '
+                        && (data[tok.start - 4] == ' ' || data[tok.start - 4] == '\t')
+                    {
+                        state_start = tok.start - 3
+                        state_end = eff_end
+                        state_kind = .NoPermissions
+                        break true
+                    }
+                }
+            } else if classify_device_state(data, tok.start, tok_len) is .Some(kind) {
+                state_start = tok.start
+                state_end = tok.end
+                state_kind = kind
                 break true
             }
         }
@@ -256,12 +525,23 @@ priv fn parse_device_line(data: [u8], line_start: u64, line_end: u64) -> Option<
         return .None
     }
 
-    .Some(DeviceSpan {
-        serial: ByteSpan { start: line_start, end: serial_end }
-        state: ByteSpan { start: state_start, end: state_end }
-        model
-        device_type: classify_serial_at(data, line_start, serial_end)
+    .Some(ParsedDeviceLine {
+        span: DeviceSpan {
+            serial: ByteSpan { start: line_start, end: serial_end }
+            state: ByteSpan { start: state_start, end: state_end }
+            model
+            device_type: classify_serial_at(data, line_start, serial_end)
+        }
+        state_kind
     })
+}
+
+@inline
+priv fn parse_device_line(data: [u8], line_start: u64, line_end: u64) -> Option<DeviceSpan> {
+    match parse_device_line_parsed(data, line_start, line_end) {
+        .Some(parsed) => .Some(parsed.span),
+        .None => .None,
+    }
 }
 
 /// Zero-copy parser for `adb devices` / `adb devices -l` output.
@@ -269,28 +549,24 @@ priv fn parse_device_line(data: [u8], line_start: u64, line_end: u64) -> Option<
 /// `"List of devices attached"` header line was found.
 pub fn parse_devices_spans(raw: [u8], mut out: Vec<DeviceSpan>) -> bool {
     let total = raw.len()
-    let header_found = false
-    let pos: u64 = 0
+    let .Some(start_pos) = find_after_header(raw) else {
+        return false
+    }
+    let pos: u64 = start_pos
     while pos < total {
-        let nl = find_line_end(raw, pos)
+        let nl = std.bytes.find_byte(raw, pos, total, '\n')
         let line_start = pos
         pos = if nl < total { nl + 1 } else { total }
 
-        if !header_found {
-            if bytes_starts_with_at(raw, line_start, nl, DEVICES_HEADER) {
-                header_found = true
-            }
-            continue
-        }
-
         let line_end = strip_trailing_cr(raw, line_start, nl)
-        if parse_device_line(raw, line_start, line_end) is .Some(span) {
-            out.push(span)
+        if parse_device_line_parsed(raw, line_start, line_end) is .Some(parsed) {
+            out.push(parsed.span)
         }
     }
-    header_found
+    true
 }
 
+@inline(always)
 priv fn owned_slice(raw: str, start: u64, end: u64) -> str {
     let v: view str = raw[start..end]
     v.to_owned()
@@ -299,68 +575,56 @@ priv fn owned_slice(raw: str, start: u64, end: u64) -> str {
 /// Parses the output of `adb devices` / `adb devices -l`, matching `sc_adb_parse_devices`.
 /// Returns `.None` when the `"List of devices attached"` header is missing.
 pub fn parse_devices(raw: str) -> Option<Vec<Device>> {
-    let total = raw.len()
-    let header_found = false
-    let devices: Vec<Device> = []
-    let pos: u64 = 0
+    let data: [u8] = raw
+    let total = data.len()
+    let .Some(start_pos) = find_after_header(data) else {
+        return .None
+    }
+    let devices: Vec<Device> = if start_pos < total { Vec.with_capacity(4) } else { [] }
+    let pos: u64 = start_pos
     while pos < total {
-        let nl = find_line_end(raw, pos)
+        let nl = std.bytes.find_byte(data, pos, total, '\n')
         let line_start = pos
         pos = if nl < total { nl + 1 } else { total }
 
-        if !header_found {
-            if bytes_starts_with_at(raw, line_start, nl, DEVICES_HEADER) {
-                header_found = true
-                devices = Vec.with_capacity(4)
-            }
-            continue
-        }
-
-        let line_end = strip_trailing_cr(raw, line_start, nl)
-        if parse_device_line(raw, line_start, line_end) is .Some(span) {
+        let line_end = strip_trailing_cr(data, line_start, nl)
+        if parse_device_line_parsed(data, line_start, line_end) is .Some(parsed) {
+            let span = parsed.span
             let model: Option<str> = match span.model {
                 .Some(m) => .Some(owned_slice(raw, m.start, m.end)),
                 .None => .None,
             }
             devices.push(Device {
                 serial: owned_slice(raw, span.serial.start, span.serial.end)
-                state: owned_slice(raw, span.state.start, span.state.end)
+                state: state_str(parsed.state_kind)
                 model
                 device_type: span.device_type
             })
         }
     }
-    if header_found {
-        .Some(move devices)
-    } else {
-        .None
-    }
+    .Some(move devices)
 }
 
 /// Matches `sc_str_index_of_column(line, col, " ")` within `[start, end)`.
 @inline
 priv fn index_of_space_column(data: [u8], start: u64, end: u64, col: u64) -> Option<u64> {
+    let limit = if end <= data.len() { end } else { data.len() }
     let colidx: u64 = 0
     loop (idx: u64 = start) {
-        if idx >= end || colidx == col {
+        if idx >= limit || colidx == col {
             break if colidx == col { .Some(idx) } else { .None }
         }
-        let non_space_end = loop (j: u64 = idx) {
-            if j >= end || data[j] == ' ' {
-                break j
-            }
-            continue(j + 1)
-        }
-        if non_space_end >= end {
+        let non_space_end = std.bytes.find_byte(data, idx, limit, ' ')
+        if non_space_end >= limit {
             break .None
         }
-        let next_idx = loop (j: u64 = non_space_end) {
-            if j >= end || data[j] != ' ' {
+        let next_idx = loop (j: u64 = non_space_end + 1) {
+            if j >= limit || data[j] != ' ' {
                 break j
             }
             continue(j + 1)
         }
-        if next_idx < end {
+        if next_idx < limit {
             colidx += 1
         }
         continue(next_idx)
@@ -370,7 +634,11 @@ priv fn index_of_space_column(data: [u8], start: u64, end: u64, col: u64) -> Opt
 @inline
 priv fn token_end_ws(data: [u8], start: u64, end: u64) -> u64 {
     loop (i: u64 = start) {
-        if i >= end || data[i] == ' ' || data[i] == '\t' {
+        if i >= end {
+            break i
+        }
+        let b = data[i]
+        if b <= ' ' && (b == ' ' || b == '\t') {
             break i
         }
         continue(i + 1)
@@ -382,18 +650,36 @@ pub fn parse_device_ip_span(raw: [u8]) -> Option<ByteSpan> {
     let total = raw.len()
     let pos: u64 = 0
     while pos < total {
-        let nl = find_line_end(raw, pos)
-        let line_start = pos
+        let w_idx = std.bytes.find(raw, pos, total, SPACE_WLAN_NEEDLE)
+        if w_idx >= total {
+            return .None
+        }
+        let line_start = loop (i: u64 = w_idx) {
+            if i <= pos {
+                break pos
+            }
+            if raw[i - 1] == '\n' {
+                break i
+            }
+            continue(i - 1)
+        }
+        let after_w = w_idx + 5
+        let nl = if after_w < total {
+            std.bytes.find_byte(raw, after_w, total, '\n')
+        } else {
+            total
+        }
         pos = if nl < total { nl + 1 } else { total }
         let line_end = strip_trailing_cr(raw, line_start, nl)
 
         let .Some(dev_start) = index_of_space_column(raw, line_start, line_end, 2) else { continue }
-        let .Some(ip_start) = index_of_space_column(raw, dev_start, line_end, 6) else { continue }
-
-        let dev_end = token_end_ws(raw, dev_start, line_end)
-        if !bytes_starts_with_at(raw, dev_start, dev_end, WLAN_PREFIX) {
+        // None of "wlan" is whitespace, so this matches `dev_end - dev_start >= 4 && starts_with("wlan")`
+        // and skips scanning columns 3..6 on non-wlan lines.
+        if line_end - dev_start < 4 || std.bytes.load_u32_le(raw, dev_start) != WLAN_0_4 {
             continue
         }
+        let .Some(ip_start) = index_of_space_column(raw, dev_start, line_end, 6) else { continue }
+
         let ip_end = token_end_ws(raw, ip_start, line_end)
         if ip_end > ip_start {
             return .Some(ByteSpan { start: ip_start, end: ip_end })
@@ -404,13 +690,15 @@ pub fn parse_device_ip_span(raw: [u8]) -> Option<ByteSpan> {
 
 /// Zero-alloc borrowed view parser for `adb shell ip route` output.
 pub fn parse_device_ip_view(raw: str) -> Option<view str> from { raw } {
-    let span = parse_device_ip_span(raw)?
+    let data: [u8] = raw
+    let span = parse_device_ip_span(data)?
     let ip: view str = raw[span.start..span.end]
     .Some(ip)
 }
 
 /// Parses the `wlan*` source IP from `adb shell ip route` output, matching `sc_adb_parse_device_ip`.
 pub fn parse_device_ip(raw: str) -> Option<str> {
-    let span = parse_device_ip_span(raw)?
+    let data: [u8] = raw
+    let span = parse_device_ip_span(data)?
     .Some(owned_slice(raw, span.start, span.end))
 }

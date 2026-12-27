@@ -290,3 +290,172 @@ test "M2 ring_recorder enforces strict duration cap even with a single retained 
     assert r.slot_count() == 1
     assert r.oldest_is_keyframe()
 }
+
+// ---------------------------------------------------------------------------
+// Microbenchmark & companion zero-alloc test
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn ring_bench_fnv_u64(h: u64, v: u64) -> u64 {
+    (h ^ v) * 0x100000001b3
+}
+
+priv fn ring_bench_fold_slot(acc: u64, r: RingRecorder, idx: u64) -> u64 {
+    let .Some(slot) = r.slot_at(idx) else {
+        return acc
+    }
+    let h = ring_bench_fnv_u64(acc, slot.pts_us)
+    let flags: u64 = (if slot.is_keyframe { 1 } else { 0 }) | (if slot.is_audio { 2 } else { 0 })
+    h = ring_bench_fnv_u64(h, (slot.len << 2) | flags)
+    let bs = r.packet_bytes(slot)
+    let n = bs.len()
+    if n >= 8 {
+        h = ring_bench_fnv_u64(h, std.bytes.load_u64_le(bs, 0))
+        h = ring_bench_fnv_u64(h, std.bytes.load_u64_le(bs, (n - 8) >> 2))
+        h = ring_bench_fnv_u64(h, std.bytes.load_u64_le(bs, (n - 8) >> 1))
+        h = ring_bench_fnv_u64(h, std.bytes.load_u64_le(bs, ((n - 8) * 3) >> 2))
+        h = ring_bench_fnv_u64(h, std.bytes.load_u64_le(bs, n - 8))
+    } else if n > 0 {
+        h = ring_bench_fnv_u64(h, bs[0].to_u64())
+        h = ring_bench_fnv_u64(h, bs[n >> 1].to_u64())
+        h = ring_bench_fnv_u64(h, bs[n - 1].to_u64())
+    }
+    h
+}
+
+priv fn ring_bench_push_evict_step(
+    mut r: RingRecorder,
+    idr: [u8],
+    pframe: [u8],
+    apkt: [u8],
+    gop_idx: u64,
+    h: u64,
+) -> u64 {
+    let base_pts = gop_idx.wrapping_mul(1_000_000)
+    let pushed: u64 = 0
+    if r.push_video_packet(idr, base_pts, true) {
+        pushed += 1
+    }
+    if r.push_audio_packet(apkt, base_pts.wrapping_add(10_000)) {
+        pushed += 1
+    }
+    if r.push_video_packet(pframe, base_pts.wrapping_add(33_333), false) {
+        pushed += 1
+    }
+    if r.push_video_packet(pframe, base_pts.wrapping_add(66_666), false) {
+        pushed += 1
+    }
+    if r.push_audio_packet(apkt, base_pts.wrapping_add(80_000)) {
+        pushed += 1
+    }
+    if r.push_video_packet(pframe, base_pts.wrapping_add(100_000), false) {
+        pushed += 1
+    }
+    let count = r.slot_count()
+    let acc = ring_bench_fnv_u64(h, pushed)
+    acc = ring_bench_fnv_u64(acc, count)
+    acc = ring_bench_fnv_u64(acc, r.byte_count())
+    acc = ring_bench_fnv_u64(acc, r.evicted_gops())
+    if count > 0 {
+        acc = ring_bench_fold_slot(acc, r, 0)
+        if count >= 6 {
+            // Observe newest retained IDR, audio, and P-frame payload bytes and timestamps.
+            acc = ring_bench_fold_slot(acc, r, count - 6)
+            acc = ring_bench_fold_slot(acc, r, count - 2)
+        }
+        acc = ring_bench_fold_slot(acc, r, count - 1)
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_ring_bench_steady_state(
+    mut r: RingRecorder,
+    idr: [u8],
+    pframe: [u8],
+    apkt: [u8],
+    start_gop: u64,
+    iters: u64,
+) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for k in 0..iters {
+        h = ring_bench_push_evict_step(mut r, idr, pframe, apkt, start_gop.wrapping_add(k), h)
+    }
+    h
+}
+
+pub fn bench_ring_recorder_push_evict(mut b: std.perf.Bencher) -> u64 {
+    let r = RingRecorder.new(16_384, 5_000_000, 128)
+    let vcfg: [u8; 8] = [0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x0b]
+    let acfg: [u8; 4] = [0x4f, 0x70, 0x75, 0x73]
+    let idr = Vec.filled<u8>(1_024, 0x65)
+    let pframe = Vec.filled<u8>(384, 0x41)
+    let apkt = Vec.filled<u8>(64, 0xfc)
+    r.set_video_config(hydraulics.proto.VIDEO_CODEC_H264, 1080, 2400)
+    r.set_audio_config(hydraulics.proto.AUDIO_CODEC_OPUS)
+    let _ = r.set_video_extradata(vcfg)
+    let _ = r.set_audio_extradata(acfg)
+    let _ = ring_bench_push_evict_step(mut r, idr.view_of(), pframe.view_of(), apkt.view_of(), 0, 0xcbf29ce484222325)
+    let h: u64 = 0xcbf29ce484222325
+    let gop_idx: u64 = 1
+    while b.step() {
+        h = ring_bench_push_evict_step(mut r, idr.view_of(), pframe.view_of(), apkt.view_of(), gop_idx, h)
+        gop_idx = gop_idx.wrapping_add(1)
+    }
+    h
+}
+
+priv fn make_ring_bench_recorder() -> RingRecorder {
+    let r = RingRecorder.new(16_384, 5_000_000, 128)
+    let vcfg: [u8; 8] = [0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x0b]
+    let acfg: [u8; 4] = [0x4f, 0x70, 0x75, 0x73]
+    r.set_video_config(hydraulics.proto.VIDEO_CODEC_H264, 1080, 2400)
+    r.set_audio_config(hydraulics.proto.AUDIO_CODEC_OPUS)
+    assert r.set_video_extradata(vcfg)
+    assert r.set_audio_extradata(acfg)
+    r
+}
+
+test "ring_recorder bench push_evict steady state allocates zero heap memory and observes stored bytes" {
+    let r = make_ring_bench_recorder()
+    let idr = Vec.filled<u8>(1_024, 0x65)
+    let pframe = Vec.filled<u8>(384, 0x41)
+    let apkt = Vec.filled<u8>(64, 0xfc)
+    let _ = ring_bench_push_evict_step(mut r, idr.view_of(), pframe.view_of(), apkt.view_of(), 0, 0xcbf29ce484222325)
+
+    let score = budget_ring_bench_steady_state(
+        mut r,
+        idr.view_of(),
+        pframe.view_of(),
+        apkt.view_of(),
+        1,
+        16,
+    )
+    assert score != 0 && score != 0xcbf29ce484222325
+    assert r.evicted_gops() > 0
+    assert r.oldest_is_keyframe()
+    assert r.byte_count() <= r.max_bytes()
+    assert r.duration_us() <= r.max_duration_us()
+
+    // Mutating payload bytes inside an inserted IDR, P-frame, or audio packet must change checksum.
+    let idr_mut = Vec.filled<u8>(1_024, 0x65)
+    idr_mut[512] = 0x99
+    let r_idr = make_ring_bench_recorder()
+    let _ = ring_bench_push_evict_step(mut r_idr, idr_mut.view_of(), pframe.view_of(), apkt.view_of(), 0, 0xcbf29ce484222325)
+    let score_idr = budget_ring_bench_steady_state(mut r_idr, idr_mut.view_of(), pframe.view_of(), apkt.view_of(), 1, 16)
+    assert score_idr != score
+
+    let pframe_mut = Vec.filled<u8>(384, 0x41)
+    pframe_mut[192] = 0x77
+    let r_pf = make_ring_bench_recorder()
+    let _ = ring_bench_push_evict_step(mut r_pf, idr.view_of(), pframe_mut.view_of(), apkt.view_of(), 0, 0xcbf29ce484222325)
+    let score_pf = budget_ring_bench_steady_state(mut r_pf, idr.view_of(), pframe_mut.view_of(), apkt.view_of(), 1, 16)
+    assert score_pf != score
+
+    let apkt_mut = Vec.filled<u8>(64, 0xfc)
+    apkt_mut[32] = 0x33
+    let r_aud = make_ring_bench_recorder()
+    let _ = ring_bench_push_evict_step(mut r_aud, idr.view_of(), pframe.view_of(), apkt_mut.view_of(), 0, 0xcbf29ce484222325)
+    let score_aud = budget_ring_bench_steady_state(mut r_aud, idr.view_of(), pframe.view_of(), apkt_mut.view_of(), 1, 16)
+    assert score_aud != score
+}

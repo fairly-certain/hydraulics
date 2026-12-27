@@ -869,7 +869,7 @@ priv fn drop_worker_loop(
                 }
             }
             if move reply_fd is .Some(fd) {
-                send_async_ipc_reply_and_close(move fd, reply)
+                send_async_ipc_reply_and_close(move fd, move reply)
             }
             continue
         }
@@ -1340,8 +1340,7 @@ priv fn ipc_reply_str(
     mut poller: std.sys.Poller,
     msg: str,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
-    let b = std.bytes.of_str(msg)
-    ipc_server.reply_and_close(mut poller, b.view_of())
+    ipc_server.reply_and_close(mut poller, msg)
 }
 
 const MAX_PENDING_MIRROR_RPCS: u64 = 8
@@ -1430,11 +1429,11 @@ pub fn format_mirror_rpc_error_frame_reply(payload: [u8]) -> str {
 
 priv fn close_pending_rpc_with_reply(
     move item: PendingMirrorRpc,
-    reply: str,
+    move reply: str,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     let PendingMirrorRpc { stream_id: _, opcode: _, deadline_ns: _, reply_fd, safe_url: _ } = item
     if move reply_fd is .Some(fd) {
-        send_async_ipc_reply_and_close(move fd, reply)
+        send_async_ipc_reply_and_close(move fd, move reply)
     }
 }
 
@@ -1466,7 +1465,7 @@ pub fn resolve_pending_mirror_rpc_outcome(
                 std.sys.Stdio.eprintln("[hydraulics] warn: failed opening URL '$safe_url' via HYD1 RPC")
             }
             result = .Some((ok, safe_url))
-            close_pending_rpc_with_reply(move item, reply)
+            close_pending_rpc_with_reply(move item, move reply)
         } else {
             kept.push_linear(move item)
         }
@@ -2050,7 +2049,6 @@ priv fn dispatch_ipc_v2_command(
                     return false
                 }
                 let req_json = build_rpc_open_url_json(url, options.display_id)
-                let req_bytes = std.bytes.of_str(req_json)
                 ctrl_payload_buf.clear()
                 hydraulics.proto.encode_hyd1_rpc_header(
                     hydraulics.proto.Hyd1RpcHeader {
@@ -2059,7 +2057,7 @@ priv fn dispatch_ipc_v2_command(
                     },
                     mut ctrl_payload_buf,
                 )
-                ctrl_payload_buf.push_bytes(req_bytes.view_of())
+                ctrl_payload_buf.push_str(req_json)
                 let dl = std.sys.Clock.now().saturating_add(MIRROR_RPC_TIMEOUT_NS)
                 match hyd1_tx.enqueue_frame(
                     hydraulics.proto.HYD1_FRAME_RPC_REQ,
@@ -2415,8 +2413,8 @@ priv fn dispatch_ipc_v2_command(
         }
         .Subscribe => {
             let had_none = ipc_server.subscriber_count() == 0
-            let ack = std.bytes.of_str(format_ipc_subscribed_json(serial, session_peer, pid))
-            if ipc_server.promote_to_subscriber(mut poller, ack.view_of()) && had_none {
+            let ack = format_ipc_subscribed_json(serial, session_peer, pid)
+            if ipc_server.promote_to_subscriber(mut poller, ack) && had_none {
                 next_ipc_stats_ns = std.sys.Clock.now().saturating_add(IPC_STATS_INTERVAL_NS)
             }
             return false
@@ -5618,8 +5616,8 @@ priv fn run_mirror_on(
                     recorder.is_enabled(),
                     audio_open && !options.no_audio && audio_pipe.is_enabled() && !audio_muted,
                 )
-                let ev_bytes = std.bytes.of_str(format_ipc_event_stats_json(st))
-                ipc_server.broadcast_event(ev_bytes.view_of())
+                let ev_json = format_ipc_event_stats_json(st)
+                ipc_server.broadcast_event(ev_json)
             }
         }
 
@@ -7267,8 +7265,8 @@ priv fn run_mirror_hyd1(
                     recorder.is_enabled(),
                     audio_enabled && audio_pipe.is_enabled() && !audio_muted,
                 )
-                let ev_bytes = std.bytes.of_str(format_ipc_event_stats_json(st))
-                ipc_server.broadcast_event(ev_bytes.view_of())
+                let ev_json = format_ipc_event_stats_json(st)
+                ipc_server.broadcast_event(ev_json)
             }
         }
     }

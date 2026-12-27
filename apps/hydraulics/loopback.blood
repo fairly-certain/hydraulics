@@ -476,7 +476,7 @@ pub fn abi_cache_key(
     }
     let scope = if peer.is_empty() { "local" } else { "peer:$peer" }
     let raw_key = "${scope.len()}:$scope|${endpoint.host.len()}:${endpoint.host}:${endpoint.port}|${serial.len()}:$serial"
-    let hex = full_sha256_hex(std.bytes.of_str(raw_key).view_of())
+    let hex = full_sha256_hex(raw_key)
     let short_hex: view str = hex[0..32]
     .Some("v2-${short_hex.to_owned()}")
 }
@@ -552,7 +552,7 @@ priv fn store_cached_abi_sdk(
     let .Some(out) = format_abi_sdk_cache_update(existing_text, key, abi, sdk) else {
         return
     }
-    if (try std.sys.Fs.write_atomic(file_path, std.bytes.of_str(out))) is .Ok(()) {
+    if (try std.sys.Fs.write_atomic(file_path, out)) is .Ok(()) {
         if (try hydraulics.media.native.ipc_chmod_0600(file_path)) is .Err(e) {
             std.sys.Stdio.eprintln("[hydraulics] warn: failed hardening abi-cache mode: ${e}")
         }

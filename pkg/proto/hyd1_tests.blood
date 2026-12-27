@@ -716,3 +716,639 @@ test "hyd1 verify.breaks catches frame header and video meta codec mutants" {
     ]
     verify.assert_all_break(checks)
 }
+
+// ---------------------------------------------------------------------------
+// Microbenchmarks & companion sanity tests
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn hyd1_bench_fnv_u64(h: u64, v: u64) -> u64 {
+    (h ^ v) * 0x100000001b3
+}
+
+priv fn hyd1_bench_video_inputs(i: u64) -> (Hyd1FrameHeader, Hyd1VideoMeta) {
+    let hdr = Hyd1FrameHeader {
+        frame_type: HYD1_FRAME_VIDEO
+        flags: HYD1_FLAG_KEY_FRAME
+        stream_id: HYD1_STREAM_VIDEO_ID
+        payload_len: (4096 + (i.wrapping_mul(131) & 0xffff)).to_u32()
+    }
+    let pts = i.wrapping_mul(16_667)
+    let meta = Hyd1VideoMeta {
+        pts_us: pts
+        capture_mono_us: pts.wrapping_add(500)
+        encode_done_mono_us: pts.wrapping_add(2_100)
+    }
+    (hdr, meta)
+}
+
+priv fn hyd1_bench_audio_inputs(i: u64) -> (Hyd1FrameHeader, Hyd1AudioMeta) {
+    let hdr = Hyd1FrameHeader {
+        frame_type: HYD1_FRAME_AUDIO
+        flags: 0
+        stream_id: HYD1_STREAM_AUDIO_ID
+        payload_len: (128 + (i.wrapping_mul(37) & 0x3ff)).to_u32()
+    }
+    let pts = i.wrapping_mul(20_000)
+    let meta = Hyd1AudioMeta {
+        pts_us: pts
+        capture_mono_us: pts.wrapping_add(300)
+    }
+    (hdr, meta)
+}
+
+priv fn hyd1_bench_sctrl_inputs(i: u64) -> (Hyd1FrameHeader, Hyd1StreamCtrl) {
+    let hdr = Hyd1FrameHeader {
+        frame_type: HYD1_FRAME_STREAM_CTRL
+        flags: 0
+        stream_id: HYD1_STREAM_CTRL_ID
+        payload_len: HYD1_STREAM_CTRL_LEN.to_u32()
+    }
+    let is_max_fps = ((i >> 2) & 1) != 0
+    let ctrl = if is_max_fps {
+        Hyd1StreamCtrl {
+            action: HYD1_SCTRL_SET_MAX_FPS
+            arg0: if ((i >> 3) & 1) == 0 { 60_000 } else { 120_000 }
+            arg1: 0
+        }
+    } else {
+        Hyd1StreamCtrl {
+            action: HYD1_SCTRL_SET_BITRATE
+            arg0: (4_000_000 + (i.wrapping_mul(257) & 0xffff)).to_u32()
+            arg1: 0
+        }
+    }
+    (hdr, ctrl)
+}
+
+priv fn hyd1_bench_snap_inputs(i: u64) -> (Hyd1FrameHeader, Hyd1RpcHeader, Hyd1SnapshotHeader) {
+    let fmt = 1 + ((i >> 2) & 3).to_u8()
+    let (width, height, payload_len): (u32, u32, u32) = if fmt == HYD1_SNAP_FMT_RGBA {
+        let w: u32 = 64
+        let h: u32 = 64
+        (w, h, (HYD1_RPC_HEADER_LEN + HYD1_SNAP_HEADER_LEN + w.to_u64() * h.to_u64() * 4).to_u32())
+    } else {
+        (1080, 2400, (HYD1_RPC_HEADER_LEN + HYD1_SNAP_HEADER_LEN + 16_384 + (i.wrapping_mul(521) & 0x3fff)).to_u32())
+    }
+    let hdr = Hyd1FrameHeader {
+        frame_type: HYD1_FRAME_RPC_RESP
+        flags: 0
+        stream_id: (HYD1_STREAM_RPC_MIN_ID.to_u64() + ((i >> 2) & 0x0f)).to_u16()
+        payload_len
+    }
+    let rpc = Hyd1RpcHeader { opcode: HYD1_RPC_SNAPSHOT, status: 0 }
+    let snap = Hyd1SnapshotHeader { width, height, format: fmt }
+    (hdr, rpc, snap)
+}
+
+priv fn hyd1_frame_roundtrip_step(i: u64, mut buf: std.bytes.Bytes, h: u64) -> u64 {
+    buf.clear()
+    let kind = i & 3
+    if kind == 0 {
+        let (hdr, meta) = hyd1_bench_video_inputs(i)
+        encode_hyd1_frame_header(hdr, mut buf)
+        encode_hyd1_video_meta(meta, mut buf)
+        std.sync.fence(.AcqRel)
+        let n = std.u64.black_box(buf.len())
+        let raw = buf.view_of()[0..n]
+        let acc = h
+        match try decode_hyd1_frame_header(raw) {
+            .Ok(dh) => {
+                acc = hyd1_bench_fnv_u64(acc, (dh.frame_type.to_u64() << 56) | (dh.flags.to_u64() << 48) | (dh.stream_id.to_u64() << 32) | dh.payload_len.to_u64())
+            }
+            .Err(_) => acc = hyd1_bench_fnv_u64(acc, 0)
+        }
+        if n >= HYD1_FRAME_HEADER_LEN {
+            match try decode_hyd1_video_meta(raw[HYD1_FRAME_HEADER_LEN..]) {
+                .Ok(dm) => {
+                    acc = hyd1_bench_fnv_u64(acc, dm.pts_us)
+                    acc = hyd1_bench_fnv_u64(acc, dm.capture_mono_us)
+                    acc = hyd1_bench_fnv_u64(acc, dm.encode_done_mono_us)
+                }
+                .Err(_) => acc = hyd1_bench_fnv_u64(acc, 0)
+            }
+        }
+        acc
+    } else if kind == 1 {
+        let (hdr, meta) = hyd1_bench_audio_inputs(i)
+        encode_hyd1_frame_header(hdr, mut buf)
+        encode_hyd1_audio_meta(meta, mut buf)
+        std.sync.fence(.AcqRel)
+        let n = std.u64.black_box(buf.len())
+        let raw = buf.view_of()[0..n]
+        let acc = h
+        match try decode_hyd1_frame_header(raw) {
+            .Ok(dh) => {
+                acc = hyd1_bench_fnv_u64(acc, (dh.frame_type.to_u64() << 56) | (dh.flags.to_u64() << 48) | (dh.stream_id.to_u64() << 32) | dh.payload_len.to_u64())
+            }
+            .Err(_) => acc = hyd1_bench_fnv_u64(acc, 0)
+        }
+        if n >= HYD1_FRAME_HEADER_LEN {
+            match try decode_hyd1_audio_meta(raw[HYD1_FRAME_HEADER_LEN..]) {
+                .Ok(dm) => {
+                    acc = hyd1_bench_fnv_u64(acc, dm.pts_us)
+                    acc = hyd1_bench_fnv_u64(acc, dm.capture_mono_us)
+                }
+                .Err(_) => acc = hyd1_bench_fnv_u64(acc, 0)
+            }
+        }
+        acc
+    } else if kind == 2 {
+        let (hdr, ctrl) = hyd1_bench_sctrl_inputs(i)
+        encode_hyd1_frame_header(hdr, mut buf)
+        encode_hyd1_stream_ctrl(ctrl, mut buf)
+        std.sync.fence(.AcqRel)
+        let n = std.u64.black_box(buf.len())
+        let raw = buf.view_of()[0..n]
+        let acc = h
+        match try decode_hyd1_frame_header(raw) {
+            .Ok(dh) => {
+                acc = hyd1_bench_fnv_u64(acc, (dh.frame_type.to_u64() << 56) | (dh.stream_id.to_u64() << 32) | dh.payload_len.to_u64())
+            }
+            .Err(_) => acc = hyd1_bench_fnv_u64(acc, 0)
+        }
+        if n >= HYD1_FRAME_HEADER_LEN {
+            match try decode_hyd1_stream_ctrl(raw[HYD1_FRAME_HEADER_LEN..]) {
+                .Ok(dc) => {
+                    acc = hyd1_bench_fnv_u64(acc, (dc.action.to_u64() << 56) | (dc.arg0.to_u64() << 16) | dc.arg1.to_u64())
+                }
+                .Err(_) => acc = hyd1_bench_fnv_u64(acc, 0)
+            }
+        }
+        acc
+    } else {
+        let (hdr, rpc, snap) = hyd1_bench_snap_inputs(i)
+        encode_hyd1_frame_header(hdr, mut buf)
+        encode_hyd1_rpc_header(rpc, mut buf)
+        encode_hyd1_snapshot_header(snap, mut buf)
+        std.sync.fence(.AcqRel)
+        let n = std.u64.black_box(buf.len())
+        let raw = buf.view_of()[0..n]
+        let acc = h
+        match try decode_hyd1_frame_header(raw) {
+            .Ok(dh) => {
+                acc = hyd1_bench_fnv_u64(acc, (dh.frame_type.to_u64() << 56) | (dh.stream_id.to_u64() << 32) | dh.payload_len.to_u64())
+            }
+            .Err(_) => acc = hyd1_bench_fnv_u64(acc, 0)
+        }
+        if n >= HYD1_FRAME_HEADER_LEN {
+            match try decode_hyd1_rpc_header(raw[HYD1_FRAME_HEADER_LEN..]) {
+                .Ok(dr) => {
+                    acc = hyd1_bench_fnv_u64(acc, (dr.opcode.to_u64() << 16) | dr.status.to_u64())
+                }
+                .Err(_) => acc = hyd1_bench_fnv_u64(acc, 0)
+            }
+        }
+        let snap_off = HYD1_FRAME_HEADER_LEN + HYD1_RPC_HEADER_LEN
+        if n >= snap_off {
+            match try decode_hyd1_snapshot_header(raw[snap_off..]) {
+                .Ok(ds) => {
+                    acc = hyd1_bench_fnv_u64(acc, (ds.width.to_u64() << 32) | ds.height.to_u64())
+                    acc = hyd1_bench_fnv_u64(acc, ds.format.to_u64())
+                }
+                .Err(_) => acc = hyd1_bench_fnv_u64(acc, 0)
+            }
+        }
+        acc
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_hyd1_frame_roundtrip_cycle(mut buf: std.bytes.Bytes) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for i in 0..16 {
+        h = hyd1_frame_roundtrip_step(i, mut buf, h)
+    }
+    h
+}
+
+pub fn bench_hyd1_frame_roundtrip(mut b: std.perf.Bencher) -> u64 {
+    let buf = std.bytes.Bytes.with_capacity(64)
+    let h: u64 = 0xcbf29ce484222325
+    let i: u64 = 0
+    while b.step() {
+        h = hyd1_frame_roundtrip_step(i, mut buf, h)
+        i = i.wrapping_add(1)
+    }
+    h
+}
+
+test "hyd1 frame roundtrip benchmark cycle verifies every decode and realistic fixture across 16 iters" {
+    let buf = std.bytes.Bytes.with_capacity(64)
+    let h1 = budget_hyd1_frame_roundtrip_cycle(mut buf)
+    let h2 = budget_hyd1_frame_roundtrip_cycle(mut buf)
+    assert h1 != 0 && h1 != 0xcbf29ce484222325
+    assert h1 == h2
+
+    // Independently verify every single decode returns Ok and matches encoded fields across 16 iters.
+    let h_checked: u64 = 0xcbf29ce484222325
+    let seen_video: u64 = 0
+    let seen_audio: u64 = 0
+    let seen_bitrate: u64 = 0
+    let seen_max_fps_60: u64 = 0
+    let seen_max_fps_120: u64 = 0
+    let seen_png: u64 = 0
+    let seen_jpeg: u64 = 0
+    let seen_rgba: u64 = 0
+    let seen_webp: u64 = 0
+
+    for i in 0..16 {
+        buf.clear()
+        let kind = i & 3
+        if kind == 0 {
+            let (hdr, meta) = hyd1_bench_video_inputs(i)
+            encode_hyd1_frame_header(hdr, mut buf)
+            encode_hyd1_video_meta(meta, mut buf)
+            let raw = buf.view_of()
+            let dh = decode_hyd1_frame_header(raw)?
+            let dm = decode_hyd1_video_meta(raw[HYD1_FRAME_HEADER_LEN..])?
+            assert dh == hdr
+            assert dm == meta
+            h_checked = hyd1_bench_fnv_u64(h_checked, (dh.frame_type.to_u64() << 56) | (dh.flags.to_u64() << 48) | (dh.stream_id.to_u64() << 32) | dh.payload_len.to_u64())
+            h_checked = hyd1_bench_fnv_u64(h_checked, dm.pts_us)
+            h_checked = hyd1_bench_fnv_u64(h_checked, dm.capture_mono_us)
+            h_checked = hyd1_bench_fnv_u64(h_checked, dm.encode_done_mono_us)
+            seen_video += 1
+        } else if kind == 1 {
+            let (hdr, meta) = hyd1_bench_audio_inputs(i)
+            encode_hyd1_frame_header(hdr, mut buf)
+            encode_hyd1_audio_meta(meta, mut buf)
+            let raw = buf.view_of()
+            let dh = decode_hyd1_frame_header(raw)?
+            let dm = decode_hyd1_audio_meta(raw[HYD1_FRAME_HEADER_LEN..])?
+            assert dh == hdr
+            assert dm == meta
+            h_checked = hyd1_bench_fnv_u64(h_checked, (dh.frame_type.to_u64() << 56) | (dh.flags.to_u64() << 48) | (dh.stream_id.to_u64() << 32) | dh.payload_len.to_u64())
+            h_checked = hyd1_bench_fnv_u64(h_checked, dm.pts_us)
+            h_checked = hyd1_bench_fnv_u64(h_checked, dm.capture_mono_us)
+            seen_audio += 1
+        } else if kind == 2 {
+            let (hdr, ctrl) = hyd1_bench_sctrl_inputs(i)
+            encode_hyd1_frame_header(hdr, mut buf)
+            encode_hyd1_stream_ctrl(ctrl, mut buf)
+            let raw = buf.view_of()
+            let dh = decode_hyd1_frame_header(raw)?
+            let dc = decode_hyd1_stream_ctrl(raw[HYD1_FRAME_HEADER_LEN..])?
+            assert dh == hdr
+            assert dc == ctrl
+            assert dc.arg1 == 0
+            if dc.action == HYD1_SCTRL_SET_BITRATE {
+                assert dc.arg0 >= 4_000_000 && dc.arg0 <= 4_065_535
+                seen_bitrate += 1
+            } else if dc.action == HYD1_SCTRL_SET_MAX_FPS {
+                assert dc.arg0 == 60_000 || dc.arg0 == 120_000
+                if dc.arg0 == 60_000 { seen_max_fps_60 += 1 } else { seen_max_fps_120 += 1 }
+            } else {
+                assert false
+            }
+            h_checked = hyd1_bench_fnv_u64(h_checked, (dh.frame_type.to_u64() << 56) | (dh.stream_id.to_u64() << 32) | dh.payload_len.to_u64())
+            h_checked = hyd1_bench_fnv_u64(h_checked, (dc.action.to_u64() << 56) | (dc.arg0.to_u64() << 16) | dc.arg1.to_u64())
+        } else {
+            let (hdr, rpc, snap) = hyd1_bench_snap_inputs(i)
+            encode_hyd1_frame_header(hdr, mut buf)
+            encode_hyd1_rpc_header(rpc, mut buf)
+            encode_hyd1_snapshot_header(snap, mut buf)
+            let raw = buf.view_of()
+            let dh = decode_hyd1_frame_header(raw)?
+            let dr = decode_hyd1_rpc_header(raw[HYD1_FRAME_HEADER_LEN..])?
+            let ds = decode_hyd1_snapshot_header(raw[(HYD1_FRAME_HEADER_LEN + HYD1_RPC_HEADER_LEN)..])?
+            assert dh == hdr
+            assert dr == rpc
+            assert ds == snap
+            if ds.format == HYD1_SNAP_FMT_PNG {
+                seen_png += 1
+            } else if ds.format == HYD1_SNAP_FMT_JPEG {
+                seen_jpeg += 1
+            } else if ds.format == HYD1_SNAP_FMT_RGBA {
+                assert dh.payload_len.to_u64() == HYD1_RPC_HEADER_LEN + HYD1_SNAP_HEADER_LEN + ds.width.to_u64() * ds.height.to_u64() * 4
+                seen_rgba += 1
+            } else if ds.format == HYD1_SNAP_FMT_WEBP {
+                seen_webp += 1
+            } else {
+                assert false
+            }
+            h_checked = hyd1_bench_fnv_u64(h_checked, (dh.frame_type.to_u64() << 56) | (dh.stream_id.to_u64() << 32) | dh.payload_len.to_u64())
+            h_checked = hyd1_bench_fnv_u64(h_checked, (dr.opcode.to_u64() << 16) | dr.status.to_u64())
+            h_checked = hyd1_bench_fnv_u64(h_checked, (ds.width.to_u64() << 32) | ds.height.to_u64())
+            h_checked = hyd1_bench_fnv_u64(h_checked, ds.format.to_u64())
+        }
+    }
+    assert seen_video == 4
+    assert seen_audio == 4
+    assert seen_bitrate == 2
+    assert seen_max_fps_60 == 1 && seen_max_fps_120 == 1
+    assert seen_png == 1 && seen_jpeg == 1 && seen_rgba == 1 && seen_webp == 1
+    assert h_checked == h1
+}
+
+/// Realistic display-mirror `Hyd1SessionConfig` passing production CLI validation
+/// (virtual display + flex-display + audio playback duplication, no camera options).
+priv fn hyd1_bench_display_mirror_config() -> Hyd1SessionConfig {
+    Hyd1SessionConfig {
+        video: true
+        audio: true
+        control: true
+        video_codec: VIDEO_CODEC_H265
+        audio_codec: AUDIO_CODEC_OPUS
+        max_size: 1280
+        video_bit_rate: 8_000_000
+        audio_bit_rate: 128_000
+        max_fps_milli: 60_000
+        display_id: 0xFFFF_FFFF
+        video_source: 0
+        audio_source: 1
+        audio_dup: true
+        crop: ""
+        new_display: "1080x1920/420"
+        has_new_display: true
+        video_encoder: "c2.qti.hevc.encoder"
+        audio_encoder: "c2.android.opus.encoder"
+        video_codec_opts: "i-frame-interval=1"
+        audio_codec_opts: ""
+        capture_orient: 2
+        capture_angle_mdeg: -45_000
+        stay_awake: false
+        show_touches: false
+        power_off_close: false
+        power_on: true
+        clipboard_auto: true
+        downsize_err: true
+        cleanup: true
+        display_ime: 0
+        screen_off_ms: -1
+        camera_id: ""
+        camera_facing: 0
+        camera_size: ""
+        camera_fps: 0
+        camera_high_spd: false
+        min_align: 16
+        ignore_enc_con: true
+        flex_display: true
+        vd_destroy: false
+        vd_system_dec: true
+        log_level: 2
+    }
+}
+
+/// Realistic camera-mirror `Hyd1SessionConfig` passing production CLI validation
+/// (`--video-source=camera --camera-facing=back --camera-size=1920x1080 --camera-fps=120 --camera-high-speed`,
+/// no display-only options and no mutually-exclusive `max_size` or `camera_id`).
+priv fn hyd1_bench_camera_mirror_config() -> Hyd1SessionConfig {
+    Hyd1SessionConfig {
+        video: true
+        audio: true
+        control: false
+        video_codec: VIDEO_CODEC_H264
+        audio_codec: AUDIO_CODEC_OPUS
+        max_size: 0
+        video_bit_rate: 6_000_000
+        audio_bit_rate: 128_000
+        max_fps_milli: 0
+        display_id: 0
+        video_source: 1
+        audio_source: 2
+        audio_dup: false
+        crop: ""
+        new_display: ""
+        has_new_display: false
+        video_encoder: "c2.android.avc.encoder"
+        audio_encoder: ""
+        video_codec_opts: "i-frame-interval=1"
+        audio_codec_opts: ""
+        capture_orient: 0x09
+        capture_angle_mdeg: 0
+        stay_awake: false
+        show_touches: false
+        power_off_close: false
+        power_on: true
+        clipboard_auto: true
+        downsize_err: true
+        cleanup: true
+        display_ime: 0
+        screen_off_ms: -1
+        camera_id: ""
+        camera_facing: 1
+        camera_size: "1920x1080"
+        camera_fps: 120
+        camera_high_spd: true
+        min_align: 16
+        ignore_enc_con: false
+        flex_display: false
+        vd_destroy: true
+        vd_system_dec: true
+        log_level: 2
+    }
+}
+
+/// Exhaustive 41-TLV codec stress vector (intentionally populates every TLV tag `0x0001..=0x0029`,
+/// including mutually-exclusive display and camera fields, for wire codec stress testing only).
+priv fn hyd1_all_41_tlv_stress_config() -> Hyd1SessionConfig {
+    Hyd1SessionConfig {
+        video_codec: VIDEO_CODEC_H265
+        audio_codec: AUDIO_CODEC_FLAC
+        max_size: 1280
+        video_bit_rate: 6_000_000
+        audio_bit_rate: 128_000
+        max_fps_milli: 60_000
+        display_id: 2
+        video_source: 1
+        audio_source: 3
+        audio_dup: true
+        crop: "100:200:0:0"
+        new_display: "1080x1920/420"
+        has_new_display: true
+        video_encoder: "c2.qti.hevc.encoder"
+        audio_encoder: "c2.android.flac.encoder"
+        video_codec_opts: "i-frame-interval=1"
+        audio_codec_opts: "compression-level=5"
+        capture_orient: 2
+        capture_angle_mdeg: -45_000
+        stay_awake: true
+        show_touches: true
+        power_off_close: true
+        power_on: false
+        clipboard_auto: false
+        downsize_err: false
+        cleanup: false
+        display_ime: 1
+        screen_off_ms: 30_000
+        camera_id: "0"
+        camera_facing: 2
+        camera_size: "1920x1080"
+        camera_fps: 30
+        camera_high_spd: true
+        min_align: 16
+        ignore_enc_con: true
+        flex_display: true
+        vd_destroy: false
+        vd_system_dec: false
+        log_level: 1
+    }
+}
+
+priv fn hyd1_tlv_parse_step(raw: [u8], tlv_count: u16, h: u64) -> (u64, u64) {
+    let n = std.u64.black_box(raw.len())
+    let entries = match try decode_hyd1_tlvs(raw[0..n], tlv_count) {
+        .Ok(es) => es
+        .Err(_) => return (hyd1_bench_fnv_u64(h, 0), 0)
+    }
+    let acc = hyd1_bench_fnv_u64(h, entries.len())
+    let typed_ok: u64 = 0
+    for entry in entries {
+        acc = hyd1_bench_fnv_u64(acc, (entry.tag.to_u64() << 32) | entry.value.len())
+        if !entry.value.is_empty() {
+            acc = hyd1_bench_fnv_u64(acc, entry.value[0].to_u64())
+        }
+        match entry.tag {
+            HYD1_TLV_VIDEO
+            | HYD1_TLV_AUDIO
+            | HYD1_TLV_CONTROL
+            | HYD1_TLV_AUDIO_DUP
+            | HYD1_TLV_STAY_AWAKE
+            | HYD1_TLV_SHOW_TOUCHES
+            | HYD1_TLV_POWER_OFF_CLOSE
+            | HYD1_TLV_POWER_ON
+            | HYD1_TLV_CLIPBOARD_AUTO
+            | HYD1_TLV_DOWNSIZE_ERR
+            | HYD1_TLV_CLEANUP
+            | HYD1_TLV_CAMERA_HIGH_SPD
+            | HYD1_TLV_IGNORE_ENC_CON
+            | HYD1_TLV_FLEX_DISPLAY
+            | HYD1_TLV_VD_DESTROY
+            | HYD1_TLV_VD_SYSTEM_DEC => {
+                if (try decode_hyd1_tlv_bool(entry)) is .Ok(v) {
+                    acc = hyd1_bench_fnv_u64(acc, if v { 1 } else { 0 })
+                    typed_ok += 1
+                }
+            }
+            HYD1_TLV_VIDEO_SOURCE
+            | HYD1_TLV_AUDIO_SOURCE
+            | HYD1_TLV_CAPTURE_ORIENT
+            | HYD1_TLV_DISPLAY_IME
+            | HYD1_TLV_CAMERA_FACING
+            | HYD1_TLV_MIN_ALIGN
+            | HYD1_TLV_LOG_LEVEL => {
+                if (try decode_hyd1_tlv_u8(entry)) is .Ok(v) {
+                    acc = hyd1_bench_fnv_u64(acc, v.to_u64())
+                    typed_ok += 1
+                }
+            }
+            HYD1_TLV_VIDEO_CODEC
+            | HYD1_TLV_AUDIO_CODEC
+            | HYD1_TLV_MAX_SIZE
+            | HYD1_TLV_VIDEO_BIT_RATE
+            | HYD1_TLV_AUDIO_BIT_RATE
+            | HYD1_TLV_MAX_FPS_MILLI
+            | HYD1_TLV_DISPLAY_ID
+            | HYD1_TLV_CAMERA_FPS => {
+                if (try decode_hyd1_tlv_u32(entry)) is .Ok(v) {
+                    acc = hyd1_bench_fnv_u64(acc, v.to_u64())
+                    typed_ok += 1
+                }
+            }
+            HYD1_TLV_CAPTURE_ANGLE_MDEG => {
+                if (try decode_hyd1_tlv_i32(entry)) is .Ok(v) {
+                    acc = hyd1_bench_fnv_u64(acc, v.cast_unsigned().to_u64())
+                    typed_ok += 1
+                }
+            }
+            HYD1_TLV_SCREEN_OFF_MS => {
+                if (try decode_hyd1_tlv_i64(entry)) is .Ok(v) {
+                    acc = hyd1_bench_fnv_u64(acc, v.cast_unsigned())
+                    typed_ok += 1
+                }
+            }
+            HYD1_TLV_CROP
+            | HYD1_TLV_NEW_DISPLAY
+            | HYD1_TLV_VIDEO_ENCODER
+            | HYD1_TLV_AUDIO_ENCODER
+            | HYD1_TLV_VIDEO_CODEC_OPTS
+            | HYD1_TLV_AUDIO_CODEC_OPTS
+            | HYD1_TLV_CAMERA_ID
+            | HYD1_TLV_CAMERA_SIZE => {
+                if (try decode_hyd1_tlv_str(entry)) is .Ok(s) {
+                    acc = hyd1_bench_fnv_u64(acc, s.len())
+                    if !s.is_empty() {
+                        acc = hyd1_bench_fnv_u64(acc, s.byte(0).to_u64())
+                    }
+                    typed_ok += 1
+                }
+            }
+            _ => {
+                acc = hyd1_bench_fnv_u64(acc, 0)
+            }
+        }
+    }
+    (acc, typed_ok)
+}
+
+priv fn run_hyd1_tlv_parse_bench(mut b: std.perf.Bencher, cfg: Hyd1SessionConfig) -> u64 {
+    let tlv_buf = std.bytes.Bytes.with_capacity(512)
+    let tlv_count = match try encode_options_tlv_bytes(cfg, mut tlv_buf) {
+        .Ok(c) => c
+        .Err(_) => 0
+    }
+    let h: u64 = 0xcbf29ce484222325
+    while b.step() {
+        let (next_h, _ok) = hyd1_tlv_parse_step(tlv_buf.view_of(), tlv_count, h)
+        h = next_h
+    }
+    h
+}
+
+/// Benchmarks TLV decoding for a realistic CLI-valid display-mirror `Hyd1SessionConfig`.
+pub fn bench_hyd1_tlv_parse_display(mut b: std.perf.Bencher) -> u64 {
+    run_hyd1_tlv_parse_bench(mut b, hyd1_bench_display_mirror_config())
+}
+
+/// Benchmarks TLV decoding for a realistic CLI-valid camera-mirror `Hyd1SessionConfig`.
+pub fn bench_hyd1_tlv_parse_camera(mut b: std.perf.Bencher) -> u64 {
+    run_hyd1_tlv_parse_bench(mut b, hyd1_bench_camera_mirror_config())
+}
+
+test "hyd1 tlv parse benchmark fixtures decode realistic display-mirror and camera-mirror configs" {
+    let disp_buf = std.bytes.Bytes.with_capacity(512)
+    let disp_count = encode_options_tlv_bytes(hyd1_bench_display_mirror_config(), mut disp_buf)?
+    let disp_entries = decode_hyd1_tlvs(disp_buf.view_of(), disp_count)?
+    for e in disp_entries {
+        assert e.tag != HYD1_TLV_CAMERA_ID
+            && e.tag != HYD1_TLV_CAMERA_FACING
+            && e.tag != HYD1_TLV_CAMERA_SIZE
+            && e.tag != HYD1_TLV_CAMERA_FPS
+            && e.tag != HYD1_TLV_CAMERA_HIGH_SPD
+            && e.tag != HYD1_TLV_CROP
+    }
+    let (hd1, okd1) = hyd1_tlv_parse_step(disp_buf.view_of(), disp_count, 0xcbf29ce484222325)
+    let (hd2, okd2) = hyd1_tlv_parse_step(disp_buf.view_of(), disp_count, 0xcbf29ce484222325)
+    assert disp_count >= 20 && okd1 == disp_count.to_u64() && okd2 == disp_count.to_u64()
+    assert hd1 != 0 && hd1 != 0xcbf29ce484222325 && hd1 == hd2
+
+    let cam_buf = std.bytes.Bytes.with_capacity(512)
+    let cam_count = encode_options_tlv_bytes(hyd1_bench_camera_mirror_config(), mut cam_buf)?
+    let cam_entries = decode_hyd1_tlvs(cam_buf.view_of(), cam_count)?
+    for e in cam_entries {
+        assert e.tag != HYD1_TLV_DISPLAY_ID
+            && e.tag != HYD1_TLV_NEW_DISPLAY
+            && e.tag != HYD1_TLV_DISPLAY_IME
+            && e.tag != HYD1_TLV_FLEX_DISPLAY
+            && e.tag != HYD1_TLV_MAX_SIZE
+            && e.tag != HYD1_TLV_CAMERA_ID
+            && e.tag != HYD1_TLV_AUDIO_DUP
+    }
+    let (hc1, okc1) = hyd1_tlv_parse_step(cam_buf.view_of(), cam_count, 0xcbf29ce484222325)
+    let (hc2, okc2) = hyd1_tlv_parse_step(cam_buf.view_of(), cam_count, 0xcbf29ce484222325)
+    assert cam_count >= 15 && okc1 == cam_count.to_u64() && okc2 == cam_count.to_u64()
+    assert hc1 != 0 && hc1 != 0xcbf29ce484222325 && hc1 == hc2
+    assert hd1 != hc1
+}
+
+test "hyd1 tlv codec stress test decodes all 41 TLV tags deterministically" {
+    let tlv_buf = std.bytes.Bytes.with_capacity(512)
+    let tlv_count = encode_options_tlv_bytes(hyd1_all_41_tlv_stress_config(), mut tlv_buf)?
+    assert tlv_count == 41
+    let (h1, ok1) = hyd1_tlv_parse_step(tlv_buf.view_of(), tlv_count, 0xcbf29ce484222325)
+    let (h2, ok2) = hyd1_tlv_parse_step(tlv_buf.view_of(), tlv_count, 0xcbf29ce484222325)
+    assert ok1 == 41 && ok2 == 41
+    assert h1 != 0 && h1 != 0xcbf29ce484222325
+    assert h1 == h2
+}

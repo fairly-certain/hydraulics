@@ -346,8 +346,7 @@ pub fn decode_mux_request_bytes(raw: [u8]) -> Result<MuxRequest, str> {
 
 /// Decodes and strictly validates a single `MuxRequest` JSON line from `str`.
 pub fn decode_mux_request(raw: str) -> Result<MuxRequest, str> {
-    let bytes = std.bytes.of_str(raw)
-    decode_mux_request_bytes(bytes.view_of())
+    decode_mux_request_bytes(raw)
 }
 
 /// Encodes a `MuxResponse` as a single newline-terminated JSON line.
@@ -414,8 +413,7 @@ pub fn MuxResponse.decode_payload(resp: MuxResponse) -> Result<Vec<u8>, str> {
     if resp.payload_b64.is_empty() {
         return .Ok([])
     }
-    let raw = std.bytes.of_str(resp.payload_b64)
-    let decoded = std.enc.base64_decode_vec(raw.view_of(), .Standard) catch {
+    let decoded = std.enc.base64_decode_vec(resp.payload_b64, .Standard) catch {
         std.Malformed { .. } => return .Err("invalid base64 payload in mux response"),
     }
     .Ok(decoded)
@@ -525,8 +523,7 @@ pub fn decode_mux_response_bytes(raw: [u8]) -> Result<MuxResponse, str> {
 
 /// Decodes and strictly validates a single `MuxResponse` JSON line from `str`.
 pub fn decode_mux_response(raw: str) -> Result<MuxResponse, str> {
-    let bytes = std.bytes.of_str(raw)
-    decode_mux_response_bytes(bytes.view_of())
+    decode_mux_response_bytes(raw)
 }
 
 /// Encodes a `MuxStatus` snapshot as a single newline-terminated JSON line.
@@ -795,6 +792,5 @@ pub fn decode_mux_status_bytes(raw: [u8]) -> Result<MuxStatus, str> {
 
 /// Decodes and strictly validates a single `MuxStatus` JSON line from `str`.
 pub fn decode_mux_status(raw: str) -> Result<MuxStatus, str> {
-    let bytes = std.bytes.of_str(raw)
-    decode_mux_status_bytes(bytes.view_of())
+    decode_mux_status_bytes(raw)
 }

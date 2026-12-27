@@ -496,7 +496,7 @@ pub fn write_jar_sha256_cache(
         e => return .Err("failed creating jar sha256 cache file: ${e}"),
     }
     let write_res: Result<(), std.sys.IoError> = try {
-        af.write_all(std.bytes.of_str(json).view_of())?
+        af.write_all(json)?
         .Ok(())
     } catch {
         e => .Err(e),

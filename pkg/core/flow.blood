@@ -257,7 +257,7 @@ priv fn parse_flow_selector(mut c: std.json.Cursor, step_idx: u64) -> Result<Flo
                 let s = f.value.as_str() catch {
                     std.json.Bad { .. } => return .Err("flow step $step_idx selector.role must be a string"),
                 }
-                if s.trim().is_empty() || s.len() > FLOW_MAX_SELECTOR_BYTES || !flow_has_no_ascii_ctrl(s) {
+                if std.text.trim_view(s).is_empty() || s.len() > FLOW_MAX_SELECTOR_BYTES || !flow_has_no_ascii_ctrl(s) {
                     return .Err("flow step $step_idx selector.role must be non-empty (<= $FLOW_MAX_SELECTOR_BYTES bytes) without control bytes")
                 }
                 sel.role = .Some(s)
@@ -648,15 +648,14 @@ priv fn parse_flow_step(mut c: std.json.Cursor, step_idx: u64) -> Result<Semanti
 
 /// Strictly parses and validates a version-1 semantic flow JSON document.
 pub fn parse_semantic_flow_json(raw_json: str) -> Result<SemanticFlow, str> {
-    let trimmed = raw_json.trim()
+    let trimmed = std.text.trim_view(raw_json)
     if trimmed.is_empty() {
         return .Err("flow JSON is empty")
     }
     if trimmed.len() > FLOW_MAX_JSON_BYTES {
         return .Err("flow JSON exceeds $FLOW_MAX_JSON_BYTES bytes")
     }
-    let bytes = std.bytes.of_str(trimmed)
-    let c = std.json.Cursor.new(bytes.view_of())
+    let c = std.json.Cursor.new(trimmed)
     let kind = c.kind() catch {
         std.json.Bad { .. } => return .Err("malformed flow JSON"),
     }

@@ -1647,7 +1647,6 @@ priv fn dispatch_mux_rpc_shared(
     let serial = target_req.serial
     let peer = target_req.peer
     let req_adb_endpoint = target_req.adb_endpoint
-    let req_bytes = std.bytes.of_str(body_json)
     let raw_warm_ms = if timeout_ms > 0 { timeout_ms } else { MUX_DEFAULT_WARM_TIMEOUT_MS }
     let raw_cold_ms = if cold_timeout_ms > 0 { cold_timeout_ms } else { MUX_DEFAULT_COLD_TIMEOUT_MS }
     let warm_ns = std.num.min(raw_warm_ms, MUX_MAX_RPC_TIMEOUT_MS).saturating_mul(1_000_000)
@@ -1895,7 +1894,7 @@ priv fn dispatch_mux_rpc_shared(
         let outcome = hyd1_rpc_call_bytes_outcome_cancellable_into(
             entry.fd,
             opcode,
-            req_bytes.view_of(),
+            body_json,
             eff_rpc_dl,
             cancel_fd,
             mut worker_req_buf,
@@ -2270,8 +2269,7 @@ priv fn mux_raw_exchange(
             message: "refusing insecure mux socket '$sock_path': ${e.message()}"
         }
     }
-    let req_bytes = std.bytes.of_str(req_line)
-    if req_bytes.len() > hydraulics.client.MUX_MAX_REQ_BYTES {
+    if req_line.len() > hydraulics.client.MUX_MAX_REQ_BYTES {
         return .Err {
             code: "invalid_config"
             dispatched: false
@@ -2302,7 +2300,7 @@ priv fn mux_raw_exchange(
     let .Some(send_ms) = remaining_ms_deadline(deadline_ns) else {
         return .Err { code: "timeout", dispatched: false, message: "mux send timed out" }
     }
-    match conn.send_all(req_bytes.view_of(), send_ms) {
+    match conn.send_all(req_line, send_ms) {
         .Ok(_) => ()
         .Err((err, _sent)) => {
             return .Err {
@@ -2828,7 +2826,7 @@ priv fn mux_handle_client(
                         "request exceeds ${hydraulics.client.MUX_MAX_REQ_BYTES} bytes",
                     )
                     let dl = std.sys.Clock.now().saturating_add(MUX_CLIENT_TOTAL_TIMEOUT_NS)
-                    let _ = send_all_unix_deadline(fd, std.bytes.of_str(reply).view_of(), dl)
+                    let _ = send_all_unix_deadline(fd, reply, dl)
                     true
                 }
                 _ => false,
@@ -2928,7 +2926,7 @@ priv fn mux_handle_client(
     if !dispatch_res.client_disconnected {
         if cfd_opt is .Some(rcfd) {
             let send_dl = std.sys.Clock.now().saturating_add(5_000_000_000)
-            let _ = send_all_unix_deadline(rcfd, std.bytes.of_str(dispatch_res.reply).view_of(), send_dl)
+            let _ = send_all_unix_deadline(rcfd, dispatch_res.reply, send_dl)
         }
     }
     if should_stop {
@@ -3116,7 +3114,7 @@ priv fn run_mux_accept_loop(
                                 "mux client limit reached ($MAX_CONCURRENT_MUX_CLIENTS)",
                             )
                             let dl = std.sys.Clock.now().saturating_add(500_000_000)
-                            let _ = send_all_unix_deadline(cfd, std.bytes.of_str(busy_reply).view_of(), dl)
+                            let _ = send_all_unix_deadline(cfd, busy_reply, dl)
                             std.sys.Net.close_quiet(move cfd)
                             continue
                         }
@@ -3132,7 +3130,7 @@ priv fn run_mux_accept_loop(
                                             "mux client queue closed or full",
                                         )
                                         let dl = std.sys.Clock.now().saturating_add(500_000_000)
-                                        let _ = send_all_unix_deadline(dropped, std.bytes.of_str(busy_reply).view_of(), dl)
+                                        let _ = send_all_unix_deadline(dropped, busy_reply, dl)
                                         std.sys.Net.close_quiet(move dropped)
                                     }
                                     .EvictPeer { entry } => close_peer_entry_quiet(move entry)

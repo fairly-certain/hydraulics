@@ -74,3 +74,161 @@ test "evaluate_visual_diff computes exact ratio and threshold transitions" {
     let at_thresh = evaluate_visual_diff(10, 1000, 1, 2, 5, 2, 0.01)
     assert at_thresh.changed && at_thresh.diff_ratio == 0.01
 }
+
+// ---------------------------------------------------------------------------
+// Microbenchmark & companion sanity test
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn som_bench_fnv_u64(h: u64, v: u64) -> u64 {
+    (h ^ v) * 0x100000001b3
+}
+
+priv fn som_bench_fixture() -> Vec<UiElement> {
+    let els: Vec<UiElement> = Vec.with_capacity(64)
+    let next_id: u64 = 1
+
+    // 4 top toolbar buttons
+    let tb_x: [i32; 4] = [16, 128, 840, 952]
+    for x in tb_x {
+        els.push(UiElement {
+            ref_id: "@e$next_id"
+            left: x
+            top: 48
+            right: x + 96
+            bottom: 144
+            clickable: true
+        })
+        next_id += 1
+    }
+
+    // 48 dense list rows (16 rows x 3 adjacent/overlapping controls)
+    for row in 0..16 {
+        let y = 200 + row.to_i32() * 116
+        els.push(UiElement {
+            ref_id: "@e$next_id"
+            left: 48
+            top: y
+            right: 620
+            bottom: y + 88
+            clickable: true
+        })
+        next_id += 1
+        els.push(UiElement {
+            ref_id: "@e$next_id"
+            left: 600
+            top: y + 4
+            right: 820
+            bottom: y + 84
+            clickable: true
+        })
+        next_id += 1
+        els.push(UiElement {
+            ref_id: "@e$next_id"
+            left: 852
+            top: y + 8
+            right: 1032
+            bottom: y + 80
+            clickable: true
+        })
+        next_id += 1
+    }
+
+    // 6 bottom navigation bar tabs
+    for tab in 0..6 {
+        let x0 = tab.to_i32() * 180
+        els.push(UiElement {
+            ref_id: "@e$next_id"
+            left: x0
+            top: 2220
+            right: x0 + 180
+            bottom: 2360
+            clickable: true
+        })
+        next_id += 1
+    }
+
+    // 4 overlapping floating action/snackbar controls
+    for ov in 0..4 {
+        let d = ov.to_i32() * 18
+        els.push(UiElement {
+            ref_id: "@e$next_id"
+            left: 820 + d
+            top: 1960 + d
+            right: 1040 + d
+            bottom: 2120 + d
+            clickable: true
+        })
+        next_id += 1
+    }
+
+    // 2 partially out-of-bounds clamped elements
+    els.push(UiElement {
+        ref_id: "@e$next_id"
+        left: 960
+        top: 2300
+        right: 1320
+        bottom: 2640
+        clickable: true
+    })
+    next_id += 1
+    els.push(UiElement {
+        ref_id: "@e$next_id"
+        left: -40
+        top: -20
+        right: 180
+        bottom: 80
+        clickable: true
+    })
+    els
+}
+
+priv fn som_bench_layout_step(elements: [UiElement], h: u64) -> (u64, u64) {
+    let count = std.u64.black_box(elements.len())
+    let anns = plan_som_layout(elements[0..count], 1080, 2400, 540, 1200)
+    let acc = som_bench_fnv_u64(h, anns.len())
+    for a in anns {
+        let bx = a.box_x.cast_unsigned().to_u64()
+        let by = a.box_y.cast_unsigned().to_u64()
+        let bw = a.box_w.cast_unsigned().to_u64()
+        let bh = a.box_h.cast_unsigned().to_u64()
+        let lx = a.label_x.cast_unsigned().to_u64()
+        let ly = a.label_y.cast_unsigned().to_u64()
+        acc = som_bench_fnv_u64(acc, (bx << 32) | by)
+        acc = som_bench_fnv_u64(acc, (bw << 32) | bh)
+        acc = som_bench_fnv_u64(acc, (lx << 32) | ly)
+        acc = som_bench_fnv_u64(acc, a.color_rgba.to_u64())
+    }
+    (acc, anns.len())
+}
+
+pub fn bench_som_layout(mut b: std.perf.Bencher) -> u64 {
+    let elements = som_bench_fixture()
+    let h: u64 = 0xcbf29ce484222325
+    while b.step() {
+        let (next_h, _n) = som_bench_layout_step(elements.view_of(), h)
+        h = next_h
+    }
+    h
+}
+
+test "som layout benchmark fixture produces >= 50 valid clamped annotations" {
+    let elements = som_bench_fixture()
+    assert elements.len() == 64
+    let anns = plan_som_layout(elements.view_of(), 1080, 2400, 540, 1200)
+    assert anns.len() >= 50
+    for a in anns {
+        assert a.box_x >= 0 && a.box_y >= 0
+        assert a.box_w > 0 && a.box_h > 0
+        assert a.box_x + a.box_w <= 540
+        assert a.box_y + a.box_h <= 1200
+        assert a.label_x >= 0 && a.label_y >= 0
+        assert a.label_x + a.label_w <= 540
+        assert a.label_y + a.label_h <= 1200
+    }
+    let (h1, n1) = som_bench_layout_step(elements.view_of(), 0xcbf29ce484222325)
+    let (h2, n2) = som_bench_layout_step(elements.view_of(), 0xcbf29ce484222325)
+    assert n1 >= 50 && n1 == n2
+    assert h1 != 0 && h1 != 0xcbf29ce484222325
+    assert h1 == h2
+}

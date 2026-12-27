@@ -90,9 +90,9 @@ pub fn is_meaningful_ui_node(el: UiElement) -> bool {
         || el.focused
         || el.selected
         || el.checked
-        || !el.text.trim().is_empty()
-        || !el.content_desc.trim().is_empty()
-        || !el.resource_id.trim().is_empty()
+        || !std.text.trim_view(el.text).is_empty()
+        || !std.text.trim_view(el.content_desc).is_empty()
+        || !std.text.trim_view(el.resource_id).is_empty()
 }
 
 priv fn push_unique_json_key(mut seen: Vec<str>, move key: str, ctx: str) -> Result<(), str> {
@@ -381,12 +381,11 @@ priv fn collect_existing_refs(mut c: std.json.Cursor, depth: u64, mut used: Set<
 /// Parses either a full UI tree (`"roots": [...]`) or a compact UI tree (`"elements": [...]`)
 /// into a flattened `CompactUiTree` with deterministic `@eN` refs for meaningful nodes.
 pub fn parse_ui_tree_elements(raw_json: str) -> Result<CompactUiTree, str> {
-    let trimmed = raw_json.trim()
+    let trimmed = std.text.trim_view(raw_json)
     if trimmed.is_empty() {
         return .Err("UI tree JSON is empty")
     }
-    let bytes = std.bytes.of_str(trimmed)
-    let c = std.json.Cursor.new(bytes.view_of())
+    let c = std.json.Cursor.new(trimmed)
     let root_kind = c.kind() catch {
         std.json.Bad { .. } => return .Err("malformed UI tree JSON"),
     }
@@ -887,7 +886,7 @@ priv fn validate_selector_object(mut c: std.json.Cursor, step_idx: u64) -> Resul
                 let rv = f.value.as_str() catch {
                     std.json.Bad { .. } => return .Err("batch step $step_idx selector.role must be a string"),
                 }
-                if rv.trim().is_empty() || rv.len() > MAX_BATCH_TEXT_BYTES || !batch_has_no_ascii_ctrl(rv) {
+                if std.text.trim_view(rv).is_empty() || rv.len() > MAX_BATCH_TEXT_BYTES || !batch_has_no_ascii_ctrl(rv) {
                     return .Err("batch step $step_idx selector.role must be non-empty (<= $MAX_BATCH_TEXT_BYTES bytes) without control bytes")
                 }
                 count += 1
@@ -1126,7 +1125,7 @@ priv fn validate_batch_step(mut c: std.json.Cursor, step_idx: u64) -> Result<(bo
                 let rv = f.value.as_str() catch {
                     std.json.Bad { .. } => return .Err("batch step $step_idx field role must be a string"),
                 }
-                if rv.trim().is_empty() || rv.len() > MAX_BATCH_TEXT_BYTES || !batch_has_no_ascii_ctrl(rv) {
+                if std.text.trim_view(rv).is_empty() || rv.len() > MAX_BATCH_TEXT_BYTES || !batch_has_no_ascii_ctrl(rv) {
                     return .Err("batch step $step_idx field role must be non-empty (<= $MAX_BATCH_TEXT_BYTES bytes) without control bytes")
                 }
                 has_flat_selector = true
@@ -1359,15 +1358,14 @@ priv fn validate_batch_step(mut c: std.json.Cursor, step_idx: u64) -> Result<(bo
 /// Strictly validates a `HYD1_RPC_BATCH` steps document accepting either `[...]` or `{"steps":[...]}`.
 /// Rejects duplicate keys, empty arrays, `> 32` steps, unsupported ops, and missing required fields.
 pub fn validate_batch_steps_json(raw_json: str) -> Result<BatchValidationResult, str> {
-    let trimmed = raw_json.trim()
+    let trimmed = std.text.trim_view(raw_json)
     if trimmed.is_empty() {
         return .Err("batch steps JSON is empty")
     }
     if trimmed.len() > MAX_BATCH_JSON_BYTES {
         return .Err("batch steps JSON exceeds $MAX_BATCH_JSON_BYTES bytes")
     }
-    let bytes = std.bytes.of_str(trimmed)
-    let c = std.json.Cursor.new(bytes.view_of())
+    let c = std.json.Cursor.new(trimmed)
     let root_kind = c.kind() catch {
         std.json.Bad { .. } => return .Err("malformed batch steps JSON"),
     }
@@ -1417,11 +1415,15 @@ pub fn validate_batch_steps_json(raw_json: str) -> Result<BatchValidationResult,
         }
     }
 
-    let steps_owned: Vec<u8> = match move steps_raw_opt {
+    let steps_holder: Vec<u8> = match move steps_raw_opt {
         .Some(v) => move v
-        .None => std.bytes.of_str(trimmed)
+        .None => []
     }
-    let steps_arr = std.json.Cursor.new(steps_owned.view_of())
+    let steps_arr = if !is_array_root {
+        std.json.Cursor.new(steps_holder.view_of())
+    } else {
+        std.json.Cursor.new(trimmed)
+    }
 
     let step_count: u64 = 0
     let has_mutating = false

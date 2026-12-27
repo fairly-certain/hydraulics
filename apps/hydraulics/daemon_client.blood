@@ -3034,7 +3034,7 @@ pub fn resolve_daemon_cache_dir_from(sessions_dir: str) -> str {
 /// Returns the collision-free local cache path for `(serial, peer)`.
 pub fn daemon_cache_file_path(cache_dir: str, serial: str, peer: str) -> str {
     let key_input = "${peer.len()}:$peer\0${serial.len()}:$serial"
-    let digest = full_sha256_hex(std.bytes.of_str(key_input).view_of())
+    let digest = full_sha256_hex(key_input)
     let short_key: view str = digest[0..32]
     std.path.join(cache_dir, "${short_key.to_owned()}.json")
 }
@@ -3049,7 +3049,7 @@ pub struct CachedGeometry {
 /// Returns the collision-free geometry cache path `<cache_dir>/geom-<hash32>.json`.
 pub fn geom_cache_file_path(cache_dir: str, serial: str, peer: str) -> str {
     let key_input = "${peer.len()}:$peer\0${serial.len()}:$serial"
-    let digest = full_sha256_hex(std.bytes.of_str(key_input).view_of())
+    let digest = full_sha256_hex(key_input)
     let short_key: view str = digest[0..32]
     std.path.join(cache_dir, "geom-${short_key.to_owned()}.json")
 }
@@ -3118,7 +3118,7 @@ pub fn write_geom_cache_file(
         e => return .Err("failed creating geometry cache file: ${e}"),
     }
     let write_res: Result<(), std.sys.IoError> = try {
-        af.write_all(std.bytes.of_str(json).view_of())?
+        af.write_all(json)?
         .Ok(())
     } catch {
         e => .Err(e),
@@ -3276,7 +3276,7 @@ pub fn write_daemon_cache_file(
         e => return .Err("failed creating daemon cache file: ${e}"),
     }
     let write_res: Result<(), std.sys.IoError> = try {
-        af.write_all(std.bytes.of_str(json).view_of())?
+        af.write_all(json)?
         .Ok(())
     } catch {
         e => .Err(e),
@@ -3744,8 +3744,7 @@ pub fn validate_shot_output_format(
 /// trailing-free, and required `dispatched: bool` whenever `ok == false`).
 pub fn validate_strict_rpc_result_json(raw: [u8]) -> Result<(bool, str, str), str> {
     let json = validate_rpc_json_payload(raw)?
-    let bytes = std.bytes.of_str(json)
-    let c = std.json.Cursor.new(bytes.view_of())
+    let c = std.json.Cursor.new(json)
     let seen: Vec<str> = []
     let has_ok = false
     let ok_val = false
@@ -4042,7 +4041,6 @@ priv fn ensure_and_run_hyd1_rpc_on_until(
     }
     let cache_dir = resolve_daemon_cache_dir_from(resolve_sessions_dir())
     let cache_path = daemon_cache_file_path(cache_dir, serial, options.peer)
-    let req_bytes = std.bytes.of_str(req_json)
 
     // Fast path: connect directly using local 0600 cached token (zero ADB shell), strictly under deadline_ns.
     let cache_tried = false
@@ -4057,7 +4055,7 @@ priv fn ensure_and_run_hyd1_rpc_on_until(
                 cached,
                 true,
                 opcode,
-                req_bytes.view_of(),
+                req_json,
                 deadline_ns,
             ) {
                 .Ok(cached_call) => {
@@ -4101,7 +4099,7 @@ priv fn ensure_and_run_hyd1_rpc_on_until(
         state,
         warm_hit,
         opcode,
-        req_bytes.view_of(),
+        req_json,
         deadline_ns,
     ) {
         .Ok(first_res) => {
@@ -4199,7 +4197,7 @@ priv fn ensure_and_run_hyd1_rpc_on_until(
         new_state,
         false,
         opcode,
-        req_bytes.view_of(),
+        req_json,
         deadline_ns,
     ) {
         .Ok(retry_res) => {
@@ -4311,8 +4309,7 @@ pub fn validate_rpc_json_payload(raw: [u8]) -> Result<str, str> {
     if trimmed.is_empty() {
         return .Err("daemon RPC returned empty JSON response")
     }
-    let trimmed_bytes = std.bytes.of_str(trimmed)
-    let c = std.json.Cursor.new(trimmed_bytes.view_of())
+    let c = std.json.Cursor.new(trimmed)
     let root_kind = c.kind() catch {
         std.json.Bad { .. } => return .Err("daemon RPC returned malformed JSON payload"),
     }
@@ -4539,7 +4536,7 @@ priv fn emit_best_effort_timeline_event(
     w.field_str("detail", redact_embedded_urls(detail))
     w.end_object()
     let line = "${w.finish()}\n"
-    let _ = conn.send_all(std.bytes.of_str(line).view_of(), 50)
+    let _ = conn.send_all(line, 50)
 }
 
 priv fn fetch_compact_ui_tree_for_shot(
@@ -4652,12 +4649,11 @@ pub fn verify_mirror_snapshot_reply(
     resp_raw: str,
     expect: MirrorSnapshotExpect,
 ) -> MirrorSnapshotVerify {
-    let trimmed = resp_raw.trim()
+    let trimmed = std.text.trim_view(resp_raw)
     if trimmed.is_empty() {
         return .Rejected { mirror_wrote_file: false }
     }
-    let r_bytes = std.bytes.of_str(trimmed)
-    let rc = std.json.Cursor.new(r_bytes.view_of())
+    let rc = std.json.Cursor.new(trimmed)
     let has_ok = false
     let ok = false
     let has_w = false
@@ -4772,8 +4768,8 @@ priv fn try_mirror_shot_ipc(
         .Some(s) => s
         .None => return .None
     }
-    let st_bytes = std.bytes.of_str(st_raw.trim())
-    let sc = std.json.Cursor.new(st_bytes.view_of())
+    let st_trimmed = std.text.trim_view(st_raw)
+    let sc = std.json.Cursor.new(st_trimmed)
     let st_ok = sc.bool_or("ok", false) catch { std.json.Bad { .. } => return .None }
     if !st_ok {
         return .None
@@ -4885,7 +4881,7 @@ priv fn mirror_ipc_roundtrip(
     }
     defer conn.close()
     let dl = std.sys.Clock.now().saturating_add(1_500_000_000)
-    if conn.send_all(std.bytes.of_str(req_line).view_of(), 1_500) is .Err(_) {
+    if conn.send_all(req_line, 1_500) is .Err(_) {
         return .None
     }
     let rx = std.bytes.Bytes.with_capacity(1_024)
@@ -4978,7 +4974,7 @@ priv fn resolve_shot_node_with_snapshot_id(
     if !ok {
         let out_code = if code == "timeout" { "not_found" } else { code }
         let fallback_msg = "element ref '${options.rpc_shot_node}' not found in snapshot '${options.rpc_sel_snapshot_id}'"
-        let c = std.json.Cursor.new(std.bytes.of_str(json).view_of())
+        let c = std.json.Cursor.new(json)
         let err_msg = c.str_or("error", fallback_msg) catch { std.json.Bad { .. } => fallback_msg.clone() }
         let msg = if !err_msg.is_empty() && out_code != "not_found" {
             err_msg
@@ -4987,7 +4983,7 @@ priv fn resolve_shot_node_with_snapshot_id(
         }
         return .Err((out_code, .PreDispatch, msg))
     }
-    let c = std.json.Cursor.new(std.bytes.of_str(json).view_of())
+    let c = std.json.Cursor.new(json)
     let target = c.field("target") catch {
         std.json.Bad { .. } => return .Err(("io_error", .PostDispatch, "missing target in ref resolution response")),
     }
@@ -5988,8 +5984,7 @@ pub fn run_rpc_logcat(
         let _ = write_out_line(json)
         return 1
     }
-    let bytes = std.bytes.of_str(json)
-    let c = std.json.Cursor.new(bytes.view_of())
+    let c = std.json.Cursor.new(json)
     let printed_lines = false
     loop {
         let fo = c.next_field() catch { std.json.Bad { .. } => break }
@@ -6130,8 +6125,7 @@ pub fn replay_step_rpc_outcome(raw_bytes: [u8], is_mutating: bool) -> (bool, boo
         .Ok((ok_val, code_val, json)) => {
             let dispatched = is_mutating
             let err_msg = if ok_val { "" } else { "step failed" }
-            let bytes = std.bytes.of_str(json)
-            let c = std.json.Cursor.new(bytes.view_of())
+            let c = std.json.Cursor.new(json)
             loop {
                 let fo = c.next_field() catch { std.json.Bad { .. } => break }
                 let .Some(f) = fo else { break }
@@ -6265,8 +6259,7 @@ priv fn build_flow_step_rpc(
 /// the first valid entry only when `requested_display_id == 0`). Falls back to top-level
 /// `display_w`/`width` and `display_h`/`height` only when `displays[]` is absent.
 pub fn parse_device_info_display_dims(raw_json: str, requested_display_id: u32) -> Option<(u32, u32)> {
-    let bytes = std.bytes.of_str(raw_json)
-    let c = std.json.Cursor.new(bytes.view_of())
+    let c = std.json.Cursor.new(raw_json)
     let kind = c.kind() catch { std.json.Bad { .. } => return .None }
     if !(kind is .Object) {
         return .None
@@ -6670,8 +6663,7 @@ pub fn run_rpc_replay(
         let dispatched_any = false
         let err_ui_raw: Option<str> = .None
         let err_shot_b64: Option<str> = .None
-        let bytes = std.bytes.of_str(json)
-        let c = std.json.Cursor.new(bytes.view_of())
+        let c = std.json.Cursor.new(json)
         loop {
             let fo = c.next_field() catch { std.json.Bad { .. } => break }
             let .Some(f) = fo else { break }

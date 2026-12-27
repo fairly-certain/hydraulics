@@ -207,3 +207,309 @@ test "is_valid_ui_ref and validate_batch_steps_json enforce strict contracts" {
     assert validate_batch_steps_json("[{\"op\":\"semantic\",\"action\":\"tap\",\"role\":\"$s4097_str\"}]") is .Err(_)
     assert validate_batch_steps_json("[{\"op\":\"wait\",\"mode\":\"for\",\"activity\":\"$a257_str\"}]") is .Err(_)
 }
+
+// ---------------------------------------------------------------------------
+// Microbenchmark & companion sanity test
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn ui_bench_fnv_u64(h: u64, v: u64) -> u64 {
+    (h ^ v) * 0x100000001b3
+}
+
+@overflow(wrap)
+priv fn ui_bench_fnv_byte(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * 0x100000001b3
+}
+
+priv fn ui_bench_fold_str(h: u64, s: str) -> u64 {
+    let data: [u8] = s
+    let len = data.len()
+    let acc = ui_bench_fnv_u64(h, len)
+    let i: u64 = 0
+    while i + 8 <= len {
+        acc = ui_bench_fnv_u64(acc, std.bytes.load_u64_le(data, i))
+        i += 8
+    }
+    while i < len {
+        acc = ui_bench_fnv_byte(acc, data[i])
+        i += 1
+    }
+    acc
+}
+
+priv fn write_ui_node_open(
+    mut w: std.json.Writer,
+    class_name: str,
+    text: str,
+    content_desc: str,
+    resource_id: str,
+    left: i64,
+    top: i64,
+    right: i64,
+    bottom: i64,
+    clickable: bool,
+    scrollable: bool,
+    checked: bool,
+) {
+    w.begin_object()
+    w.field_str("class", class_name)
+    w.field_str("package", "com.android.settings")
+    w.field_str("text", text)
+    w.field_str("content_desc", content_desc)
+    w.field_str("resource_id", resource_id)
+    w.key("bounds")
+    w.begin_array()
+    w.i64(left)
+    w.i64(top)
+    w.i64(right)
+    w.i64(bottom)
+    w.end_array()
+    w.field_bool("clickable", clickable)
+    w.field_bool("scrollable", scrollable)
+    w.field_bool("enabled", true)
+    w.field_bool("focused", false)
+    w.field_bool("selected", false)
+    w.field_bool("checked", checked)
+    w.field_bool("editable", false)
+    w.key("children")
+    w.begin_array()
+}
+
+priv fn write_ui_node_close(mut w: std.json.Writer) {
+    w.end_array()
+    w.end_object()
+}
+
+priv fn settings_hierarchy_fixture(modified: bool) -> str {
+    let row_count: u64 = if modified { 27 } else { 28 }
+    let total_nodes: u64 = 7 + row_count * 7 + (if modified { 2 } else { 0 })
+    let w = std.json.Writer.with_capacity(48_000)
+    w.begin_object()
+    w.field_u64("display_id", 0)
+    w.field_u64("width", 1080)
+    w.field_u64("height", 2400)
+    w.field_str("snapshot_id", if modified { "settings-2" } else { "settings-1" })
+    w.field_u64("node_count", total_nodes)
+    w.field_bool("truncated", false)
+    w.key("roots")
+    w.begin_array()
+
+    // Outer FrameLayout -> LinearLayout wrappers (2 empty)
+    write_ui_node_open(mut w, "android.widget.FrameLayout", "", "", "", 0, 0, 1080, 2400, false, false, false)
+    write_ui_node_open(mut w, "android.widget.LinearLayout", "", "", "", 0, 0, 1080, 2400, false, false, false)
+
+    // Toolbar wrapper (1 empty) + Back ImageButton + Title TextView
+    write_ui_node_open(mut w, "android.widget.LinearLayout", "", "", "", 0, 0, 1080, 200, false, false, false)
+    write_ui_node_open(mut w, "android.widget.ImageButton", "", "Navigate up", "", 16, 72, 112, 168, true, false, false)
+    write_ui_node_close(mut w)
+    write_ui_node_open(mut w, "android.widget.TextView", "Settings", "", "com.android.settings:id/title", 144, 88, 520, 152, false, false, false)
+    write_ui_node_close(mut w)
+    write_ui_node_close(mut w)
+
+    // ScrollView -> RecyclerView
+    write_ui_node_open(mut w, "android.widget.ScrollView", "", "", "com.android.settings:id/main_content", 0, 200, 1080, 2340, false, true, false)
+    write_ui_node_open(mut w, "androidx.recyclerview.widget.RecyclerView", "", "", "com.android.settings:id/recycler_view", 0, 200, 1080, 2340, false, true, false)
+
+    if modified {
+        write_ui_node_open(mut w, "android.widget.FrameLayout", "", "", "", 0, 200, 1080, 300, false, false, false)
+        write_ui_node_open(mut w, "android.widget.TextView", "Software update available", "", "com.android.settings:id/banner", 48, 220, 1032, 280, false, false, false)
+        write_ui_node_close(mut w)
+        write_ui_node_close(mut w)
+    }
+
+    for idx in 0..row_count {
+        let y0 = 220 + idx.to_i64() * 144
+        let y1 = y0 + 136
+        write_ui_node_open(mut w, "android.widget.LinearLayout", "", "", "", 0, y0, 1080, y1, false, false, false)
+
+        // Empty icon container + empty icon ImageView
+        write_ui_node_open(mut w, "android.widget.FrameLayout", "", "", "", 32, y0 + 20, 128, y0 + 116, false, false, false)
+        write_ui_node_open(mut w, "android.widget.ImageView", "", "", "", 48, y0 + 36, 112, y0 + 100, false, false, false)
+        write_ui_node_close(mut w)
+        write_ui_node_close(mut w)
+
+        // Empty text container + title + summary (summary populated every 3rd row)
+        write_ui_node_open(mut w, "android.widget.LinearLayout", "", "", "", 144, y0 + 12, 860, y1 - 12, false, false, false)
+        write_ui_node_open(mut w, "android.widget.TextView", "Option $idx", "", "android:id/title", 144, y0 + 20, 820, y0 + 68, false, false, false)
+        write_ui_node_close(mut w)
+        let summary = if (idx % 3) == 0 {
+            if modified && idx == 3 {
+                "Disconnected"
+            } else {
+                "Detail $idx"
+            }
+        } else {
+            ""
+        }
+        let summary_res = if (idx % 3) == 0 { "android:id/summary" } else { "" }
+        write_ui_node_open(mut w, "android.widget.TextView", summary, "", summary_res, 144, y0 + 72, 820, y0 + 116, false, false, false)
+        write_ui_node_close(mut w)
+        write_ui_node_close(mut w)
+
+        // Trailing interactive widget
+        let wkind = idx % 3
+        if wkind == 0 {
+            let is_checked = if idx == 0 {
+                modified
+            } else if idx == 6 {
+                !modified
+            } else {
+                (idx & 2) != 0
+            }
+            write_ui_node_open(mut w, "android.widget.Switch", "", "", "com.android.settings:id/switch_$idx", 884, y0 + 36, 1032, y0 + 100, true, false, is_checked)
+            write_ui_node_close(mut w)
+        } else if wkind == 1 {
+            write_ui_node_open(mut w, "android.widget.CheckBox", "", "", "com.android.settings:id/check_$idx", 884, y0 + 36, 1032, y0 + 100, true, false, (idx & 1) != 0)
+            write_ui_node_close(mut w)
+        } else {
+            write_ui_node_open(mut w, "android.widget.Button", "Open", "", "com.android.settings:id/btn_$idx", 868, y0 + 32, 1036, y0 + 104, true, false, false)
+            write_ui_node_close(mut w)
+        }
+
+        write_ui_node_close(mut w)
+    }
+
+    write_ui_node_close(mut w)
+    write_ui_node_close(mut w)
+    write_ui_node_close(mut w)
+    write_ui_node_close(mut w)
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn count_cursor_ui_nodes(mut c: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    let k = c.kind()?
+    if !(k is .Object) {
+        c.skip_value()?
+        return 0
+    }
+    let count: u64 = 1
+    loop {
+        let .Some(f) = c.next_field()? else { break }
+        let key = f.key_str()?
+        if key == "children" || key == "roots" {
+            let ck = f.value.kind()?
+            if ck is .Array {
+                loop {
+                    let .Some(ec) = f.value.next_elem()? else { break }
+                    count += count_cursor_ui_nodes(mut ec)?
+                }
+            }
+        } else {
+            f.value.skip_value()?
+        }
+    }
+    count
+}
+
+priv fn count_fixture_ui_nodes(raw: str) -> u64 fails { std.json.Bad } {
+    let c = std.json.Cursor.new(raw)
+    let total = count_cursor_ui_nodes(mut c)?
+    // Subtract synthetic top-level document object.
+    if total > 0 { total - 1 } else { 0 }
+}
+
+priv fn ui_bench_compact_diff_step(
+    prev_full: str,
+    prev_compact: str,
+    curr_compact: str,
+    h: u64,
+) -> u64 {
+    let pf_len = std.u64.black_box(prev_full.len())
+    let pc_len = std.u64.black_box(prev_compact.len())
+    let cc_len = std.u64.black_box(curr_compact.len())
+    let pf_view: view str = prev_full[0..pf_len]
+    let pc_view: view str = prev_compact[0..pc_len]
+    let cc_view: view str = curr_compact[0..cc_len]
+    let acc = h
+    match compact_ui_tree_json(pf_view) {
+        .Ok(s) => acc = ui_bench_fold_str(acc, s)
+        .Err(_) => acc = ui_bench_fnv_u64(acc, 0)
+    }
+    match diff_ui_trees_json(pc_view, cc_view) {
+        .Ok(s) => acc = ui_bench_fold_str(acc, s)
+        .Err(_) => acc = ui_bench_fnv_u64(acc, 0)
+    }
+    acc
+}
+
+pub fn bench_ui_tree_compact_diff(mut b: std.perf.Bencher) -> u64 {
+    let prev_full = settings_hierarchy_fixture(false)
+    let curr_full = settings_hierarchy_fixture(true)
+    let prev_compact = match compact_ui_tree_json(prev_full) { .Ok(s) => s, .Err(_) => "" }
+    let curr_compact = match compact_ui_tree_json(curr_full) { .Ok(s) => s, .Err(_) => "" }
+    let h: u64 = 0xcbf29ce484222325
+    while b.step() {
+        h = ui_bench_compact_diff_step(prev_full, prev_compact, curr_compact, h)
+    }
+    h
+}
+
+test "ui_tree benchmark Settings fixture has ~200 nodes, compacts cleanly, and diffs changes" {
+    let prev_full = settings_hierarchy_fixture(false)
+    let curr_full = settings_hierarchy_fixture(true)
+    let prev_nodes = count_fixture_ui_nodes(prev_full)?
+    let curr_nodes = count_fixture_ui_nodes(curr_full)?
+    assert prev_nodes >= 180 && prev_nodes <= 240
+    assert curr_nodes >= 180 && curr_nodes <= 240
+    assert prev_nodes == 203
+    assert curr_nodes == 198
+
+    let prev_compact = match compact_ui_tree_json(prev_full) {
+        .Ok(s) => s
+        .Err(msg) => { dbg(msg); assert false; return }
+    }
+    let curr_compact = match compact_ui_tree_json(curr_full) {
+        .Ok(s) => s
+        .Err(msg) => { dbg(msg); assert false; return }
+    }
+    assert prev_compact.len() * 100 <= prev_full.len() * 45
+
+    let tree = match parse_ui_tree_elements(prev_compact) {
+        .Ok(t) => t
+        .Err(msg) => { dbg(msg); assert false; return }
+    }
+    assert tree.elements.len() == 70
+
+    let diff = match diff_ui_trees_json(prev_compact, curr_compact) {
+        .Ok(s) => s
+        .Err(msg) => { dbg(msg); assert false; return }
+    }
+    assert diff.contains("\"changed\":true")
+    assert diff.contains("\"added\":[")
+    assert diff.contains("\"removed\":[")
+    assert diff.contains("\"modified\":[")
+    assert diff.contains("Software update available")
+    assert diff.contains("Disconnected")
+    assert diff.contains("\"checked\":true")
+    assert diff.contains("\"checked\":false")
+
+    let h1 = ui_bench_compact_diff_step(prev_full, prev_compact, curr_compact, 0xcbf29ce484222325)
+    let h2 = ui_bench_compact_diff_step(prev_full, prev_compact, curr_compact, 0xcbf29ce484222325)
+    assert h1 != 0 && h1 != 0xcbf29ce484222325
+    assert h1 == h2
+
+    // Same-length interior content mutation in compacted JSON must change the checksum.
+    let mut_full = std.text.replace(prev_full, "\"Option 12\"", "\"Choice 12\"")
+    assert mut_full.len() == prev_full.len() && mut_full != prev_full
+    let mut_compact = match compact_ui_tree_json(mut_full) {
+        .Ok(s) => s
+        .Err(msg) => { dbg(msg); assert false; return }
+    }
+    assert mut_compact.len() == prev_compact.len()
+    let h_mut_compact = ui_bench_compact_diff_step(mut_full, prev_compact, curr_compact, 0xcbf29ce484222325)
+    assert h_mut_compact != h1
+
+    // Same-length interior content mutation in diff output must change the checksum.
+    let mut_curr_compact = std.text.replace(curr_compact, "\"Disconnected\"", "\"Unregistered\"")
+    assert mut_curr_compact.len() == curr_compact.len() && mut_curr_compact != curr_compact
+    let mut_diff = match diff_ui_trees_json(prev_compact, mut_curr_compact) {
+        .Ok(s) => s
+        .Err(msg) => { dbg(msg); assert false; return }
+    }
+    assert mut_diff.len() == diff.len()
+    let h_mut_diff = ui_bench_compact_diff_step(prev_full, prev_compact, mut_curr_compact, 0xcbf29ce484222325)
+    assert h_mut_diff != h1
+}

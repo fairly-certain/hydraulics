@@ -429,3 +429,251 @@ pub fn bench_adb_parse(mut b: std.perf.Bencher) -> u64 {
 test "adb_parse checksum matches bench_scrcpy_c oracle" {
     assert adb_parse_checksum(1_000_000) == 4676859270750982501
 }
+
+// ---------------------------------------------------------------------------
+// Independent rightmost-state backward parser oracle & differential tests (B1)
+// ---------------------------------------------------------------------------
+
+priv fn ref_bytes_eq(data: [u8], start: u64, end: u64, needle: [u8]) -> bool {
+    if end - start != needle.len() {
+        return false
+    }
+    for i in 0..needle.len() {
+        if data[start + i] != needle[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ref_bytes_starts_with(data: [u8], start: u64, end: u64, prefix: [u8]) -> bool {
+    if end - start < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if data[start + i] != prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ref_is_single_word_state(data: [u8], start: u64, end: u64) -> bool {
+    ref_bytes_eq(data, start, end, b"device")
+        || ref_bytes_eq(data, start, end, b"offline")
+        || ref_bytes_eq(data, start, end, b"unauthorized")
+        || ref_bytes_eq(data, start, end, b"bootloader")
+        || ref_bytes_eq(data, start, end, b"recovery")
+        || ref_bytes_eq(data, start, end, b"sideload")
+        || ref_bytes_eq(data, start, end, b"authorizing")
+        || ref_bytes_eq(data, start, end, b"connecting")
+        || ref_bytes_eq(data, start, end, b"rescue")
+        || ref_bytes_eq(data, start, end, b"host")
+        || ref_bytes_eq(data, start, end, b"detached")
+}
+
+priv fn ref_is_permissions_tok(data: [u8], start: u64, end: u64) -> bool {
+    let n = end - start
+    if n == 11 {
+        return ref_bytes_eq(data, start, end, b"permissions")
+    }
+    if n == 12 && data[end - 1] == ';' {
+        return ref_bytes_eq(data, start, end - 1, b"permissions")
+    }
+    false
+}
+
+priv fn ref_rstrip_ws(data: [u8], start: u64, end: u64) -> u64 {
+    let i = end
+    while i > start && (data[i - 1] == ' ' || data[i - 1] == '\t') {
+        i -= 1
+    }
+    i
+}
+
+priv fn ref_parse_device_line_backward(data: [u8], line_start: u64, line_end: u64) -> Option<DeviceSpan> {
+    if line_start >= line_end {
+        return .None
+    }
+    if data[line_start] == '*' {
+        return .None
+    }
+    if ref_bytes_starts_with(data, line_start, line_end, b"adb server") {
+        return .None
+    }
+    let model: Option<ByteSpan> = .None
+    let state_start: u64 = 0
+    let state_end: u64 = 0
+    let found = false
+    let cur = line_end
+    while cur > line_start {
+        let tok_end = ref_rstrip_ws(data, line_start, cur)
+        let tok_start = tok_end
+        while tok_start > line_start && data[tok_start - 1] != ' ' && data[tok_start - 1] != '\t' {
+            tok_start -= 1
+        }
+        if tok_start == tok_end {
+            break
+        }
+        if ref_bytes_starts_with(data, tok_start, tok_end, b"model:") {
+            model = .Some(ByteSpan { start: tok_start + 6, end: tok_end })
+        } else if ref_is_single_word_state(data, tok_start, tok_end) {
+            state_start = tok_start
+            state_end = tok_end
+            found = true
+            break
+        } else if ref_is_permissions_tok(data, tok_start, tok_end) {
+            let eff_end = if data[tok_end - 1] == ';' { tok_end - 1 } else { tok_end }
+            if tok_start - line_start >= 4
+                && data[tok_start - 3] == 'n'
+                && data[tok_start - 2] == 'o'
+                && data[tok_start - 1] == ' '
+                && (data[tok_start - 4] == ' ' || data[tok_start - 4] == '\t')
+            {
+                state_start = tok_start - 3
+                state_end = eff_end
+                found = true
+                break
+            }
+        }
+        cur = tok_start
+    }
+    if !found {
+        return .None
+    }
+    let serial_end = ref_rstrip_ws(data, line_start, state_start)
+    if serial_end <= line_start {
+        return .None
+    }
+    let serial_str = std.text.from_utf8_lossy(data[line_start..serial_end])
+    .Some(DeviceSpan {
+        serial: ByteSpan { start: line_start, end: serial_end }
+        state: ByteSpan { start: state_start, end: state_end }
+        model
+        device_type: classify_serial(serial_str)
+    })
+}
+
+priv fn ref_parse_devices_spans(raw: [u8], mut out: Vec<DeviceSpan>) -> bool {
+    let total = raw.len()
+    let header_found = false
+    let pos: u64 = 0
+    while pos < total {
+        let nl = pos
+        while nl < total && raw[nl] != '\n' {
+            nl += 1
+        }
+        let line_start = pos
+        pos = if nl < total { nl + 1 } else { total }
+        if !header_found {
+            if ref_bytes_starts_with(raw, line_start, nl, b"List of devices attached") {
+                header_found = true
+            }
+            continue
+        }
+        let line_end = nl
+        while line_end > line_start && raw[line_end - 1] == '\r' {
+            line_end -= 1
+        }
+        if ref_parse_device_line_backward(raw, line_start, line_end) is .Some(span) {
+            out.push(span)
+        }
+    }
+    header_found
+}
+
+priv fn ref_parse_devices(raw: str) -> Option<Vec<Device>> {
+    let spans: Vec<DeviceSpan> = []
+    if !ref_parse_devices_spans(raw, mut spans) {
+        return .None
+    }
+    let devs: Vec<Device> = Vec.with_capacity(spans.len())
+    for sp in spans {
+        let model: Option<str> = match sp.model {
+            .Some(m) => {
+                let mv: view str = raw[m.start..m.end]
+                .Some(mv.to_owned())
+            }
+            .None => .None,
+        }
+        let sv: view str = raw[sp.serial.start..sp.serial.end]
+        let stv: view str = raw[sp.state.start..sp.state.end]
+        devs.push(Device {
+            serial: sv.to_owned()
+            state: stv.to_owned()
+            model
+            device_type: sp.device_type
+        })
+    }
+    .Some(move devs)
+}
+
+priv fn assert_matches_reference_backward_parser(input: str) {
+    let got_spans: Vec<DeviceSpan> = []
+    let ref_spans: Vec<DeviceSpan> = []
+    let got_ok = parse_devices_spans(input, mut got_spans)
+    let ref_ok = ref_parse_devices_spans(input, mut ref_spans)
+    assert got_ok == ref_ok
+    assert got_spans == ref_spans
+
+    let got_devs = parse_devices(input)
+    let ref_devs = ref_parse_devices(input)
+    assert got_devs == ref_devs
+}
+
+test "B1 fast path matches rightmost-state backward parser across tricky and edge-case lines" {
+    let cases: Vec<str> = [
+        // Multiple state tokens on one line: rightmost state must win
+        "List of devices attached\nA\tdevice\toffline\n",
+        "List of devices attached\nA\toffline device\n",
+        "List of devices attached\nA\tdevice model:X unauthorized\n",
+        "List of devices attached\nA\tno permissions; device\n",
+        "List of devices attached\nA\tno permissions offline\n",
+        "List of devices attached\nA\tdevice no permissions;\n",
+        "List of devices attached\nA\tdevice usb:1-1 recovery\n",
+        // Duplicate model: fields (leftmost after rightmost state wins, matching backward overwrite)
+        "List of devices attached\n0123\tdevice model:First model:Second transport_id:1\n",
+        "List of devices attached\n0123\tdevice model: model:Second transport_id:1\n",
+        "List of devices attached\n0123\tdevice usb:1-1 model:First product:foo model:Second\n",
+        "List of devices attached\n0123\tno permissions; model:First model:Second\n",
+        "List of devices attached\n0123\tdevice model:First unauthorized model:After\n",
+        "List of devices attached\n0123\tdevice xmodel:Fake model:Real\n",
+        // Embedded tabs and unusual spacing
+        "List of devices attached\nA\tB\tdevice\n",
+        "List of devices attached\nA\t\tdevice\tmodel:TabModel\ttransport_id:4\n",
+        "List of devices attached\nA\tdevice\t\tmodel:M1\tmodel:M2\n",
+        "List of devices attached\nA\tno\tpermissions\n",
+        "List of devices attached\nA\tno  permissions\n",
+        "List of devices attached\n   \tdevice\n",
+        "List of devices attached\n   \tdevice model:NoSerial\n",
+        "List of devices attached\n   \tno permissions; model:NoSerial\n",
+        // CRLF, double CR, trailing whitespace, missing trailing newline
+        "List of devices attached\r\nA\tdevice\toffline\r\nB\toffline device   \t \r\nC\tdevice model:First model:Second   \r\r\nD\tno permissions; device\t ",
+        "List of devices attached\r\n0123456789abcdef\tdevice   \r\n192.168.1.2:5555\tdevice model:Pixel_9   \t\r\n",
+        "List of devices attached\n0123\tno permissions   \n",
+        "List of devices attached\n0123\tno permissions;   \n",
+        "List of devices attached\nA\tdevice model:device transport_id:9\n",
+        // Token-length boundary cases (< 4, 4..=12 without ':', > 12 without ':', consecutive spaces)
+        "List of devices attached\nA\tdevice  model:First  model:Second  \n",
+        "List of devices attached\nA\tdevice x y z model:ShortTokens\n",
+        "List of devices attached\nA\tdevice very_long_non_kv_token model:AfterLong\n",
+        "List of devices attached\nA\tdevice host\n",
+        "List of devices attached\nA\tdevice nonstateword model:FallbackModel\n",
+        "List of devices attached\nA\tdevice no permissions\n",
+        // Full benchmark fixture
+        BENCH_DEVICES_FIXTURE,
+    ]
+    for raw in cases {
+        assert_matches_reference_backward_parser(raw)
+    }
+
+    // Explicit semantic assertions for each B1 regression vector
+    assert_devices_case("List of devices attached\nA\tdevice\toffline\n", true, "A\tdevice|offline|")
+    assert_devices_case("List of devices attached\nA\toffline device\n", true, "A\toffline|device|")
+    assert_devices_case("List of devices attached\nA\tdevice model:X unauthorized\n", true, "A\tdevice model:X|unauthorized|")
+    assert_devices_case("List of devices attached\nA\tno permissions; device\n", true, "A\tno permissions;|device|")
+    assert_devices_case("List of devices attached\n0123\tdevice model:First model:Second transport_id:1\n", true, "0123|device|First")
+    assert_devices_case("List of devices attached\n0123\tdevice model:First unauthorized model:After\n", true, "0123\tdevice model:First|unauthorized|After")
+    assert_devices_case("List of devices attached\n0123\tno permissions; model:First model:Second\n", true, "0123|no permissions|First")
+    assert_devices_case("List of devices attached\n0123\tdevice model:device transport_id:9\n", true, "0123|device|device")
+}

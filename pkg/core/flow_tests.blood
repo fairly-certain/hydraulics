@@ -166,3 +166,84 @@ test "flow accepts role selector, serializes it to batch JSON, and rejects timeo
     assert parse_semantic_flow_json("{\"version\":1,\"steps\":[{\"op\":\"tap\",\"selector\":{\"text\":\"$role_4097_s\"}}]}") is .Err(_)
     assert parse_semantic_flow_json("{\"version\":1,\"steps\":[{\"op\":\"wait_for\",\"activity\":\"$act_257_s\"}]}") is .Err(_)
 }
+
+// ---------------------------------------------------------------------------
+// Microbenchmark & companion sanity test
+// ---------------------------------------------------------------------------
+
+priv const FLOW_BENCH_FIXTURE: str = r#"{"version":1,"name":"settings_display_flow","steps":[{"op":"launch","package":"com.example.settings","force_stop":true},{"op":"wait_for","activity":"MainActivity","timeout_ms":3000},{"op":"wait_idle","quiet_ms":200},{"op":"fill","selector":{"resource_id":"com.example.settings:id/search","enabled":true},"value":"display","clear":true},{"op":"scroll_to","selector":{"text_contains":"Brightness","clickable":true},"direction":"down","max_scrolls":4},{"op":"tap","selector":{"role":"button","text":"Display","index":0}},{"op":"long_press","selector":{"content_desc":"Night Light"},"duration_ms":750},{"op":"key","key":"enter"},{"op":"open","url":"https://example.com/settings/display"},{"op":"wait_for","selector":{"role":"heading","text":"Display"},"timeout_ms":2000},{"op":"assert_present","selector":{"resource_id":"com.example.settings:id/brightness_slider"},"timeout_ms":1500},{"op":"assert_gone","selector":{"role":"progress","text":"Loading"},"timeout_ms":1000}]}"#
+
+@overflow(wrap)
+priv fn flow_bench_fnv_u64(h: u64, v: u64) -> u64 {
+    (h ^ v) * 0x100000001b3
+}
+
+@overflow(wrap)
+priv fn flow_bench_fnv_byte(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * 0x100000001b3
+}
+
+priv fn flow_bench_fnv_bytes(h: u64, data: [u8]) -> u64 {
+    let n = data.len()
+    let acc = flow_bench_fnv_u64(h, n)
+    let i: u64 = 0
+    while i + 8 <= n {
+        acc = flow_bench_fnv_u64(acc, std.bytes.load_u64_le(data, i))
+        i += 8
+    }
+    while i < n {
+        acc = flow_bench_fnv_byte(acc, data[i])
+        i += 1
+    }
+    acc
+}
+
+priv fn flow_bench_parse_validate_step(flow_json: str, h: u64) -> (u64, u64, bool) {
+    let n = std.u64.black_box(flow_json.len())
+    let fv: view str = flow_json[0..n]
+    let flow = match parse_semantic_flow_json(fv) {
+        .Ok(f) => f
+        .Err(_) => return (flow_bench_fnv_u64(h, 0), 0, false)
+    }
+    let batch_json = match compile_flow_to_batch_steps_json(flow) {
+        .Ok(s) => s
+        .Err(_) => return (flow_bench_fnv_u64(h, 1), 0, false)
+    }
+    let validated = match validate_batch_steps_json(batch_json) {
+        .Ok(v) => v
+        .Err(_) => return (flow_bench_fnv_u64(h, 2), 0, false)
+    }
+    let mut_bit: u64 = if validated.has_mutating { 1 } else { 0 }
+    let acc = flow_bench_fnv_u64(h, validated.step_count)
+    acc = flow_bench_fnv_u64(acc, mut_bit)
+    acc = flow_bench_fnv_bytes(acc, batch_json)
+    acc = flow_bench_fnv_bytes(acc, validated.normalized_steps_json)
+    (acc, validated.step_count, validated.has_mutating)
+}
+
+pub fn bench_flow_parse_validate(mut b: std.perf.Bencher) -> u64 {
+    let flow_json = FLOW_BENCH_FIXTURE
+    let h: u64 = 0xcbf29ce484222325
+    while b.step() {
+        let (next_h, _steps, _mutating) = flow_bench_parse_validate_step(flow_json, h)
+        h = next_h
+    }
+    h
+}
+
+priv const FLOW_BENCH_FIXTURE_MUTATED: str = r#"{"version":1,"name":"settings_display_flow","steps":[{"op":"launch","package":"com.example.settings","force_stop":true},{"op":"wait_for","activity":"MainActivity","timeout_ms":3000},{"op":"wait_idle","quiet_ms":200},{"op":"fill","selector":{"resource_id":"com.example.settings:id/search","enabled":true},"value":"battery","clear":true},{"op":"scroll_to","selector":{"text_contains":"Brightness","clickable":true},"direction":"down","max_scrolls":4},{"op":"tap","selector":{"role":"button","text":"Display","index":0}},{"op":"long_press","selector":{"content_desc":"Night Light"},"duration_ms":750},{"op":"key","key":"enter"},{"op":"open","url":"https://example.com/settings/display"},{"op":"wait_for","selector":{"role":"heading","text":"Display"},"timeout_ms":2000},{"op":"assert_present","selector":{"resource_id":"com.example.settings:id/brightness_slider"},"timeout_ms":1500},{"op":"assert_gone","selector":{"role":"progress","text":"Loading"},"timeout_ms":1000}]}"#
+
+test "flow parse validate benchmark helper validates 12 steps deterministically and depends on content" {
+    let (h1, steps1, mut1) = flow_bench_parse_validate_step(FLOW_BENCH_FIXTURE, 0xcbf29ce484222325)
+    let (h2, steps2, mut2) = flow_bench_parse_validate_step(FLOW_BENCH_FIXTURE, 0xcbf29ce484222325)
+    assert steps1 == 12 && steps2 == 12
+    assert mut1 && mut2
+    assert h1 != 0 && h1 != 0xcbf29ce484222325
+    assert h1 == h2
+
+    // Same-length fill value mutation ("display" -> "battery") must change the checksum.
+    assert FLOW_BENCH_FIXTURE_MUTATED.len() == FLOW_BENCH_FIXTURE.len()
+    let (hm, steps_m, mut_m) = flow_bench_parse_validate_step(FLOW_BENCH_FIXTURE_MUTATED, 0xcbf29ce484222325)
+    assert steps_m == 12 && mut_m
+    assert hm != h1
+}
