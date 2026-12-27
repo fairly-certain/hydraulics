@@ -163,6 +163,7 @@ final class NativeBridge {
     static native void nativeDaemonShutdown(long daemonHandle);
     static native void nativeDaemonClose(long daemonHandle);
     static native long nativeHyd1ConnWrap(int fd);
+    static native long nativeHyd1RetainConn(long connHandle);
     static native boolean nativeHyd1PeerDisconnected(long connHandle);
     static boolean isHyd1PeerDisconnected(long connHandle) {
         return connHandle == 0L || nativeHyd1PeerDisconnected(connHandle);

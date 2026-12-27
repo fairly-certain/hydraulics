@@ -172,27 +172,42 @@ priv fn add_key_candidate(
     }
 }
 
-/// Discovers host ADB RSA keys from `$ADB_VENDOR_KEYS` and `$HOME/.android/adbkey`.
-pub fn resolve_adb_key_paths() -> AdbKeyPaths needs { std.sys.Env, std.sys.Fs } {
+/// Discovers host ADB RSA keys from explicit `adb_vendor_keys` and `home` paths without reading `std.sys.Env`.
+pub fn resolve_adb_key_paths_from(
+    home: Option<str>,
+    adb_vendor_keys: Option<str>,
+) -> AdbKeyPaths needs { std.sys.Fs } {
     let priv_keys: Vec<str> = []
     let pub_keys: Vec<str> = []
-    if std.sys.Env.var_non_empty("ADB_VENDOR_KEYS") is .Some(vendor) {
-        let sep = if std.os.target() is .Windows { ";" } else { ":" }
-        for part in vendor.split(sep) {
-            add_key_candidate(part, mut priv_keys, mut pub_keys)
+    if adb_vendor_keys is .Some(vendor) {
+        if !vendor.is_empty() {
+            let sep = if std.os.target() is .Windows { ";" } else { ":" }
+            for part in vendor.split(sep) {
+                add_key_candidate(part, mut priv_keys, mut pub_keys)
+            }
         }
     }
-    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
-        let default_key = std.path.join(home, ".android/adbkey")
-        let default_pub = std.path.join(home, ".android/adbkey.pub")
-        if file_exists_quiet(default_key) {
-            push_unique(mut priv_keys, default_key)
-        }
-        if file_exists_quiet(default_pub) {
-            push_unique(mut pub_keys, default_pub)
+    if home is .Some(h) {
+        if !h.is_empty() {
+            let default_key = std.path.join(h, ".android/adbkey")
+            let default_pub = std.path.join(h, ".android/adbkey.pub")
+            if file_exists_quiet(default_key) {
+                push_unique(mut priv_keys, default_key)
+            }
+            if file_exists_quiet(default_pub) {
+                push_unique(mut pub_keys, default_pub)
+            }
         }
     }
     AdbKeyPaths { private_keys: priv_keys, public_keys: pub_keys }
+}
+
+/// Discovers host ADB RSA keys from `$ADB_VENDOR_KEYS` and `$HOME/.android/adbkey`.
+pub fn resolve_adb_key_paths() -> AdbKeyPaths needs { std.sys.Env, std.sys.Fs } {
+    resolve_adb_key_paths_from(
+        std.sys.Env.var_non_empty("HOME"),
+        std.sys.Env.var_non_empty("ADB_VENDOR_KEYS"),
+    )
 }
 
 priv fn drain_stdout_bounded(
@@ -976,6 +991,93 @@ priv fn usb_handshake(
         }
         if m.on_packet(mut session, hdr, payload)? is .Some(pair) {
             return .Ok(pair)
+        }
+    }
+}
+
+priv fn parse_resolved_usb_serial(raw: str) -> Result<str, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err("empty ro.serialno from USB ADB device")
+    }
+    if trimmed == DIRECT_USB_DEFAULT_SERIAL {
+        return .Err("device reported sentinel serial '$DIRECT_USB_DEFAULT_SERIAL'")
+    }
+    if trimmed.len() > 128 {
+        return .Err("ro.serialno exceeds 128 bytes")
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 0x20 || b >= 0x7f || b == '/' || b == ':' {
+            return .Err("invalid character in ro.serialno")
+        }
+    }
+    .Ok(trimmed.clone())
+}
+
+priv fn usb_query_device_serial(
+    usb: hydraulics.media.native.UsbDevice,
+    mut session: hydraulics.adb.UsbSession,
+    timeout_ms: u64,
+) -> Result<str, str> needs { hydraulics.media.native.UsbSys, std.sys.Clock } {
+    let eff_ms = if timeout_ms == 0 { 1_500 } else { timeout_ms }
+    let deadline_ns = std.sys.Clock.now().saturating_add(eff_ms.saturating_mul(1_000_000))
+    let (local_id, open_tx) = session.open_stream("shell:getprop ro.serialno\0") catch {
+        e => return .Err("failed opening ro.serialno stream: ${e}"),
+    }
+    let tx_queue: Vec<PendingUsbWrite> = []
+    queue_tx_frame(mut tx_queue, move open_tx, USB_WRITE_TIMEOUT_MS)
+    let rx = UsbRxReader.new(session.max_packet_size())
+    let out_buf = std.bytes.Bytes.with_capacity(128)
+    let stream_opened = false
+    loop {
+        flush_tx_queue_device(usb, mut tx_queue)?
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            if (try session.close_stream(local_id)) is .Ok(cl) {
+                queue_tx_frame(mut tx_queue, move cl, 250)
+                let _ = flush_tx_queue_device(usb, mut tx_queue)
+            }
+            let _ = session.prune_closed_streams()
+            return .Err("timed out querying USB device ro.serialno")
+        }
+        let rem_ms = std.num.min(250, std.num.max(1, (deadline_ns - now_ns) / 1_000_000)).to_u32()
+        let UsbRxPoll.Packet { hdr, payload } = rx.poll_packet_device(usb, rem_ms)? else {
+            continue
+        }
+        let ev = session.on_packet(hdr, payload) catch {
+            e => return .Err("USB protocol error reading ro.serialno: ${e}"),
+        }
+        match ev {
+            .StreamOpened { local_id: lid, .. } if lid == local_id => {
+                stream_opened = true
+            }
+            .StreamData { local_id: lid, data, .. } if lid == local_id => {
+                let remaining = if out_buf.len() < 256 { 256 - out_buf.len() } else { 0 }
+                if data.len() > remaining {
+                    out_buf.push_bytes(data[0..remaining])
+                } else {
+                    out_buf.push_bytes(data)
+                }
+                let ack = session.ack_stream_frame(local_id) catch {
+                    e => return .Err("failed building A_OKAY during ro.serialno query: ${e}"),
+                }
+                queue_tx_frame(mut tx_queue, move ack, USB_WRITE_TIMEOUT_MS)
+            }
+            .StreamClosed { local_id: lid, remote_id, needs_reply } if lid == local_id => {
+                if needs_reply {
+                    if (try session.close_reply_frame(local_id, remote_id)) is .Ok(rep) {
+                        queue_tx_frame(mut tx_queue, move rep, 250)
+                        let _ = flush_tx_queue_device(usb, mut tx_queue)
+                    }
+                }
+                let _ = session.prune_closed_streams()
+                if !stream_opened && out_buf.is_empty() {
+                    return .Err("USB device closed ro.serialno stream before opening")
+                }
+                return parse_resolved_usb_serial(out_buf.into_str_lossy())
+            }
+            _ => ()
         }
     }
 }
@@ -2175,16 +2277,21 @@ priv fn emit_direct_usb_fallback(category: str, reason: str) -> DirectUsbStart n
     .Fallback(reason.clone())
 }
 
-/// Attempts to claim an attached Android ADB USB interface, complete the ADB `A_CNXN` /
-/// `A_AUTH` handshake (1 MiB `MAX_PAYLOAD` + RSA signing via `~/.android/adbkey`), and bind
-/// an ephemeral loopback smart-socket bridge. Returns `.Fallback(reason)` cleanly (releasing
-/// USB if claimed) and emits a structured `[hydraulics] direct-usb fallback (<category>): <reason>`
-/// line to stderr when direct USB is requested but unavailable, busy, or unauthorized.
-pub fn DirectUsbBridge.try_start(
+/// Host-environment snapshot passed to `DirectUsbBridge.try_start_with_env` so worker threads
+/// can claim and handshake a direct USB ADB device without reading `std.sys.Env`.
+pub struct DirectUsbEnv {
+    pub home: Option<str> = .None
+    pub adb_vendor_keys: Option<str> = .None
+    pub android_serial: Option<str> = .None
+}
+
+/// Attempts to claim an attached Android ADB USB interface using an explicit `DirectUsbEnv`
+/// snapshot (safe inside `fork` worker threads without `std.sys.Env`).
+pub fn DirectUsbBridge.try_start_with_env(
     options: hydraulics.core.Options,
+    usb_env: DirectUsbEnv,
 ) -> DirectUsbStart needs {
     std.sys.Net,
-    std.sys.Env,
     std.sys.Fs,
     std.sys.Process,
     std.sys.Clock,
@@ -2213,11 +2320,20 @@ pub fn DirectUsbBridge.try_start(
     if check_direct_usb_eligibility(options, usb_ver, adb_count) is .Some(reason) {
         return emit_direct_usb_fallback("no_device", reason)
     }
-    let serial_opt: Option<str> = match options.serial {
-        .Some(s) => if !s.is_empty() { .Some(s.clone()) } else { std.sys.Env.var_non_empty("ANDROID_SERIAL") }
-        .None => std.sys.Env.var_non_empty("ANDROID_SERIAL")
+    let env_serial: Option<str> = match usb_env.android_serial {
+        .Some(s) => if !s.is_empty() { .Some(s.clone()) } else { .None }
+        .None => .None
     }
-    let serial = resolve_direct_usb_serial(options)
+    let serial_opt: Option<str> = match options.serial {
+        .Some(s) => if !s.is_empty() { .Some(s.clone()) } else { env_serial.clone() }
+        .None => env_serial.clone()
+    }
+    if serial_opt is .None && adb_count > 1 {
+        return emit_direct_usb_fallback(
+            "ambiguous",
+            "multiple USB ADB devices attached ($adb_count); pass -s <serial>",
+        )
+    }
     let usb = hydraulics.media.native.UsbDevice.open_adb(serial_opt) catch {
         e => {
             let category = classify_direct_usb_io_error_category(e)
@@ -2225,7 +2341,7 @@ pub fn DirectUsbBridge.try_start(
         }
     }
     let mps = usb.max_packet_size()
-    let keys = resolve_adb_key_paths()
+    let keys = resolve_adb_key_paths_from(usb_env.home, usb_env.adb_vendor_keys)
     let session = hydraulics.adb.UsbSession.new(hydraulics.adb.ADB_MAX_PAYLOAD, mps)
     let hs_res: Result<(str, DeviceBannerInfo), str> = provide {
         UsbAuthSigner.OpenSsl(keys),
@@ -2237,6 +2353,22 @@ pub fn DirectUsbBridge.try_start(
         .Err(msg) => {
             hydraulics.media.native.UsbDevice.close(move usb)
             return emit_direct_usb_fallback("handshake_failed", "direct USB ADB handshake failed: $msg")
+        }
+    }
+    let serial = match serial_opt {
+        .Some(s) => {
+            if s == DIRECT_USB_DEFAULT_SERIAL {
+                hydraulics.media.native.UsbDevice.close(move usb)
+                return emit_direct_usb_fallback("invalid_serial", "invalid sentinel serial '$DIRECT_USB_DEFAULT_SERIAL'")
+            }
+            s.clone()
+        }
+        .None => match usb_query_device_serial(usb, mut session, 1_500) {
+            .Ok(resolved) => resolved
+            .Err(msg) => {
+                hydraulics.media.native.UsbDevice.close(move usb)
+                return emit_direct_usb_fallback("serial_failed", "failed resolving direct USB serial: $msg")
+            }
         }
     }
     let bound_res = bind_direct_usb_listener()
@@ -2263,6 +2395,33 @@ pub fn DirectUsbBridge.try_start(
             emit_direct_usb_fallback("listener_failed", msg)
         }
     }
+}
+
+/// Attempts to claim an attached Android ADB USB interface, complete the ADB `A_CNXN` /
+/// `A_AUTH` handshake (1 MiB `MAX_PAYLOAD` + RSA signing via `~/.android/adbkey`), and bind
+/// an ephemeral loopback smart-socket bridge. Returns `.Fallback(reason)` cleanly (releasing
+/// USB if claimed) and emits a structured `[hydraulics] direct-usb fallback (<category>): <reason>`
+/// line to stderr when direct USB is requested but unavailable, busy, or unauthorized.
+pub fn DirectUsbBridge.try_start(
+    options: hydraulics.core.Options,
+) -> DirectUsbStart needs {
+    std.sys.Net,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.UsbSys,
+} {
+    let _ = resolve_direct_usb_serial(options)
+    DirectUsbBridge.try_start_with_env(
+        options,
+        DirectUsbEnv {
+            home: std.sys.Env.var_non_empty("HOME")
+            adb_vendor_keys: std.sys.Env.var_non_empty("ADB_VENDOR_KEYS")
+            android_serial: std.sys.Env.var_non_empty("ANDROID_SERIAL")
+        },
+    )
 }
 
 /// Returns the bridge metadata (endpoint, serial, banner, negotiated `max_payload`, `wMaxPacketSize`).

@@ -27,6 +27,7 @@ test "mux_ipc round-trips ping, status, shutdown, and rpc requests" {
         adb_endpoint: "127.0.0.1:5038"
         select_usb: false
         select_tcpip: true
+        direct_usb: false
         timeout_ms: 5_000
         cold_timeout_ms: 10_000
         daemon_idle_ms: 300_000
@@ -45,6 +46,7 @@ test "mux_ipc round-trips ping, status, shutdown, and rpc requests" {
         adb_endpoint: ""
         select_usb: false
         select_tcpip: false
+        direct_usb: false
         timeout_ms: 5_000
         cold_timeout_ms: 10_000
         daemon_idle_ms: 300_000
@@ -177,4 +179,273 @@ test "M5 mux_ipc MUX_MAX_RESP_BYTES fits base64-encoded 64 MiB HYD1 payload and 
     assert MUX_MAX_RESP_BYTES > hyd1_b64_max
     let over: Vec<u8> = Vec.filled(MUX_MAX_RESP_BYTES + 1, 'a')
     assert decode_mux_response_bytes(over.view_of()) is .Err(_)
+}
+
+test "phase4 mux_ipc subscribe_events request and event frames match Cradle wire goldens" {
+    assert MUX_EVENTS_MAX_LINE_BYTES == 65_536
+    assert MUX_MAX_EVENT_KINDS == 16
+
+    assert is_valid_device_event_kind("activity")
+    assert is_valid_device_event_kind("toast")
+    assert is_valid_device_event_kind("focus")
+    assert is_valid_device_event_kind("crash")
+    assert is_valid_device_event_kind("display")
+    assert is_valid_device_event_kind("heartbeat")
+    assert !is_valid_device_event_kind("unknown")
+
+    assert is_valid_subscribe_event_kind("activity")
+    assert is_valid_subscribe_event_kind("display")
+    assert !is_valid_subscribe_event_kind("heartbeat")
+
+    assert canonical_subscribe_event_kinds([]) == .Ok(["activity", "toast", "focus", "crash", "display"])
+    assert canonical_subscribe_event_kinds(["crash", "activity", "crash"]) == .Ok(["activity", "crash"])
+    assert canonical_subscribe_event_kinds(["heartbeat"]) is .Err(_)
+    assert canonical_subscribe_event_kinds(["bad\n"]) is .Err(_)
+
+    let sub_req: MuxRequest = .SubscribeEvents {
+        serial: "SER123"
+        peer: "mac"
+        adb_endpoint: "127.0.0.1:5555"
+        select_usb: true
+        select_tcpip: false
+        direct_usb: false
+        kinds: ["activity", "crash"]
+    }
+    let want_sub_req = "{\"op\":\"subscribe_events\",\"serial\":\"SER123\",\"peer\":\"mac\",\"adb_endpoint\":\"127.0.0.1:5555\",\"select_usb\":true,\"select_tcpip\":false,\"direct_usb\":false,\"kinds\":[\"activity\",\"crash\"]}\n"
+    let sub_wire = encode_mux_request(sub_req)
+    assert sub_wire == want_sub_req
+    assert decode_mux_request(sub_wire) == .Ok(sub_req)
+
+    // Omitted optional fields default cleanly (including empty kinds array).
+    assert decode_mux_request("{\"op\":\"subscribe_events\"}\n") == .Ok(.SubscribeEvents {
+        serial: ""
+        peer: ""
+        adb_endpoint: ""
+        select_usb: false
+        select_tcpip: false
+        direct_usb: false
+        kinds: []
+    })
+
+    // Exact goldens for Subscribed, Error, DeviceEvent (with "package"), and Closed.
+    let subscribed: MuxEventFrame = .Subscribed {
+        ok: true
+        serial: "SER123"
+        peer: "mac"
+        kinds: ["activity", "toast"]
+    }
+    let want_subscribed = "{\"event\":\"subscribed\",\"ok\":true,\"serial\":\"SER123\",\"peer\":\"mac\",\"kinds\":[\"activity\",\"toast\"]}\n"
+    assert encode_mux_event_line(subscribed) == .Ok(want_subscribed.clone())
+    assert decode_mux_event_line(want_subscribed) == .Ok(subscribed)
+
+    let err_frame: MuxEventFrame = .Error {
+        ok: false
+        code: "device_gone"
+        error: "disconnected"
+    }
+    let want_err = "{\"event\":\"error\",\"ok\":false,\"code\":\"device_gone\",\"error\":\"disconnected\"}\n"
+    assert encode_mux_event_line(err_frame) == .Ok(want_err.clone())
+    assert decode_mux_event_line(want_err) == .Ok(err_frame)
+
+    let dev_event: MuxEventFrame = .DeviceEvent {
+        seq: 7
+        ts_ms: 123_456
+        serial: "SER123"
+        peer: "mac"
+        kind: "activity"
+        package_name: "com.example.app"
+        activity: ".Main"
+        summary: "resumed"
+        dropped: 2
+    }
+    let want_dev_event = "{\"event\":\"device_event\",\"seq\":7,\"ts_ms\":123456,\"serial\":\"SER123\",\"peer\":\"mac\",\"kind\":\"activity\",\"package\":\"com.example.app\",\"activity\":\".Main\",\"summary\":\"resumed\",\"dropped\":2}\n"
+    assert encode_mux_event_line(dev_event) == .Ok(want_dev_event.clone())
+    assert decode_mux_event_line(want_dev_event) == .Ok(dev_event)
+
+    let closed_frame: MuxEventFrame = .Closed {
+        serial: "SER123"
+        peer: "mac"
+        reason: "eof"
+    }
+    let want_closed = "{\"event\":\"closed\",\"serial\":\"SER123\",\"peer\":\"mac\",\"reason\":\"eof\"}\n"
+    assert encode_mux_event_line(closed_frame) == .Ok(want_closed.clone())
+    assert decode_mux_event_line(want_closed) == .Ok(closed_frame)
+
+    // Unknown extra fields and unknown device_event.kind values stay forward-compatible.
+    assert decode_mux_event_line(
+        "{\"event\":\"device_event\",\"seq\":1,\"ts_ms\":2,\"serial\":\"S1\",\"kind\":\"future_kind\",\"extra\":{\"nested\":1}}\n",
+    ) is .Ok(.DeviceEvent { kind: "future_kind", .. })
+
+    // Strict request rejections.
+    assert decode_mux_request("{\"op\":\"rpc\",\"opcode\":10,\"direct_usb\":true,\"peer\":\"mac\"}\n") is .Err(_)
+    assert decode_mux_request("{\"op\":\"rpc\",\"opcode\":10,\"direct_usb\":true,\"select_tcpip\":true}\n") is .Err(_)
+    assert decode_mux_request("{\"op\":\"subscribe_events\",\"direct_usb\":true,\"peer\":\"mac\"}\n") is .Err(_)
+    assert decode_mux_request("{\"op\":\"subscribe_events\",\"direct_usb\":true,\"select_tcpip\":true}\n") is .Err(_)
+    assert decode_mux_request("{\"op\":\"subscribe_events\",\"select_usb\":true,\"select_tcpip\":true}\n") is .Err(_)
+    assert decode_mux_request("{\"op\":\"subscribe_events\",\"kinds\":[\"heartbeat\"]}\n") is .Err(_)
+    assert decode_mux_request("{\"op\":\"subscribe_events\",\"kinds\":[\"bogus\"]}\n") is .Err(_)
+    assert decode_mux_request("{\"op\":\"subscribe_events\",\"kinds\":\"activity\"}\n") is .Err(_)
+    assert decode_mux_request("{\"op\":\"subscribe_events\",\"serial\":\"S1\",\"serial\":\"S2\"}\n") is .Err(_)
+    assert decode_mux_request("{\"op\":\"subscribe_events\"} {}\n") is .Err(_)
+    assert decode_mux_request("{\"op\":\"subscribe_events\",\"kinds\":[\"a\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\"]}\n") is .Err(_)
+
+    // Strict event line rejections.
+    assert decode_mux_event_line("{\"event\":\"subscribed\",\"ok\":false,\"serial\":\"S1\"}\n") is .Err(_)
+    assert decode_mux_event_line("{\"event\":\"subscribed\",\"ok\":true}\n") is .Err(_)
+    assert decode_mux_event_line("{\"event\":\"error\",\"ok\":true,\"code\":\"x\"}\n") is .Err(_)
+    assert decode_mux_event_line("{\"event\":\"device_event\",\"seq\":1,\"ts_ms\":1,\"serial\":\"S1\"}\n") is .Err(_)
+    assert decode_mux_event_line("{\"event\":\"device_event\",\"ts_ms\":1,\"serial\":\"S1\",\"kind\":\"focus\"}\n") is .Err(_)
+    assert decode_mux_event_line("{\"event\":\"closed\",\"peer\":\"mac\"}\n") is .Err(_)
+    assert decode_mux_event_line("{\"event\":\"closed\",\"serial\":\"S1\",\"\\u0073erial\":\"S2\"}\n") is .Err(_)
+    assert decode_mux_event_line("{\"event\":\"closed\",\"serial\":\"S1\"}\n{\"event\":\"closed\",\"serial\":\"S2\"}\n") is .Err(_)
+    assert decode_mux_event_line("{\"event\":\"closed\",\"serial\":\"S1\"} trailing\n") is .Err(_)
+
+    // Oversized event request and event frame (> 65,536 bytes).
+    let over_ev = std.bytes.Bytes.with_capacity(MUX_EVENTS_MAX_LINE_BYTES + 2)
+    while over_ev.len() <= MUX_EVENTS_MAX_LINE_BYTES {
+        over_ev.push_byte('a')
+    }
+    assert decode_mux_event_line_bytes(over_ev.view_of()) is .Err(_)
+    let over_ev_str = over_ev.to_str() ?? ""
+    assert encode_mux_event_line(.Closed { serial: over_ev_str, peer: "", reason: "" }) is .Err(_)
+    let over_sub = std.bytes.Bytes.with_capacity(MUX_EVENTS_MAX_LINE_BYTES + 32)
+    over_sub.push_str("{\"op\":\"subscribe_events\",\"serial\":\"")
+    while over_sub.len() <= MUX_EVENTS_MAX_LINE_BYTES {
+        over_sub.push_byte('x')
+    }
+    over_sub.push_str("\"}\n")
+    assert decode_mux_request_bytes(over_sub.view_of()) is .Err(_)
+
+    // Backwards-compat: MuxStatus connection entry omitting direct_usb defaults to false,
+    // and direct_usb=true round-trips cleanly.
+    let status_legacy = "{\"ok\":true,\"running\":true,\"pid\":10,\"socket\":\"/tmp/m.sock\",\"uptime_ms\":1,\"idle_ttl_ms\":2,\"connections\":[{\"peer\":\"\",\"serial\":\"USB1\",\"rpc_count\":3,\"idle_ms\":4}],\"peer_tunnels\":[]}\n"
+    assert decode_mux_status(status_legacy) == .Ok(MuxStatus {
+        ok: true
+        running: true
+        pid: 10
+        socket: "/tmp/m.sock"
+        uptime_ms: 1
+        idle_ttl_ms: 2
+        connections: [
+            MuxConnInfo { peer: "", serial: "USB1", rpc_count: 3, idle_ms: 4, direct_usb: false },
+        ]
+        peer_tunnels: []
+    })
+    let status_direct = MuxStatus {
+        ok: true
+        running: true
+        pid: 10
+        socket: "/tmp/m.sock"
+        uptime_ms: 1
+        idle_ttl_ms: 2
+        connections: [
+            MuxConnInfo { peer: "", serial: "USB1", rpc_count: 3, idle_ms: 4, direct_usb: true },
+        ]
+        peer_tunnels: []
+    }
+    let direct_wire = encode_mux_status(status_direct)
+    assert direct_wire.contains("\"direct_usb\":true")
+    assert decode_mux_status(direct_wire) == .Ok(status_direct)
+
+    // B7: invalid subscribe_events requests preserve is_subscribe_events=true in typed decode errors.
+    match decode_mux_request_bytes_typed("{\"op\":\"subscribe_events\",\"kinds\":[\"bogus\"]}\n") {
+        .Err(e) => {
+            assert e.is_subscribe_events
+            assert e.code == "invalid_request"
+        }
+        .Ok(_) => assert false,
+    }
+    match decode_mux_request_bytes_typed("{\"kinds\":\"activity\",\"op\":\"subscribe_events\"}\n") {
+        .Err(e) => {
+            assert e.is_subscribe_events
+            assert e.code == "invalid_request"
+        }
+        .Ok(_) => assert false,
+    }
+    match decode_mux_request_bytes_typed("{\"op\":\"subscribe_events\",\"direct_usb\":true,\"peer\":\"mac\"}\n") {
+        .Err(e) => {
+            assert e.is_subscribe_events
+            assert e.code == "invalid_config"
+        }
+        .Ok(_) => assert false,
+    }
+    match decode_mux_request_bytes_typed("{\"op\":\"subscribe_events\",\"select_usb\":true,\"select_tcpip\":true}\n") {
+        .Err(e) => {
+            assert e.is_subscribe_events
+            assert e.code == "invalid_config"
+        }
+        .Ok(_) => assert false,
+    }
+    match decode_mux_request_bytes_typed("{\"op\":\"subscribe_events\",\"serial\":\"S1\",\"serial\":\"S2\"}\n") {
+        .Err(e) => {
+            assert e.is_subscribe_events
+            assert e.code == "invalid_request"
+        }
+        .Ok(_) => assert false,
+    }
+    match decode_mux_request_bytes_typed(over_sub.view_of()) {
+        .Err(e) => {
+            assert e.is_subscribe_events
+            assert e.code == "invalid_request"
+        }
+        .Ok(_) => assert false,
+    }
+
+    // B8: ordinary rpc rejects streaming opcode 21 (HYD1_RPC_STREAM_EVENTS).
+    assert decode_mux_request("{\"op\":\"rpc\",\"opcode\":21,\"body_json\":\"{}\"}\n") is .Err(_)
+    match decode_mux_request_bytes_typed("{\"op\":\"rpc\",\"opcode\":21,\"body_json\":\"{}\"}\n") {
+        .Err(e) => {
+            assert !e.is_subscribe_events
+            assert e.code == "invalid_request"
+        }
+        .Ok(_) => assert false,
+    }
+
+    // B3: LastInputMs round-trip and validation.
+    let li_req: MuxRequest = .LastInputMs {
+        serial: "USB1"
+        peer: ""
+        adb_endpoint: "127.0.0.1:5037"
+        direct_usb: false
+    }
+    let li_wire = encode_mux_request(li_req)
+    assert decode_mux_request(li_wire) == .Ok(li_req)
+    assert decode_mux_request("{\"op\":\"last_input_ms\",\"serial\":\"USB1\",\"peer\":\"mac\",\"direct_usb\":true}\n") is .Err(_)
+
+    // B7: 65,509-byte invalid-kind subscribe_events error message truncates token cleanly
+    // so the frozen error frame stays well within MUX_EVENTS_MAX_LINE_BYTES (65,536).
+    let prefix_k = "{\"op\":\"subscribe_events\",\"kinds\":[\""
+    let suffix_k = "\"]}\n"
+    let target_kind_len = 65_509u64 - prefix_k.len() - suffix_k.len()
+    let big_kind_buf = std.bytes.Bytes.with_capacity(65_512)
+    big_kind_buf.push_str(prefix_k)
+    for _ in 0..target_kind_len {
+        big_kind_buf.push_byte('x')
+    }
+    big_kind_buf.push_str(suffix_k)
+    assert big_kind_buf.len() == 65_509
+    match decode_mux_request_bytes_typed(big_kind_buf.view_of()) {
+        .Err(e) => {
+            assert e.is_subscribe_events
+            assert e.code == "invalid_request"
+            assert e.message.len() < 256
+            assert e.message.contains("...")
+            let frame_res = encode_mux_event_line(.Error { ok: false, code: e.code, error: e.message })
+            match frame_res {
+                .Ok(line) => assert line.len() <= MUX_EVENTS_MAX_LINE_BYTES
+                .Err(_) => assert false,
+            }
+        }
+        .Ok(_) => assert false,
+    }
+
+    // Multi-byte UTF-8 boundary truncation preserves valid UTF-8.
+    let utf8_kind = ""
+    for _ in 0..50 {
+        utf8_kind = "${utf8_kind}é"
+    }
+    utf8_kind = "${utf8_kind}éééééééééééééééééé"
+    let trunc_msg = truncate_error_token(utf8_kind, 127)
+    assert trunc_msg.ends_with("...")
+    assert (try std.bytes.validate_utf8(std.bytes.of_str(trunc_msg).view_of())) is .Ok(())
 }

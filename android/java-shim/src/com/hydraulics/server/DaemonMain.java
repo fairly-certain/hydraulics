@@ -35,6 +35,9 @@ public final class DaemonMain {
     private static final int HELLO_TIMEOUT_MS = 3000;
     private static final int ACCEPT_POLL_SLICE_MS = 5000;
     private static final long SHUTDOWN_JOIN_TIMEOUT_MS = 3000L;
+    private static final long EVENT_HEARTBEAT_INTERVAL_MS = 15_000L;
+    private static final int EVENT_RX_POLL_SLICE_MS = 100;
+    private static final long EVENT_SENDER_JOIN_TIMEOUT_MS = 1000L;
 
     private final long daemonHandle;
     private final ShimLogic.DaemonArgs args;
@@ -101,6 +104,7 @@ public final class DaemonMain {
         Thread acceptThread = new Thread(daemon::runAcceptLoop, "hyd-accept");
         acceptThread.setDaemon(true);
         acceptThread.start();
+        daemon.agentRpc.startUiAutomationPrewarm();
 
         try {
             Looper.loop();
@@ -685,6 +689,8 @@ public final class DaemonMain {
                 }
                 return true;
             }
+            case ShimLogic.HYD1_RPC_STREAM_EVENTS:
+                return handleStreamEvents(conn, connCancelled, streamId, req.body);
             default: {
                 byte[] err = ShimLogic.encodeRpcResp(req.opcode, ShimLogic.HYD1_ERR_RPC_FAILED,
                         ("unknown rpc opcode " + req.opcode).getBytes(StandardCharsets.UTF_8));
@@ -693,6 +699,118 @@ public final class DaemonMain {
                 return true;
             }
         }
+    }
+
+    private boolean handleStreamEvents(long conn, AtomicBoolean connCancelled, int streamId, byte[] body) {
+        ShimLogic.StreamEventsReq req;
+        try {
+            req = ShimLogic.parseStreamEventsReq(body);
+        } catch (IllegalArgumentException e) {
+            byte[] err = ShimLogic.encodeRpcResp(ShimLogic.HYD1_RPC_STREAM_EVENTS,
+                    ShimLogic.HYD1_ERR_INVALID_CONFIG,
+                    e.getMessage().getBytes(StandardCharsets.UTF_8));
+            NativeBridge.nativeHyd1WriteFrame(conn, ShimLogic.HYD1_FRAME_RPC_RESP, 0,
+                    streamId, err, 0, err.length);
+            return true;
+        }
+        AgentRpcBridge.EventStreamSession session;
+        try {
+            session = agentRpc.openEventStream(req);
+        } catch (Throwable t) {
+            String msg = t.getMessage();
+            String safe = (msg != null && !msg.isEmpty()) ? msg : t.getClass().getSimpleName();
+            byte[] err = ShimLogic.encodeRpcResp(ShimLogic.HYD1_RPC_STREAM_EVENTS,
+                    ShimLogic.HYD1_ERR_RPC_FAILED,
+                    safe.getBytes(StandardCharsets.UTF_8));
+            NativeBridge.nativeHyd1WriteFrame(conn, ShimLogic.HYD1_FRAME_RPC_RESP, 0,
+                    streamId, err, 0, err.length);
+            return true;
+        }
+        byte[] ackPayload = ShimLogic.formatStreamEventsAckJson(req.kinds).getBytes(StandardCharsets.UTF_8);
+        byte[] ackResp = ShimLogic.encodeRpcResp(ShimLogic.HYD1_RPC_STREAM_EVENTS, 0, ackPayload);
+        int ackRc = NativeBridge.nativeHyd1WriteFrame(conn, ShimLogic.HYD1_FRAME_RPC_RESP, 0,
+                streamId, ackResp, 0, ackResp.length);
+        if (ackRc != 0) {
+            session.close();
+            Log.d("Failed writing STREAM_EVENTS ack stream=" + streamId + " rc=" + ackRc);
+            return false;
+        }
+
+        long senderConn = NativeBridge.nativeHyd1RetainConn(conn);
+        if (senderConn == 0L) {
+            session.close();
+            Log.w("Failed retaining HYD1 connection for STREAM_EVENTS stream=" + streamId);
+            return false;
+        }
+        Thread sender = new Thread(() -> {
+            try {
+                while (!shutdownRequested.get() && !connCancelled.get() && !session.isClosed()) {
+                    ShimLogic.StreamEventItem ev = session.pollWait(EVENT_HEARTBEAT_INTERVAL_MS);
+                    if (shutdownRequested.get() || connCancelled.get() || session.isClosed()) {
+                        break;
+                    }
+                    String json = (ev != null)
+                            ? ShimLogic.formatStreamEventJson(
+                                    session.nextSeq(), ev.tsMs, ev.kind,
+                                    ev.pkg, ev.activity, ev.summary, session.droppedCount())
+                            : ShimLogic.formatStreamEventJson(
+                                    session.nextSeq(), System.currentTimeMillis(), "heartbeat",
+                                    "", "", "", session.droppedCount());
+                    byte[] payload = json.getBytes(StandardCharsets.UTF_8);
+                    int wrc = NativeBridge.nativeHyd1WriteFrame(
+                            senderConn, ShimLogic.HYD1_FRAME_EVENT, 0, streamId, payload, 0, payload.length);
+                    if (wrc != 0) {
+                        Log.d("hyd-events-tx-" + streamId + " write failed: " + wrc);
+                        session.close();
+                        NativeBridge.nativeHyd1ConnShutdown(senderConn);
+                        break;
+                    }
+                }
+            } catch (Throwable t) {
+                Log.w("hyd-events-tx-" + streamId + " failed", t);
+                session.close();
+                NativeBridge.nativeHyd1ConnShutdown(senderConn);
+            } finally {
+                NativeBridge.nativeHyd1ConnClose(senderConn);
+            }
+        }, "hyd-events-tx-" + streamId);
+        sender.setDaemon(true);
+        boolean senderStarted = false;
+        try {
+            sender.start();
+            senderStarted = true;
+            int[] meta = new int[4];
+            byte[] rxBuf = new byte[ShimLogic.HYD1_MAX_CTRL_LEN];
+            while (!shutdownRequested.get() && !connCancelled.get() && !session.isClosed()) {
+                int rc = NativeBridge.nativeHyd1ReadFrame(conn, meta, rxBuf, EVENT_RX_POLL_SLICE_MS);
+                if (rc == -OsConstants.EAGAIN) {
+                    continue;
+                }
+                if (rc != 0) {
+                    break;
+                }
+                if (meta[0] == ShimLogic.HYD1_FRAME_PING) {
+                    sendPong(conn, rxBuf, meta[3]);
+                }
+            }
+        } finally {
+            if (!senderStarted) {
+                NativeBridge.nativeHyd1ConnClose(senderConn);
+            }
+            session.close();
+            NativeBridge.nativeHyd1ConnShutdown(conn);
+            if (senderStarted) {
+                sender.interrupt();
+                if (sender.isAlive()) {
+                    try {
+                        sender.join(EVENT_SENDER_JOIN_TIMEOUT_MS);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     private static String resolveServerPath() {

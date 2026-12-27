@@ -559,6 +559,11 @@ pub struct Options {
     pub rpc_replay_capture_on_error: bool = false
     pub rpc_replay_no_fallback_coords: bool = false
     pub rpc_replay_timeout_ms: u32 = 30_000
+
+    // Phase 4 push events stream options
+    pub rpc_events_kinds: Vec<str> = []
+    pub rpc_events_max_events: u64 = 0
+    pub rpc_events_timeout_ms: u64 = 0
 }
 
 /// Returns default scrcpy v5.2 + hydraulics options.

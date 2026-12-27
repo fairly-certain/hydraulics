@@ -35,11 +35,20 @@ test "ipc parse_ipc_command parses all JSON-lines v2 commands and rejects invali
     assert parse_ipc_command("{\"op\":\"ping\"}") == .Ping { json_reply: true }
     assert parse_ipc_command("{\"op\":\"quit\"}") == .Quit
     assert parse_ipc_command("{\"op\":\"stats\"}") == .Stats
-    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.png\"}") == .Snapshot { path: "/tmp/a.png", format: "png", crop: .None, max_size: 0, boxes: [] }
-    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.jpg\"}") == .Snapshot { path: "/tmp/a.jpg", format: "jpeg", crop: .None, max_size: 0, boxes: [] }
-    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.out\",\"format\":\"JPEG\"}") == .Snapshot { path: "/tmp/a.out", format: "jpeg", crop: .None, max_size: 0, boxes: [] }
+    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.png\"}") == .Snapshot { path: "/tmp/a.png", format: "png", quality: 90, inline: false, crop: .None, max_size: 0, boxes: [] }
+    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.jpg\"}") == .Snapshot { path: "/tmp/a.jpg", format: "jpeg", quality: 90, inline: false, crop: .None, max_size: 0, boxes: [] }
+    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.out\",\"format\":\"JPEG\"}") == .Snapshot { path: "/tmp/a.out", format: "jpeg", quality: 90, inline: false, crop: .None, max_size: 0, boxes: [] }
+    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.jpg\",\"quality\":72}") == .Snapshot { path: "/tmp/a.jpg", format: "jpeg", quality: 72, inline: false, crop: .None, max_size: 0, boxes: [] }
+    assert parse_ipc_command("{\"op\":\"snapshot\",\"inline\":true}") == .Snapshot { path: "", format: "png", quality: 90, inline: true, crop: .None, max_size: 0, boxes: [] }
+    assert parse_ipc_command("{\"op\":\"snapshot\",\"inline\":true,\"format\":\"rgba\",\"quality\":80}") == .Snapshot { path: "", format: "rgba", quality: 80, inline: true, crop: .None, max_size: 0, boxes: [] }
+    assert parse_ipc_command("{\"op\":\"snapshot\",\"inline\":true,\"format\":\"jpg\",\"quality\":65}") == .Snapshot { path: "", format: "jpeg", quality: 65, inline: true, crop: .None, max_size: 0, boxes: [] }
+    assert parse_ipc_command("{\"op\":\"snapshot\",\"inline\":true,\"format\":\"webp\"}") is .Invalid { json_reply: true, .. }
+    assert parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.rgba\",\"format\":\"rgba\"}") is .Invalid { json_reply: true, .. }
+    assert parse_ipc_command("{\"op\":\"snapshot\",\"inline\":true,\"quality\":0}") is .Invalid { json_reply: true, .. }
+    assert parse_ipc_command("{\"op\":\"snapshot\",\"inline\":true,\"quality\":101}") is .Invalid { json_reply: true, .. }
+    assert parse_ipc_command("{\"op\":\"snapshot\",\"inline\":\"yes\"}") is .Invalid { json_reply: true, .. }
     let snap_ext = parse_ipc_command("{\"op\":\"snapshot\",\"path\":\"/tmp/a.png\",\"max_size\":720,\"crop\":[10,20,100,80],\"boxes\":[{\"x\":1,\"y\":2,\"w\":30,\"h\":20,\"lx\":1,\"ly\":2,\"lw\":24,\"lh\":11,\"color\":3869180159,\"label\":\"@e1\"}]}")
-    assert snap_ext is .Snapshot { path: "/tmp/a.png", format: "png", crop: .Some(IpcCropRect { x: 10, y: 20, w: 100, h: 80 }), max_size: 720, .. }
+    assert snap_ext is .Snapshot { path: "/tmp/a.png", format: "png", quality: 90, inline: false, crop: .Some(IpcCropRect { x: 10, y: 20, w: 100, h: 80 }), max_size: 720, .. }
     assert parse_ipc_command("{\"op\":\"dump_ring\",\"path\":\"/tmp/clip.mp4\"}") == .DumpRing { path: "/tmp/clip.mp4" }
     assert parse_ipc_command("{\"op\":\"dump_ring\",\"path\":\"/tmp/clip.mkv\"}") == .DumpRing { path: "/tmp/clip.mkv" }
     assert parse_ipc_command("{\"op\":\"dump_ring\",\"path\":\"relative.mp4\"}") is .Invalid { json_reply: true, .. }
@@ -227,6 +236,27 @@ test "ipc json formatters produce valid newline-terminated JSON objects" {
     assert cpc.bool_or("cropped", false)?
     assert !cpc.bool_or("annotated", true)?
 
+    let snap_inline = format_ipc_snapshot_inline_json(
+        64,
+        32,
+        "rgba",
+        8192,
+        2,
+        IpcSnapshotFlags { cropped: true, annotated: false },
+        "AQID",
+    )
+    assert snap_inline.ends_with("\n")
+    let cpi = std.json.Cursor.new(std.bytes.of_str(snap_inline.trim()))
+    assert cpi.bool_or("ok", false)?
+    assert cpi.u64_or("width", 0)? == 64
+    assert cpi.u64_or("height", 0)? == 32
+    assert cpi.str_or("format", "")? == "rgba"
+    assert cpi.u64_or("bytes", 0)? == 8192
+    assert cpi.u64_or("elapsed_ms", 99)? == 2
+    assert cpi.bool_or("cropped", false)?
+    assert !cpi.bool_or("annotated", true)?
+    assert cpi.str_or("payload_b64", "")? == "AQID"
+
     let cl_json = format_ipc_event_closing_json("ser-1", "mac", 99)
     assert cl_json.ends_with("\n")
     let cc = std.json.Cursor.new(std.bytes.of_str(cl_json.trim()))
@@ -277,6 +307,28 @@ test "ipc encode_and_write_snapshot writes PNG and JPEG atomically and validates
         assert encode_and_write_snapshot(px.clone(), w, h, "${dir.path()}/no/such/dir/a.png", "png").is_err()
         assert encode_and_write_snapshot(px.clone(), w, h, "${dir.path()}/bad.bmp", "bmp").is_err()
         assert encode_and_write_snapshot([1, 2, 3], w, h, "${dir.path()}/short.png", "png").is_err()
+
+        let raw_rgba = match encode_snapshot_bytes_native_q(px.clone(), w, h, "", "rgba", 90) {
+            .Ok(buf) => move buf
+            .Err(_) => {
+                assert false
+                return ()
+            }
+        }
+        assert raw_rgba.len() == px.len()
+        assert std.bytes.eq(raw_rgba.view_of(), px.view_of())
+
+        let jpg_q50 = match encode_snapshot_bytes_native_q(px.clone(), w, h, "", "jpeg", 50) {
+            .Ok(buf) => move buf
+            .Err(_) => {
+                assert false
+                return ()
+            }
+        }
+        assert jpg_q50.len() > 4 && jpg_q50[0] == 0xff && jpg_q50[1] == 0xd8
+        assert encode_snapshot_bytes_native_q(px.clone(), w, h, "", "jpeg", 0).is_err()
+        assert encode_snapshot_bytes_native_q(px.clone(), w, h, "", "jpeg", 101).is_err()
+        assert encode_and_write_snapshot_q(px.clone(), w, h, "${dir.path()}/shot.rgba", "rgba", 90).is_err()
     }
 }
 
@@ -1225,5 +1277,56 @@ test "B5 Hyd1TxQueue handles backpressure via writable Poll wakeup, preserves fr
         }
         assert mod_failed
         assert pq.fatal_partial_write
+    }
+}
+
+test "M6 SessionIpcServer non-blocking async reply flushes on writability and expires cleanly" {
+    provide { std.sys.Host } {
+        let poller = std.sys.Poll.open()?
+        defer {
+            let _ = try std.sys.Poll.close(mut poller)
+        }
+        let server = SessionIpcServer.none()
+        defer server.close(mut poller)
+
+        // 1. Large reply queues non-blockingly when peer stops reading, then completes once peer drains.
+        let (tx_fd, rx_fd) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move rx_fd)
+        let big = std.bytes.Bytes.with_capacity(262_144)
+        while big.len() < 262_144 {
+            big.push_bytes(b"0123456789abcdef")
+        }
+        let big_str = big.into_str_lossy()
+        let t0 = std.sys.Clock.now()
+        assert server.enqueue_async_reply(mut poller, move tx_fd, big_str.clone(), t0)
+        // Must either finish immediately (huge socket buffer) or remain queued without blocking.
+        if ipc_pending_reply_count(server) > 0 {
+            assert server.next_reply_timeout_ns(t0) is .Some(_)
+            let drained = std.bytes.Bytes.with_capacity(262_144)
+            let iters: u64 = 0
+            while ipc_pending_reply_count(server) > 0 && iters < 512 {
+                let _ = try std.sys.Net.recv_upto(rx_fd, mut drained, 65_536)
+                server.flush_pending_replies(mut poller, t0)
+                iters += 1
+            }
+            assert ipc_pending_reply_count(server) == 0
+            assert server.next_reply_timeout_ns(t0) is .None
+        }
+
+        // 2. Stalled reader reply is dropped cleanly once the 500 ms deadline expires.
+        let (stx_fd, srx_fd) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move srx_fd)
+        let huge = std.bytes.Bytes.with_capacity(2_097_152)
+        while huge.len() < 2_097_152 {
+            huge.push_bytes(b"abcdefghijklmnop")
+        }
+        assert server.enqueue_async_reply(mut poller, move stx_fd, huge.into_str_lossy(), t0)
+        assert ipc_pending_reply_count(server) == 1
+        assert server.next_reply_timeout_ns(t0) == .Some(ASYNC_IPC_REPLY_TIMEOUT_NS)
+        server.flush_pending_replies(mut poller, t0.saturating_add(ASYNC_IPC_REPLY_TIMEOUT_NS))
+        assert ipc_pending_reply_count(server) == 0
+        assert server.next_reply_timeout_ns(t0) is .None
+        assert is_ipc_reply_token(TOK_IPC_REPLY_BASE)
+        assert !is_ipc_reply_token(TOK_IPC)
     }
 }

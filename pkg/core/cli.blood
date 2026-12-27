@@ -1220,10 +1220,41 @@ priv fn is_subcommand_name(s: str) -> bool {
         "mirror" | "sessions" | "focus" | "doctor" | "version"
         | "shot" | "ui" | "input" | "open" | "launch" | "device-info"
         | "act" | "wait" | "batch"
-        | "logcat" | "app-state" | "replay"
+        | "logcat" | "app-state" | "replay" | "events"
         | "daemon" | "serve" | "mux" => true
         _ => false
     }
+}
+
+priv fn parse_events_kinds(s: str) -> Result<Vec<str>, str> {
+    if s.is_empty() {
+        return .Err("invalid --kinds: must not be empty")
+    }
+    let want_activity = false
+    let want_toast = false
+    let want_focus = false
+    let want_crash = false
+    let want_display = false
+    for tok in s.split(",") {
+        if tok.is_empty() {
+            return .Err("invalid --kinds '$s': empty kind token")
+        }
+        match tok {
+            "activity" => want_activity = true
+            "toast" => want_toast = true
+            "focus" => want_focus = true
+            "crash" => want_crash = true
+            "display" => want_display = true
+            _ => return .Err("invalid --kinds entry '$tok' (expected activity, toast, focus, crash, or display)")
+        }
+    }
+    let out: Vec<str> = []
+    if want_activity { out.push("activity") }
+    if want_toast { out.push("toast") }
+    if want_focus { out.push("focus") }
+    if want_crash { out.push("crash") }
+    if want_display { out.push("display") }
+    .Ok(out)
 }
 
 priv fn parse_logcat_level(s: str) -> Result<str, str> {
@@ -1416,6 +1447,10 @@ priv fn apply_subcmd_long_option(
                 }
                 opts.mux_socket = path
             }
+            "no-mux" => {
+                if eq_val is .Some(_) { return .Err("--no-mux does not take a value") }
+                opts.no_mux = true
+            }
             _ => return .Err("unknown option for doctor: --$name")
         }
         return .Ok(())
@@ -1483,7 +1518,7 @@ priv fn apply_subcmd_long_option(
             )?.to_u32()
         }
         "display-id" => {
-            if cmd == "device-info" || cmd == "daemon" {
+            if cmd == "device-info" || cmd == "daemon" || cmd == "events" {
                 return .Err("unknown option for $cmd: --display-id")
             }
             let v = parse_integer_arg(take_value(args, mut idx, move eq_val, "--display-id")?, false, 0, 0x7FFF_FFFF, "display-id")?
@@ -1813,6 +1848,24 @@ priv fn apply_subcmd_long_option(
                 "duration-ms",
             )?.to_u32()
         }
+        "kinds" => {
+            if cmd != "events" {
+                return .Err("unknown option for $cmd: --kinds")
+            }
+            opts.rpc_events_kinds = parse_events_kinds(take_value(args, mut idx, move eq_val, "--kinds")?)?
+        }
+        "max-events" => {
+            if cmd != "events" {
+                return .Err("unknown option for $cmd: --max-events")
+            }
+            opts.rpc_events_max_events = parse_integer_arg(
+                take_value(args, mut idx, move eq_val, "--max-events")?,
+                false,
+                1,
+                1_000_000,
+                "max-events",
+            )?.to_u64()
+        }
         "timeout-ms" => {
             if cmd == "wait" {
                 opts.rpc_wait_timeout_ms = parse_integer_arg(
@@ -1854,6 +1907,14 @@ priv fn apply_subcmd_long_option(
                     60_000,
                     "timeout-ms",
                 )?.to_u32()
+            } else if cmd == "events" {
+                opts.rpc_events_timeout_ms = parse_integer_arg(
+                    take_value(args, mut idx, move eq_val, "--timeout-ms")?,
+                    false,
+                    1,
+                    3_600_000,
+                    "timeout-ms",
+                )?.to_u64()
             } else {
                 return .Err("unknown option for $cmd: --timeout-ms")
             }
@@ -2237,7 +2298,7 @@ priv fn parse_subcommand_args(
     }
 
     match cmd {
-        "version" | "sessions" | "doctor" | "serve" | "shot" | "ui" | "device-info" | "batch" | "logcat" | "app-state" | "replay" => {
+        "version" | "sessions" | "doctor" | "serve" | "shot" | "ui" | "device-info" | "batch" | "logcat" | "app-state" | "replay" | "events" => {
             if !positionals.is_empty() {
                 return .Err("unexpected argument for $cmd: ${positionals[0]}")
             }
@@ -2446,6 +2507,9 @@ priv fn parse_subcommand_args(
 }
 
 priv fn validate_and_resolve(mut opts: Options) -> Result<(), str> {
+    if opts.direct_usb && opts.select_tcpip {
+        return .Err("--direct-usb cannot be combined with --select-tcpip / -e")
+    }
     if !opts.peer.is_empty() {
         if opts.direct_usb {
             return .Err("--peer cannot be combined with --direct-usb")
@@ -2462,8 +2526,8 @@ priv fn validate_and_resolve(mut opts: Options) -> Result<(), str> {
         if !opts.daemon_cmd.is_empty() || !opts.mux_cmd.is_empty() {
             return .Err("cannot combine daemon/mux command with subcommand '${opts.rpc_cmd}'")
         }
-        if opts.direct_usb || opts.otg {
-            return .Err("subcommand '${opts.rpc_cmd}' does not support --direct-usb or --otg")
+        if opts.otg {
+            return .Err("subcommand '${opts.rpc_cmd}' does not support --otg")
         }
         let selectors: u32 = 0
         if opts.serial is .Some(_) { selectors += 1 }

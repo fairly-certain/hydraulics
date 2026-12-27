@@ -7,14 +7,18 @@ import java.nio.charset.CharsetDecoder;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
@@ -52,6 +56,7 @@ public final class ShimLogic {
     public static final int HYD1_FRAME_AUDIO = 0x11;
     public static final int HYD1_FRAME_CONTROL = 0x20;
     public static final int HYD1_FRAME_DEVICE_MSG = 0x21;
+    public static final int HYD1_FRAME_EVENT = 0x22;
     public static final int HYD1_FRAME_STREAM_CTRL = 0x30;
     public static final int HYD1_FRAME_PING = 0x40;
     public static final int HYD1_FRAME_PONG = 0x41;
@@ -110,6 +115,7 @@ public final class ShimLogic {
     public static final int HYD1_RPC_BATCH = 18;
     public static final int HYD1_RPC_LOGCAT = 19;
     public static final int HYD1_RPC_APP_STATE = 20;
+    public static final int HYD1_RPC_STREAM_EVENTS = 21;
 
     // Snapshot RPC response header constants
     public static final int HYD1_SNAP_HEADER_LEN = 12;
@@ -166,6 +172,38 @@ public final class ShimLogic {
     public static final int MAX_NOTIFICATIONS_SUMMARY = 16;
     public static final int MAX_NOTIFICATION_TAG_CHARS = 64;
     public static final int MIN_OBS_COLLECTOR_BUDGET_MS = 250;
+
+    // Phase 4 pre-warm, snapshot pool, and live event stream limits
+    public static final long UI_AUTO_IDLE_DISCONNECT_MS = 60_000L;
+    public static final int UI_AUTO_PREWARM_MAX_ATTEMPTS = 2;
+    public static final long UI_AUTO_PREWARM_BACKOFF_MS = 100L;
+    public static final long UI_AUTO_PREWARM_JOIN_MS = 150L;
+    public static final long SNAP_POOL_IDLE_TTL_MS = 10_000L;
+    public static final long SNAP_POOL_COLD_TIMEOUT_MS = 600L;
+    public static final long SNAP_POOL_MUTATION_WAIT_MS = 80L;
+    public static final int CRASH_LOGCAT_MAX_RESTARTS = 5;
+    public static final long CRASH_LOGCAT_BASE_BACKOFF_MS = 250L;
+    public static final long CRASH_LOGCAT_MAX_BACKOFF_MS = 4_000L;
+    public static final long CRASH_LOGCAT_HEALTHY_RUN_MS = 30_000L;
+    public static final int DEFAULT_EVENT_MAX_QUEUE = 64;
+    public static final int MAX_EVENT_QUEUE = 256;
+    public static final int MAX_EVENT_SUMMARY_CHARS = 512;
+    public static final int MAX_EVENT_FIELD_CHARS = 256;
+    public static final int MAX_EVENT_JSON_BYTES = 65536;
+    public static final List<String> ALL_EVENT_KINDS = Collections.unmodifiableList(
+            Arrays.asList("activity", "toast", "focus", "crash", "display"));
+    private static final Set<String> VALID_SUBSCRIBED_EVENT_KINDS = Collections.unmodifiableSet(
+            new HashSet<>(ALL_EVENT_KINDS));
+    private static final Set<String> VALID_WIRE_EVENT_KINDS = Collections.unmodifiableSet(
+            new HashSet<>(Arrays.asList("activity", "toast", "focus", "crash", "display", "heartbeat")));
+    private static final Pattern CRASH_PROCESS_PATTERN =
+            Pattern.compile("\\bProcess:\\s*([A-Za-z0-9._]+)");
+    private static final Pattern CRASH_ANR_PATTERN =
+            Pattern.compile("\\bANR in\\s+([A-Za-z0-9._]+)");
+    private static final Pattern CRASH_CMDLINE_PATTERN =
+            Pattern.compile("\\bCmdline:\\s*([A-Za-z0-9._]+)");
+    private static final Pattern CRASH_MORE_PATTERN =
+            Pattern.compile("^\\.\\.\\.\\s+\\d+\\s+more$");
 
     // TLV config tags (u16 tag + u16 len + value)
     public static final int HYD1_TLV_VIDEO = 0x0001;
@@ -4826,6 +4864,1261 @@ public final class ShimLogic {
             out.add(new NotificationSummary(curPkg, curTag, curId, curPostTime));
         }
         return out;
+    }
+
+    // ---------- Phase 4: UiAutomation pre-warm coordinator ----------
+
+    /**
+     * Thread-safe coordinator for background {@code UiAutomation} pre-warming and foreground
+     * in-flight join. {@code connector.connect()} always executes outside {@code lock} so shutdown
+     * and close never deadlock on a slow binder call.
+     */
+    public static final class UiAutoCoordinator<T> {
+        @FunctionalInterface
+        public interface Connector<T> {
+            T connect() throws Exception;
+        }
+
+        @FunctionalInterface
+        public interface Disconnector<T> {
+            void disconnect(T instance);
+        }
+
+        public static final class Lease<T> {
+            public final T instance;
+            public final boolean fresh;
+
+            Lease(T instance, boolean fresh) {
+                this.instance = instance;
+                this.fresh = fresh;
+            }
+        }
+
+        private final Object lock;
+        private final int maxPrewarmAttempts;
+        private final long prewarmBackoffMs;
+        private T value;
+        private boolean treeReady;
+        private boolean connecting;
+        private boolean prewarmStarted;
+        private boolean closed;
+        private int activeUsers;
+
+        public UiAutoCoordinator(Object lock, int maxPrewarmAttempts, long prewarmBackoffMs) {
+            this.lock = Objects.requireNonNull(lock, "lock");
+            this.maxPrewarmAttempts = Math.max(1, maxPrewarmAttempts);
+            this.prewarmBackoffMs = Math.max(0L, prewarmBackoffMs);
+        }
+
+        public Object lock() {
+            return lock;
+        }
+
+        public boolean beginPrewarmStart() {
+            synchronized (lock) {
+                if (closed || prewarmStarted) {
+                    return false;
+                }
+                prewarmStarted = true;
+                return true;
+            }
+        }
+
+        public void signalShutdownLocked() {
+            closed = true;
+            lock.notifyAll();
+        }
+
+        public boolean isClosed() {
+            synchronized (lock) {
+                return closed;
+            }
+        }
+
+        public T getLocked() {
+            return value;
+        }
+
+        public int activeUsersLocked() {
+            return activeUsers;
+        }
+
+        public boolean isConnectingLocked() {
+            return connecting;
+        }
+
+        public boolean isTreeReadyLocked() {
+            return value != null && treeReady;
+        }
+
+        public void markTreeReady(T instance) {
+            synchronized (lock) {
+                if (!closed && instance != null && value == instance) {
+                    treeReady = true;
+                    lock.notifyAll();
+                }
+            }
+        }
+
+        public boolean runPrewarm(Connector<T> connector, Disconnector<T> disconnector,
+                                  Runnable onConnectedIdleSchedule) {
+            for (int attempt = 1; attempt <= maxPrewarmAttempts; attempt++) {
+                synchronized (lock) {
+                    while (connecting && !closed) {
+                        if (Thread.currentThread().isInterrupted()) {
+                            return false;
+                        }
+                        try {
+                            lock.wait();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            return false;
+                        }
+                    }
+                    if (closed || Thread.currentThread().isInterrupted()) {
+                        return false;
+                    }
+                    if (value != null) {
+                        return true;
+                    }
+                    connecting = true;
+                }
+
+                T created = null;
+                try {
+                    created = connector.connect();
+                } catch (Throwable ignored) {
+                    created = null;
+                }
+
+                T toDisconnect = null;
+                boolean ok = false;
+                boolean shouldBackoff = false;
+                synchronized (lock) {
+                    connecting = false;
+                    if (created != null && !closed) {
+                        value = created;
+                        treeReady = false;
+                        ok = true;
+                        if (activeUsers == 0 && onConnectedIdleSchedule != null) {
+                            onConnectedIdleSchedule.run();
+                        }
+                    } else {
+                        toDisconnect = created;
+                        if (!closed && !Thread.currentThread().isInterrupted()
+                                && attempt < maxPrewarmAttempts) {
+                            shouldBackoff = true;
+                        }
+                    }
+                    lock.notifyAll();
+                }
+
+                if (toDisconnect != null && disconnector != null) {
+                    disconnector.disconnect(toDisconnect);
+                }
+                if (ok) {
+                    return true;
+                }
+                if (!shouldBackoff) {
+                    return false;
+                }
+                synchronized (lock) {
+                    if (closed || Thread.currentThread().isInterrupted()) {
+                        return false;
+                    }
+                    if (value != null) {
+                        return true;
+                    }
+                    if (prewarmBackoffMs > 0L) {
+                        try {
+                            lock.wait(prewarmBackoffMs);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            return false;
+                        }
+                    }
+                    if (closed) {
+                        return false;
+                    }
+                    if (value != null) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        public Lease<T> acquire(Connector<T> connector, Disconnector<T> disconnector,
+                                Runnable onAcquireLocked) {
+            return acquireOrEnsure(connector, disconnector, onAcquireLocked, true);
+        }
+
+        public Lease<T> ensureConnected(Connector<T> connector, Disconnector<T> disconnector,
+                                        Runnable onAcquireLocked) {
+            return acquireOrEnsure(connector, disconnector, onAcquireLocked, false);
+        }
+
+        private Lease<T> acquireOrEnsure(Connector<T> connector, Disconnector<T> disconnector,
+                                         Runnable onAcquireLocked, boolean incrementUser) {
+            while (true) {
+                synchronized (lock) {
+                    while (connecting && !closed) {
+                        if (Thread.currentThread().isInterrupted()) {
+                            return null;
+                        }
+                        try {
+                            lock.wait();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            return null;
+                        }
+                    }
+                    if (closed) {
+                        return null;
+                    }
+                    if (value != null) {
+                        if (incrementUser) {
+                            activeUsers++;
+                        }
+                        if (onAcquireLocked != null) {
+                            onAcquireLocked.run();
+                        }
+                        return new Lease<>(value, !treeReady);
+                    }
+                    connecting = true;
+                }
+
+                T created = null;
+                Throwable err = null;
+                try {
+                    created = connector.connect();
+                } catch (Throwable t) {
+                    err = t;
+                }
+
+                T toDisconnect = null;
+                Lease<T> lease = null;
+                boolean wasClosed;
+                synchronized (lock) {
+                    connecting = false;
+                    wasClosed = closed;
+                    if (created != null && !wasClosed && err == null) {
+                        value = created;
+                        treeReady = false;
+                        if (incrementUser) {
+                            activeUsers++;
+                        }
+                        if (onAcquireLocked != null) {
+                            onAcquireLocked.run();
+                        }
+                        lease = new Lease<>(created, true);
+                    } else {
+                        toDisconnect = created;
+                    }
+                    lock.notifyAll();
+                }
+
+                if (toDisconnect != null && disconnector != null) {
+                    disconnector.disconnect(toDisconnect);
+                }
+                if (lease != null) {
+                    return lease;
+                }
+                if (wasClosed) {
+                    return null;
+                }
+                if (err instanceof RuntimeException) {
+                    throw (RuntimeException) err;
+                }
+                if (err instanceof Error) {
+                    throw (Error) err;
+                }
+                if (err != null) {
+                    throw new IllegalStateException("failed to initialize UiAutomation: " + err.getMessage(), err);
+                }
+                throw new IllegalStateException("UiAutomation connect returned null");
+            }
+        }
+
+        public void release(Runnable onScheduleIdleLocked) {
+            synchronized (lock) {
+                if (activeUsers > 0) {
+                    activeUsers--;
+                }
+                if (activeUsers == 0 && !closed && value != null && onScheduleIdleLocked != null) {
+                    onScheduleIdleLocked.run();
+                }
+            }
+        }
+
+        public boolean runIdleDisconnectLocked(Disconnector<T> disconnector) {
+            if (activeUsers != 0 || value == null) {
+                return false;
+            }
+            T old = value;
+            value = null;
+            treeReady = false;
+            if (disconnector != null) {
+                disconnector.disconnect(old);
+            }
+            return true;
+        }
+
+        public boolean disconnectIfCurrentLocked(T failed, Disconnector<T> disconnector) {
+            if (failed == null || value != failed) {
+                return false;
+            }
+            value = null;
+            treeReady = false;
+            if (disconnector != null) {
+                disconnector.disconnect(failed);
+            }
+            return true;
+        }
+
+        public T clearLocked() {
+            T old = value;
+            value = null;
+            treeReady = false;
+            return old;
+        }
+    }
+
+    // ---------- Phase 4: On-demand snapshot capture pool helpers ----------
+
+    public static final class SnapPoolSpec {
+        public final int displayId;
+        public final int displayW;
+        public final int displayH;
+        public final int rotation;
+        public final int targetW;
+        public final int targetH;
+
+        public SnapPoolSpec(int displayId, int displayW, int displayH, int rotation,
+                            int targetW, int targetH) {
+            this.displayId = displayId;
+            this.displayW = displayW;
+            this.displayH = displayH;
+            this.rotation = rotation;
+            this.targetW = targetW;
+            this.targetH = targetH;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof SnapPoolSpec)) {
+                return false;
+            }
+            SnapPoolSpec other = (SnapPoolSpec) o;
+            return displayId == other.displayId
+                    && displayW == other.displayW
+                    && displayH == other.displayH
+                    && rotation == other.rotation
+                    && targetW == other.targetW
+                    && targetH == other.targetH;
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(displayId, displayW, displayH, rotation, targetW, targetH);
+        }
+    }
+
+    public static final class SnapPoolPolicy {
+        private SnapPoolPolicy() {}
+
+        public static boolean isPoolEligible(boolean hasCrop, boolean screenOn,
+                                             int displayW, int displayH,
+                                             int targetW, int targetH) {
+            return !hasCrop && screenOn
+                    && displayW > 0 && displayH > 0
+                    && targetW > 0 && targetH > 0;
+        }
+
+        public static boolean acceptDisplayListenerOrCleanup(Object displayListener,
+                                                             Runnable cleanupPartialResources) {
+            if (displayListener != null) {
+                return true;
+            }
+            if (cleanupPartialResources != null) {
+                cleanupPartialResources.run();
+            }
+            return false;
+        }
+
+        public static boolean shouldInvalidate(SnapPoolSpec active, SnapPoolSpec requested,
+                                               boolean listenerInvalidated, boolean screenOn) {
+            if (active == null) {
+                return false;
+            }
+            return !screenOn || listenerInvalidated || requested == null || !active.equals(requested);
+        }
+
+        public static boolean isIdleExpired(long nowMonoMs, long lastUsedMonoMs, long ttlMs) {
+            return ttlMs <= 0L || (nowMonoMs - lastUsedMonoMs) >= ttlMs;
+        }
+
+        public static long remainingIdleMs(long nowMonoMs, long lastUsedMonoMs, long ttlMs) {
+            if (ttlMs <= 0L) {
+                return 0L;
+            }
+            long elapsed = nowMonoMs - lastUsedMonoMs;
+            if (elapsed >= ttlMs) {
+                return 0L;
+            }
+            return elapsed <= 0L ? ttlMs : (ttlMs - elapsed);
+        }
+
+        public static boolean needsMutationWait(long latestSeq, long latestFrameMonoMs,
+                                                long lastMutationMonoMs) {
+            return latestSeq <= 0L
+                    || (lastMutationMonoMs > 0L && (latestFrameMonoMs - lastMutationMonoMs) < 0L);
+        }
+
+        /**
+         * Packs RGBA_8888 image plane bytes tightly into {@code dst} ({@code w * h * 4} bytes).
+         * Uses bulk row copies (zero per-pixel loop) whenever {@code pixelStride == 4}.
+         */
+        public static void packRgbaRows(ByteBuffer src, int srcW, int srcH,
+                                        int reqW, int reqH,
+                                        int pixelStride, int rowStride,
+                                        byte[] dst) {
+            if (src == null || dst == null) {
+                throw new IllegalArgumentException("source buffer and destination array required");
+            }
+            int w = Math.min(reqW, srcW);
+            int h = Math.min(reqH, srcH);
+            if (w <= 0 || h <= 0) {
+                throw new IllegalStateException("snapshot image has empty bounds");
+            }
+            if (pixelStride < 4 || rowStride < pixelStride * w) {
+                throw new IllegalStateException("invalid RGBA image stride");
+            }
+            int tightRow = w * 4;
+            long totalBytes = (long) tightRow * (long) h;
+            if (totalBytes > dst.length) {
+                throw new IllegalArgumentException("destination RGBA buffer too small");
+            }
+            int basePos = src.position();
+            int limit = src.limit();
+            if (pixelStride == 4) {
+                if (rowStride == tightRow) {
+                    if (basePos < 0 || totalBytes > (long) (limit - basePos)) {
+                        throw new IllegalStateException("truncated RGBA image buffer at row 0");
+                    }
+                    src.get(dst, 0, (int) totalBytes);
+                    return;
+                }
+                for (int y = 0; y < h; y++) {
+                    int rowPos = basePos + y * rowStride;
+                    if (rowPos < 0 || rowPos > limit || tightRow > limit - rowPos) {
+                        throw new IllegalStateException("truncated RGBA image buffer at row " + y);
+                    }
+                    src.position(rowPos);
+                    src.get(dst, y * tightRow, tightRow);
+                }
+                return;
+            }
+            int minRowBytes = (w - 1) * pixelStride + 4;
+            byte[] rowBytes = new byte[rowStride];
+            for (int y = 0; y < h; y++) {
+                int rowPos = basePos + y * rowStride;
+                int toRead = Math.min(rowStride, limit - rowPos);
+                if (rowPos < 0 || rowPos > limit || toRead < minRowBytes) {
+                    throw new IllegalStateException("truncated RGBA image buffer at row " + y);
+                }
+                src.position(rowPos);
+                src.get(rowBytes, 0, toRead);
+                int dstOff = y * tightRow;
+                for (int x = 0; x < w; x++) {
+                    int srcOff = x * pixelStride;
+                    dst[dstOff] = rowBytes[srcOff];
+                    dst[dstOff + 1] = rowBytes[srcOff + 1];
+                    dst[dstOff + 2] = rowBytes[srcOff + 2];
+                    dst[dstOff + 3] = rowBytes[srcOff + 3];
+                    dstOff += 4;
+                }
+            }
+        }
+    }
+
+    /**
+     * Thread-safe freshness tracker enforcing strict post-mutation frame acceptance and
+     * display-generation invalidation across the snapshot capture pool.
+     */
+    public static final class SnapFreshnessTracker {
+        private long mutationSeq;
+        private long lastMutationMonoNs;
+        private long lastMutationBootNs;
+        private long displayGen = 1L;
+
+        public synchronized void recordMutation(long nowMonoNs, long nowBootNs) {
+            mutationSeq++;
+            lastMutationMonoNs = nowMonoNs;
+            lastMutationBootNs = nowBootNs;
+        }
+
+        public synchronized void recordMutation(long nowMonoNs) {
+            recordMutation(nowMonoNs, nowMonoNs);
+        }
+
+        public synchronized long mutationSeq() {
+            return mutationSeq;
+        }
+
+        public synchronized long displayGen() {
+            return displayGen;
+        }
+
+        public synchronized long invalidateDisplay() {
+            return ++displayGen;
+        }
+
+        public synchronized boolean isFrameFresh(long frameSeq,
+                                                 long frameImageTsNs,
+                                                 long frameAcquireStartNs,
+                                                 long frameDisplayGen,
+                                                 long expectedDisplayGen) {
+            if (frameSeq <= 0L || frameDisplayGen != expectedDisplayGen) {
+                return false;
+            }
+            if (mutationSeq == 0L) {
+                return true;
+            }
+            if (frameImageTsNs <= 0L) {
+                return false;
+            }
+            // Fail closed across CLOCK_MONOTONIC / CLOCK_BOOTTIME divergence after deep sleep.
+            long mutBoundNs = Math.max(lastMutationMonoNs, lastMutationBootNs);
+            return frameImageTsNs > mutBoundNs && frameAcquireStartNs > lastMutationMonoNs;
+        }
+    }
+
+    /**
+     * Pure lock-order and lifecycle coordinator for a warm snapshot pool slot.
+     * Strict canonical lock order everywhere: {@code poolLock -> readerLock -> frameMonitor}.
+     * Never calls teardown or acquires {@code readerLock}/{@code poolLock} while holding {@code frameMonitor}.
+     */
+    public static final class SnapPoolSlotState {
+        public interface Frame {
+            int width();
+            int height();
+            long imageTsNs();
+            void copyInto(byte[] dst);
+            void close();
+        }
+
+        @FunctionalInterface
+        public interface FrameSource {
+            Frame acquire();
+        }
+
+        public interface SlotResources {
+            void removeIdleCallback();
+            void unregisterDisplayListener();
+            void releaseReaderAndDisplay();
+            void releaseBuffers();
+        }
+
+        @FunctionalInterface
+        public interface IdleScheduler {
+            void schedule(long delayMs);
+        }
+
+        @FunctionalInterface
+        public interface FrameEncoder<R> {
+            R encode(byte[] rgba);
+        }
+
+        public final Object readerLock = new Object();
+        public final Object frameMonitor = new Object();
+        public final SnapFreshnessTracker freshness;
+        public final long createdDisplayGen;
+        private byte[] bufA;
+        private byte[] bufB;
+        private byte[] latestBuf;
+        private byte[] pinnedBuf;
+        private long latestSeq;
+        private long latestImageTsNs;
+        private long latestAcquireStartNs;
+        private long latestDisplayGen;
+        private volatile boolean invalidated;
+        private volatile boolean slotClosed;
+        private volatile long lastUsedMonoMs;
+
+        public SnapPoolSlotState(SnapFreshnessTracker freshness, long createdDisplayGen,
+                                 int byteLen, long nowMonoMs) {
+            this.freshness = Objects.requireNonNull(freshness, "freshness");
+            this.createdDisplayGen = createdDisplayGen;
+            this.bufA = new byte[byteLen];
+            this.bufB = new byte[byteLen];
+            this.latestBuf = this.bufA;
+            this.lastUsedMonoMs = nowMonoMs;
+        }
+
+        public boolean isInvalidated() {
+            return invalidated;
+        }
+
+        public boolean isSlotClosed() {
+            return slotClosed;
+        }
+
+        public long lastUsedMonoMs() {
+            return lastUsedMonoMs;
+        }
+
+        public void markClosedAndNotify() {
+            slotClosed = true;
+            synchronized (frameMonitor) {
+                frameMonitor.notifyAll();
+            }
+        }
+
+        public void markInvalidatedAndNotify() {
+            invalidated = true;
+            synchronized (frameMonitor) {
+                frameMonitor.notifyAll();
+            }
+        }
+
+        public void drainLatestImage(FrameSource source, int expectedW, int expectedH,
+                                     LongSupplier monoNs) {
+            synchronized (readerLock) {
+                if (slotClosed || invalidated || freshness.displayGen() != createdDisplayGen) {
+                    return;
+                }
+                long acquireStartNs = monoNs.getAsLong();
+                Frame frame = source.acquire();
+                if (frame == null) {
+                    return;
+                }
+                try {
+                    if (slotClosed || invalidated || freshness.displayGen() != createdDisplayGen
+                            || frame.width() != expectedW || frame.height() != expectedH) {
+                        return;
+                    }
+                    long imageTsNs = frame.imageTsNs();
+                    synchronized (frameMonitor) {
+                        if (slotClosed || invalidated || freshness.displayGen() != createdDisplayGen
+                                || bufA == null || bufB == null) {
+                            return;
+                        }
+                        byte[] dst;
+                        if (pinnedBuf == bufA) {
+                            dst = bufB;
+                        } else if (pinnedBuf == bufB) {
+                            dst = bufA;
+                        } else {
+                            dst = (latestBuf == bufA) ? bufB : bufA;
+                        }
+                        frame.copyInto(dst);
+                        if (slotClosed || invalidated || freshness.displayGen() != createdDisplayGen) {
+                            return;
+                        }
+                        latestBuf = dst;
+                        latestSeq++;
+                        latestImageTsNs = imageTsNs;
+                        latestAcquireStartNs = acquireStartNs;
+                        latestDisplayGen = createdDisplayGen;
+                        frameMonitor.notifyAll();
+                    }
+                } finally {
+                    frame.close();
+                }
+            }
+        }
+
+        /** Caller MUST hold poolLock (and MUST NOT hold readerLock or frameMonitor). */
+        public void teardownLocked(SlotResources resources) {
+            if (resources != null) {
+                resources.removeIdleCallback();
+            }
+            markClosedAndNotify();
+            if (resources != null) {
+                resources.unregisterDisplayListener();
+            }
+            synchronized (readerLock) {
+                if (resources != null) {
+                    resources.releaseReaderAndDisplay();
+                }
+            }
+            if (resources != null) {
+                resources.releaseBuffers();
+            }
+            synchronized (frameMonitor) {
+                bufA = null;
+                bufB = null;
+                latestBuf = null;
+                pinnedBuf = null;
+            }
+        }
+
+        /** Caller MUST hold poolLock (and MUST NOT hold readerLock or frameMonitor). */
+        public boolean onIdleTimerLocked(long nowMonoMs, long ttlMs,
+                                         IdleScheduler scheduler, Runnable teardownPoolLocked) {
+            long remMs = SnapPoolPolicy.remainingIdleMs(nowMonoMs, lastUsedMonoMs, ttlMs);
+            if (remMs <= 0L) {
+                teardownPoolLocked.run();
+                return true;
+            }
+            if (scheduler != null) {
+                scheduler.schedule(remMs);
+            }
+            return false;
+        }
+
+        /** Caller MUST hold poolLock (and MUST NOT hold readerLock or frameMonitor). */
+        public <R> R captureLocked(FrameSource source, int expectedW, int expectedH,
+                                   long coldTimeoutMs, long mutationWaitMs, long ttlMs,
+                                   BooleanSupplier isGlobalClosed,
+                                   LongSupplier monoMs, LongSupplier monoNs,
+                                   IdleScheduler scheduler, FrameEncoder<R> encoder,
+                                   Runnable teardownPoolLocked) {
+            final long expectedDisplayGen = createdDisplayGen;
+            if (isGlobalClosed.getAsBoolean() || slotClosed || invalidated
+                    || freshness.displayGen() != expectedDisplayGen) {
+                teardownPoolLocked.run();
+                return null;
+            }
+            lastUsedMonoMs = monoMs.getAsLong();
+
+            drainLatestImage(source, expectedW, expectedH, monoNs);
+            long seqSnap;
+            long imgTsSnap;
+            long acqNsSnap;
+            long fGenSnap;
+            synchronized (frameMonitor) {
+                seqSnap = latestSeq;
+                imgTsSnap = latestImageTsNs;
+                acqNsSnap = latestAcquireStartNs;
+                fGenSnap = latestDisplayGen;
+            }
+
+            if (seqSnap == 0L) {
+                long deadlineMs = monoMs.getAsLong() + coldTimeoutMs;
+                while (seqSnap == 0L && !isGlobalClosed.getAsBoolean() && !slotClosed
+                        && !invalidated && freshness.displayGen() == expectedDisplayGen) {
+                    drainLatestImage(source, expectedW, expectedH, monoNs);
+                    long rem = deadlineMs - monoMs.getAsLong();
+                    synchronized (frameMonitor) {
+                        seqSnap = latestSeq;
+                        imgTsSnap = latestImageTsNs;
+                        acqNsSnap = latestAcquireStartNs;
+                        fGenSnap = latestDisplayGen;
+                        if (seqSnap > 0L || rem <= 0L || isGlobalClosed.getAsBoolean()
+                                || slotClosed || invalidated
+                                || freshness.displayGen() != expectedDisplayGen) {
+                            break;
+                        }
+                        try {
+                            frameMonitor.wait(Math.min(rem, 50L));
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            rearmIfLive(isGlobalClosed, expectedDisplayGen, monoMs, ttlMs, scheduler);
+                            return null;
+                        }
+                        seqSnap = latestSeq;
+                        imgTsSnap = latestImageTsNs;
+                        acqNsSnap = latestAcquireStartNs;
+                        fGenSnap = latestDisplayGen;
+                    }
+                }
+                if (seqSnap == 0L || isGlobalClosed.getAsBoolean() || slotClosed
+                        || invalidated || freshness.displayGen() != expectedDisplayGen) {
+                    teardownPoolLocked.run();
+                    return null;
+                }
+            }
+
+            if (!freshness.isFrameFresh(seqSnap, imgTsSnap, acqNsSnap, fGenSnap, expectedDisplayGen)) {
+                long deadlineMs = monoMs.getAsLong() + mutationWaitMs;
+                while (!isGlobalClosed.getAsBoolean() && !slotClosed && !invalidated
+                        && freshness.displayGen() == expectedDisplayGen) {
+                    drainLatestImage(source, expectedW, expectedH, monoNs);
+                    long rem = deadlineMs - monoMs.getAsLong();
+                    synchronized (frameMonitor) {
+                        seqSnap = latestSeq;
+                        imgTsSnap = latestImageTsNs;
+                        acqNsSnap = latestAcquireStartNs;
+                        fGenSnap = latestDisplayGen;
+                        if (freshness.isFrameFresh(seqSnap, imgTsSnap, acqNsSnap, fGenSnap, expectedDisplayGen)
+                                || rem <= 0L || isGlobalClosed.getAsBoolean() || slotClosed
+                                || invalidated || freshness.displayGen() != expectedDisplayGen) {
+                            break;
+                        }
+                        try {
+                            frameMonitor.wait(Math.min(rem, 16L));
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            rearmIfLive(isGlobalClosed, expectedDisplayGen, monoMs, ttlMs, scheduler);
+                            return null;
+                        }
+                        seqSnap = latestSeq;
+                        imgTsSnap = latestImageTsNs;
+                        acqNsSnap = latestAcquireStartNs;
+                        fGenSnap = latestDisplayGen;
+                    }
+                }
+                if (isGlobalClosed.getAsBoolean() || slotClosed || invalidated
+                        || freshness.displayGen() != expectedDisplayGen) {
+                    teardownPoolLocked.run();
+                    return null;
+                }
+                if (!freshness.isFrameFresh(seqSnap, imgTsSnap, acqNsSnap, fGenSnap, expectedDisplayGen)) {
+                    rearmIfLive(isGlobalClosed, expectedDisplayGen, monoMs, ttlMs, scheduler);
+                    return null;
+                }
+            }
+
+            boolean needTeardown = false;
+            boolean stale = false;
+            byte[] rgba = null;
+            synchronized (frameMonitor) {
+                if (isGlobalClosed.getAsBoolean() || slotClosed || invalidated
+                        || freshness.displayGen() != expectedDisplayGen) {
+                    needTeardown = true;
+                } else if (latestSeq == 0L || latestBuf == null
+                        || !freshness.isFrameFresh(latestSeq, latestImageTsNs,
+                                latestAcquireStartNs, latestDisplayGen, expectedDisplayGen)) {
+                    stale = true;
+                } else {
+                    rgba = latestBuf;
+                    pinnedBuf = rgba;
+                }
+            }
+            if (needTeardown) {
+                teardownPoolLocked.run();
+                return null;
+            }
+            if (stale) {
+                rearmIfLive(isGlobalClosed, expectedDisplayGen, monoMs, ttlMs, scheduler);
+                return null;
+            }
+
+            R encoded;
+            try {
+                encoded = encoder.encode(rgba);
+            } finally {
+                synchronized (frameMonitor) {
+                    pinnedBuf = null;
+                }
+                if (isGlobalClosed.getAsBoolean() || slotClosed || invalidated
+                        || freshness.displayGen() != expectedDisplayGen) {
+                    teardownPoolLocked.run();
+                } else {
+                    rearmIfLive(isGlobalClosed, expectedDisplayGen, monoMs, ttlMs, scheduler);
+                }
+            }
+            if (isGlobalClosed.getAsBoolean() || slotClosed || invalidated
+                    || freshness.displayGen() != expectedDisplayGen) {
+                teardownPoolLocked.run();
+                return null;
+            }
+            return encoded;
+        }
+
+        private void rearmIfLive(BooleanSupplier isGlobalClosed, long expectedDisplayGen,
+                                 LongSupplier monoMs, long ttlMs, IdleScheduler scheduler) {
+            if (!isGlobalClosed.getAsBoolean() && !slotClosed && !invalidated
+                    && freshness.displayGen() == expectedDisplayGen) {
+                lastUsedMonoMs = monoMs.getAsLong();
+                if (scheduler != null) {
+                    scheduler.schedule(ttlMs);
+                }
+            }
+        }
+    }
+
+    // ---------- Phase 4: Live Android push event stream helpers ----------
+
+    public static final class CrashMonitorDecision {
+        public final boolean shouldRestart;
+        public final long backoffMs;
+        public final int nextConsecutiveFailures;
+        public final boolean terminalFailure;
+
+        CrashMonitorDecision(boolean shouldRestart, long backoffMs,
+                             int nextConsecutiveFailures, boolean terminalFailure) {
+            this.shouldRestart = shouldRestart;
+            this.backoffMs = backoffMs;
+            this.nextConsecutiveFailures = nextConsecutiveFailures;
+            this.terminalFailure = terminalFailure;
+        }
+    }
+
+    public static CrashMonitorDecision decideCrashMonitorRestart(
+            boolean shuttingDown,
+            int subscribers,
+            boolean genMatches,
+            boolean interrupted,
+            long runDurationMs,
+            int consecutiveFailures,
+            int maxRestarts,
+            long baseBackoffMs,
+            long maxBackoffMs,
+            long healthyRunMs) {
+        if (shuttingDown || subscribers <= 0 || !genMatches || interrupted) {
+            return new CrashMonitorDecision(false, 0L, 0, false);
+        }
+        int baseFailures = (runDurationMs >= healthyRunMs) ? 0 : Math.max(0, consecutiveFailures);
+        int failures = baseFailures + 1;
+        if (failures > Math.max(0, maxRestarts)) {
+            return new CrashMonitorDecision(false, 0L, failures, true);
+        }
+        long delay = Math.max(0L, baseBackoffMs);
+        long cap = Math.max(0L, maxBackoffMs);
+        for (int i = 1; i < failures && delay < cap; i++) {
+            delay = (delay > cap / 2L) ? cap : (delay * 2L);
+        }
+        if (delay > cap) {
+            delay = cap;
+        }
+        return new CrashMonitorDecision(true, delay, failures, false);
+    }
+
+    public static Object requireDisplayListener(Object listener) {
+        if (listener == null) {
+            throw new IllegalStateException("display listener unavailable");
+        }
+        return listener;
+    }
+
+    public static boolean handleUiAutoDisconnectForStreams(
+            boolean shuttingDown,
+            boolean hasUiAutoSubscribers,
+            BooleanSupplier reattach,
+            Runnable closeAffectedStreams) {
+        if (shuttingDown || !hasUiAutoSubscribers) {
+            return true;
+        }
+        boolean ok;
+        try {
+            ok = reattach != null && reattach.getAsBoolean();
+        } catch (Throwable ignored) {
+            ok = false;
+        }
+        if (!ok && closeAffectedStreams != null) {
+            closeAffectedStreams.run();
+        }
+        return ok;
+    }
+
+    public static boolean isToastEvent(boolean isNotificationStateChanged, String className,
+                                       boolean parcelableIsNotification) {
+        if (!isNotificationStateChanged || parcelableIsNotification || className == null) {
+            return false;
+        }
+        return className.equals("android.widget.Toast")
+                || className.equals("android.widget.Toast$TN")
+                || className.equals("Toast")
+                || className.equals("Toast$TN")
+                || className.endsWith(".Toast")
+                || className.endsWith(".Toast$TN");
+    }
+
+    public static String extractSafeEventSummary(boolean isPassword, String joinedText,
+                                                 String contentDescription) {
+        if (isPassword) {
+            return "";
+        }
+        if (joinedText != null && !joinedText.isEmpty()) {
+            return joinedText;
+        }
+        return contentDescription != null ? contentDescription : "";
+    }
+
+    public static final class StreamEventsReq {
+        public final List<String> kinds;
+        public final int maxQueue;
+        private final Set<String> kindSet;
+
+        StreamEventsReq(List<String> kinds, int maxQueue) {
+            this.kinds = Collections.unmodifiableList(new ArrayList<>(kinds));
+            this.kindSet = Collections.unmodifiableSet(new HashSet<>(kinds));
+            this.maxQueue = maxQueue;
+        }
+
+        public boolean wants(String kind) {
+            return kind != null && kindSet.contains(kind);
+        }
+
+        public boolean needsUiAutomation() {
+            return kindSet.contains("activity")
+                    || kindSet.contains("toast")
+                    || kindSet.contains("focus");
+        }
+    }
+
+    public static StreamEventsReq parseStreamEventsReq(byte[] body) {
+        Map<String, Object> obj = parseJsonObject(body, true, MAX_RPC_JSON_BYTES);
+        requireAllowedKeys(obj, "events", "kinds", "max_queue");
+        List<String> kinds;
+        if (!obj.containsKey("kinds") || obj.get("kinds") == null) {
+            kinds = ALL_EVENT_KINDS;
+        } else {
+            Object rawKinds = obj.get("kinds");
+            if (!(rawKinds instanceof List<?>)) {
+                throw new IllegalArgumentException("field kinds must be an array of strings");
+            }
+            List<?> list = (List<?>) rawKinds;
+            if (list.isEmpty()) {
+                kinds = ALL_EVENT_KINDS;
+            } else {
+                Set<String> seen = new HashSet<>();
+                for (Object entry : list) {
+                    if (!(entry instanceof String)) {
+                        throw new IllegalArgumentException("field kinds entries must be strings");
+                    }
+                    String k = (String) entry;
+                    if (!VALID_SUBSCRIBED_EVENT_KINDS.contains(k)) {
+                        throw new IllegalArgumentException("unknown event kind: " + k);
+                    }
+                    seen.add(k);
+                }
+                List<String> canonical = new ArrayList<>(seen.size());
+                for (String k : ALL_EVENT_KINDS) {
+                    if (seen.contains(k)) {
+                        canonical.add(k);
+                    }
+                }
+                kinds = canonical;
+            }
+        }
+        int maxQueue = getOptionalInt(obj, "max_queue", DEFAULT_EVENT_MAX_QUEUE);
+        if (maxQueue < 1 || maxQueue > MAX_EVENT_QUEUE) {
+            throw new IllegalArgumentException("max_queue must be in 1.." + MAX_EVENT_QUEUE);
+        }
+        return new StreamEventsReq(kinds, maxQueue);
+    }
+
+    public static final class StreamEventItem {
+        public final long tsMs;
+        public final String kind;
+        public final String pkg;
+        public final String activity;
+        public final String summary;
+
+        public StreamEventItem(long tsMs, String kind, String pkg, String activity, String summary) {
+            this.tsMs = tsMs;
+            this.kind = kind != null ? kind : "";
+            this.pkg = pkg != null ? pkg : "";
+            this.activity = activity != null ? activity : "";
+            this.summary = summary != null ? summary : "";
+        }
+    }
+
+    /**
+     * Thread-safe bounded FIFO event queue that drops the oldest item on overflow and wakes
+     * blocked pollers immediately on enqueue or close.
+     */
+    public static final class EventStreamQueue {
+        private final Object lock = new Object();
+        private final int capacity;
+        private final ArrayDeque<StreamEventItem> queue;
+        private long dropped;
+        private boolean closed;
+
+        public EventStreamQueue(int capacity) {
+            if (capacity < 1 || capacity > MAX_EVENT_QUEUE) {
+                throw new IllegalArgumentException("event queue capacity must be in 1.." + MAX_EVENT_QUEUE);
+            }
+            this.capacity = capacity;
+            this.queue = new ArrayDeque<>(Math.min(capacity, 64));
+        }
+
+        public boolean offer(long tsMs, String kind, String pkg, String activity, String summary) {
+            StreamEventItem item = new StreamEventItem(tsMs, kind, pkg, activity, summary);
+            synchronized (lock) {
+                if (closed) {
+                    return false;
+                }
+                if (queue.size() >= capacity) {
+                    queue.removeFirst();
+                    dropped++;
+                }
+                queue.addLast(item);
+                lock.notifyAll();
+                return true;
+            }
+        }
+
+        public StreamEventItem pollWait(long timeoutMs) {
+            synchronized (lock) {
+                if (!queue.isEmpty()) {
+                    return queue.removeFirst();
+                }
+                if (closed || timeoutMs <= 0L) {
+                    return null;
+                }
+                long deadlineNs = System.nanoTime() + timeoutMs * 1_000_000L;
+                while (queue.isEmpty() && !closed) {
+                    long remNs = deadlineNs - System.nanoTime();
+                    if (remNs <= 0L) {
+                        return null;
+                    }
+                    long waitMs = Math.max(1L, (remNs + 999_999L) / 1_000_000L);
+                    try {
+                        lock.wait(waitMs);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return null;
+                    }
+                }
+                return queue.isEmpty() ? null : queue.removeFirst();
+            }
+        }
+
+        public long droppedCount() {
+            synchronized (lock) {
+                return dropped;
+            }
+        }
+
+        public int size() {
+            synchronized (lock) {
+                return queue.size();
+            }
+        }
+
+        public boolean isClosed() {
+            synchronized (lock) {
+                return closed;
+            }
+        }
+
+        public void close() {
+            synchronized (lock) {
+                if (closed) {
+                    return;
+                }
+                closed = true;
+                queue.clear();
+                lock.notifyAll();
+            }
+        }
+    }
+
+    private static String stripSingleLineControlsAndTruncate(String raw, int maxChars) {
+        if (raw == null || raw.isEmpty() || maxChars <= 0) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(Math.min(raw.length(), maxChars));
+        for (int i = 0; i < raw.length() && sb.length() < maxChars; i++) {
+            char c = raw.charAt(i);
+            if (c == '\r' || c == '\n' || c == '\t') {
+                if (sb.length() > 0 && sb.charAt(sb.length() - 1) != ' ') {
+                    sb.append(' ');
+                }
+            } else if (c >= 0x20 && c != 0x7F) {
+                if (Character.isHighSurrogate(c)) {
+                    if (sb.length() + 2 > maxChars || i + 1 >= raw.length()
+                            || !Character.isLowSurrogate(raw.charAt(i + 1))) {
+                        break;
+                    }
+                    sb.append(c);
+                    sb.append(raw.charAt(++i));
+                } else if (!Character.isLowSurrogate(c)) {
+                    sb.append(c);
+                }
+            }
+        }
+        int end = sb.length();
+        while (end > 0 && sb.charAt(end - 1) == ' ') {
+            end--;
+        }
+        return end == sb.length() ? sb.toString() : sb.substring(0, end);
+    }
+
+    public static String sanitizeEventSummary(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return "";
+        }
+        String normalized = stripSingleLineControlsAndTruncate(redactLogLine(raw), MAX_EVENT_SUMMARY_CHARS);
+        return normalized;
+    }
+
+    public static String formatStreamEventsAckJson(List<String> kinds) {
+        StringBuilder sb = new StringBuilder(96);
+        sb.append("{\"ok\":true,\"subscribed\":true,\"kinds\":[");
+        if (kinds != null) {
+            for (int i = 0; i < kinds.size(); i++) {
+                if (i > 0) {
+                    sb.append(',');
+                }
+                sb.append('"').append(escapeJsonString(kinds.get(i))).append('"');
+            }
+        }
+        sb.append("]}");
+        return sb.toString();
+    }
+
+    public static String formatStreamEventJson(long seq, long tsMs, String kind,
+                                               String pkg, String activity,
+                                               String summary, long dropped) {
+        if (kind == null || !VALID_WIRE_EVENT_KINDS.contains(kind)) {
+            throw new IllegalArgumentException("invalid wire event kind: " + kind);
+        }
+        String safePkg = stripSingleLineControlsAndTruncate(pkg, MAX_EVENT_FIELD_CHARS);
+        String safeAct = stripSingleLineControlsAndTruncate(activity, MAX_EVENT_FIELD_CHARS);
+        String safeSummary = sanitizeEventSummary(summary);
+        long safeDropped = Math.max(0L, dropped);
+        String json = "{\"seq\":" + seq
+                + ",\"ts_ms\":" + tsMs
+                + ",\"kind\":\"" + kind
+                + "\",\"package\":\"" + escapeJsonString(safePkg)
+                + "\",\"activity\":\"" + escapeJsonString(safeAct)
+                + "\",\"summary\":\"" + escapeJsonString(safeSummary)
+                + "\",\"dropped\":" + safeDropped + "}";
+        if (json.getBytes(StandardCharsets.UTF_8).length > MAX_EVENT_JSON_BYTES) {
+            throw new IllegalStateException("serialized event exceeds " + MAX_EVENT_JSON_BYTES + " bytes");
+        }
+        return json;
+    }
+
+    /**
+     * Parses a {@code logcat -b crash -v brief} line into {@code [package, redactedSummary]},
+     * returning {@code null} for banner headers, blank lines, and pure stack-trace frame noise.
+     */
+    public static String[] parseCrashLogcatLine(String line) {
+        if (line == null) {
+            return null;
+        }
+        String trimmed = line.trim();
+        if (trimmed.isEmpty() || trimmed.startsWith("---------")) {
+            return null;
+        }
+        String body = trimmed;
+        int colonIdx = trimmed.indexOf("): ");
+        if (colonIdx > 0 && colonIdx + 3 <= trimmed.length()) {
+            body = trimmed.substring(colonIdx + 3).trim();
+        }
+        if (body.isEmpty() || body.startsWith("at ") || CRASH_MORE_PATTERN.matcher(body).matches()) {
+            return null;
+        }
+        String pkg = "";
+        Matcher pm = CRASH_PROCESS_PATTERN.matcher(body);
+        if (pm.find()) {
+            pkg = pm.group(1);
+        } else {
+            Matcher am = CRASH_ANR_PATTERN.matcher(body);
+            if (am.find()) {
+                pkg = am.group(1);
+            } else {
+                Matcher cm = CRASH_CMDLINE_PATTERN.matcher(body);
+                if (cm.find()) {
+                    pkg = cm.group(1);
+                }
+            }
+        }
+        String summary = sanitizeEventSummary(trimmed);
+        if (summary.isEmpty()) {
+            return null;
+        }
+        return new String[]{pkg, summary};
     }
 
     private static final char[] BASE64_ALPHABET =

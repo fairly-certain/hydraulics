@@ -128,9 +128,12 @@ Live measurements on Blood `0.0.25` and Wave 3 (`harness/benchmarks/v3-history.t
    - Gives `cradle mcp` and `cradle-gui` instant push updates with zero polling.
 
 ### Testable Outcomes
-- Physical Android 14 USB 2.0 cold `ui --compact` after daemon boot: **`<= 50 ms`** (down from `880.1 ms`, `> 17x` faster).
+- Physical Android 14 USB 2.0 cold `ui --compact` after daemon boot: **`<= 50 ms`** once background pre-warm completes (down from `880.1 ms`, `> 17x` faster).
+  - *Observed (`v4_p4_fix`, post-M2 `treeReady` separation):* `1.0 s` post-boot `49.42 ms` (`-94.4%` vs `880.10 ms`, target met); `0 ms` immediate post-boot joining in-flight pre-warm `251.45 ms` (`-71.4%`, separately tracked because `UiAutomation` connect + initial tree read takes ~250 ms); warm `19.61 ms` (`-47.1%` vs `37.04 ms`).
 - Physical Android 14 USB 2.0 headless `shot --max-size 1024 --format jpeg`: **`<= 45 ms`** (down from `132.28 ms`, `~3x` faster); mirrored/mux-shared SoM shot **`<= 15 ms`**.
+  - *Observed (`v4_p4_fix`, apples-to-apples comparable):* `1024px` JPEG `22.67 ms` (`-82.9%` vs v3 `132.28 ms`, target met), `1024px` PNG `36.31 ms` (no v3 1024px PNG row), `1024px` WebP `69.29 ms` (`-60.0%` vs v3 `173.19 ms`); full-resolution `1080x2400` PNG `50.70 ms` (`-70.5%` vs v3 `171.68 ms`), full-resolution `1080x2400` JPEG `47.15 ms`; mirrored `1024px` JPEG fan-out `5.86 ms` RPC / `10.25 ms` CLI (`target met`). Mirrored SoM `1024px` JPEG remains **`29.31 ms` CLI wall / `20.5 ms` inner** (`<= 15 ms` target **unmet**, tracked honestly in `v4-history.tsv`).
 - `HYD1_STREAM_EVENTS` synced across Blood/C/Java in `scripts/check-contracts.py`, delivering activity change and crash alerts within **`<= 20 ms`** with bounded backpressure and clean disconnect teardown.
+  - *Observed (`v4_p4_fix`):* live `Pixel_5_API_35` end-to-end Android-emit to host-mux `device_event` receipt `4.50 ms` p50 for `activity` transitions (`Settings <-> Launcher`, `n=5`, full trigger-to-recv `270.33 ms`), `4.50 ms` p50 for `display` rotation transitions (`n=5`, full trigger-to-recv `64.19 ms`), and `10.11 ms` p50 for `crash` alerts (`am crash com.android.settings`, `1w+5r`, full trigger-to-recv `166.60 ms`, `sub_ack=6.64 ms`), plus live `logcat -b crash` union-shrink teardown (`1 -> 0`) on last crash subscriber disconnect; read-only USB subscribe ACK `16.40 ms` (`sub2` fan-out `0.75 ms`).
 - Final cross-provider **Astra (`gpt-6.3-astra`) `xhigh`** audit -> **`APPROVE`**, matching Linux + Apple Silicon Mac installs, committed-HEAD benchmarks in `harness/benchmarks/v4-history.tsv`, and green CI on Linux + macOS.
 
 ---

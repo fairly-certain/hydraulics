@@ -1137,3 +1137,82 @@ test "cli coreaudio backend and warm-encoder options" {
     assert expect_err(parse_argv(["--warm-encoder-ttl-ms=60001"]))
     assert expect_err(parse_argv(["--warm-encoder-ttl-ms=abc"]))
 }
+
+test "cli phase 4 events subcommand and --direct-usb on RPC subcommands" {
+    let ev_def = expect_ok(parse_argv(["events"]))?
+    assert ev_def.rpc_cmd == "events"
+    assert ev_def.rpc_events_kinds.is_empty()
+    assert ev_def.rpc_events_max_events == 0
+    assert ev_def.rpc_events_timeout_ms == 0
+    assert !ev_def.direct_usb
+
+    let ev_full = expect_ok(parse_argv([
+        "events",
+        "--kinds", "crash,activity,crash",
+        "--max-events", "5",
+        "--timeout-ms", "10000",
+        "--direct-usb",
+        "--no-mux",
+        "--mux-socket", "/tmp/hyd-ev.sock",
+        "--daemon-idle-ms", "30000",
+        "--server-jar", "/tmp/hydraulics-server.jar",
+        "-s", "USB01",
+        "--json",
+    ]))?
+    assert ev_full.rpc_cmd == "events"
+    assert ev_full.rpc_events_kinds == ["activity", "crash"]
+    assert ev_full.rpc_events_max_events == 5
+    assert ev_full.rpc_events_timeout_ms == 10_000
+    assert ev_full.direct_usb
+    assert ev_full.no_mux
+    assert ev_full.mux_socket == "/tmp/hyd-ev.sock"
+    assert ev_full.daemon_idle_ms == 30_000
+    assert ev_full.server_jar == .Some("/tmp/hydraulics-server.jar")
+    assert ev_full.serial == .Some("USB01")
+    assert ev_full.json_output
+
+    assert parse_argv(["events", "-h"]) is .Help
+    assert expect_ok(parse_argv(["events", "-d", "--peer", "mac"]))?.select_usb
+    assert expect_ok(parse_argv(["events", "-e"]))?.select_tcpip
+
+    assert expect_err(parse_argv(["events", "--kinds", "foo"]))
+    assert expect_err(parse_argv(["events", "--kinds", ""]))
+    assert expect_err(parse_argv(["events", "--kinds", "activity,"]))
+    assert expect_err(parse_argv(["events", "--kinds", ",activity"]))
+    assert expect_err(parse_argv(["events", "--kinds", "heartbeat"]))
+    assert expect_err(parse_argv(["events", "--max-events", "0"]))
+    assert expect_err(parse_argv(["events", "--max-events", "1000001"]))
+    assert expect_err(parse_argv(["events", "--timeout-ms", "0"]))
+    assert expect_err(parse_argv(["events", "--timeout-ms", "3600001"]))
+    assert expect_err(parse_argv(["events", "extra"]))
+    assert expect_err(parse_argv(["events", "--display-id", "0"]))
+
+    // --direct-usb accepted on RPC subcommands and rejected with --peer, -e/--select-tcpip, or --otg.
+    assert expect_ok(parse_argv(["shot", "--direct-usb"]))?.direct_usb
+    assert expect_ok(parse_argv(["ui", "--direct-usb"]))?.direct_usb
+    assert expect_ok(parse_argv(["device-info", "--direct-usb"]))?.direct_usb
+    assert expect_ok(parse_argv(["events", "--direct-usb"]))?.direct_usb
+
+    assert expect_err(parse_argv(["events", "--direct-usb", "--peer", "mac"]))
+    assert expect_err(parse_argv(["events", "--direct-usb", "-e"]))
+    assert expect_err(parse_argv(["shot", "--direct-usb", "--select-tcpip"]))
+    assert expect_err(parse_argv(["ui", "--direct-usb", "-e"]))
+    assert expect_err(parse_argv(["device-info", "--direct-usb", "--peer", "mac"]))
+    assert expect_err(parse_argv(["events", "--otg"]))
+    assert expect_err(parse_argv(["shot", "--otg"]))
+
+    // N1: --direct-usb + -e/--select-tcpip rejected globally across mirror and all subcommands.
+    assert expect_err(parse_argv(["mirror", "-e", "--direct-usb"]))
+    assert expect_err(parse_argv(["mirror", "--direct-usb", "--select-tcpip"]))
+    assert expect_err(parse_argv(["sessions", "-e", "--direct-usb"]))
+    assert expect_err(parse_argv(["doctor", "--direct-usb", "--select-tcpip"]))
+    assert expect_err(parse_argv(["-e", "--direct-usb"]))
+
+    // Cradle M6: doctor accepts --no-mux (flag only).
+    let doc_nm = expect_ok(parse_argv(["doctor", "--no-mux", "--mux-socket", "/tmp/m.sock", "--json"]))?
+    assert doc_nm.doctor
+    assert doc_nm.no_mux
+    assert doc_nm.mux_socket == "/tmp/m.sock"
+    assert doc_nm.json_output
+    assert expect_err(parse_argv(["doctor", "--no-mux=1"]))
+}

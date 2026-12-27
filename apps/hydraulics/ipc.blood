@@ -2,6 +2,8 @@ namespace hydraulics
 
 pub const TOK_IPC: u64 = 6
 pub const TOK_IPC_CLIENT: u64 = 7
+pub const TOK_IPC_REPLY_BASE: u64 = 100
+const MAX_PENDING_IPC_REPLIES: u64 = 8
 const IPC_BACKLOG: i32 = 8
 const IPC_MAX_CMD_BYTES: u64 = 65_536
 const IPC_MAX_SOM_BOXES: u64 = 256
@@ -234,7 +236,7 @@ priv fn ascii_lower_str(s: str) -> str {
     out.into_str_lossy()
 }
 
-priv fn normalize_snapshot_format(fmt_opt: Option<str>, path: str) -> Result<str, str> {
+priv fn normalize_snapshot_format_ext(fmt_opt: Option<str>, path: str, allow_rgba: bool) -> Result<str, str> {
     match fmt_opt {
         .Some(raw) => {
             let trimmed = raw.trim()
@@ -246,16 +248,25 @@ priv fn normalize_snapshot_format(fmt_opt: Option<str>, path: str) -> Result<str
                 if lower == "jpg" || lower == "jpeg" {
                     return .Ok("jpeg")
                 }
+                if allow_rgba && lower == "rgba" {
+                    return .Ok("rgba")
+                }
                 return .Err("unsupported snapshot format '$raw'")
             }
         }
         .None => ()
     }
-    let lower_path = ascii_lower_str(path)
-    if lower_path.ends_with(".jpg") || lower_path.ends_with(".jpeg") {
-        return .Ok("jpeg")
+    if !path.is_empty() {
+        let lower_path = ascii_lower_str(path)
+        if lower_path.ends_with(".jpg") || lower_path.ends_with(".jpeg") {
+            return .Ok("jpeg")
+        }
     }
     .Ok("png")
+}
+
+priv fn normalize_snapshot_format(fmt_opt: Option<str>, path: str) -> Result<str, str> {
+    normalize_snapshot_format_ext(fmt_opt, path, false)
 }
 
 /// Encodes an RGBA8 framebuffer (`w * h * 4` bytes) to PNG or JPEG (q=90) bytes using
@@ -289,13 +300,15 @@ pub fn encode_snapshot_bytes(
 }
 
 /// Encodes an RGBA8 framebuffer (`w * h * 4` bytes) to PNG (preferring dynamically
-/// loaded `libz` with automatic fallback to pure-Blood `image.png_encode`) or JPEG (q=90).
-pub fn encode_snapshot_bytes_native(
+/// loaded `libz` with automatic fallback to pure-Blood `image.png_encode`), JPEG
+/// (using `quality` in `1..=100`), or raw validated RGBA8 (`"rgba"`).
+pub fn encode_snapshot_bytes_native_q(
     move rgba: Vec<u8>,
     w: u32,
     h: u32,
     path: str,
     format: str,
+    quality: u32,
 ) -> Result<Vec<u8>, str> needs { hydraulics.media.native.IoSinkSys } {
     if w == 0 || h == 0 || w > IPC_MAX_DIM || h > IPC_MAX_DIM {
         return .Err("invalid snapshot dimensions ${w}x${h}")
@@ -304,15 +317,21 @@ pub fn encode_snapshot_bytes_native(
     if rgba.len() != expected {
         return .Err("snapshot buffer size mismatch: got ${rgba.len()}, expected $expected")
     }
-    let norm_fmt = normalize_snapshot_format(.Some(format.clone()), path)?
+    let norm_fmt = normalize_snapshot_format_ext(.Some(format.clone()), path, true)?
+    if norm_fmt == "rgba" {
+        return .Ok(move rgba)
+    }
     if norm_fmt == "png" {
         if hydraulics.media.native.png_encode_rgba_zlib(rgba.view_of(), w, h) is .Some(png) {
             return .Ok(move png)
         }
     }
+    if norm_fmt == "jpeg" && (quality < 1 || quality > 100) {
+        return .Err("snapshot quality out of range (1..=100)")
+    }
     let img = image.Image { w, h, pixels: move rgba }
     let encoded: Vec<u8> = if norm_fmt == "jpeg" {
-        image.jpeg_encode(img, 90) catch {
+        image.jpeg_encode(img, quality) catch {
             e => return .Err("JPEG encode failed: ${e}"),
         }
     } else {
@@ -323,18 +342,33 @@ pub fn encode_snapshot_bytes_native(
     .Ok(move encoded)
 }
 
-/// Encodes an RGBA8 framebuffer (`w * h * 4` bytes) to PNG (native `libz` with pure-Blood
-/// fallback) or JPEG (q=90) and writes it atomically to absolute `path`.
-pub fn encode_and_write_snapshot(
+/// Encodes an RGBA8 framebuffer (`w * h * 4` bytes) to PNG (preferring dynamically
+/// loaded `libz` with automatic fallback to pure-Blood `image.png_encode`) or JPEG (q=90).
+pub fn encode_snapshot_bytes_native(
     move rgba: Vec<u8>,
     w: u32,
     h: u32,
     path: str,
     format: str,
+) -> Result<Vec<u8>, str> needs { hydraulics.media.native.IoSinkSys } {
+    let _ = normalize_snapshot_format(.Some(format.clone()), path)?
+    encode_snapshot_bytes_native_q(move rgba, w, h, path, format, 90)
+}
+
+/// Encodes an RGBA8 framebuffer (`w * h * 4` bytes) to PNG (native `libz` with pure-Blood
+/// fallback) or JPEG (`quality` in `1..=100`) and writes it atomically to absolute `path`.
+pub fn encode_and_write_snapshot_q(
+    move rgba: Vec<u8>,
+    w: u32,
+    h: u32,
+    path: str,
+    format: str,
+    quality: u32,
 ) -> Result<u64, str> needs { std.sys.Fs, hydraulics.media.native.IoSinkSys } {
     if !is_valid_ipc_path(path) {
         return .Err("invalid snapshot path")
     }
+    let norm_fmt = normalize_snapshot_format(.Some(format.clone()), path)?
     match try std.path.parent(path) {
         .Ok(parent) => {
             if !parent.is_empty() && parent != "." {
@@ -348,12 +382,24 @@ pub fn encode_and_write_snapshot(
         }
         .Err(_) => ()
     }
-    let encoded = encode_snapshot_bytes_native(move rgba, w, h, path, format)?
+    let encoded = encode_snapshot_bytes_native_q(move rgba, w, h, path, norm_fmt, quality)?
     let written = encoded.len()
     std.sys.Fs.write_atomic(path, encoded.view_of()) catch {
         e => return .Err("failed writing snapshot '$path': ${e}"),
     }
     .Ok(written)
+}
+
+/// Encodes an RGBA8 framebuffer (`w * h * 4` bytes) to PNG (native `libz` with pure-Blood
+/// fallback) or JPEG (q=90) and writes it atomically to absolute `path`.
+pub fn encode_and_write_snapshot(
+    move rgba: Vec<u8>,
+    w: u32,
+    h: u32,
+    path: str,
+    format: str,
+) -> Result<u64, str> needs { std.sys.Fs, hydraulics.media.native.IoSinkSys } {
+    encode_and_write_snapshot_q(move rgba, w, h, path, format, 90)
 }
 
 /// Snapshot of live session statistics shared between `stats` / `status` / `info` responses and push events.
@@ -383,6 +429,17 @@ pub struct IpcStats {
     pub sdl3_loaded: bool
     pub video_sdl3_loaded: bool
     pub audio_sdl3_loaded: bool
+    pub adb_endpoint: str = ""
+    pub direct_usb: bool = false
+    pub display_id: u32 = 0
+    pub capture_source: str = "display"
+    pub cropped: bool = false
+    pub transformed: bool = false
+    pub native_width: u32 = 0
+    pub native_height: u32 = 0
+    pub last_frame_ms: u64 = 0
+    pub frame_seq: u64 = 0
+    pub last_input_ms: u64 = 0
 }
 
 /// Set-of-Mark box and label pill passed over local session IPC for fast overlay rendering.
@@ -519,7 +576,7 @@ pub enum IpcCommand {
     Ping { json_reply: bool }
     Quit
     Stats
-    Snapshot { path: str, format: str, crop: Option<IpcCropRect>, max_size: u16, boxes: Vec<IpcSomBox> }
+    Snapshot { path: str, format: str, quality: u32 = 90, inline: bool = false, crop: Option<IpcCropRect>, max_size: u16, boxes: Vec<IpcSomBox> }
     DumpRing { path: str }
     TimelineEvent { event: str, detail: str }
     OpenUrl { url: str }
@@ -737,6 +794,8 @@ priv fn parse_ipc_json_command(cmd: str) -> IpcCommand {
     let has_detail = false
     let crop_opt: Option<IpcCropRect> = .None
     let max_size_u16: u16 = 0
+    let quality_u32: u32 = 90
+    let inline_flag = false
     let boxes_opt: Option<Vec<IpcSomBox>> = .None
 
     let obj_kind = c.kind() catch {
@@ -842,6 +901,18 @@ priv fn parse_ipc_json_command(cmd: str) -> IpcCommand {
                 return .Invalid { json_reply: true, reason: "max_size out of range (0..=65535)" }
             }
             max_size_u16 = mv.to_u16()
+        } else if key == "quality" {
+            let qv = f.value.as_u64() catch {
+                std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "quality must be an integer in 1..=100" }
+            }
+            if qv < 1 || qv > 100 {
+                return .Invalid { json_reply: true, reason: "quality out of range (1..=100)" }
+            }
+            quality_u32 = qv.to_u32()
+        } else if key == "inline" {
+            inline_flag = f.value.as_bool() catch {
+                std.json.Bad { .. } => return .Invalid { json_reply: true, reason: "inline must be a boolean" }
+            }
         } else if key == "boxes" {
             let parsed_boxes = match parse_ipc_som_boxes(mut f.value) {
                 .Ok(bs) => move bs
@@ -875,19 +946,51 @@ priv fn parse_ipc_json_command(cmd: str) -> IpcCommand {
         "quit" => .Quit
         "stats" | "status" | "info" => .Stats
         "snapshot" => {
-            if !has_path || !is_valid_ipc_path(path) {
-                return .Invalid { json_reply: true, reason: "invalid or missing snapshot path" }
+            if inline_flag {
+                if has_path && !path.is_empty() && !is_valid_ipc_path(path) {
+                    return .Invalid { json_reply: true, reason: "invalid snapshot path" }
+                }
+                let fmt_opt: Option<str> = if has_format { .Some(format) } else { .None }
+                let norm_fmt = match normalize_snapshot_format_ext(fmt_opt, "", true) {
+                    .Ok(f) => f
+                    .Err(reason) => return .Invalid { json_reply: true, reason }
+                }
+                let boxes = match move boxes_opt {
+                    .Some(bs) => move bs
+                    .None => []
+                }
+                .Snapshot {
+                    path: if has_path { path } else { "" }
+                    format: norm_fmt
+                    quality: quality_u32
+                    inline: true
+                    crop: crop_opt
+                    max_size: max_size_u16
+                    boxes
+                }
+            } else {
+                if !has_path || !is_valid_ipc_path(path) {
+                    return .Invalid { json_reply: true, reason: "invalid or missing snapshot path" }
+                }
+                let fmt_opt: Option<str> = if has_format { .Some(format) } else { .None }
+                let norm_fmt = match normalize_snapshot_format_ext(fmt_opt, path, false) {
+                    .Ok(f) => f
+                    .Err(reason) => return .Invalid { json_reply: true, reason }
+                }
+                let boxes = match move boxes_opt {
+                    .Some(bs) => move bs
+                    .None => []
+                }
+                .Snapshot {
+                    path
+                    format: norm_fmt
+                    quality: quality_u32
+                    inline: false
+                    crop: crop_opt
+                    max_size: max_size_u16
+                    boxes
+                }
             }
-            let fmt_opt: Option<str> = if has_format { .Some(format) } else { .None }
-            let norm_fmt = match normalize_snapshot_format(fmt_opt, path) {
-                .Ok(f) => f
-                .Err(reason) => return .Invalid { json_reply: true, reason }
-            }
-            let boxes = match move boxes_opt {
-                .Some(bs) => move bs
-                .None => []
-            }
-            .Snapshot { path, format: norm_fmt, crop: crop_opt, max_size: max_size_u16, boxes }
         }
         "dump_ring" => {
             if !has_path || !is_valid_dump_ring_path(path) {
@@ -1101,6 +1204,17 @@ priv fn write_stats_fields(mut w: std.json.Writer, st: IpcStats) {
     w.field_bool("sdl3_loaded", st.sdl3_loaded)
     w.field_bool("video_sdl3_loaded", st.video_sdl3_loaded)
     w.field_bool("audio_sdl3_loaded", st.audio_sdl3_loaded)
+    w.field_str("adb_endpoint", st.adb_endpoint)
+    w.field_bool("direct_usb", st.direct_usb)
+    w.field_u64("display_id", st.display_id.to_u64())
+    w.field_str("capture_source", st.capture_source)
+    w.field_bool("cropped", st.cropped)
+    w.field_bool("transformed", st.transformed)
+    w.field_u64("native_width", st.native_width.to_u64())
+    w.field_u64("native_height", st.native_height.to_u64())
+    w.field_u64("last_frame_ms", st.last_frame_ms)
+    w.field_u64("frame_seq", st.frame_seq)
+    w.field_u64("last_input_ms", st.last_input_ms)
 }
 
 pub fn format_ipc_stats_json(st: IpcStats) -> str {
@@ -1160,6 +1274,31 @@ pub fn format_ipc_snapshot_json(
     w.field_u64("elapsed_ms", elapsed_ms)
     w.field_bool("cropped", flags.cropped)
     w.field_bool("annotated", flags.annotated)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+pub fn format_ipc_snapshot_inline_json(
+    width: u32,
+    height: u32,
+    format: str,
+    bytes: u64,
+    elapsed_ms: u64,
+    flags: IpcSnapshotFlags,
+    payload_b64: str,
+) -> str {
+    let w = std.json.Writer.with_capacity(224 + payload_b64.len())
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_u64("width", width.to_u64())
+    w.field_u64("height", height.to_u64())
+    w.field_str("format", format)
+    w.field_u64("bytes", bytes)
+    w.field_u64("elapsed_ms", elapsed_ms)
+    w.field_bool("cropped", flags.cropped)
+    w.field_bool("annotated", flags.annotated)
+    w.field_str("payload_b64", payload_b64)
     w.end_object()
     w.newline()
     w.finish()
@@ -1282,6 +1421,18 @@ priv fn remove_file_quiet(path: str) needs { std.sys.Fs, std.sys.Stdio } {
     }
 }
 
+priv linear struct PendingIpcReply {
+    token: u64
+    fd: std.os.Fd
+    tx: std.bytes.Bytes
+    off: u64
+    deadline_ns: u64
+}
+
+pub fn is_ipc_reply_token(tok: u64) -> bool {
+    tok >= TOK_IPC_REPLY_BASE && tok < TOK_IPC_REPLY_BASE + 1_024
+}
+
 pub linear struct SessionIpcServer {
     path: str
     serial: str
@@ -1291,6 +1442,8 @@ pub linear struct SessionIpcServer {
     listener_registered: bool
     client: Option<std.os.Fd>
     subscribers: Vec<std.os.Fd>
+    pending_replies: Vec<PendingIpcReply>
+    next_reply_tok: u64
     client_deadline_ns: u64
     client_total_deadline_ns: u64
     cmd_buf: std.bytes.Bytes
@@ -1306,6 +1459,8 @@ pub fn SessionIpcServer.none() -> SessionIpcServer {
         listener_registered: false
         client: .None
         subscribers: Vec.new_linear()
+        pending_replies: Vec.new_linear()
+        next_reply_tok: TOK_IPC_REPLY_BASE
         client_deadline_ns: 0
         client_total_deadline_ns: 0
         cmd_buf: std.bytes.Bytes.new()
@@ -1359,6 +1514,8 @@ pub fn SessionIpcServer.bind_with_peer(
         listener_registered: true
         client: .None
         subscribers: Vec.new_linear()
+        pending_replies: Vec.new_linear()
+        next_reply_tok: TOK_IPC_REPLY_BASE
         client_deadline_ns: 0
         client_total_deadline_ns: 0
         cmd_buf: std.bytes.Bytes.with_capacity(IPC_MAX_CMD_BYTES)
@@ -1818,11 +1975,145 @@ pub fn send_async_ipc_reply_and_close(
     }
 }
 
+priv fn close_pending_ipc_reply_quiet(
+    move item: PendingIpcReply,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let PendingIpcReply { fd, .. } = item
+    deregister_quiet(mut poller, fd)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn try_send_reply_progress(
+    fd: std.os.Fd,
+    tx: std.bytes.Bytes,
+    mut off: u64,
+) -> bool needs { std.sys.Net } {
+    while off < tx.len() {
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(fd, tx, off)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0) => return false,
+            .Ok(n) => off += n,
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    return true
+                }
+                return false
+            }
+        }
+    }
+    false
+}
+
+/// Non-blockingly writes as much of `reply_str` as the socket accepts immediately.
+/// On partial write (`WouldBlock`), registers `fd` for `.Writable` on `poller` with a
+/// bounded 500 ms deadline so mirror frame processing never blocks waiting for slow readers.
+pub fn SessionIpcServer.enqueue_async_reply(
+    mut s: SessionIpcServer,
+    mut poller: std.sys.Poller,
+    move fd: std.os.Fd,
+    move reply_str: str,
+    now_ns: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let tx = std.text.into_bytes(move reply_str)
+    if tx.is_empty() {
+        std.sys.Net.close_quiet(move fd)
+        return true
+    }
+    let off: u64 = 0
+    let keep = try_send_reply_progress(fd, tx, mut off)
+    if !keep || off >= tx.len() {
+        std.sys.Net.close_quiet(move fd)
+        return off >= tx.len()
+    }
+    if s.pending_replies.len() >= MAX_PENDING_IPC_REPLIES {
+        std.sys.Stdio.eprintln("[hydraulics] warn: dropping async IPC reply (queue full)")
+        std.sys.Net.close_quiet(move fd)
+        return false
+    }
+    let tok = s.next_reply_tok
+    s.next_reply_tok = if tok + 1 >= TOK_IPC_REPLY_BASE + 1_024 { TOK_IPC_REPLY_BASE } else { tok + 1 }
+    if (try std.sys.Poll.register_fd(
+        mut poller,
+        fd.borrow(),
+        std.sys.Token { raw: tok },
+        std.sys.Interest.of(.Writable),
+    )) is .Err(e) {
+        std.sys.Stdio.eprintln("[hydraulics] warn: failed registering async IPC reply fd: ${e}")
+        std.sys.Net.close_quiet(move fd)
+        return false
+    }
+    s.pending_replies.push_linear(PendingIpcReply {
+        token: tok
+        fd: move fd
+        tx
+        off
+        deadline_ns: now_ns.saturating_add(ASYNC_IPC_REPLY_TIMEOUT_NS)
+    })
+    true
+}
+
+/// Returns nanoseconds remaining until the earliest pending non-blocking IPC reply expires.
+pub fn SessionIpcServer.next_reply_timeout_ns(
+    s: SessionIpcServer,
+    now_ns: u64,
+) -> Option<u64> {
+    if s.pending_replies.is_empty() {
+        return .None
+    }
+    let best: Option<u64> = .None
+    for item in s.pending_replies {
+        let rem = remaining_ns(item.deadline_ns, now_ns)
+        best = match best {
+            .Some(cur) => .Some(std.num.min(cur, rem))
+            .None => .Some(rem)
+        }
+    }
+    best
+}
+
+/// Reports the number of queued non-blocking IPC replies awaiting socket writability.
+priv fn ipc_pending_reply_count(s: SessionIpcServer) -> u64 {
+    s.pending_replies.len()
+}
+
+/// Advances all pending non-blocking IPC replies, closing completed, errored, or expired fds.
+pub fn SessionIpcServer.flush_pending_replies(
+    mut s: SessionIpcServer,
+    mut poller: std.sys.Poller,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    if s.pending_replies.is_empty() {
+        return
+    }
+    let old = std.mem.replace(mut s.pending_replies, Vec.new_linear())
+    let kept: Vec<PendingIpcReply> = Vec.new_linear()
+    old.drain_with({ move item =>
+        if now_ns >= item.deadline_ns {
+            close_pending_ipc_reply_quiet(move item, mut poller)
+            return
+        }
+        let keep = try_send_reply_progress(item.fd, item.tx, mut item.off)
+        if keep && item.off < item.tx.len() {
+            kept.push_linear(move item)
+        } else {
+            close_pending_ipc_reply_quiet(move item, mut poller)
+        }
+    })
+    let leftover = std.mem.replace(mut s.pending_replies, move kept)
+    leftover.drain_with({ move item => close_pending_ipc_reply_quiet(move item, mut poller) })
+}
+
 pub fn SessionIpcServer.close(
     move s: SessionIpcServer,
     mut poller: std.sys.Poller,
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
-    let SessionIpcServer { path, serial, peer, pid, listener, listener_registered, client, subscribers, cmd_buf: _, client_deadline_ns: _, client_total_deadline_ns: _ } = s
+    let SessionIpcServer { path, serial, peer, pid, listener, listener_registered, client, subscribers, pending_replies, next_reply_tok: _, cmd_buf: _, client_deadline_ns: _, client_total_deadline_ns: _ } = s
+    pending_replies.drain_with({ move item => close_pending_ipc_reply_quiet(move item, mut poller) })
     if !subscribers.is_empty() {
         let closing_tx = std.text.into_bytes(format_ipc_event_closing_json(serial, peer, pid))
         subscribers.drain_with({ move sfd =>

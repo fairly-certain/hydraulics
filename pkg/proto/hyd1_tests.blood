@@ -119,6 +119,7 @@ test "hyd1 locked constants and TLV tag numbering match spec" {
     assert HYD1_FRAME_AUDIO == 0x11
     assert HYD1_FRAME_CONTROL == 0x20
     assert HYD1_FRAME_DEVICE_MSG == 0x21
+    assert HYD1_FRAME_EVENT == 0x22
     assert HYD1_FRAME_STREAM_CTRL == 0x30
     assert HYD1_FRAME_PING == 0x40
     assert HYD1_FRAME_PONG == 0x41
@@ -171,6 +172,7 @@ test "hyd1 locked constants and TLV tag numbering match spec" {
     assert HYD1_RPC_BATCH == 18
     assert HYD1_RPC_LOGCAT == 19
     assert HYD1_RPC_APP_STATE == 20
+    assert HYD1_RPC_STREAM_EVENTS == 21
 
     assert HYD1_SNAP_HEADER_LEN == 12
     assert HYD1_SNAP_FMT_PNG == 1
@@ -258,6 +260,26 @@ test "hyd1 frame header rejects truncation, unknown type, and oversized payloads
     assert (try decode_hyd1_frame_header([0x10, 0x00, 0x00, 0x01, 0x04, 0x00, 0x00, 0x01])) is .Err(.PacketTooLarge)
     assert (try decode_hyd1_frame_header([0x20, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x01])) is .Err(.MessageTooLarge)
     assert (try decode_hyd1_frame_header([0x01, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x01])) is .Err(.MessageTooLarge)
+
+    // HYD1_FRAME_EVENT round-trips zero-alloc and enforces HYD1_MAX_CTRL_LEN boundary
+    let ev_hdr = Hyd1FrameHeader {
+        frame_type: HYD1_FRAME_EVENT
+        flags: 0
+        stream_id: HYD1_STREAM_RPC_MIN_ID
+        payload_len: HYD1_MAX_CTRL_LEN
+    }
+    let ev_buf = std.bytes.Bytes.with_capacity(HYD1_FRAME_HEADER_LEN)
+    budget_hyd1_encode_header(ev_hdr, mut ev_buf)
+    assert budget_hyd1_decode_header(ev_buf.view_of())? == ev_hdr
+    let ev_over = Hyd1FrameHeader {
+        frame_type: HYD1_FRAME_EVENT
+        flags: 0
+        stream_id: HYD1_STREAM_RPC_MIN_ID
+        payload_len: HYD1_MAX_CTRL_LEN + 1
+    }
+    ev_buf.clear()
+    budget_hyd1_encode_header(ev_over, mut ev_buf)
+    assert (try budget_hyd1_decode_header(ev_buf.view_of())) is .Err(.MessageTooLarge)
 }
 
 // ---------------------------------------------------------------------------

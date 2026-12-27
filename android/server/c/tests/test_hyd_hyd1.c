@@ -11,6 +11,8 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <limits.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -850,11 +852,171 @@ static void test_venc_warm_reattach_early_eos(void) {
     assert(step.end_loop == true && step.exit_rc == 0);
 }
 
+static void test_event_frame_roundtrip_and_bounds(void) {
+    assert(HYD1_FRAME_EVENT == 0x22u);
+    assert(HYD1_RPC_STREAM_EVENTS == 21u);
+
+    uint64_t tx = 0u;
+    uint64_t rx = 0u;
+    make_conn_pair(&tx, &rx);
+
+    const char *ev_json =
+        "{\"seq\":1,\"ts_ms\":1735300000000,\"kind\":\"activity\","
+        "\"package\":\"com.example.app\",\"activity\":\".MainActivity\","
+        "\"summary\":\"launched\",\"dropped\":0}";
+    const size_t ev_len = strlen(ev_json);
+
+    uint8_t buf[512];
+    uint8_t type = 0u;
+    uint8_t flags = 0xFFu;
+    uint16_t stream_id = 0u;
+    size_t len = 0u;
+
+    assert(hyd_hyd1_write_frame(
+               tx, HYD1_FRAME_EVENT, 0u, (uint16_t)HYD1_STREAM_RPC_MIN,
+               (const uint8_t *)ev_json, ev_len) == 0);
+    assert(hyd_hyd1_read_frame(rx, &type, &flags, &stream_id, buf, sizeof(buf), &len, 1000) == 0);
+    assert(type == HYD1_FRAME_EVENT);
+    assert(flags == 0u);
+    assert(stream_id == (uint16_t)HYD1_STREAM_RPC_MIN);
+    assert(len == ev_len);
+    assert(memcmp(buf, ev_json, ev_len) == 0);
+
+    /* Cached read round-trip. */
+    const uint8_t *cached = NULL;
+    assert(hyd_hyd1_write_frame(
+               tx, HYD1_FRAME_EVENT, 0u, (uint16_t)(HYD1_STREAM_RPC_MIN + 2u),
+               (const uint8_t *)ev_json, ev_len) == 0);
+    assert(hyd_hyd1_read_frame_cached(
+               rx, &type, &flags, &stream_id, &cached, HYD1_MAX_CTRL_LEN, &len, 1000) == 0);
+    assert(type == HYD1_FRAME_EVENT);
+    assert(flags == 0u);
+    assert(stream_id == (uint16_t)(HYD1_STREAM_RPC_MIN + 2u));
+    assert(len == ev_len);
+    assert(cached != NULL && memcmp(cached, ev_json, ev_len) == 0);
+
+    /* Write-side oversize rejection (> HYD1_MAX_CTRL_LEN) returns -EMSGSIZE. */
+    uint8_t dummy = 0u;
+    assert(hyd_hyd1_write_frame(
+               tx, HYD1_FRAME_EVENT, 0u, (uint16_t)HYD1_STREAM_RPC_MIN,
+               &dummy, (size_t)HYD1_MAX_CTRL_LEN + 1u) == -EMSGSIZE);
+
+    hyd_hyd1_conn_close(tx);
+    hyd_hyd1_conn_close(rx);
+
+    /* Read-side oversize rejection (> HYD1_MAX_CTRL_LEN) returns -EMSGSIZE. */
+    uint8_t over_hdr[HYD1_FRAME_HEADER_LEN];
+    over_hdr[0] = (uint8_t)HYD1_FRAME_EVENT;
+    over_hdr[1] = 0u;
+    put_u16_be(over_hdr + 2, (uint16_t)HYD1_STREAM_RPC_MIN);
+    put_u32_be(over_hdr + 4, (uint32_t)(HYD1_MAX_CTRL_LEN + 1u));
+
+    make_conn_pair(&tx, &rx);
+    assert(send(hyd_hyd1_conn_get_fd(tx), over_hdr, sizeof(over_hdr), 0) == (ssize_t)sizeof(over_hdr));
+    assert(hyd_hyd1_read_frame(rx, &type, &flags, &stream_id, buf, sizeof(buf), &len, 1000) == -EMSGSIZE);
+    hyd_hyd1_conn_close(tx);
+    hyd_hyd1_conn_close(rx);
+
+    make_conn_pair(&tx, &rx);
+    assert(send(hyd_hyd1_conn_get_fd(tx), over_hdr, sizeof(over_hdr), 0) == (ssize_t)sizeof(over_hdr));
+    assert(hyd_hyd1_read_frame_cached(
+               rx, &type, &flags, &stream_id, &cached, HYD1_MAX_PAYLOAD_LEN, &len, 1000) == -EMSGSIZE);
+    hyd_hyd1_conn_close(tx);
+    hyd_hyd1_conn_close(rx);
+}
+
+typedef struct RetainWriterCtx {
+    uint64_t conn;
+    atomic_int started;
+    atomic_int stop_owner;
+    atomic_int saw_closed_rc;
+    atomic_int write_count;
+} RetainWriterCtx;
+
+static void *retain_writer_thread(void *arg) {
+    RetainWriterCtx *ctx = (RetainWriterCtx *)arg;
+    uint8_t msg[32];
+    memset(msg, 0x33, sizeof(msg));
+    atomic_store_explicit(&ctx->started, 1, memory_order_release);
+    for (int i = 0; i < 2000; i++) {
+        int32_t rc = hyd_hyd1_write_frame(
+            ctx->conn, HYD1_FRAME_EVENT, 0u, (uint16_t)HYD1_STREAM_RPC_MIN, msg, sizeof(msg));
+        if (rc == 0) {
+            atomic_fetch_add_explicit(&ctx->write_count, 1, memory_order_relaxed);
+        } else {
+            assert(rc == -EPIPE || rc == -ECONNRESET);
+            atomic_store_explicit(&ctx->saw_closed_rc, 1, memory_order_release);
+            break;
+        }
+        if (i == 10) {
+            atomic_store_explicit(&ctx->stop_owner, 1, memory_order_release);
+            while (atomic_load_explicit(&ctx->stop_owner, memory_order_acquire) != 2) {
+                usleep(100);
+            }
+        }
+        if (atomic_load_explicit(&ctx->stop_owner, memory_order_acquire) == 2 && i > 40) {
+            break;
+        }
+    }
+    hyd_hyd1_conn_close(ctx->conn);
+    return NULL;
+}
+
+static void test_conn_retain_concurrent_shutdown_close(void) {
+    assert(hyd_hyd1_conn_try_retain(0u) == 0u);
+
+    uint64_t tx = 0u;
+    uint64_t rx = 0u;
+    make_conn_pair(&tx, &rx);
+
+    uint64_t retained = hyd_hyd1_conn_try_retain(tx);
+    assert(retained == tx);
+
+    RetainWriterCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.conn = retained;
+    atomic_init(&ctx.started, 0);
+    atomic_init(&ctx.stop_owner, 0);
+    atomic_init(&ctx.saw_closed_rc, 0);
+    atomic_init(&ctx.write_count, 0);
+
+    pthread_t th;
+    assert(pthread_create(&th, NULL, retain_writer_thread, &ctx) == 0);
+
+    while (atomic_load_explicit(&ctx.stop_owner, memory_order_acquire) == 0) {
+        usleep(100);
+    }
+
+    /* Owner shuts down and releases its ref while writer still holds retained handle. */
+    hyd_hyd1_conn_shutdown(tx);
+    hyd_hyd1_conn_close(tx);
+    atomic_store_explicit(&ctx.stop_owner, 2, memory_order_release);
+
+    assert(pthread_join(th, NULL) == 0);
+    assert(atomic_load_explicit(&ctx.write_count, memory_order_acquire) > 0);
+    assert(atomic_load_explicit(&ctx.saw_closed_rc, memory_order_acquire) == 1);
+
+    /* Drain any frames written before shutdown; once writer released final ref, rx sees EOF. */
+    uint8_t buf[128];
+    uint8_t type = 0u;
+    uint8_t flags = 0u;
+    uint16_t stream_id = 0u;
+    size_t len = 0u;
+    int32_t rc = 0;
+    do {
+        rc = hyd_hyd1_read_frame(rx, &type, &flags, &stream_id, buf, sizeof(buf), &len, 1000);
+    } while (rc == 0);
+    assert(rc == -EPIPE);
+    hyd_hyd1_conn_close(rx);
+}
+
 int main(void) {
     test_consttime_eq();
     test_random_bytes_and_helpers();
     test_conn_roundtrip_and_bounds();
     test_conn_refcount_and_cached_read();
+    test_conn_retain_concurrent_shutdown_close();
+    test_event_frame_roundtrip_and_bounds();
     test_peer_disconnected();
     test_png_encode();
     test_venc_warm_reattach_early_eos();

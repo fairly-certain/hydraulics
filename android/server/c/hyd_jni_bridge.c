@@ -1357,6 +1357,11 @@ static jlong jni_hyd1_conn_wrap(JNIEnv *env, jclass cls, jint fd) {
     return (jlong)hyd_hyd1_conn_wrap(fd);
 }
 
+static jlong jni_hyd1_retain_conn(JNIEnv *env, jclass cls, jlong conn_handle) {
+    (void)env; (void)cls;
+    return (jlong)hyd_hyd1_conn_try_retain((uint64_t)conn_handle);
+}
+
 static jboolean jni_hyd1_peer_disconnected(JNIEnv *env, jclass cls, jlong conn_handle) {
     (void)env; (void)cls;
     return hyd_hyd1_peer_disconnected((uint64_t)conn_handle) != 0 ? JNI_TRUE : JNI_FALSE;
@@ -1828,6 +1833,7 @@ static const JNINativeMethod k_native_methods[] = {
     { "nativeDaemonShutdown",            "(J)V",                                                      (void *)jni_daemon_shutdown },
     { "nativeDaemonClose",               "(J)V",                                                      (void *)jni_daemon_close },
     { "nativeHyd1ConnWrap",              "(I)J",                                                      (void *)jni_hyd1_conn_wrap },
+    { "nativeHyd1RetainConn",            "(J)J",                                                      (void *)jni_hyd1_retain_conn },
     { "nativeHyd1PeerDisconnected",      "(J)Z",                                                      (void *)jni_hyd1_peer_disconnected },
     { "nativeHyd1ConnShutdown",          "(J)V",                                                      (void *)jni_hyd1_conn_shutdown },
     { "nativeHyd1ConnClose",             "(J)V",                                                      (void *)jni_hyd1_conn_close },

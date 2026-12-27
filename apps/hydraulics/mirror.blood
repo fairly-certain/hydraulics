@@ -1405,6 +1405,62 @@ priv fn handle_recorder_error(
     }
 }
 
+priv struct MirrorEquivMeta {
+    adb_endpoint: str
+    direct_usb: bool
+    display_id: u32
+    capture_source: str
+    cropped: bool
+    transformed: bool
+    native_width: u32
+    native_height: u32
+    last_frame_ms: u64
+    frame_seq: u64
+    last_input_ms: u64
+}
+
+priv fn make_mirror_equiv_meta(
+    options: hydraulics.core.Options,
+    endpoint: hydraulics.adb.Endpoint,
+    session_peer: str,
+    transport_label: str,
+    session_w: u32,
+    session_h: u32,
+    last_frame_ms: u64,
+    frame_seq: u64,
+    last_input_ms: u64,
+) -> MirrorEquivMeta {
+    let is_usb = transport_label == "direct-usb"
+    let ep_str = if is_usb {
+        "direct-usb"
+    } else if !session_peer.is_empty() {
+        ""
+    } else {
+        format_adb_endpoint(endpoint)
+    }
+    let cap_src = if options.video_source is .Camera { "camera" } else { "display" }
+    let is_cropped = options.crop is .Some(_)
+    let is_transformed = !(options.display_orientation is .Orient0)
+        || options.angle is .Some(_)
+        || !(options.capture_orientation is .None)
+        || options.new_display is .Some(_)
+    let nat_w = if options.max_size == 0 { session_w } else { 0 }
+    let nat_h = if options.max_size == 0 { session_h } else { 0 }
+    MirrorEquivMeta {
+        adb_endpoint: ep_str
+        direct_usb: is_usb
+        display_id: options.display_id
+        capture_source: cap_src
+        cropped: is_cropped
+        transformed: is_transformed
+        native_width: nat_w
+        native_height: nat_h
+        last_frame_ms
+        frame_seq
+        last_input_ms
+    }
+}
+
 priv fn build_ipc_stats(
     serial: str,
     session_peer: str,
@@ -1422,6 +1478,7 @@ priv fn build_ipc_stats(
     recording: bool,
     recording_muxer: str,
     audio: bool,
+    equiv: MirrorEquivMeta,
 ) -> IpcStats needs {
     hydraulics.media.native.VkWlSys,
     hydraulics.media.native.IoSinkSys,
@@ -1460,6 +1517,17 @@ priv fn build_ipc_stats(
         sdl3_loaded: loader.sdl3_loaded
         video_sdl3_loaded: loader.video_sdl3_loaded
         audio_sdl3_loaded: loader.audio_sdl3_loaded
+        adb_endpoint: equiv.adb_endpoint.clone()
+        direct_usb: equiv.direct_usb
+        display_id: equiv.display_id
+        capture_source: equiv.capture_source.clone()
+        cropped: equiv.cropped
+        transformed: equiv.transformed
+        native_width: equiv.native_width
+        native_height: equiv.native_height
+        last_frame_ms: equiv.last_frame_ms
+        frame_seq: equiv.frame_seq
+        last_input_ms: equiv.last_input_ms
     }
 }
 
@@ -2032,6 +2100,11 @@ priv fn dispatch_ipc_v2_command(
     telemetry: hydraulics.media.TelemetryTracker,
     dropped_total: u64,
     mut next_ipc_stats_ns: u64,
+    endpoint: hydraulics.adb.Endpoint,
+    transport_label: str,
+    last_frame_ms: u64,
+    frame_seq: u64,
+    mut last_input_ms: u64,
     mut exit_code: u8,
     mut stop_loop: bool,
 ) -> bool needs {
@@ -2088,6 +2161,17 @@ priv fn dispatch_ipc_v2_command(
             stop_loop = true
         }
         .Stats => {
+            let equiv = make_mirror_equiv_meta(
+                options,
+                endpoint,
+                session_peer,
+                transport_label,
+                session_w,
+                session_h,
+                last_frame_ms,
+                frame_seq,
+                last_input_ms,
+            )
             let st = build_ipc_stats(
                 serial,
                 session_peer,
@@ -2105,10 +2189,11 @@ priv fn dispatch_ipc_v2_command(
                 recorder.is_enabled(),
                 recorder.muxer_name(),
                 audio_available && audio_pipe.is_enabled() && !audio_muted,
+                equiv,
             )
             ipc_reply_str(mut ipc_server, mut poller, format_ipc_stats_json(st))
         }
-        .Snapshot { path, format, crop, max_size, boxes } => {
+        .Snapshot { path, format, quality, inline, crop, max_size, boxes } => {
             if !has_decoded_frame {
                 ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json("no decoded frame available"))
             } else {
@@ -2158,24 +2243,58 @@ priv fn dispatch_ipc_v2_command(
                                 return false
                             }
                         }
-                        match encode_and_write_snapshot(move work_rgba, out_w, out_h, path, format) {
-                            .Ok(written) => {
-                                ring_state.record_action(t0 / 1_000, "snapshot", "$format ${out_w}x${out_h}")
-                                let elapsed_ms = std.sys.Clock.now().saturating_sub(t0) / 1_000_000
-                                ipc_reply_str(
-                                    mut ipc_server,
-                                    mut poller,
-                                    format_ipc_snapshot_json(
-                                        path,
+                        if inline {
+                            match encode_snapshot_bytes_native_q(move work_rgba, out_w, out_h, "", format, quality) {
+                                .Ok(encoded) => {
+                                    let encoded_len = encoded.len()
+                                    let payload_b64 = std.enc.base64_str(encoded.view_of(), .Standard)
+                                    ring_state.record_action(t0 / 1_000, "snapshot", "$format ${out_w}x${out_h} inline")
+                                    let elapsed_ms = std.sys.Clock.now().saturating_sub(t0) / 1_000_000
+                                    let reply = format_ipc_snapshot_inline_json(
                                         out_w,
                                         out_h,
-                                        written,
+                                        format,
+                                        encoded_len,
                                         elapsed_ms,
                                         IpcSnapshotFlags { cropped: was_cropped, annotated: was_annotated },
-                                    ),
-                                )
+                                        payload_b64,
+                                    )
+                                    if move ipc_server.take_client_for_async(mut poller) is .Some(cfd) {
+                                        let _ = ipc_server.enqueue_async_reply(
+                                            mut poller,
+                                            move cfd,
+                                            move reply,
+                                            std.sys.Clock.now(),
+                                        )
+                                    }
+                                }
+                                .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json(msg))
                             }
-                            .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json(msg))
+                        } else {
+                            let snap_write_res = if quality == 90 {
+                                encode_and_write_snapshot(move work_rgba, out_w, out_h, path, format)
+                            } else {
+                                encode_and_write_snapshot_q(move work_rgba, out_w, out_h, path, format, quality)
+                            }
+                            match snap_write_res {
+                                .Ok(written) => {
+                                    ring_state.record_action(t0 / 1_000, "snapshot", "$format ${out_w}x${out_h}")
+                                    let elapsed_ms = std.sys.Clock.now().saturating_sub(t0) / 1_000_000
+                                    ipc_reply_str(
+                                        mut ipc_server,
+                                        mut poller,
+                                        format_ipc_snapshot_json(
+                                            path,
+                                            out_w,
+                                            out_h,
+                                            written,
+                                            elapsed_ms,
+                                            IpcSnapshotFlags { cropped: was_cropped, annotated: was_annotated },
+                                        ),
+                                    )
+                                }
+                                .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json(msg))
+                            }
                         }
                     }
                     .Err(msg) => ipc_reply_str(mut ipc_server, mut poller, format_ipc_err_json(msg))
@@ -2248,6 +2367,8 @@ priv fn dispatch_ipc_v2_command(
                             ring_state.record_action(std.sys.Clock.now() / 1_000, "open_url", "err flush $safe_url")
                             exit_code = 1
                             stop_loop = true
+                        } else {
+                            last_input_ms = std.sys.Clock.now() / 1_000_000
                         }
                     }
                     .Err(msg) => {
@@ -2271,7 +2392,10 @@ priv fn dispatch_ipc_v2_command(
                     reply_fd: move cfd_opt
                 }
                 match drop_ch.try_send(move work) {
-                    .Ok(()) => ring_state.record_action(std.sys.Clock.now() / 1_000, "open_url", "queued $safe_url")
+                    .Ok(()) => {
+                        last_input_ms = std.sys.Clock.now() / 1_000_000
+                        ring_state.record_action(std.sys.Clock.now() / 1_000, "open_url", "queued $safe_url")
+                    }
                     .Err(.Full { item }) => {
                         close_drop_item_with_err(move item, "worker_queue_full", false, "worker queue full")
                         ring_state.record_action(std.sys.Clock.now() / 1_000, "open_url", "err worker_queue_full $safe_url")
@@ -5543,6 +5667,9 @@ priv fn run_mirror_on(
 
     let ipc_server = SessionIpcServer.none()
     defer ipc_server.close(mut poller)
+    let last_frame_ms: u64 = 0
+    let frame_seq: u64 = 0
+    let last_input_ms: u64 = 0
 
     let pending_rpcs: Vec<PendingMirrorRpc> = Vec.new_linear()
     defer drain_pending_mirror_rpcs(move pending_rpcs)
@@ -5743,6 +5870,12 @@ priv fn run_mirror_on(
                 .None => .Some(ipc_wait_ns)
             }
         }
+        if ipc_server.next_reply_timeout_ns(now_ns) is .Some(reply_wait_ns) {
+            timeout_opt = match timeout_opt {
+                .Some(cur) => .Some(std.num.min(cur, reply_wait_ns))
+                .None => .Some(reply_wait_ns)
+            }
+        }
         if nearest_mirror_rpc_wait_ns(pending_rpcs, now_ns) is .Some(rpc_wait_ns) {
             timeout_opt = match timeout_opt {
                 .Some(cur) => .Some(std.num.min(cur, rpc_wait_ns))
@@ -5783,8 +5916,13 @@ priv fn run_mirror_on(
         let wayland_ready = false
         let ipc_ready = false
         let ipc_client_ready = false
+        let ipc_reply_ready = false
         let signal_ready = false
         for ev in events {
+            if is_ipc_reply_token(ev.token.raw) && (ev.writable || ev.hangup || ev.error) {
+                ipc_reply_ready = true
+                continue
+            }
             let hit = ev.readable || ev.hangup || ev.error
             if !hit {
                 continue
@@ -5800,6 +5938,9 @@ priv fn run_mirror_on(
                 TOK_SIGNAL => signal_ready = true
                 _ => ()
             }
+        }
+        if ipc_reply_ready || ipc_server.next_reply_timeout_ns(std.sys.Clock.now()) == .Some(0) {
+            ipc_server.flush_pending_replies(mut poller, std.sys.Clock.now())
         }
         let video_had_backlog = video_backlog_pending
         if video_backlog_pending {
@@ -6189,6 +6330,8 @@ priv fn run_mirror_on(
                                     active_dec_tag = dec_tag
                                     active_pres_tag = pres_tag
                                     presented_frames += 1
+                                    frame_seq = frame_seq.saturating_add(1)
+                                    last_frame_ms = std.sys.Clock.now() / 1_000_000
                                     if !first_frame_emitted {
                                         first_frame_emitted = true
                                         write_line("INFO: Texture (${dec_backend_label(dec_tag)}): ${fw}x${fh}")
@@ -6311,6 +6454,9 @@ priv fn run_mirror_on(
                     mut exit_code,
                     mut stop_loop,
                 )
+                if got_input {
+                    last_input_ms = std.sys.Clock.now() / 1_000_000
+                }
                 if is_polled_window(window) {
                     sdl_pumped_this_iter = true
                     let post_ns = std.sys.Clock.now()
@@ -6397,6 +6543,11 @@ priv fn run_mirror_on(
                     telemetry,
                     v1_dropped_total,
                     mut next_ipc_stats_ns,
+                    endpoint,
+                    transport_label,
+                    last_frame_ms,
+                    frame_seq,
+                    mut last_input_ms,
                     mut exit_code,
                     mut stop_loop,
                 )
@@ -6432,6 +6583,9 @@ priv fn run_mirror_on(
                         mut exit_code,
                         mut stop_loop,
                     )
+                    if got_input {
+                        last_input_ms = std.sys.Clock.now() / 1_000_000
+                    }
                     if is_polled_window(window) {
                         let post_ns = std.sys.Clock.now()
                         let post_suspended = display_paused || window_is_suspended(window)
@@ -6464,6 +6618,17 @@ priv fn run_mirror_on(
             let stat_now = std.sys.Clock.now()
             if stat_now >= next_ipc_stats_ns {
                 next_ipc_stats_ns = stat_now.saturating_add(IPC_STATS_INTERVAL_NS)
+                let equiv = make_mirror_equiv_meta(
+                    options,
+                    endpoint,
+                    session_peer,
+                    transport_label,
+                    session_w,
+                    session_h,
+                    last_frame_ms,
+                    frame_seq,
+                    last_input_ms,
+                )
                 let st = build_ipc_stats(
                     serial,
                     session_peer,
@@ -6481,6 +6646,7 @@ priv fn run_mirror_on(
                     recorder.is_enabled(),
                     recorder.muxer_name(),
                     audio_open && !options.no_audio && audio_pipe.is_enabled() && !audio_muted,
+                    equiv,
                 )
                 let ev_json = format_ipc_event_stats_json(st)
                 ipc_server.broadcast_event(ev_json)
@@ -6906,6 +7072,9 @@ priv fn run_mirror_hyd1(
 
     let ipc_server = SessionIpcServer.none()
     defer ipc_server.close(mut poller)
+    let last_frame_ms: u64 = 0
+    let frame_seq: u64 = 0
+    let last_input_ms: u64 = 0
 
     let pending_rpcs: Vec<PendingMirrorRpc> = Vec.new_linear()
     defer drain_pending_mirror_rpcs(move pending_rpcs)
@@ -7281,6 +7450,12 @@ priv fn run_mirror_hyd1(
                 .None => .Some(ipc_wait_ns)
             }
         }
+        if ipc_server.next_reply_timeout_ns(now_ns) is .Some(reply_wait_ns) {
+            timeout_opt = match timeout_opt {
+                .Some(cur) => .Some(std.num.min(cur, reply_wait_ns))
+                .None => .Some(reply_wait_ns)
+            }
+        }
         if nearest_mirror_rpc_wait_ns(pending_rpcs, now_ns) is .Some(rpc_wait_ns) {
             timeout_opt = match timeout_opt {
                 .Some(cur) => .Some(std.num.min(cur, rpc_wait_ns))
@@ -7319,8 +7494,13 @@ priv fn run_mirror_hyd1(
         let wayland_ready = false
         let ipc_ready = false
         let ipc_client_ready = false
+        let ipc_reply_ready = false
         let signal_ready = false
         for ev in events {
+            if is_ipc_reply_token(ev.token.raw) && (ev.writable || ev.hangup || ev.error) {
+                ipc_reply_ready = true
+                continue
+            }
             if ev.token.raw == TOK_VIDEO && ev.writable {
                 hyd_writable = true
             }
@@ -7336,6 +7516,9 @@ priv fn run_mirror_hyd1(
                 TOK_SIGNAL => signal_ready = true
                 _ => ()
             }
+        }
+        if ipc_reply_ready || ipc_server.next_reply_timeout_ns(std.sys.Clock.now()) == .Some(0) {
+            ipc_server.flush_pending_replies(mut poller, std.sys.Clock.now())
         }
         if hyd_writable && control_fd_opt is .Some(hyd_fd) {
             if hyd1_tx.flush_nonblocking(hyd_fd, mut poller, TOK_VIDEO) is .Err(msg) {
@@ -7759,6 +7942,8 @@ priv fn run_mirror_hyd1(
                                 active_dec_tag = dec_tag
                                 active_pres_tag = pres_tag
                                 presented_frames += 1
+                                frame_seq = frame_seq.saturating_add(1)
+                                last_frame_ms = std.sys.Clock.now() / 1_000_000
                                 if !first_frame_emitted {
                                     first_frame_emitted = true
                                     write_line("INFO: Texture (${dec_backend_label(dec_tag)}): ${fw}x${fh}")
@@ -8065,6 +8250,9 @@ priv fn run_mirror_hyd1(
                     mut exit_code,
                     mut stop_loop,
                 )
+                if got_input {
+                    last_input_ms = std.sys.Clock.now() / 1_000_000
+                }
                 if is_polled_window(window) {
                     sdl_pumped_this_iter = true
                     let post_ns = std.sys.Clock.now()
@@ -8226,6 +8414,11 @@ priv fn run_mirror_hyd1(
                     telemetry,
                     dropped_total,
                     mut next_ipc_stats_ns,
+                    endpoint,
+                    transport_label,
+                    last_frame_ms,
+                    frame_seq,
+                    mut last_input_ms,
                     mut exit_code,
                     mut stop_loop,
                 )
@@ -8261,6 +8454,9 @@ priv fn run_mirror_hyd1(
                         mut exit_code,
                         mut stop_loop,
                     )
+                    if got_input {
+                        last_input_ms = std.sys.Clock.now() / 1_000_000
+                    }
                     if is_polled_window(window) {
                         let post_ns = std.sys.Clock.now()
                         let post_suspended = display_paused || window_is_suspended(window)
@@ -8293,6 +8489,17 @@ priv fn run_mirror_hyd1(
             let stat_now = std.sys.Clock.now()
             if stat_now >= next_ipc_stats_ns {
                 next_ipc_stats_ns = stat_now.saturating_add(IPC_STATS_INTERVAL_NS)
+                let equiv = make_mirror_equiv_meta(
+                    options,
+                    endpoint,
+                    session_peer,
+                    transport_label,
+                    session_w,
+                    session_h,
+                    last_frame_ms,
+                    frame_seq,
+                    last_input_ms,
+                )
                 let st = build_ipc_stats(
                     serial,
                     session_peer,
@@ -8310,6 +8517,7 @@ priv fn run_mirror_hyd1(
                     recorder.is_enabled(),
                     recorder.muxer_name(),
                     audio_enabled && audio_pipe.is_enabled() && !audio_muted,
+                    equiv,
                 )
                 let ev_json = format_ipc_event_stats_json(st)
                 ipc_server.broadcast_event(ev_json)

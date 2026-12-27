@@ -4335,7 +4335,6 @@ pub fn validate_rpc_json_payload(raw: [u8]) -> Result<str, str> {
 pub fn should_try_mux(options: hydraulics.core.Options) -> bool needs { std.sys.Env } {
     !options.no_mux
         && options.use_daemon
-        && !options.direct_usb
         && std.sys.Env.var_non_empty("HYDRAULICS_NO_MUX") != .Some("1")
 }
 
@@ -4349,8 +4348,81 @@ priv fn close_mux_fallback_tunnel(
     }
 }
 
+priv fn run_direct_usb_rpc_until(
+    options: hydraulics.core.Options,
+    opcode: u16,
+    req_json: str,
+    deadline_ns: u64,
+) -> Hyd1RpcOutcome needs {
+    std.tasks.Tasks,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+    hydraulics.media.native.UsbSys,
+} {
+    if !options.peer.is_empty() {
+        return .PreDispatchErr {
+            code: "invalid_config"
+            message: "--peer cannot be combined with --direct-usb"
+        }
+    }
+    if options.select_tcpip {
+        return .PreDispatchErr {
+            code: "invalid_config"
+            message: "--direct-usb cannot be combined with --select-tcpip"
+        }
+    }
+    match DirectUsbBridge.try_start(options) {
+        .Fallback(reason) => .PreDispatchErr {
+            code: "daemon_unavailable"
+            message: "direct-usb unavailable: $reason"
+        }
+        .Active(bridge) => {
+            let ep = bridge.endpoint()
+            let actual_serial = bridge.info().serial.clone()
+            let stop_h = bridge.stop_handle()
+            let bridge_ch: std.sync.Channel<DirectUsbBridge> = std.sync.Channel.new(1)
+            defer std.sync.Channel.close_drain(move bridge_ch, { move b => b.close() })
+            if bridge_ch.try_send(move bridge) is .Err(err) {
+                match move err {
+                    .Full { item: b } | .Closed { item: b } => b.close()
+                }
+                stop_h.signal_and_release()
+                return .PreDispatchErr {
+                    code: "daemon_unavailable"
+                    message: "direct-usb bridge handoff failed"
+                }
+            }
+            scope {
+                let usb_task = fork {
+                    match try bridge_ch.recv() {
+                        .Ok(b) => b.run()
+                        .Err(_) => {
+                            let ok: Result<(), str> = .Ok(())
+                            ok
+                        }
+                    }
+                }
+                defer {
+                    stop_h.signal_and_release()
+                    let joined = std.tasks.Task.join_ok(move usb_task)
+                    if joined is .Err(msg) {
+                        std.sys.Stdio.eprintln("[hydraulics] warn: Direct USB bridge exited with error: $msg")
+                    }
+                }
+                ensure_and_run_hyd1_rpc_on_until(ep, actual_serial, options, opcode, req_json, deadline_ns)
+            }
+        }
+    }
+}
+
 /// Runs one `HYD1` RPC via `mux.sock` when available, lazily opening `SshPeerTunnel`
-/// and falling back to direct daemon execution strictly when mux is not running or bypassed.
+/// or a scoped `DirectUsbBridge` when falling back to direct daemon execution.
 pub fn run_rpc_with_mux_or_direct(
     options: hydraulics.core.Options,
     opcode: u16,
@@ -4359,6 +4431,7 @@ pub fn run_rpc_with_mux_or_direct(
     cold_timeout_ns: u64,
     sig_watcher_opt: Option<std.sys.SignalWatcher>,
 ) -> Hyd1RpcOutcome needs {
+    std.tasks.Tasks,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Signals,
@@ -4368,6 +4441,7 @@ pub fn run_rpc_with_mux_or_direct(
     std.sys.Clock,
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
+    hydraulics.media.native.UsbSys,
 } {
     if should_try_mux(options) {
         match try_run_rpc_via_mux(
@@ -4390,6 +4464,10 @@ pub fn run_rpc_with_mux_or_direct(
         }
     }
     let direct_opts = options.clone()
+    if direct_opts.direct_usb {
+        let dl = std.sys.Clock.now().saturating_add(std.num.max(warm_timeout_ns, cold_timeout_ns))
+        return run_direct_usb_rpc_until(direct_opts, opcode, req_json, dl)
+    }
     let tunnel_opt: Option<hydraulics.adb.SshPeerTunnel> = if !direct_opts.peer.is_empty() && direct_opts.peer_adb_port == 0 {
         let cancelled_by: Option<std.sys.Signal> = .None
         match hydraulics.adb.SshPeerTunnel.open_with_signals(direct_opts.peer, sig_watcher_opt, mut cancelled_by) {
@@ -4419,6 +4497,7 @@ pub fn run_rpc_with_mux_or_direct_until(
     cold_cap_ms: u64,
     sig_watcher_opt: Option<std.sys.SignalWatcher>,
 ) -> Hyd1RpcOutcome needs {
+    std.tasks.Tasks,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Signals,
@@ -4428,6 +4507,7 @@ pub fn run_rpc_with_mux_or_direct_until(
     std.sys.Clock,
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
+    hydraulics.media.native.UsbSys,
 } {
     if std.sys.Clock.now() >= deadline_ns {
         return .PreDispatchErr { code: "timeout", message: "RPC deadline expired" }
@@ -4454,6 +4534,9 @@ pub fn run_rpc_with_mux_or_direct_until(
         }
     }
     let direct_opts = options.clone()
+    if direct_opts.direct_usb {
+        return run_direct_usb_rpc_until(direct_opts, opcode, req_json, deadline_ns)
+    }
     let tunnel_opt: Option<hydraulics.adb.SshPeerTunnel> = if !direct_opts.peer.is_empty() && direct_opts.peer_adb_port == 0 {
         let cancelled_by: Option<std.sys.Signal> = .None
         match hydraulics.adb.SshPeerTunnel.open_with_signals_until(
@@ -4549,6 +4632,7 @@ priv fn fetch_compact_ui_tree_for_shot(
     options: hydraulics.core.Options,
     sig_watcher_opt: Option<std.sys.SignalWatcher>,
 ) -> Result<hydraulics.core.CompactUiTree, (str, RpcDispatch, str)> needs {
+    std.tasks.Tasks,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Signals,
@@ -4558,6 +4642,7 @@ priv fn fetch_compact_ui_tree_for_shot(
     std.sys.Clock,
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
+    hydraulics.media.native.UsbSys,
 } {
     let req = build_rpc_ui_tree_json_ex(UiTreeRpcArgs {
         display_id: options.display_id
@@ -4616,11 +4701,173 @@ priv fn translate_elements_for_crop(
     out
 }
 
+priv fn record_unique_inner_json_key(
+    mut seen: Vec<str>,
+    move key: str,
+    max_keys: u64,
+) -> Result<(), str> {
+    for existing in seen {
+        if existing == key {
+            return .Err("duplicate JSON key '$key'")
+        }
+    }
+    if seen.len() >= max_keys {
+        return .Err("too many JSON keys")
+    }
+    seen.push(key)
+    .Ok(())
+}
+
+/// Validates mirror `stats` JSON equivalence metadata before allowing framebuffer fan-out.
+/// Returns `.Some((frame_w, frame_h))` only when transport, display, source, transform,
+/// resolution, and frame freshness checks all pass with unique JSON keys.
+pub fn validate_mirror_stats_equiv(
+    stats_raw: str,
+    expect_adb_endpoint: str,
+    expect_direct_usb: bool,
+    expect_display_id: u32,
+    req_max_size: u16,
+    min_last_input_ms: u64,
+) -> Option<(u32, u32)> {
+    let trimmed = std.text.trim_view(stats_raw)
+    if trimmed.is_empty() {
+        return .None
+    }
+    let sc = std.json.Cursor.new(trimmed)
+    let rk = sc.kind() catch { std.json.Bad { .. } => return .None }
+    if !(rk is .Object) {
+        return .None
+    }
+    let seen: Vec<str> = []
+    let has_ok = false
+    let ok = false
+    let frame_w: u64 = 0
+    let frame_h: u64 = 0
+    let has_adb_endpoint = false
+    let adb_endpoint = ""
+    let has_direct_usb = false
+    let direct_usb = false
+    let has_display_id = false
+    let display_id: u64 = 0
+    let has_capture_source = false
+    let capture_source = ""
+    let has_cropped = false
+    let cropped = true
+    let has_transformed = false
+    let transformed = true
+    let native_w: u64 = 0
+    let native_h: u64 = 0
+    let has_last_frame_ms = false
+    let last_frame_ms: u64 = 0
+    let has_frame_seq = false
+    let frame_seq: u64 = 0
+    let st_last_input_ms: u64 = 0
+    loop {
+        let fo = sc.next_field() catch { std.json.Bad { .. } => return .None }
+        let .Some(f) = fo else { break }
+        let key = f.key_str() catch { std.json.Bad { .. } => return .None }
+        if record_unique_inner_json_key(mut seen, key.clone(), 64) is .Err(_) {
+            return .None
+        }
+        match key {
+            "ok" => {
+                ok = f.value.as_bool() catch { std.json.Bad { .. } => return .None }
+                has_ok = true
+            }
+            "width" => frame_w = f.value.as_u64() catch { std.json.Bad { .. } => return .None },
+            "height" => frame_h = f.value.as_u64() catch { std.json.Bad { .. } => return .None },
+            "adb_endpoint" => {
+                adb_endpoint = f.value.as_str() catch { std.json.Bad { .. } => return .None }
+                has_adb_endpoint = true
+            }
+            "direct_usb" => {
+                direct_usb = f.value.as_bool() catch { std.json.Bad { .. } => return .None }
+                has_direct_usb = true
+            }
+            "display_id" => {
+                display_id = f.value.as_u64() catch { std.json.Bad { .. } => return .None }
+                has_display_id = true
+            }
+            "capture_source" => {
+                capture_source = f.value.as_str() catch { std.json.Bad { .. } => return .None }
+                has_capture_source = true
+            }
+            "cropped" => {
+                cropped = f.value.as_bool() catch { std.json.Bad { .. } => return .None }
+                has_cropped = true
+            }
+            "transformed" => {
+                transformed = f.value.as_bool() catch { std.json.Bad { .. } => return .None }
+                has_transformed = true
+            }
+            "native_width" => native_w = f.value.as_u64() catch { std.json.Bad { .. } => return .None },
+            "native_height" => native_h = f.value.as_u64() catch { std.json.Bad { .. } => return .None },
+            "last_frame_ms" => {
+                last_frame_ms = f.value.as_u64() catch { std.json.Bad { .. } => return .None }
+                has_last_frame_ms = true
+            }
+            "frame_seq" => {
+                frame_seq = f.value.as_u64() catch { std.json.Bad { .. } => return .None }
+                has_frame_seq = true
+            }
+            "last_input_ms" => st_last_input_ms = f.value.as_u64() catch { std.json.Bad { .. } => return .None },
+            _ => f.value.skip_value() catch { std.json.Bad { .. } => return .None },
+        }
+    }
+    if !sc.at_end() || !has_ok || !ok {
+        return .None
+    }
+    if frame_w == 0 || frame_h == 0 || frame_w > std.u32.MAX.to_u64() || frame_h > std.u32.MAX.to_u64() {
+        return .None
+    }
+    // 1. Exact transport match (adb_endpoint + direct_usb).
+    if !has_adb_endpoint || !has_direct_usb {
+        return .None
+    }
+    if adb_endpoint != expect_adb_endpoint || direct_usb != expect_direct_usb {
+        return .None
+    }
+    // 2. Exact display_id match.
+    if !has_display_id || display_id != expect_display_id.to_u64() {
+        return .None
+    }
+    // 3. Display capture only (never camera).
+    if !has_capture_source || capture_source != "display" {
+        return .None
+    }
+    // 4. Uncropped and untransformed only.
+    if !has_cropped || cropped || !has_transformed || transformed {
+        return .None
+    }
+    // 5. No upscaling degradation; full-res requests require native dimensions.
+    let is_native = native_w > 0 && native_h > 0 && frame_w == native_w && frame_h == native_h
+    if !is_native {
+        if req_max_size == 0 || req_max_size.to_u64() > std.num.max(frame_w, frame_h) {
+            return .None
+        }
+    }
+    // 6. Frame freshness: require decoded frame newer than any known mutation.
+    if !has_last_frame_ms || last_frame_ms == 0 || !has_frame_seq || frame_seq == 0 {
+        return .None
+    }
+    let eff_last_input_ms = std.num.max(st_last_input_ms, min_last_input_ms)
+    if last_frame_ms < eff_last_input_ms {
+        return .None
+    }
+    .Some((frame_w.to_u32(), frame_h.to_u32()))
+}
+
 priv struct MirrorShotTarget {
     serial: str
     peer: str
+    adb_endpoint: str
+    direct_usb: bool
+    display_id: u32
+    no_mux: bool = false
+    mux_socket: str = ""
     out_path: str
     format: str
+    quality: u32
     display_w: u32
     display_h: u32
     max_size: u16
@@ -4660,6 +4907,11 @@ pub fn verify_mirror_snapshot_reply(
         return .Rejected { mirror_wrote_file: false }
     }
     let rc = std.json.Cursor.new(trimmed)
+    let rk = rc.kind() catch { std.json.Bad { .. } => return .Rejected { mirror_wrote_file: false } }
+    if !(rk is .Object) {
+        return .Rejected { mirror_wrote_file: false }
+    }
+    let seen: Vec<str> = []
     let has_ok = false
     let ok = false
     let has_w = false
@@ -4676,6 +4928,9 @@ pub fn verify_mirror_snapshot_reply(
         let .Some(f) = fo else { break }
         let key = f.key_str() catch {
             std.json.Bad { .. } => return .Rejected { mirror_wrote_file: false },
+        }
+        if record_unique_inner_json_key(mut seen, key.clone(), 32) is .Err(_) {
+            return .Rejected { mirror_wrote_file: ok }
         }
         match key {
             "ok" => {
@@ -4741,7 +4996,8 @@ pub fn verify_mirror_snapshot_reply(
     .Accepted { width: rw, height: rh, bytes }
 }
 
-priv fn try_mirror_shot_ipc(
+priv fn try_mirror_shot_ipc_with_sessions_dir(
+    sessions_dir: str,
     target: MirrorShotTarget,
     elements: [hydraulics.core.UiElement],
     src_w: u32,
@@ -4754,7 +5010,25 @@ priv fn try_mirror_shot_ipc(
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
 } {
-    let sessions_dir = resolve_sessions_dir()
+    // B3: Never guess an unqualified live mirror session; caller must resolve target serial first.
+    if target.serial.is_empty() {
+        return .None
+    }
+    // B3: Fail closed when --no-mux / HYDRAULICS_NO_MUX=1 is set so direct mutations can never
+    // be followed by a stale mirror frame without a mux-tracked freshness floor.
+    if is_mux_disabled_opt(target.no_mux, std.sys.Env.var_non_empty("HYDRAULICS_NO_MUX")) {
+        return .None
+    }
+    // B3: Query mux's authoritative last_input_stamps floor; fail closed if mux is unreachable/unknown.
+    let .Some(min_input_ms) = query_mux_last_input_ms(MuxLastInputQuery {
+        override_sock: target.mux_socket.clone()
+        adb_endpoint: target.adb_endpoint.clone()
+        peer: target.peer.clone()
+        serial: target.serial.clone()
+        direct_usb: target.direct_usb
+    }) else {
+        return .None
+    }
     let live = hydraulics.client.list_live_sessions(sessions_dir, { pid => is_pid_alive(pid) }) catch {
         hydraulics.client.SessionIpcError.Io { .. }
         | hydraulics.client.SessionIpcError.BadJson(_)
@@ -4769,27 +5043,27 @@ priv fn try_mirror_shot_ipc(
         | hydraulics.client.SessionIpcError.InvalidSerial(_) => return .None
     }
 
-    // Query live frame dimensions first so SoM box layout uses exact mirror resolution.
+    // Query live frame dimensions and equivalence metadata first.
     let st_raw = match mirror_ipc_roundtrip(sock_path, "{\"op\":\"stats\"}\n") {
         .Some(s) => s
         .None => return .None
     }
-    let st_trimmed = std.text.trim_view(st_raw)
-    let sc = std.json.Cursor.new(st_trimmed)
-    let st_ok = sc.bool_or("ok", false) catch { std.json.Bad { .. } => return .None }
-    if !st_ok {
-        return .None
-    }
-    let frame_w = (sc.u64_or("width", 0) catch { std.json.Bad { .. } => return .None }).to_u32()
-    let frame_h = (sc.u64_or("height", 0) catch { std.json.Bad { .. } => return .None }).to_u32()
-    if frame_w == 0 || frame_h == 0 {
+    let .Some((frame_w, frame_h)) = validate_mirror_stats_equiv(
+        st_raw,
+        target.adb_endpoint,
+        target.direct_usb,
+        target.display_id,
+        target.max_size,
+        min_input_ms,
+    ) else {
         return .None
     }
     let (base_w, base_h, eff_sw, eff_sh) = if target.crop_set {
-        if target.display_w > 0 && target.display_h > 0
-            && (frame_w != target.display_w || frame_h != target.display_h)
+        if target.display_w == 0 || target.display_h == 0
+            || frame_w != target.display_w || frame_h != target.display_h
         {
-            // Never apply native display-space crop coordinates to a downscaled mirror framebuffer.
+            // Never apply native display-space crop coordinates to a mirror framebuffer
+            // whose native display resolution is unknown or downscaled.
             return .None
         }
         if target.crop_x.to_u64() + target.crop_w.to_u64() > frame_w.to_u64()
@@ -4811,6 +5085,7 @@ priv fn try_mirror_shot_ipc(
     w.field_str("op", "snapshot")
     w.field_str("path", target.out_path)
     w.field_str("format", target.format)
+    w.field_u64("quality", target.quality.to_u64())
     if target.max_size > 0 {
         w.field_u64("max_size", target.max_size.to_u64())
     }
@@ -4869,9 +5144,28 @@ priv fn try_mirror_shot_ipc(
     }
 }
 
-priv fn mirror_ipc_roundtrip(
+priv fn try_mirror_shot_ipc(
+    target: MirrorShotTarget,
+    elements: [hydraulics.core.UiElement],
+    src_w: u32,
+    src_h: u32,
+) -> Option<(u32, u32, u64, u64)> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+} {
+    try_mirror_shot_ipc_with_sessions_dir(resolve_sessions_dir(), target, elements, src_w, src_h)
+}
+
+const MIRROR_INLINE_SNAP_MAX_BYTES: u64 = 33_554_432
+
+priv fn mirror_ipc_roundtrip_bounded(
     sock_path: str,
     req_line: str,
+    max_resp_bytes: u64,
 ) -> Option<str> needs { std.sys.Clock, hydraulics.media.native.IoSinkSys } {
     if (try hydraulics.media.native.ipc_verify_private_socket_0600(sock_path, false)) is .Err(_) {
         return .None
@@ -4890,10 +5184,11 @@ priv fn mirror_ipc_roundtrip(
     if conn.send_all(req_line, 1_500) is .Err(_) {
         return .None
     }
+    let chunk_cap: u64 = if max_resp_bytes > 65_536 { 65_536 } else { 4_096 }
     let rx = std.bytes.Bytes.with_capacity(1_024)
-    let chunk: Vec<u8> = Vec.filled(4_096, 0)
+    let chunk: Vec<u8> = Vec.filled(chunk_cap, 0)
     loop {
-        if rx.len() > 65_536 {
+        if rx.len() > max_resp_bytes {
             return .None
         }
         let now = std.sys.Clock.now()
@@ -4901,7 +5196,7 @@ priv fn mirror_ipc_roundtrip(
             return .None
         }
         let rem_ms = std.num.max((dl - now) / 1_000_000, 1).to_u32()
-        let want = std.num.min(65_537 - rx.len(), 4_096)
+        let want = std.num.min((max_resp_bytes + 1) - rx.len(), chunk_cap)
         let n = conn.recv_chunk(mut chunk.items.slice_mut(0, want), rem_ms) catch {
             hydraulics.media.native.IoSinkError.Timeout
             | hydraulics.media.native.IoSinkError.Disconnected
@@ -4933,12 +5228,355 @@ priv fn mirror_ipc_roundtrip(
     }
 }
 
+priv fn mirror_ipc_roundtrip(
+    sock_path: str,
+    req_line: str,
+) -> Option<str> needs { std.sys.Clock, hydraulics.media.native.IoSinkSys } {
+    mirror_ipc_roundtrip_bounded(sock_path, req_line, 65_536)
+}
+
+priv struct MirrorHyd1SnapReq {
+    display_id: u32
+    format: str
+    quality: u32
+    max_size: u16
+    crop_set: bool
+    crop_x: u32
+    crop_y: u32
+    crop_w: u32
+    crop_h: u32
+}
+
+priv fn parse_hyd1_snapshot_req_for_mirror(req_json: str) -> Option<MirrorHyd1SnapReq> {
+    let trimmed = req_json.trim()
+    if trimmed.is_empty() {
+        return .Some(MirrorHyd1SnapReq {
+            display_id: 0
+            format: "png"
+            quality: 90
+            max_size: 0
+            crop_set: false
+            crop_x: 0
+            crop_y: 0
+            crop_w: 0
+            crop_h: 0
+        })
+    }
+    let c = std.json.Cursor.new(trimmed)
+    let rk = c.kind() catch { std.json.Bad { .. } => return .None }
+    if !(rk is .Object) {
+        return .None
+    }
+    let seen: Vec<str> = []
+    let display_id: u64 = 0
+    let fmt = "png"
+    let quality: u64 = 90
+    let max_size: u64 = 0
+    let crop_set = false
+    let crop_x: u64 = 0
+    let crop_y: u64 = 0
+    let crop_w: u64 = 0
+    let crop_h: u64 = 0
+    loop {
+        let fo = c.next_field() catch { std.json.Bad { .. } => return .None }
+        let .Some(f) = fo else { break }
+        let key = f.key_str() catch { std.json.Bad { .. } => return .None }
+        if record_unique_inner_json_key(mut seen, key.clone(), 32) is .Err(_) {
+            return .None
+        }
+        match key {
+            "display_id" => {
+                display_id = f.value.as_u64() catch { std.json.Bad { .. } => return .None }
+            }
+            "format" => {
+                fmt = f.value.as_str() catch { std.json.Bad { .. } => return .None }
+            }
+            "quality" => {
+                quality = f.value.as_u64() catch { std.json.Bad { .. } => return .None }
+            }
+            "max_size" => {
+                max_size = f.value.as_u64() catch { std.json.Bad { .. } => return .None }
+            }
+            "crop" => {
+                let ck = f.value.kind() catch { std.json.Bad { .. } => return .None }
+                if !(ck is .Object) {
+                    return .None
+                }
+                let seen_crop: Vec<str> = []
+                let has_x = false
+                let has_y = false
+                let has_w = false
+                let has_h = false
+                loop {
+                    let cfo = f.value.next_field() catch { std.json.Bad { .. } => return .None }
+                    let .Some(cf) = cfo else { break }
+                    let ckey = cf.key_str() catch { std.json.Bad { .. } => return .None }
+                    if record_unique_inner_json_key(mut seen_crop, ckey.clone(), 16) is .Err(_) {
+                        return .None
+                    }
+                    match ckey {
+                        "x" => {
+                            crop_x = cf.value.as_u64() catch { std.json.Bad { .. } => return .None }
+                            has_x = true
+                        }
+                        "y" => {
+                            crop_y = cf.value.as_u64() catch { std.json.Bad { .. } => return .None }
+                            has_y = true
+                        }
+                        "w" => {
+                            crop_w = cf.value.as_u64() catch { std.json.Bad { .. } => return .None }
+                            has_w = true
+                        }
+                        "h" => {
+                            crop_h = cf.value.as_u64() catch { std.json.Bad { .. } => return .None }
+                            has_h = true
+                        }
+                        _ => cf.value.skip_value() catch { std.json.Bad { .. } => return .None }
+                    }
+                }
+                if !has_x || !has_y || !has_w || !has_h || crop_w == 0 || crop_h == 0 {
+                    return .None
+                }
+                if crop_x > 0x7FFF_FFFFu64 || crop_y > 0x7FFF_FFFFu64 || crop_w > 0x7FFF_FFFFu64 || crop_h > 0x7FFF_FFFFu64 {
+                    return .None
+                }
+                crop_set = true
+            }
+            _ => f.value.skip_value() catch { std.json.Bad { .. } => return .None }
+        }
+    }
+    if !c.at_end() || display_id > std.u32.MAX.to_u64() || quality < 1 || quality > 100 || max_size > 65_535 {
+        return .None
+    }
+    let norm_fmt = {
+        let lower = fmt.trim()
+        if lower == "png" || lower == "PNG" || lower.is_empty() {
+            "png"
+        } else if lower == "jpeg" || lower == "jpg" || lower == "JPEG" || lower == "JPG" {
+            "jpeg"
+        } else if lower == "rgba" || lower == "RGBA" {
+            "rgba"
+        } else {
+            return .None
+        }
+    }
+    .Some(MirrorHyd1SnapReq {
+        display_id: display_id.to_u32()
+        format: norm_fmt
+        quality: quality.to_u32()
+        max_size: max_size.to_u16()
+        crop_set
+        crop_x: crop_x.to_u32()
+        crop_y: crop_y.to_u32()
+        crop_w: crop_w.to_u32()
+        crop_h: crop_h.to_u32()
+    })
+}
+
+/// Test-only / pure helper exposing `parse_hyd1_snapshot_req_for_mirror` duplicate-key rejection.
+pub fn is_valid_mirror_snapshot_req_json(req_json: str) -> bool {
+    parse_hyd1_snapshot_req_for_mirror(req_json) is .Some(_)
+}
+
+/// Target parameters for `try_mirror_inline_snapshot_for_hyd1`.
+pub struct MirrorInlineSnapQuery {
+    pub sessions_dir: str
+    pub serial: str
+    pub peer: str
+    pub adb_endpoint: str = ""
+    pub direct_usb: bool = false
+    pub last_input_ms: u64 = 0
+    pub req_json: str
+}
+
+/// Attempts to serve a `HYD1_RPC_SNAPSHOT` request directly from a matching live mirror
+/// session's inline framebuffer IPC socket, returning the complete 12-byte `Hyd1SnapshotHeader`
+/// + image payload bytes on hit, or `.None` to fall back seamlessly to Android `hydraulicsd`.
+pub fn try_mirror_inline_snapshot_for_hyd1(
+    query: MirrorInlineSnapQuery,
+) -> Option<Vec<u8>> needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+} {
+    if query.serial.is_empty() {
+        return .None
+    }
+    let .Some(parsed_req) = parse_hyd1_snapshot_req_for_mirror(query.req_json) else {
+        return .None
+    }
+    if parsed_req.crop_set {
+        // Never apply native display-space crop coordinates to a mirror framebuffer
+        // that may have been downscaled with --max-size.
+        return .None
+    }
+    let live = hydraulics.client.list_live_sessions(query.sessions_dir, { pid => is_pid_alive(pid) }) catch {
+        hydraulics.client.SessionIpcError.Io { .. }
+        | hydraulics.client.SessionIpcError.BadJson(_)
+        | hydraulics.client.SessionIpcError.InvalidSerial(_) => return .None
+    }
+    let .Some(rec) = pick_live_session_for_focus(move live, query.serial, query.peer) else {
+        return .None
+    }
+    let sock_path = hydraulics.client.session_socket_path(query.sessions_dir, rec.serial, rec.pid) catch {
+        hydraulics.client.SessionIpcError.Io { .. }
+        | hydraulics.client.SessionIpcError.BadJson(_)
+        | hydraulics.client.SessionIpcError.InvalidSerial(_) => return .None
+    }
+    let st_raw = match mirror_ipc_roundtrip_bounded(sock_path, "{\"op\":\"stats\"}\n", 65_536) {
+        .Some(s) => s
+        .None => return .None
+    }
+    let .Some((frame_w, frame_h)) = validate_mirror_stats_equiv(
+        st_raw,
+        query.adb_endpoint,
+        query.direct_usb,
+        parsed_req.display_id,
+        parsed_req.max_size,
+        query.last_input_ms,
+    ) else {
+        return .None
+    }
+    let (base_w, base_h) = if parsed_req.crop_set {
+        if parsed_req.crop_x.to_u64() + parsed_req.crop_w.to_u64() > frame_w.to_u64()
+            || parsed_req.crop_y.to_u64() + parsed_req.crop_h.to_u64() > frame_h.to_u64()
+        {
+            return .None
+        }
+        (parsed_req.crop_w, parsed_req.crop_h)
+    } else {
+        (frame_w, frame_h)
+    }
+    let (exp_w, exp_h) = compute_scaled_dims(base_w, base_h, parsed_req.max_size)
+
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_str("op", "snapshot")
+    w.field_bool("inline", true)
+    w.field_str("format", parsed_req.format)
+    w.field_u64("quality", parsed_req.quality.to_u64())
+    if parsed_req.max_size > 0 {
+        w.field_u64("max_size", parsed_req.max_size.to_u64())
+    }
+    if parsed_req.crop_set {
+        w.key("crop")
+        w.begin_array()
+        w.u64(parsed_req.crop_x.to_u64())
+        w.u64(parsed_req.crop_y.to_u64())
+        w.u64(parsed_req.crop_w.to_u64())
+        w.u64(parsed_req.crop_h.to_u64())
+        w.end_array()
+    }
+    w.end_object()
+    w.newline()
+    let resp_raw = match mirror_ipc_roundtrip_bounded(sock_path, w.finish(), MIRROR_INLINE_SNAP_MAX_BYTES) {
+        .Some(s) => s
+        .None => return .None
+    }
+    let rc = std.json.Cursor.new(std.text.trim_view(resp_raw))
+    let rk = rc.kind() catch { std.json.Bad { .. } => return .None }
+    if !(rk is .Object) {
+        return .None
+    }
+    let seen_resp: Vec<str> = []
+    let has_ok = false
+    let ok = false
+    let rw_u64: u64 = 0
+    let rh_u64: u64 = 0
+    let cropped = false
+    let resp_fmt = parsed_req.format.clone()
+    let payload_b64 = ""
+    loop {
+        let fo = rc.next_field() catch { std.json.Bad { .. } => return .None }
+        let .Some(f) = fo else { break }
+        let key = f.key_str() catch { std.json.Bad { .. } => return .None }
+        if record_unique_inner_json_key(mut seen_resp, key.clone(), 32) is .Err(_) {
+            return .None
+        }
+        match key {
+            "ok" => {
+                ok = f.value.as_bool() catch { std.json.Bad { .. } => return .None }
+                has_ok = true
+            }
+            "width" => {
+                rw_u64 = f.value.as_u64() catch { std.json.Bad { .. } => return .None }
+            }
+            "height" => {
+                rh_u64 = f.value.as_u64() catch { std.json.Bad { .. } => return .None }
+            }
+            "cropped" => {
+                cropped = f.value.as_bool() catch { std.json.Bad { .. } => return .None }
+            }
+            "format" => {
+                resp_fmt = f.value.as_str() catch { std.json.Bad { .. } => return .None }
+            }
+            "payload_b64" => {
+                payload_b64 = f.value.as_str() catch { std.json.Bad { .. } => return .None }
+            }
+            _ => f.value.skip_value() catch { std.json.Bad { .. } => return .None }
+        }
+    }
+    if !rc.at_end() || !has_ok || !ok || payload_b64.is_empty() {
+        return .None
+    }
+    if rw_u64 != exp_w.to_u64() || rh_u64 != exp_h.to_u64() {
+        return .None
+    }
+    if parsed_req.crop_set && !cropped {
+        return .None
+    }
+    if resp_fmt != parsed_req.format {
+        return .None
+    }
+    let decoded = std.enc.base64_decode_vec(payload_b64, .Standard) catch {
+        std.Malformed { .. } => return .None,
+    }
+    let fmt_code: u8 = if parsed_req.format == "png" {
+        if decoded.len() < 4 || decoded[0] != 0x89 || decoded[1] != 0x50 || decoded[2] != 0x4E || decoded[3] != 0x47 {
+            return .None
+        }
+        hydraulics.proto.HYD1_SNAP_FMT_PNG
+    } else if parsed_req.format == "jpeg" {
+        if decoded.len() < 2 || decoded[0] != 0xFF || decoded[1] != 0xD8 {
+            return .None
+        }
+        hydraulics.proto.HYD1_SNAP_FMT_JPEG
+    } else {
+        let max_px = std.u64.MAX / 4
+        if exp_w.to_u64() > max_px / exp_h.to_u64() {
+            return .None
+        }
+        if decoded.len() != exp_w.to_u64() * exp_h.to_u64() * 4 {
+            return .None
+        }
+        hydraulics.proto.HYD1_SNAP_FMT_RGBA
+    }
+    let total_len = HYD1_SNAPSHOT_HEADER_LEN.saturating_add(decoded.len())
+    if total_len > hydraulics.proto.HYD1_MAX_PAYLOAD_LEN.to_u64() {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    hydraulics.proto.encode_hyd1_snapshot_header(
+        hydraulics.proto.Hyd1SnapshotHeader {
+            width: exp_w
+            height: exp_h
+            format: fmt_code
+        },
+        mut out,
+    )
+    out.push_bytes(decoded.view_of())
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
 /// Resolves `--node @eN --snapshot-id ID` via a 1ms read-only `HYD1_RPC_WAIT` probe so
 /// snapshot staleness is verified on Android without allocating a new snapshot ID.
 priv fn resolve_shot_node_with_snapshot_id(
     options: hydraulics.core.Options,
     sig_watcher_opt: Option<std.sys.SignalWatcher>,
 ) -> Result<(i32, i32, i32, i32), (str, RpcDispatch, str)> needs {
+    std.tasks.Tasks,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Signals,
@@ -4948,6 +5586,7 @@ priv fn resolve_shot_node_with_snapshot_id(
     std.sys.Clock,
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
+    hydraulics.media.native.UsbSys,
 } {
     let w = std.json.Writer.with_capacity(160)
     w.begin_object()
@@ -5018,6 +5657,7 @@ pub fn run_rpc_shot(
     options: hydraulics.core.Options,
     sig_watcher_opt: Option<std.sys.SignalWatcher>,
 ) -> u8 needs {
+    std.tasks.Tasks,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Signals,
@@ -5027,6 +5667,7 @@ pub fn run_rpc_shot(
     std.sys.Clock,
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
+    hydraulics.media.native.UsbSys,
 } {
     if validate_shot_output_format(
         options.rpc_format,
@@ -5153,19 +5794,34 @@ pub fn run_rpc_shot(
         options.rpc_out_path.clone()
     }
 
-    // Fast mirrored-session path for annotated PNG/JPEG (supporting --max-size via C11 downscale).
-    if options.rpc_shot_annotate
-        && options.rpc_shot_diff_path.is_empty()
-        && options.display_id == 0
+    // Fast mirrored-session path for PNG/JPEG shots when target serial and transport
+    // are explicitly resolved; unqualified requests go through mux/ADB resolution first.
+    if options.rpc_shot_diff_path.is_empty()
+        && options.serial is .Some(mir_ser)
+        && !mir_ser.is_empty()
+        && !options.select_tcpip
+        && !options.select_usb
         && (out_fmt == "png" || out_fmt == "jpeg")
     {
-        let mir_serial = options.serial.clone().unwrap_or("")
+        let mir_adb_ep = if options.direct_usb {
+            "direct-usb"
+        } else if !options.peer.is_empty() {
+            ""
+        } else {
+            format_adb_endpoint(resolve_adb_endpoint())
+        }
         if try_mirror_shot_ipc(
             MirrorShotTarget {
-                serial: mir_serial
+                serial: mir_ser.clone()
                 peer: options.peer.clone()
+                adb_endpoint: mir_adb_ep
+                direct_usb: options.direct_usb
+                display_id: options.display_id
+                no_mux: options.no_mux
+                mux_socket: options.mux_socket.clone()
                 out_path: out_path.clone()
                 format: out_fmt.clone()
+                quality: options.rpc_quality
                 display_w
                 display_h
                 max_size: options.max_size
@@ -5192,13 +5848,18 @@ pub fn run_rpc_shot(
                 w.field_u64("elapsed_ms", elapsed_ms)
                 w.field_bool("warm", true)
                 w.field_bool("mirror_hit", true)
-                w.field_bool("annotated", true)
-                w.field_u64("marks", mmarks)
-                w.field_str("snapshot_id", snapshot_id)
+                if options.rpc_shot_annotate {
+                    w.field_bool("annotated", true)
+                    w.field_u64("marks", mmarks)
+                    w.field_str("snapshot_id", snapshot_id)
+                } else if !snapshot_id.is_empty() {
+                    w.field_str("snapshot_id", snapshot_id)
+                }
                 w.end_object()
                 return if write_out_line(w.finish()) { 0 } else { 1 }
             }
-            return if write_out_line("shot ${mw}x${mh} $out_fmt ${mbytes}B -> $out_path (${elapsed_ms}ms, mirror, marks=$mmarks)") { 0 } else { 1 }
+            let ann_label = if options.rpc_shot_annotate { ", marks=$mmarks" } else { "" }
+            return if write_out_line("shot ${mw}x${mh} $out_fmt ${mbytes}B -> $out_path (${elapsed_ms}ms, mirror$ann_label)") { 0 } else { 1 }
         }
     }
 
@@ -5446,6 +6107,7 @@ pub fn run_rpc_ui(
     options: hydraulics.core.Options,
     sig_watcher_opt: Option<std.sys.SignalWatcher>,
 ) -> u8 needs {
+    std.tasks.Tasks,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Signals,
@@ -5455,6 +6117,7 @@ pub fn run_rpc_ui(
     std.sys.Clock,
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
+    hydraulics.media.native.UsbSys,
 } {
     let req = if options.rpc_ui_compact {
         build_rpc_ui_tree_json_ex(UiTreeRpcArgs {
@@ -5555,6 +6218,7 @@ pub fn run_rpc_act(
     options: hydraulics.core.Options,
     sig_watcher_opt: Option<std.sys.SignalWatcher>,
 ) -> u8 needs {
+    std.tasks.Tasks,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Signals,
@@ -5564,6 +6228,7 @@ pub fn run_rpc_act(
     std.sys.Clock,
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
+    hydraulics.media.native.UsbSys,
 } {
     if options.no_control {
         return emit_rpc_error(
@@ -5603,6 +6268,7 @@ pub fn run_rpc_wait(
     options: hydraulics.core.Options,
     sig_watcher_opt: Option<std.sys.SignalWatcher>,
 ) -> u8 needs {
+    std.tasks.Tasks,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Signals,
@@ -5612,6 +6278,7 @@ pub fn run_rpc_wait(
     std.sys.Clock,
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
+    hydraulics.media.native.UsbSys,
 } {
     let req = match build_rpc_wait_json(options) {
         .Ok(s) => s
@@ -5643,6 +6310,7 @@ pub fn run_rpc_batch(
     options: hydraulics.core.Options,
     sig_watcher_opt: Option<std.sys.SignalWatcher>,
 ) -> u8 needs {
+    std.tasks.Tasks,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Signals,
@@ -5652,6 +6320,7 @@ pub fn run_rpc_batch(
     std.sys.Clock,
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
+    hydraulics.media.native.UsbSys,
 } {
     if options.no_control {
         return emit_rpc_error(
@@ -5719,6 +6388,7 @@ pub fn run_rpc_input(
     options: hydraulics.core.Options,
     sig_watcher_opt: Option<std.sys.SignalWatcher>,
 ) -> u8 needs {
+    std.tasks.Tasks,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Signals,
@@ -5728,6 +6398,7 @@ pub fn run_rpc_input(
     std.sys.Clock,
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
+    hydraulics.media.native.UsbSys,
 } {
     if options.no_control {
         return emit_rpc_error(
@@ -5782,6 +6453,7 @@ pub fn run_rpc_open_url(
     options: hydraulics.core.Options,
     sig_watcher_opt: Option<std.sys.SignalWatcher>,
 ) -> u8 needs {
+    std.tasks.Tasks,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Signals,
@@ -5791,6 +6463,7 @@ pub fn run_rpc_open_url(
     std.sys.Clock,
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
+    hydraulics.media.native.UsbSys,
 } {
     if options.no_control {
         return emit_rpc_error(
@@ -5836,6 +6509,7 @@ pub fn run_rpc_launch_app(
     options: hydraulics.core.Options,
     sig_watcher_opt: Option<std.sys.SignalWatcher>,
 ) -> u8 needs {
+    std.tasks.Tasks,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Signals,
@@ -5845,6 +6519,7 @@ pub fn run_rpc_launch_app(
     std.sys.Clock,
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
+    hydraulics.media.native.UsbSys,
 } {
     if options.no_control {
         return emit_rpc_error(
@@ -5894,6 +6569,7 @@ pub fn run_rpc_device_info(
     options: hydraulics.core.Options,
     sig_watcher_opt: Option<std.sys.SignalWatcher>,
 ) -> u8 needs {
+    std.tasks.Tasks,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Signals,
@@ -5903,6 +6579,7 @@ pub fn run_rpc_device_info(
     std.sys.Clock,
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
+    hydraulics.media.native.UsbSys,
 } {
     let req = build_rpc_device_info_json()
     let (resp_bytes, _warm_hit, _elapsed_ms) = match run_rpc_with_mux_or_direct(
@@ -5950,6 +6627,7 @@ pub fn run_rpc_logcat(
     options: hydraulics.core.Options,
     sig_watcher_opt: Option<std.sys.SignalWatcher>,
 ) -> u8 needs {
+    std.tasks.Tasks,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Signals,
@@ -5959,6 +6637,7 @@ pub fn run_rpc_logcat(
     std.sys.Clock,
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
+    hydraulics.media.native.UsbSys,
 } {
     let req = build_rpc_logcat_json(options)
     let warm_ns = compute_bounded_rpc_timeout_ns(options.rpc_logcat_timeout_ms, false)
@@ -6039,6 +6718,7 @@ pub fn run_rpc_app_state(
     options: hydraulics.core.Options,
     sig_watcher_opt: Option<std.sys.SignalWatcher>,
 ) -> u8 needs {
+    std.tasks.Tasks,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Signals,
@@ -6048,6 +6728,7 @@ pub fn run_rpc_app_state(
     std.sys.Clock,
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
+    hydraulics.media.native.UsbSys,
 } {
     let req = build_rpc_app_state_json(options)
     let warm_ns = compute_bounded_rpc_timeout_ns(options.rpc_app_state_timeout_ms, false)
@@ -6358,6 +7039,7 @@ priv fn fetch_display_size_for_replay(
     deadline_ns: u64,
     sig_watcher_opt: Option<std.sys.SignalWatcher>,
 ) -> Option<(u32, u32)> needs {
+    std.tasks.Tasks,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Signals,
@@ -6367,6 +7049,7 @@ priv fn fetch_display_size_for_replay(
     std.sys.Clock,
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
+    hydraulics.media.native.UsbSys,
 } {
     let rem_ms = replay_remaining_ms(deadline_ns)
     if rem_ms == 0 {
@@ -6399,6 +7082,7 @@ priv fn capture_replay_error_context(
     deadline_ns: u64,
     sig_watcher_opt: Option<std.sys.SignalWatcher>,
 ) -> ReplayErrorCapture needs {
+    std.tasks.Tasks,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Signals,
@@ -6408,6 +7092,7 @@ priv fn capture_replay_error_context(
     std.sys.Clock,
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
+    hydraulics.media.native.UsbSys,
 } {
     let ui_raw: Option<str> = .None
     let shot_b64: Option<str> = .None
@@ -6544,6 +7229,7 @@ pub fn run_rpc_replay(
     options: hydraulics.core.Options,
     sig_watcher_opt: Option<std.sys.SignalWatcher>,
 ) -> u8 needs {
+    std.tasks.Tasks,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Signals,
@@ -6553,6 +7239,7 @@ pub fn run_rpc_replay(
     std.sys.Clock,
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
+    hydraulics.media.native.UsbSys,
 } {
     let raw_flow = if !options.rpc_replay_file.is_empty() {
         std.sys.Fs.read_text(options.rpc_replay_file) catch {
@@ -7706,4 +8393,932 @@ pub fn run_hyd1_headless(
         write_line("[hydraulics] summary: frames=$media_packets packets=$packets keyframes=$keyframes bytes=$total_bytes audio_packets=$audio_packets audio_bytes=$audio_bytes dropped=${summary.dropped} device_encode_p50_us=$dev_enc_p50_us steady_allocs=$steady_label")
     }
     .Some(exit_code)
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4: Push event stream parsing, formatting, and `hydraulics events` CLI
+// ---------------------------------------------------------------------------
+
+const EVENTS_POLL_SLICE_MS: u32 = 100
+const EVENTS_POLL_SLICE_NS: u64 = 100_000_000
+const EVENTS_DEFAULT_MAX_QUEUE: u32 = 64
+const EVENTS_HANDSHAKE_TIMEOUT_NS: u64 = 15_000_000_000
+const TOK_EVENTS_DIRECT_FD: u64 = 1
+
+/// Decoded payload from a `HYD1_FRAME_EVENT (0x22)` frame emitted by `hydraulicsd`.
+@derive(Eq, Show)
+pub struct ParsedHyd1Event {
+    pub ts_ms: u64
+    pub kind: str
+    pub package_name: str
+    pub activity: str
+    pub summary: str
+    pub dropped: u64
+}
+
+/// Strictly parses a `HYD1_FRAME_EVENT` JSON payload (`ts_ms`, `kind`, `package`,
+/// `activity`, `summary`, `dropped`), ignoring unknown fields for forward compatibility.
+pub fn parse_hyd1_event_json(raw: [u8]) -> Result<ParsedHyd1Event, str> {
+    let text = std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => return .Err("HYD1 event frame is not valid UTF-8"),
+    }
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .Err("empty HYD1 event frame payload")
+    }
+    let c = std.json.Cursor.new(trimmed)
+    let rk = c.kind() catch {
+        std.json.Bad { .. } => return .Err("malformed HYD1 event JSON"),
+    }
+    if !(rk is .Object) {
+        return .Err("HYD1 event payload must be a JSON object")
+    }
+    let seen: Vec<str> = []
+    let ts_ms: u64 = 0
+    let has_ts = false
+    let kind = ""
+    let has_kind = false
+    let package_name = ""
+    let activity = ""
+    let summary = ""
+    let dropped: u64 = 0
+    loop {
+        let fo = c.next_field() catch {
+            std.json.Bad { .. } => return .Err("malformed HYD1 event JSON"),
+        }
+        let .Some(f) = fo else { break }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .Err("malformed HYD1 event key"),
+        }
+        if record_unique_inner_json_key(mut seen, key.clone(), 32) is .Err(msg) {
+            return .Err("HYD1 event rejected: $msg")
+        }
+        match key {
+            "ts_ms" => {
+                ts_ms = f.value.as_u64() catch {
+                    std.json.Bad { .. } => return .Err("HYD1 event ts_ms must be a non-negative integer"),
+                }
+                has_ts = true
+            }
+            "kind" => {
+                kind = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("HYD1 event kind must be a string"),
+                }
+                has_kind = true
+            }
+            "package" => {
+                package_name = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("HYD1 event package must be a string"),
+                }
+            }
+            "activity" => {
+                activity = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("HYD1 event activity must be a string"),
+                }
+            }
+            "summary" => {
+                summary = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("HYD1 event summary must be a string"),
+                }
+            }
+            "dropped" => {
+                dropped = f.value.as_u64() catch {
+                    std.json.Bad { .. } => return .Err("HYD1 event dropped must be a non-negative integer"),
+                }
+            }
+            _ => f.value.skip_value() catch {
+                std.json.Bad { .. } => return .Err("malformed HYD1 event JSON"),
+            }
+        }
+    }
+    if !c.at_end() {
+        return .Err("trailing data after HYD1 event JSON")
+    }
+    if !has_ts || !has_kind {
+        return .Err("HYD1 event missing required ts_ms or kind field")
+    }
+    if !hydraulics.client.is_valid_device_event_kind(kind) {
+        return .Err("invalid HYD1 event kind '$kind'")
+    }
+    .Ok(ParsedHyd1Event { ts_ms, kind, package_name, activity, summary, dropped })
+}
+
+/// Builds the `HYD1_RPC_STREAM_EVENTS` (21) JSON request body.
+pub fn build_rpc_stream_events_json(kinds: [str], max_queue: u32) -> str {
+    let eff_q = if max_queue == 0 { EVENTS_DEFAULT_MAX_QUEUE } else { max_queue }
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.key("kinds")
+    w.begin_array()
+    for k in kinds {
+        w.str(k)
+    }
+    w.end_array()
+    w.field_u64("max_queue", eff_q.to_u64())
+    w.end_object()
+    w.finish()
+}
+
+/// Formats one `MuxEventFrame.DeviceEvent` as a single readable text line.
+pub fn format_device_event_text(frame: hydraulics.client.MuxEventFrame) -> str {
+    match frame {
+        .DeviceEvent {
+            seq,
+            ts_ms,
+            serial,
+            peer,
+            kind,
+            package_name,
+            activity,
+            summary,
+            dropped,
+        } => {
+            let target = if peer.is_empty() { serial.clone() } else { "$peer:$serial" }
+            let out = "$ts_ms [$seq] $kind $target"
+            if !package_name.is_empty() {
+                out.push(" $package_name")
+            }
+            if !activity.is_empty() {
+                out.push("/$activity")
+            }
+            if !summary.is_empty() {
+                out.push(" $summary")
+            }
+            if dropped > 0 {
+                out.push(" (dropped=$dropped)")
+            }
+            out
+        }
+        .Subscribed { serial, peer, kinds, .. } => {
+            let target = if peer.is_empty() { serial.clone() } else { "$peer:$serial" }
+            "subscribed $target (${std.text.join(kinds, ",")})"
+        }
+        .Closed { serial, peer, reason } => {
+            let target = if peer.is_empty() { serial.clone() } else { "$peer:$serial" }
+            "closed $target ($reason)"
+        }
+        .Error { code, error, .. } => "error ($code): $error"
+    }
+}
+
+priv fn emit_device_event_frame(
+    frame: hydraulics.client.MuxEventFrame,
+    json_output: bool,
+) -> Result<(), str> needs { std.sys.Stdio } {
+    let line = if json_output {
+        hydraulics.client.encode_mux_event_line(frame)?
+    } else {
+        "${format_device_event_text(frame)}\n"
+    }
+    std.sys.Stdio.write_out(line) catch {
+        e => return .Err("stdout write failed: ${e}"),
+    }
+    .Ok(())
+}
+
+priv fn find_nl_pos(buf: [u8]) -> Option<u64> {
+    for i in 0..buf.len() {
+        if buf[i] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv enum EventsMuxAttempt {
+    FallbackDirect
+    Finished(u8)
+}
+
+/// Device `(serial, peer)` identity pair for `subscribe_events` validation (M7).
+@derive(Eq, Show)
+pub struct EventDeviceIdentity {
+    pub serial: str
+    pub peer: str
+}
+
+/// Validates `subscribed` ACK identity against requested `serial` and `peer` (M7).
+pub fn validate_subscribed_event_identity(
+    requested: EventDeviceIdentity,
+    subscribed_id: EventDeviceIdentity,
+) -> Result<(), str> {
+    if subscribed_id.serial.is_empty() {
+        return .Err("mux subscribed event had empty serial")
+    }
+    if !requested.serial.is_empty() && subscribed_id.serial != requested.serial {
+        return .Err("mux subscribed serial mismatch (expected '${requested.serial}', got '${subscribed_id.serial}')")
+    }
+    if subscribed_id.peer != requested.peer {
+        return .Err("mux subscribed peer mismatch (expected '${requested.peer}', got '${subscribed_id.peer}')")
+    }
+    .Ok(())
+}
+
+/// Validates subsequent `device_event` / `closed` identity against acknowledged `serial` and `peer` (M7).
+pub fn validate_stream_event_identity(
+    acked: EventDeviceIdentity,
+    actual: EventDeviceIdentity,
+) -> Result<(), str> {
+    if actual.serial != acked.serial || actual.peer != acked.peer {
+        return .Err("mux event identity mismatch (expected '${acked.peer}:${acked.serial}', got '${actual.peer}:${actual.serial}')")
+    }
+    .Ok(())
+}
+
+/// Decides `hydraulics events` loop deadline handling (N3):
+/// returns `0` to continue, `1` for clean exit 0 (after ACK), or `2` for non-zero timeout error (before ACK).
+pub fn events_deadline_exit_action(
+    subscribed: bool,
+    now_ns: u64,
+    deadline_opt: Option<u64>,
+    ack_dl_ns: u64,
+) -> u8 {
+    if deadline_opt is .Some(dl) {
+        if now_ns >= dl {
+            return if subscribed { 1 } else { 2 }
+        }
+    }
+    if !subscribed && now_ns >= ack_dl_ns {
+        return 2
+    }
+    0
+}
+
+priv fn try_run_events_via_mux(
+    options: hydraulics.core.Options,
+    canonical_kinds: [str],
+    deadline_opt: Option<u64>,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
+) -> EventsMuxAttempt needs {
+    std.sys.Env,
+    std.sys.Signals,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+} {
+    let override_opt: Option<str> = if options.mux_socket.is_empty() {
+        .None
+    } else {
+        .Some(options.mux_socket.clone())
+    }
+    let (sock_path, is_default_sock) = resolve_active_mux_socket_kind(override_opt)
+    match try hydraulics.media.native.ipc_probe_owned_socket(sock_path) {
+        .Err(.Unavailable) => return .FallbackDirect
+        .Err(e) => {
+            return .Finished(emit_rpc_error(
+                options.json_output,
+                "daemon_unavailable",
+                .PreDispatch,
+                "refusing insecure mux socket '$sock_path': ${e.message()}",
+            ))
+        }
+        .Ok(_) => ()
+    }
+    if (try hydraulics.media.native.ipc_verify_private_socket_0600(sock_path, is_default_sock)) is .Err(e) {
+        return .Finished(emit_rpc_error(
+            options.json_output,
+            "daemon_unavailable",
+            .PreDispatch,
+            "refusing insecure mux socket '$sock_path': ${e.message()}",
+        ))
+    }
+    let conn = hydraulics.media.native.PrivateUnixConn.connect(sock_path, 1_500) catch {
+        hydraulics.media.native.IpcConnectError.NotFound
+        | hydraulics.media.native.IpcConnectError.Refused => return .FallbackDirect
+        hydraulics.media.native.IpcConnectError.BadPeer => {
+            return .Finished(emit_rpc_error(
+                options.json_output,
+                "daemon_unavailable",
+                .PreDispatch,
+                "mux peer UID verification failed",
+            ))
+        }
+        hydraulics.media.native.IpcConnectError.TimedOut => {
+            return .Finished(emit_rpc_error(
+                options.json_output,
+                "timeout",
+                .PreDispatch,
+                "timed out connecting to mux socket '$sock_path'",
+            ))
+        }
+        e => {
+            return .Finished(emit_rpc_error(
+                options.json_output,
+                "daemon_unavailable",
+                .PreDispatch,
+                "failed connecting to mux socket '$sock_path': ${e.message()}",
+            ))
+        }
+    }
+    defer conn.close()
+    let adb_endpoint = if !options.direct_usb && options.peer.is_empty() {
+        format_adb_endpoint(resolve_adb_endpoint())
+    } else {
+        ""
+    }
+    let req_serial = match options.serial {
+        .Some(s) if !s.is_empty() => s.clone()
+        _ => if !options.select_usb && !options.select_tcpip {
+            std.sys.Env.var_non_empty("ANDROID_SERIAL").unwrap_or("")
+        } else {
+            ""
+        }
+    }
+    let req_kinds: Vec<str> = Vec.with_capacity(canonical_kinds.len())
+    for k in canonical_kinds {
+        req_kinds.push(k.clone())
+    }
+    let req_line = hydraulics.client.encode_mux_request(.SubscribeEvents {
+        serial: req_serial.clone()
+        peer: options.peer.clone()
+        adb_endpoint
+        select_usb: options.select_usb
+        select_tcpip: options.select_tcpip
+        direct_usb: options.direct_usb
+        kinds: req_kinds
+    })
+    if conn.send_all(req_line, 1_500) is .Err((err, _sent)) {
+        return .Finished(emit_rpc_error(
+            options.json_output,
+            if err is .Timeout { "timeout" } else { "io_error" },
+            .PostDispatch,
+            "failed sending subscribe_events request: ${err.message()}",
+        ))
+    }
+
+    let line_buf = std.bytes.Bytes.with_capacity(4_096)
+    let chunk: Vec<u8> = Vec.filled(8_192, 0)
+    let subscribed = false
+    let ack_serial = ""
+    let ack_peer = ""
+    let emitted: u64 = 0
+    let ack_dl = std.sys.Clock.now().saturating_add(EVENTS_HANDSHAKE_TIMEOUT_NS)
+    loop {
+        if poll_signal_opt(sig_watcher_opt) is .Some(sig) {
+            return .Finished((128 + sig.number()).to_u8())
+        }
+        let now_ns = std.sys.Clock.now()
+        match events_deadline_exit_action(subscribed, now_ns, deadline_opt, ack_dl) {
+            1 => return .Finished(0)
+            2 => {
+                return .Finished(emit_rpc_error(
+                    options.json_output,
+                    "timeout",
+                    .PostDispatch,
+                    "timed out waiting for subscribe_events acknowledgment",
+                ))
+            }
+            _ => ()
+        }
+        // Drain complete lines already buffered before reading again.
+        while find_nl_pos(line_buf.view_of()) is .Some(nl_idx) {
+            let line_len = nl_idx + 1
+            if line_len > hydraulics.client.MUX_EVENTS_MAX_LINE_BYTES {
+                return .Finished(emit_rpc_error(
+                    options.json_output,
+                    "io_error",
+                    .PostDispatch,
+                    "mux event line exceeded ${hydraulics.client.MUX_EVENTS_MAX_LINE_BYTES} bytes",
+                ))
+            }
+            let frame_res = hydraulics.client.decode_mux_event_line_bytes(line_buf.view_range(0, line_len))
+            line_buf.consume(line_len)
+            let frame = match frame_res {
+                .Ok(f) => f
+                .Err(msg) => {
+                    return .Finished(emit_rpc_error(options.json_output, "io_error", .PostDispatch, msg))
+                }
+            }
+            if !subscribed {
+                match frame {
+                    .Subscribed { serial: sub_serial, peer: sub_peer, .. } => {
+                        if validate_subscribed_event_identity(
+                            EventDeviceIdentity { serial: req_serial.clone(), peer: options.peer.clone() },
+                            EventDeviceIdentity { serial: sub_serial.clone(), peer: sub_peer.clone() },
+                        ) is .Err(msg) {
+                            return .Finished(emit_rpc_error(options.json_output, "io_error", .PostDispatch, msg))
+                        }
+                        ack_serial = sub_serial
+                        ack_peer = sub_peer
+                        subscribed = true
+                        continue
+                    }
+                    .Error { code, error, .. } => {
+                        let out_code = if code.is_empty() { "rpc_failed" } else { code }
+                        return .Finished(emit_rpc_error(options.json_output, out_code, .PostDispatch, error))
+                    }
+                    _ => {
+                        return .Finished(emit_rpc_error(
+                            options.json_output,
+                            "io_error",
+                            .PostDispatch,
+                            "expected subscribed acknowledgment as first mux event line",
+                        ))
+                    }
+                }
+            }
+            match frame {
+                .DeviceEvent { serial: ev_serial, peer: ev_peer, .. } => {
+                    if validate_stream_event_identity(
+                        EventDeviceIdentity { serial: ack_serial.clone(), peer: ack_peer.clone() },
+                        EventDeviceIdentity { serial: ev_serial.clone(), peer: ev_peer.clone() },
+                    ) is .Err(msg) {
+                        return .Finished(emit_rpc_error(options.json_output, "io_error", .PostDispatch, msg))
+                    }
+                    if emit_device_event_frame(frame, options.json_output) is .Err(msg) {
+                        return .Finished(emit_rpc_error(options.json_output, "io_error", .PostDispatch, msg))
+                    }
+                    emitted += 1
+                    if options.rpc_events_max_events > 0 && emitted >= options.rpc_events_max_events {
+                        return .Finished(0)
+                    }
+                }
+                .Closed { serial: cl_serial, peer: cl_peer, .. } => {
+                    if validate_stream_event_identity(
+                        EventDeviceIdentity { serial: ack_serial.clone(), peer: ack_peer.clone() },
+                        EventDeviceIdentity { serial: cl_serial.clone(), peer: cl_peer.clone() },
+                    ) is .Err(msg) {
+                        return .Finished(emit_rpc_error(options.json_output, "io_error", .PostDispatch, msg))
+                    }
+                    return .Finished(0)
+                }
+                .Error { code, error, .. } => {
+                    let out_code = if code.is_empty() { "rpc_failed" } else { code }
+                    return .Finished(emit_rpc_error(options.json_output, out_code, .PostDispatch, error))
+                }
+                .Subscribed { .. } => ()
+            }
+        }
+        if line_buf.len() > hydraulics.client.MUX_EVENTS_MAX_LINE_BYTES {
+            return .Finished(emit_rpc_error(
+                options.json_output,
+                "io_error",
+                .PostDispatch,
+                "mux event line exceeded ${hydraulics.client.MUX_EVENTS_MAX_LINE_BYTES} bytes",
+            ))
+        }
+        let eff_dl_opt: Option<u64> = match deadline_opt {
+            .Some(dl) => .Some(if !subscribed { std.num.min(dl, ack_dl) } else { dl })
+            .None => if !subscribed { .Some(ack_dl) } else { .None }
+        }
+        let slice_ms = match eff_dl_opt {
+            .Some(dl) => {
+                let rem_ns = remaining_ns(dl, std.sys.Clock.now())
+                std.num.min(EVENTS_POLL_SLICE_NS, rem_ns).saturating_add(999_999) / 1_000_000
+            }
+            .None => EVENTS_POLL_SLICE_MS.to_u64()
+        }
+        let wait_ms = std.num.max(1, slice_ms).to_u32()
+        let n = conn.recv_chunk(mut chunk.items.slice_mut(0, 8_192), wait_ms) catch {
+            hydraulics.media.native.IoSinkError.Timeout => continue
+            e => {
+                return .Finished(emit_rpc_error(
+                    options.json_output,
+                    "io_error",
+                    .PostDispatch,
+                    "mux event stream read failed: ${e.message()}",
+                ))
+            }
+        }
+        if n == 0 {
+            if !subscribed {
+                return .Finished(emit_rpc_error(
+                    options.json_output,
+                    "io_error",
+                    .PostDispatch,
+                    "mux closed event stream before acknowledgment",
+                ))
+            }
+            return .Finished(0)
+        }
+        line_buf.push_bytes(chunk[0..n])
+    }
+}
+
+priv fn open_direct_events_hyd1_conn(
+    endpoint: hydraulics.adb.Endpoint,
+    serial: str,
+    options: hydraulics.core.Options,
+    canonical_kinds: [str],
+    deadline_ns: u64,
+) -> Result<(std.os.Fd, std.bytes.Bytes), (str, RpcDispatch, str)> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+} {
+    let (jar_bytes, jar_sha256) = match resolve_daemon_jar_until(endpoint, serial, options, deadline_ns) {
+        .Ok(.Some(pair)) => pair
+        .Ok(.None) => {
+            return .Err((
+                "daemon_unavailable",
+                .PreDispatch,
+                "no compatible native hydraulics-server.jar found",
+            ))
+        }
+        .Err(msg) => {
+            return .Err((
+                if std.sys.Clock.now() >= deadline_ns { "timeout" } else { "daemon_unavailable" },
+                .PreDispatch,
+                msg,
+            ))
+        }
+    }
+    let cache_dir = resolve_daemon_cache_dir_from(resolve_sessions_dir())
+    let cache_peer = if options.direct_usb {
+        "direct-usb"
+    } else if !options.peer.is_empty() {
+        options.peer.clone()
+    } else {
+        ""
+    }
+    let cache_path = daemon_cache_file_path(cache_dir, serial, cache_peer)
+    let conn_fd_opt: Option<std.os.Fd> = .None
+    if read_daemon_cache_file(cache_path) is .Some(cached) {
+        if cached.jar_sha256 == jar_sha256
+            && cached.version == hydraulics.proto.HYD1_PROTO_VERSION.to_u32()
+        {
+            if move smart_open_localabstract_deadline(endpoint, serial, cached.socket, deadline_ns) is .Ok(fd) {
+                let empty_tlvs: Vec<hydraulics.proto.Hyd1TlvEntry> = []
+                if move hyd1_connect_session_typed(
+                    move fd,
+                    cached.token_hex,
+                    hydraulics.proto.HYD1_CAP_RPC_ONLY,
+                    move empty_tlvs,
+                    jar_sha256,
+                    true,
+                    deadline_ns,
+                ) is .Ok((cfd, _sh, _w)) {
+                    if move std.mem.replace(mut conn_fd_opt, .Some(move cfd)) is .Some(old_fd) {
+                        std.sys.Net.close_quiet(move old_fd)
+                    }
+                }
+            }
+        }
+    }
+    let fd = match move conn_fd_opt {
+        .Some(cfd) => move cfd
+        .None => {
+            let (state, warm_hit) = match ensure_daemon_running_until(
+                endpoint,
+                serial,
+                jar_bytes,
+                jar_sha256,
+                options.daemon_idle_ms,
+                deadline_ns,
+            ) {
+                .Ok(pair) => pair
+                .Err(msg) => {
+                    return .Err((
+                        if std.sys.Clock.now() >= deadline_ns { "timeout" } else { "daemon_unavailable" },
+                        .PreDispatch,
+                        msg,
+                    ))
+                }
+            }
+            let raw_fd = match smart_open_localabstract_deadline(endpoint, serial, state.socket, deadline_ns) {
+                .Ok(f) => move f
+                .Err(msg) => {
+                    return .Err((
+                        if std.sys.Clock.now() >= deadline_ns { "timeout" } else { "daemon_unavailable" },
+                        .PreDispatch,
+                        msg,
+                    ))
+                }
+            }
+            let empty_tlvs: Vec<hydraulics.proto.Hyd1TlvEntry> = []
+            match hyd1_connect_session_typed(
+                move raw_fd,
+                state.token_hex,
+                hydraulics.proto.HYD1_CAP_RPC_ONLY,
+                move empty_tlvs,
+                jar_sha256,
+                warm_hit,
+                deadline_ns,
+            ) {
+                .Ok((cfd, _sh, _w)) => {
+                    refresh_daemon_cache_quiet(cache_dir, cache_path, state)
+                    move cfd
+                }
+                .Err(err) => {
+                    return .Err((
+                        if std.sys.Clock.now() >= deadline_ns { "timeout" } else if err is .LocalConfig(_) { "invalid_config" } else { "daemon_unavailable" },
+                        .PreDispatch,
+                        err.message(),
+                    ))
+                }
+            }
+        }
+    }
+    let req_json = build_rpc_stream_events_json(canonical_kinds, EVENTS_DEFAULT_MAX_QUEUE)
+    let req_buf = std.bytes.Bytes.with_capacity(hydraulics.proto.HYD1_RPC_HEADER_LEN + req_json.len())
+    hydraulics.proto.encode_hyd1_rpc_header(
+        hydraulics.proto.Hyd1RpcHeader {
+            opcode: hydraulics.proto.HYD1_RPC_STREAM_EVENTS
+            status: 0
+        },
+        mut req_buf,
+    )
+    req_buf.push_str(req_json)
+    if hyd1_send_frame(
+        fd,
+        hydraulics.proto.HYD1_FRAME_RPC_REQ,
+        0,
+        hydraulics.proto.HYD1_STREAM_RPC_MIN_ID,
+        req_buf.view_of(),
+        deadline_ns,
+    ) is .Err(msg) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(("io_error", .PostDispatch, msg))
+    }
+    let rx_buf = std.bytes.Bytes.with_capacity(4_096)
+    let hdr = hydraulics.proto.Hyd1FrameHeader { frame_type: 0, flags: 0, stream_id: 0, payload_len: 0 }
+    let pay = std.bytes.Bytes.with_capacity(1_024)
+    if hyd1_recv_frame(fd, mut rx_buf, mut hdr, mut pay, deadline_ns) is .Err(msg) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(("io_error", .PostDispatch, msg))
+    }
+    if hdr.frame_type == hydraulics.proto.HYD1_FRAME_ERROR {
+        if hdr.stream_id != 0 && hdr.stream_id != hydraulics.proto.HYD1_STREAM_RPC_MIN_ID {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(("io_error", .PostDispatch, "unexpected HYD1 ERROR stream_id ${hdr.stream_id}"))
+        }
+        let err_msg = match try hydraulics.proto.decode_hyd1_error(pay.view_of()) {
+            .Ok(ef) => "daemon error (${ef.code}): ${ef.message}"
+            .Err(e) => "malformed HYD1 ERROR frame: ${e}"
+        }
+        std.sys.Net.close_quiet(move fd)
+        return .Err(("rpc_failed", .PostDispatch, err_msg))
+    }
+    if hdr.frame_type != hydraulics.proto.HYD1_FRAME_RPC_RESP {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(("io_error", .PostDispatch, "expected HYD1 RPC_RESP for stream_events"))
+    }
+    if hdr.stream_id != hydraulics.proto.HYD1_STREAM_RPC_MIN_ID {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(("io_error", .PostDispatch, "unexpected HYD1 RPC_RESP stream_id ${hdr.stream_id}"))
+    }
+    let rh = hydraulics.proto.decode_hyd1_rpc_header(pay.view_of()) catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(("io_error", .PostDispatch, "malformed HYD1 RPC_RESP header: ${e}"))
+        }
+    }
+    if rh.opcode != hydraulics.proto.HYD1_RPC_STREAM_EVENTS {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(("io_error", .PostDispatch, "unexpected RPC_RESP opcode ${rh.opcode}"))
+    }
+    if rh.status != 0 {
+        let body_msg = if pay.len() > hydraulics.proto.HYD1_RPC_HEADER_LEN {
+            std.text.from_utf8_lossy(pay.view_range(hydraulics.proto.HYD1_RPC_HEADER_LEN, pay.len())).trim()
+        } else {
+            "stream_events rejected (status=${rh.status})"
+        }
+        std.sys.Net.close_quiet(move fd)
+        return .Err((hyd1_err_code_to_json_code(rh.status.to_u32()), .PostDispatch, body_msg))
+    }
+    .Ok((move fd, rx_buf))
+}
+
+priv fn stream_events_direct_on_endpoint(
+    endpoint: hydraulics.adb.Endpoint,
+    serial: str,
+    options: hydraulics.core.Options,
+    canonical_kinds: [str],
+    deadline_opt: Option<u64>,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
+) -> u8 needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+} {
+    let now0 = std.sys.Clock.now()
+    let open_dl = match deadline_opt {
+        .Some(dl) => std.num.min(dl, now0.saturating_add(EVENTS_HANDSHAKE_TIMEOUT_NS))
+        .None => now0.saturating_add(EVENTS_HANDSHAKE_TIMEOUT_NS)
+    }
+    let (fd, rx_buf) = match move open_direct_events_hyd1_conn(endpoint, serial, options, canonical_kinds, open_dl) {
+        .Ok((open_fd, open_rx)) => (move open_fd, open_rx)
+        .Err((code, dispatch, msg)) => return emit_rpc_error(options.json_output, code, dispatch, msg),
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        return emit_rpc_error(options.json_output, "io_error", .PostDispatch, "events set_nonblocking failed: ${e}")
+    }
+    let poller = std.sys.Poll.open() catch {
+        e => return emit_rpc_error(options.json_output, "io_error", .PostDispatch, "events poll open failed: ${e}"),
+    }
+    let registered = false
+    defer {
+        if registered {
+            deregister_quiet(mut poller, fd)
+        }
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    if (try std.sys.Poll.register_fd(
+        mut poller,
+        fd.borrow(),
+        std.sys.Token { raw: TOK_EVENTS_DIRECT_FD },
+        std.sys.Interest.of(.Readable),
+    )) is .Err(e) {
+        return emit_rpc_error(options.json_output, "io_error", .PostDispatch, "events poll register failed: ${e}")
+    }
+    registered = true
+    let poll_events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let hdr = hydraulics.proto.Hyd1FrameHeader { frame_type: 0, flags: 0, stream_id: 0, payload_len: 0 }
+    let pay = std.bytes.Bytes.with_capacity(1_024)
+    let next_seq: u64 = 1
+    let emitted: u64 = 0
+    let peer = options.peer.clone()
+    let max_rx_buf = hydraulics.proto.HYD1_FRAME_HEADER_LEN + hydraulics.proto.HYD1_MAX_CTRL_LEN.to_u64()
+    loop {
+        if poll_signal_opt(sig_watcher_opt) is .Some(sig) {
+            return (128 + sig.number()).to_u8()
+        }
+        if deadline_opt is .Some(dl) {
+            if std.sys.Clock.now() >= dl {
+                return 0
+            }
+        }
+        loop {
+            match hyd1_try_pop_frame(mut rx_buf, mut hdr, mut pay) {
+                .Ok(false) => break
+                .Err(msg) => return emit_rpc_error(options.json_output, "io_error", .PostDispatch, msg),
+                .Ok(true) => {
+                    if hdr.frame_type == hydraulics.proto.HYD1_FRAME_EVENT {
+                        if hdr.stream_id != hydraulics.proto.HYD1_STREAM_RPC_MIN_ID {
+                            return emit_rpc_error(options.json_output, "io_error", .PostDispatch, "unexpected HYD1 EVENT stream_id ${hdr.stream_id}")
+                        }
+                        let ev = match parse_hyd1_event_json(pay.view_of()) {
+                            .Ok(e) => e
+                            .Err(msg) => return emit_rpc_error(options.json_output, "io_error", .PostDispatch, msg),
+                        }
+                        let frame = hydraulics.client.MuxEventFrame.DeviceEvent {
+                            seq: next_seq
+                            ts_ms: ev.ts_ms
+                            serial: serial.clone()
+                            peer: peer.clone()
+                            kind: ev.kind
+                            package_name: ev.package_name
+                            activity: ev.activity
+                            summary: ev.summary
+                            dropped: ev.dropped
+                        }
+                        next_seq = next_seq.saturating_add(1)
+                        if emit_device_event_frame(frame, options.json_output) is .Err(msg) {
+                            return emit_rpc_error(options.json_output, "io_error", .PostDispatch, msg)
+                        }
+                        emitted += 1
+                        if options.rpc_events_max_events > 0 && emitted >= options.rpc_events_max_events {
+                            return 0
+                        }
+                    } else if hdr.frame_type == hydraulics.proto.HYD1_FRAME_ERROR {
+                        let msg = match try hydraulics.proto.decode_hyd1_error(pay.view_of()) {
+                            .Ok(ef) => "daemon error (${ef.code}): ${ef.message}"
+                            .Err(e) => "malformed HYD1 ERROR frame: ${e}"
+                        }
+                        return emit_rpc_error(options.json_output, "rpc_failed", .PostDispatch, msg)
+                    }
+                }
+            }
+        }
+        if rx_buf.len() > max_rx_buf {
+            return emit_rpc_error(options.json_output, "io_error", .PostDispatch, "HYD1 event buffer exceeded limit")
+        }
+        let step: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut rx_buf, 65_536)?)
+        } catch {
+            e => .Err(e),
+        }
+        match step {
+            .Ok(0) => return 0
+            .Ok(_) => continue
+            .Err(err) => {
+                if !is_hyd1_retryable_io(err) {
+                    return emit_rpc_error(options.json_output, "io_error", .PostDispatch, "events stream read failed: ${err}")
+                }
+                let slice_ns = match deadline_opt {
+                    .Some(dl) => std.num.min(EVENTS_POLL_SLICE_NS, remaining_ns(dl, std.sys.Clock.now()))
+                    .None => EVENTS_POLL_SLICE_NS
+                }
+                poll_events.clear()
+                let _ = std.sys.Poll.wait(mut poller, mut poll_events, .Some(slice_ns)) catch {
+                    e => {
+                        if e.kind is .Other { code } && code == std.os.EINTR {
+                            continue
+                        }
+                        return emit_rpc_error(options.json_output, "io_error", .PostDispatch, "events poll wait failed: ${e}")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Implements `hydraulics events [--kinds ...] [--max-events N] [--timeout-ms N] [--direct-usb] [--no-mux] [--mux-socket PATH] [--json]`.
+pub fn run_rpc_events(
+    options: hydraulics.core.Options,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
+) -> u8 needs {
+    std.tasks.Tasks,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+    hydraulics.media.native.UsbSys,
+} {
+    if options.direct_usb && !options.peer.is_empty() {
+        return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, "--peer cannot be combined with --direct-usb", 2)
+    }
+    if options.direct_usb && options.select_tcpip {
+        return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, "--direct-usb cannot be combined with --select-tcpip", 2)
+    }
+    let canonical_kinds = match hydraulics.client.canonical_subscribe_event_kinds(options.rpc_events_kinds.view_of()) {
+        .Ok(ks) => ks
+        .Err(msg) => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, msg, 2),
+    }
+    let deadline_opt: Option<u64> = if options.rpc_events_timeout_ms > 0 {
+        .Some(std.sys.Clock.now().saturating_add(options.rpc_events_timeout_ms.saturating_mul(1_000_000)))
+    } else {
+        .None
+    }
+    if should_try_mux(options) {
+        if try_run_events_via_mux(options, canonical_kinds.view_of(), deadline_opt, sig_watcher_opt) is .Finished(rc) {
+            return rc
+        }
+    }
+    let direct_opts = options.clone()
+    if direct_opts.direct_usb {
+        match DirectUsbBridge.try_start(direct_opts) {
+            .Fallback(reason) => {
+                return emit_rpc_error(options.json_output, "daemon_unavailable", .PreDispatch, "direct-usb unavailable: $reason")
+            }
+            .Active(bridge) => {
+                let ep = bridge.endpoint()
+                let actual_serial = bridge.info().serial.clone()
+                let stop_h = bridge.stop_handle()
+                let bridge_ch: std.sync.Channel<DirectUsbBridge> = std.sync.Channel.new(1)
+                defer std.sync.Channel.close_drain(move bridge_ch, { move b => b.close() })
+                if bridge_ch.try_send(move bridge) is .Err(err) {
+                    match move err {
+                        .Full { item: b } | .Closed { item: b } => b.close()
+                    }
+                    stop_h.signal_and_release()
+                    return emit_rpc_error(options.json_output, "daemon_unavailable", .PreDispatch, "direct-usb bridge handoff failed")
+                }
+                return scope {
+                    let usb_task = fork {
+                        match try bridge_ch.recv() {
+                            .Ok(b) => b.run()
+                            .Err(_) => {
+                                let ok: Result<(), str> = .Ok(())
+                                ok
+                            }
+                        }
+                    }
+                    defer {
+                        stop_h.signal_and_release()
+                        let joined = std.tasks.Task.join_ok(move usb_task)
+                        if joined is .Err(msg) {
+                            std.sys.Stdio.eprintln("[hydraulics] warn: Direct USB bridge exited with error: $msg")
+                        }
+                    }
+                    stream_events_direct_on_endpoint(ep, actual_serial, direct_opts, canonical_kinds.view_of(), deadline_opt, sig_watcher_opt)
+                }
+            }
+        }
+    }
+    let tunnel_opt: Option<hydraulics.adb.SshPeerTunnel> = if !direct_opts.peer.is_empty() && direct_opts.peer_adb_port == 0 {
+        let cancelled_by: Option<std.sys.Signal> = .None
+        match hydraulics.adb.SshPeerTunnel.open_with_signals(direct_opts.peer, sig_watcher_opt, mut cancelled_by) {
+            .Ok(t) => {
+                direct_opts.peer_adb_port = t.port
+                .Some(move t)
+            }
+            .Err(msg) => return emit_rpc_error(options.json_output, "daemon_unavailable", .PreDispatch, msg),
+        }
+    } else {
+        .None
+    }
+    defer close_mux_fallback_tunnel(move tunnel_opt)
+    let endpoint = resolve_adb_endpoint_for(direct_opts)
+    let serial = match select_device_serial(endpoint, direct_opts) {
+        .Ok(s) => s
+        .Err(msg) => return emit_rpc_error(options.json_output, "daemon_unavailable", .PreDispatch, msg),
+    }
+    stream_events_direct_on_endpoint(endpoint, serial, direct_opts, canonical_kinds.view_of(), deadline_opt, sig_watcher_opt)
 }

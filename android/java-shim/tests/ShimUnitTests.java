@@ -31,6 +31,7 @@ public final class ShimUnitTests {
         testWave2ReviewExecutionRegressions();
         testWave3ObservabilityRpcs();
         testWarmEncoderAndCodecRegistry();
+        testPhase4PrewarmSnapPoolAndEventStream();
         System.out.println("ShimUnitTests: " + passed + " checks passed");
     }
 
@@ -3040,6 +3041,874 @@ public final class ShimUnitTests {
                 "late AudioRecord registration rejected after audioStopped");
         assertEquals(1, lateReleaseCount.get(), "late AudioRecord immediately stopped/released once");
         assertFalse(guard.shouldContinue(false), "shouldContinue stays false after warm disconnect");
+    }
+
+    // ---------- Phase 4 tests ----------
+
+    private static void testPhase4PrewarmSnapPoolAndEventStream() {
+        // Locked HYD1 Phase 4 constants
+        assertEquals(0x22, ShimLogic.HYD1_FRAME_EVENT, "HYD1_FRAME_EVENT == 0x22");
+        assertEquals(21, ShimLogic.HYD1_RPC_STREAM_EVENTS, "HYD1_RPC_STREAM_EVENTS == 21");
+
+        testUiAutoPrewarmCoordinator();
+        testSnapPoolPolicyAndRowPack();
+        testEventStreamHelpers();
+    }
+
+    private static void testUiAutoPrewarmCoordinator() {
+        try {
+            // 1. Concurrent foreground join of in-flight pre-warm invokes connect exactly once,
+            //    and idle disconnect is suppressed while activeUsers > 0.
+            Object lock = new Object();
+            ShimLogic.UiAutoCoordinator<String> coord =
+                    new ShimLogic.UiAutoCoordinator<>(lock, 2, 100L);
+            assertTrue(coord.beginPrewarmStart(), "first prewarm start allowed");
+            assertFalse(coord.beginPrewarmStart(), "second prewarm start is idempotent no-op");
+
+            java.util.concurrent.atomic.AtomicInteger connectCalls =
+                    new java.util.concurrent.atomic.AtomicInteger();
+            java.util.concurrent.atomic.AtomicInteger disconnectCalls =
+                    new java.util.concurrent.atomic.AtomicInteger();
+            java.util.concurrent.atomic.AtomicInteger idleSchedules =
+                    new java.util.concurrent.atomic.AtomicInteger();
+            java.util.concurrent.CountDownLatch connectEntered =
+                    new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.CountDownLatch releaseConnect =
+                    new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.atomic.AtomicBoolean prewarmOk =
+                    new java.util.concurrent.atomic.AtomicBoolean();
+
+            Thread prewarm = new Thread(() -> prewarmOk.set(coord.runPrewarm(() -> {
+                connectCalls.incrementAndGet();
+                connectEntered.countDown();
+                releaseConnect.await();
+                return "uia-1";
+            }, s -> disconnectCalls.incrementAndGet(), idleSchedules::incrementAndGet)), "test-prewarm");
+            prewarm.start();
+            assertTrue(connectEntered.await(1, java.util.concurrent.TimeUnit.SECONDS), "prewarm entered connect");
+
+            java.util.concurrent.atomic.AtomicReference<ShimLogic.UiAutoCoordinator.Lease<String>> fg1 =
+                    new java.util.concurrent.atomic.AtomicReference<>();
+            java.util.concurrent.atomic.AtomicReference<ShimLogic.UiAutoCoordinator.Lease<String>> fg2 =
+                    new java.util.concurrent.atomic.AtomicReference<>();
+            java.util.concurrent.CountDownLatch fgDone = new java.util.concurrent.CountDownLatch(2);
+            Runnable fgTask1 = () -> {
+                fg1.set(coord.acquire(() -> {
+                    connectCalls.incrementAndGet();
+                    return "uia-unexpected";
+                }, s -> disconnectCalls.incrementAndGet(), null));
+                fgDone.countDown();
+            };
+            Runnable fgTask2 = () -> {
+                fg2.set(coord.acquire(() -> {
+                    connectCalls.incrementAndGet();
+                    return "uia-unexpected";
+                }, s -> disconnectCalls.incrementAndGet(), null));
+                fgDone.countDown();
+            };
+            Thread t1 = new Thread(fgTask1, "test-fg-1");
+            Thread t2 = new Thread(fgTask2, "test-fg-2");
+            t1.start();
+            t2.start();
+            assertFalse(fgDone.await(40, java.util.concurrent.TimeUnit.MILLISECONDS),
+                    "foreground callers wait for in-flight prewarm");
+            assertEquals(1, connectCalls.get(), "only one connect in flight");
+
+            releaseConnect.countDown();
+            assertTrue(fgDone.await(1, java.util.concurrent.TimeUnit.SECONDS), "foreground callers unblocked");
+            prewarm.join(1_000L);
+            t1.join(1_000L);
+            t2.join(1_000L);
+            assertTrue(prewarmOk.get(), "prewarm succeeded");
+            assertEquals(1, connectCalls.get(), "single connect shared across prewarm + 2 foreground callers");
+            assertEquals("uia-1", fg1.get().instance, "fg1 joined prewarmed instance");
+            assertEquals("uia-1", fg2.get().instance, "fg2 joined prewarmed instance");
+            // M2(b): connected does NOT mean treeReady; joiners before warm-up completes MUST see fresh=true.
+            assertTrue(fg1.get().fresh, "fg1 sees fresh=true before treeReady");
+            assertTrue(fg2.get().fresh, "fg2 sees fresh=true before treeReady");
+            assertEquals(2, coord.activeUsersLocked(), "two active users");
+
+            // Once initial tree warm-up completes, subsequent callers see fresh=false.
+            coord.markTreeReady("uia-1");
+            ShimLogic.UiAutoCoordinator.Lease<String> fgReady = coord.acquire(() -> {
+                connectCalls.incrementAndGet();
+                return "uia-unexpected";
+            }, s -> disconnectCalls.incrementAndGet(), null);
+            assertFalse(fgReady.fresh, "caller after markTreeReady sees fresh=false");
+            coord.release(idleSchedules::incrementAndGet);
+
+            synchronized (lock) {
+                assertFalse(coord.runIdleDisconnectLocked(s -> disconnectCalls.incrementAndGet()),
+                        "idle disconnect suppressed with 2 active users");
+            }
+            coord.release(idleSchedules::incrementAndGet);
+            synchronized (lock) {
+                assertEquals(1, coord.activeUsersLocked(), "one active user remaining");
+                assertFalse(coord.runIdleDisconnectLocked(s -> disconnectCalls.incrementAndGet()),
+                        "idle disconnect suppressed with 1 active user");
+            }
+            assertEquals(0, disconnectCalls.get(), "no premature disconnect");
+            coord.release(idleSchedules::incrementAndGet);
+            assertTrue(idleSchedules.get() >= 1, "idle disconnect scheduled when active users reach 0");
+            synchronized (lock) {
+                assertTrue(coord.runIdleDisconnectLocked(s -> disconnectCalls.incrementAndGet()),
+                        "idle disconnect runs when active users == 0");
+            }
+            assertEquals(1, disconnectCalls.get(), "disconnected once");
+
+            // 2. Bounded retry on transient failure (fails attempt 1, succeeds attempt 2).
+            ShimLogic.UiAutoCoordinator<String> retryCoord =
+                    new ShimLogic.UiAutoCoordinator<>(new Object(), 2, 10L);
+            java.util.concurrent.atomic.AtomicInteger retryAttempts =
+                    new java.util.concurrent.atomic.AtomicInteger();
+            assertTrue(retryCoord.runPrewarm(() -> {
+                if (retryAttempts.incrementAndGet() == 1) {
+                    throw new IllegalStateException("transient failure");
+                }
+                return "uia-retry-ok";
+            }, null, null), "prewarm succeeds on second attempt");
+            assertEquals(2, retryAttempts.get(), "bounded retry invoked connect twice");
+
+            // 3. Persistent failure stops after maxAttempts (2).
+            ShimLogic.UiAutoCoordinator<String> failCoord =
+                    new ShimLogic.UiAutoCoordinator<>(new Object(), 2, 5L);
+            java.util.concurrent.atomic.AtomicInteger failAttempts =
+                    new java.util.concurrent.atomic.AtomicInteger();
+            assertFalse(failCoord.runPrewarm(() -> {
+                failAttempts.incrementAndGet();
+                throw new IllegalStateException("persistent failure");
+            }, null, null), "prewarm returns false after max attempts");
+            assertEquals(2, failAttempts.get(), "stopped at max attempts");
+
+            // 4. Immediate cancellation during backoff wait on shutdown.
+            Object shutdownLock = new Object();
+            ShimLogic.UiAutoCoordinator<String> cancelCoord =
+                    new ShimLogic.UiAutoCoordinator<>(shutdownLock, 2, 5_000L);
+            java.util.concurrent.CountDownLatch firstFailed = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.atomic.AtomicBoolean cancelResult =
+                    new java.util.concurrent.atomic.AtomicBoolean(true);
+            java.util.concurrent.atomic.AtomicInteger cancelAttempts =
+                    new java.util.concurrent.atomic.AtomicInteger();
+            Thread cancelThread = new Thread(() -> cancelResult.set(cancelCoord.runPrewarm(() -> {
+                cancelAttempts.incrementAndGet();
+                firstFailed.countDown();
+                throw new IllegalStateException("transient");
+            }, null, null)), "test-cancel-prewarm");
+            long t0 = System.nanoTime();
+            cancelThread.start();
+            assertTrue(firstFailed.await(1, java.util.concurrent.TimeUnit.SECONDS), "first attempt ran");
+            Thread.sleep(20L);
+            synchronized (shutdownLock) {
+                cancelCoord.signalShutdownLocked();
+            }
+            cancelThread.join(500L);
+            long cancelElapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+            assertFalse(cancelThread.isAlive(), "prewarm cancelled promptly on shutdown");
+            assertFalse(cancelResult.get(), "cancelled prewarm returned false");
+            assertEquals(1, cancelAttempts.get(), "did not retry after shutdown");
+            assertTrue(cancelElapsedMs < 1_000L, "backoff wait aborted immediately");
+
+            // 5. Late connect completing after shutdown disconnects immediately and never installs.
+            Object lateLock = new Object();
+            ShimLogic.UiAutoCoordinator<String> lateCoord =
+                    new ShimLogic.UiAutoCoordinator<>(lateLock, 1, 0L);
+            java.util.concurrent.CountDownLatch lateEntered = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.CountDownLatch lateRelease = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.atomic.AtomicInteger lateDisconnected =
+                    new java.util.concurrent.atomic.AtomicInteger();
+            Thread lateThread = new Thread(() -> lateCoord.runPrewarm(() -> {
+                lateEntered.countDown();
+                lateRelease.await();
+                return "uia-late";
+            }, s -> lateDisconnected.incrementAndGet(), null), "test-late-prewarm");
+            lateThread.start();
+            assertTrue(lateEntered.await(1, java.util.concurrent.TimeUnit.SECONDS), "late connect entered");
+            synchronized (lateLock) {
+                lateCoord.signalShutdownLocked();
+            }
+            lateRelease.countDown();
+            lateThread.join(1_000L);
+            assertEquals(1, lateDisconnected.get(), "late instance disconnected immediately");
+            synchronized (lateLock) {
+                assertNull(lateCoord.getLocked(), "late instance never installed");
+            }
+
+            // 6. M2(a): interrupt-insensitive 650ms getWindows() outside uiAutoLock still lets
+            //    close() return well under 500ms, and late completion discards without setting treeReady.
+            Object slowLock = new Object();
+            ShimLogic.UiAutoCoordinator<String> slowCoord =
+                    new ShimLogic.UiAutoCoordinator<>(slowLock, 1, 0L);
+            java.util.concurrent.CountDownLatch getWindowsEntered =
+                    new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.CountDownLatch lateWorkerDone =
+                    new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.atomic.AtomicBoolean slowClosed =
+                    new java.util.concurrent.atomic.AtomicBoolean();
+            java.util.concurrent.atomic.AtomicBoolean slowTreeReady =
+                    new java.util.concurrent.atomic.AtomicBoolean();
+            java.util.concurrent.atomic.AtomicInteger slowDisconnects =
+                    new java.util.concurrent.atomic.AtomicInteger();
+            Thread slowPrewarm = new Thread(() -> {
+                try {
+                    boolean ok = slowCoord.runPrewarm(() -> "uia-slow",
+                            s -> slowDisconnects.incrementAndGet(), null);
+                    if (!ok) {
+                        return;
+                    }
+                    String cur;
+                    synchronized (slowLock) {
+                        if (slowClosed.get()) {
+                            return;
+                        }
+                        cur = slowCoord.getLocked();
+                    }
+                    if (cur != null) {
+                        getWindowsEntered.countDown();
+                        // Swallow InterruptedException to mimic an uninterruptible Binder query.
+                        long finishNs = System.nanoTime() + 650_000_000L;
+                        while (true) {
+                            long remNs = finishNs - System.nanoTime();
+                            if (remNs <= 0L) {
+                                break;
+                            }
+                            try {
+                                Thread.sleep(Math.max(1L, (remNs + 999_999L) / 1_000_000L));
+                            } catch (InterruptedException ignored) {
+                                // Intentionally ignore interrupt until 650ms elapses.
+                            }
+                        }
+                        if (!slowClosed.get() && !Thread.currentThread().isInterrupted()) {
+                            slowCoord.markTreeReady(cur);
+                            slowTreeReady.set(true);
+                        }
+                    }
+                } finally {
+                    lateWorkerDone.countDown();
+                }
+            }, "test-slow-prewarm");
+            slowPrewarm.setDaemon(true);
+            slowPrewarm.start();
+            assertTrue(getWindowsEntered.await(1, java.util.concurrent.TimeUnit.SECONDS),
+                    "prewarm entered interrupt-insensitive slow getWindows()");
+            // Confirm foreground joiner sees fresh=true while getWindows() has not finished.
+            ShimLogic.UiAutoCoordinator.Lease<String> duringWarm = slowCoord.acquire(
+                    () -> "uia-unexpected", null, null);
+            assertTrue(duringWarm.fresh, "foreground joiner during unready prewarm sees fresh=true");
+            slowCoord.release(null);
+            long sdStartNs = System.nanoTime();
+            slowClosed.set(true);
+            String toDisconnect;
+            synchronized (slowLock) {
+                slowCoord.signalShutdownLocked();
+                toDisconnect = slowCoord.clearLocked();
+            }
+            if (toDisconnect != null) {
+                slowDisconnects.incrementAndGet();
+            }
+            slowPrewarm.interrupt();
+            slowPrewarm.join(ShimLogic.UI_AUTO_PREWARM_JOIN_MS);
+            long sdElapsedMs = (System.nanoTime() - sdStartNs) / 1_000_000L;
+            assertTrue(sdElapsedMs < 300L,
+                    "M2(a): close() returned well under 500ms despite uninterruptible 650ms call (actual="
+                            + sdElapsedMs + "ms)");
+            assertTrue(lateWorkerDone.await(1_500L, java.util.concurrent.TimeUnit.MILLISECONDS),
+                    "late uninterruptible worker eventually exited");
+            assertFalse(slowTreeReady.get(), "treeReady not set after late completion");
+            assertEquals(1, slowDisconnects.get(), "UiAutomation disconnected once outside lock");
+            synchronized (slowLock) {
+                assertNull(slowCoord.getLocked(), "cleared UiAutomation not reinstalled");
+                assertFalse(slowCoord.isTreeReadyLocked(), "isTreeReadyLocked remains false");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("Interrupted in testUiAutoPrewarmCoordinator", e);
+        }
+    }
+
+    private static void testSnapPoolPolicyAndRowPack() {
+        assertTrue(ShimLogic.SnapPoolPolicy.isPoolEligible(false, true, 1080, 2400, 1080, 2400),
+                "pool eligible for uncropped screen-on shot");
+        assertFalse(ShimLogic.SnapPoolPolicy.isPoolEligible(true, true, 1080, 2400, 500, 500),
+                "pool ineligible when cropped");
+        assertFalse(ShimLogic.SnapPoolPolicy.isPoolEligible(false, false, 1080, 2400, 1080, 2400),
+                "pool ineligible when screen off");
+        assertFalse(ShimLogic.SnapPoolPolicy.isPoolEligible(false, true, 0, 2400, 1080, 2400),
+                "pool ineligible with zero displayW");
+        assertFalse(ShimLogic.SnapPoolPolicy.isPoolEligible(false, true, 1080, 2400, 0, 2400),
+                "pool ineligible with zero targetW");
+
+        ShimLogic.SnapPoolSpec base = new ShimLogic.SnapPoolSpec(0, 1080, 2400, 0, 1080, 2400);
+        assertFalse(ShimLogic.SnapPoolPolicy.shouldInvalidate(base,
+                new ShimLogic.SnapPoolSpec(0, 1080, 2400, 0, 1080, 2400), false, true),
+                "matching spec stays valid");
+        assertTrue(ShimLogic.SnapPoolPolicy.shouldInvalidate(base,
+                new ShimLogic.SnapPoolSpec(0, 1080, 2400, 1, 1080, 2400), false, true),
+                "rotation change invalidates");
+        assertTrue(ShimLogic.SnapPoolPolicy.shouldInvalidate(base,
+                new ShimLogic.SnapPoolSpec(0, 2400, 1080, 0, 2400, 1080), false, true),
+                "size change invalidates");
+        assertTrue(ShimLogic.SnapPoolPolicy.shouldInvalidate(base,
+                new ShimLogic.SnapPoolSpec(0, 1080, 2400, 0, 540, 1200), false, true),
+                "target size change invalidates");
+        assertTrue(ShimLogic.SnapPoolPolicy.shouldInvalidate(base,
+                new ShimLogic.SnapPoolSpec(2, 1080, 2400, 0, 1080, 2400), false, true),
+                "displayId change invalidates");
+        assertTrue(ShimLogic.SnapPoolPolicy.shouldInvalidate(base, base, true, true),
+                "listener invalidation invalidates");
+        assertTrue(ShimLogic.SnapPoolPolicy.shouldInvalidate(base, base, false, false),
+                "screen off invalidates");
+        assertFalse(ShimLogic.SnapPoolPolicy.shouldInvalidate(null, base, true, false),
+                "null active never invalidates");
+
+        assertFalse(ShimLogic.SnapPoolPolicy.isIdleExpired(10_999L, 1_000L, ShimLogic.SNAP_POOL_IDLE_TTL_MS),
+                "not expired at 9999ms");
+        assertTrue(ShimLogic.SnapPoolPolicy.isIdleExpired(11_000L, 1_000L, ShimLogic.SNAP_POOL_IDLE_TTL_MS),
+                "expired at 10000ms");
+        assertTrue(ShimLogic.SnapPoolPolicy.isIdleExpired(20_000L, 1_000L, ShimLogic.SNAP_POOL_IDLE_TTL_MS),
+                "expired after 10000ms");
+
+        assertTrue(ShimLogic.SnapPoolPolicy.needsMutationWait(0L, 0L, 0L), "cold frame needs wait");
+        assertFalse(ShimLogic.SnapPoolPolicy.needsMutationWait(1L, 100L, 0L), "no mutation yet -> fresh");
+        assertTrue(ShimLogic.SnapPoolPolicy.needsMutationWait(5L, 100L, 101L), "mutation after frame -> wait");
+        assertFalse(ShimLogic.SnapPoolPolicy.needsMutationWait(5L, 101L, 101L), "frame at mutation time -> fresh");
+        assertFalse(ShimLogic.SnapPoolPolicy.needsMutationWait(5L, 120L, 101L), "frame after mutation -> fresh");
+
+        // Tight pack (pixelStride=4, rowStride=w*4)
+        byte[] tightIn = new byte[]{
+            1, 2, 3, (byte) 255,   4, 5, 6, (byte) 255,
+            7, 8, 9, (byte) 200,  10, 11, 12, (byte) 128,
+        };
+        byte[] tightOut = new byte[16];
+        ShimLogic.SnapPoolPolicy.packRgbaRows(
+                java.nio.ByteBuffer.wrap(tightIn), 2, 2, 2, 2, 4, 8, tightOut);
+        assertTrue(java.util.Arrays.equals(tightIn, tightOut), "tight row pack exact match");
+
+        // Padded row stride compaction (pixelStride=4, rowStride=w*4+8)
+        byte[] paddedIn = new byte[]{
+            11, 12, 13, 14,  21, 22, 23, 24,  (byte) 0xAA, (byte) 0xBB, (byte) 0xCC, (byte) 0xDD, (byte) 0xEE, (byte) 0xFF, 0x01, 0x02,
+            31, 32, 33, 34,  41, 42, 43, 44,  (byte) 0x99, (byte) 0x88, (byte) 0x77, (byte) 0x66, (byte) 0x55, (byte) 0x44, 0x03, 0x04,
+        };
+        byte[] paddedOut = new byte[16];
+        ShimLogic.SnapPoolPolicy.packRgbaRows(
+                java.nio.ByteBuffer.wrap(paddedIn), 2, 2, 2, 2, 4, 16, paddedOut);
+        byte[] expectedPadded = new byte[]{
+            11, 12, 13, 14,  21, 22, 23, 24,
+            31, 32, 33, 34,  41, 42, 43, 44,
+        };
+        assertTrue(java.util.Arrays.equals(expectedPadded, paddedOut), "padded stride compaction drops trailing padding");
+
+        // Sub-region with pixelStride=4
+        byte[] subOut = new byte[8];
+        ShimLogic.SnapPoolPolicy.packRgbaRows(
+                java.nio.ByteBuffer.wrap(paddedIn), 2, 2, 1, 2, 4, 16, subOut);
+        byte[] expectedSub = new byte[]{
+            11, 12, 13, 14,
+            31, 32, 33, 34,
+        };
+        assertTrue(java.util.Arrays.equals(expectedSub, subOut), "sub-region row pack exact match");
+
+        // Exotic pixelStride=8 fallback
+        byte[] widePixelIn = new byte[]{
+            1, 2, 3, 4, 99, 99, 99, 99,   5, 6, 7, 8, 99, 99, 99, 99,
+        };
+        byte[] widePixelOut = new byte[8];
+        ShimLogic.SnapPoolPolicy.packRgbaRows(
+                java.nio.ByteBuffer.wrap(widePixelIn), 2, 1, 2, 1, 8, 16, widePixelOut);
+        byte[] expectedWide = new byte[]{1, 2, 3, 4, 5, 6, 7, 8};
+        assertTrue(java.util.Arrays.equals(expectedWide, widePixelOut), "pixelStride=8 pack exact match");
+
+        // Truncated buffer throws IllegalStateException
+        boolean threwTrunc = false;
+        try {
+            ShimLogic.SnapPoolPolicy.packRgbaRows(
+                    java.nio.ByteBuffer.wrap(new byte[12]), 2, 2, 2, 2, 4, 8, new byte[16]);
+        } catch (IllegalStateException expected) {
+            threwTrunc = true;
+            passed++;
+        }
+        assertTrue(threwTrunc, "truncated RGBA buffer rejected");
+        expectThrows(() -> ShimLogic.SnapPoolPolicy.packRgbaRows(
+                java.nio.ByteBuffer.wrap(tightIn), 2, 2, 2, 2, 4, 8, new byte[8]),
+                "undersized destination buffer rejected");
+
+        testSnapPoolFreshnessLockOrderAndIdleRearm();
+    }
+
+    private static ShimLogic.SnapPoolSlotState.Frame fakeFrame(int w, int h, long tsNs, byte fill) {
+        return new ShimLogic.SnapPoolSlotState.Frame() {
+            @Override public int width() { return w; }
+            @Override public int height() { return h; }
+            @Override public long imageTsNs() { return tsNs; }
+            @Override public void copyInto(byte[] dst) { java.util.Arrays.fill(dst, fill); }
+            @Override public void close() {}
+        };
+    }
+
+    private static void testSnapPoolFreshnessLockOrderAndIdleRearm() {
+        // B1(a): capture -> record mutation -> no new image arrives -> returns null (never stale pixels).
+        Object poolLock = new Object();
+        ShimLogic.SnapFreshnessTracker freshness = new ShimLogic.SnapFreshnessTracker();
+        java.util.function.LongSupplier realMs = () -> System.nanoTime() / 1_000_000L;
+        java.util.concurrent.atomic.AtomicLong clockNs = new java.util.concurrent.atomic.AtomicLong(1_000L);
+        java.util.concurrent.atomic.AtomicReference<ShimLogic.SnapPoolSlotState.Frame> nextFrame =
+                new java.util.concurrent.atomic.AtomicReference<>(fakeFrame(2, 2, 900L, (byte) 0x11));
+        java.util.concurrent.atomic.AtomicInteger teardowns = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicLong lastScheduledDelay =
+                new java.util.concurrent.atomic.AtomicLong(-1L);
+
+        ShimLogic.SnapPoolSlotState slot = new ShimLogic.SnapPoolSlotState(
+                freshness, freshness.displayGen(), 16, realMs.getAsLong());
+        byte[] first;
+        synchronized (poolLock) {
+            first = slot.captureLocked(
+                    () -> nextFrame.getAndSet(null),
+                    2, 2, 100L, 40L, ShimLogic.SNAP_POOL_IDLE_TTL_MS,
+                    () -> false, realMs, clockNs::get,
+                    lastScheduledDelay::set,
+                    rgba -> rgba.clone(),
+                    () -> { teardowns.incrementAndGet(); slot.teardownLocked(null); });
+        }
+        assertTrue(first != null && first[0] == (byte) 0x11, "initial capture succeeded");
+        assertEquals(Long.valueOf(ShimLogic.SNAP_POOL_IDLE_TTL_MS), Long.valueOf(lastScheduledDelay.get()),
+                "initial capture scheduled 10s idle TTL");
+
+        // Record mutation after frame 1; no new frame arrives -> MUST return null.
+        freshness.recordMutation(2_000L, 2_000L);
+        clockNs.set(2_500L);
+        byte[] afterMutNoFrame;
+        synchronized (poolLock) {
+            afterMutNoFrame = slot.captureLocked(
+                    () -> nextFrame.getAndSet(null),
+                    2, 2, 100L, 40L, ShimLogic.SNAP_POOL_IDLE_TTL_MS,
+                    () -> false, realMs, clockNs::get,
+                    lastScheduledDelay::set,
+                    rgba -> rgba.clone(),
+                    () -> { teardowns.incrementAndGet(); slot.teardownLocked(null); });
+        }
+        assertNull(afterMutNoFrame, "B1(a): no new image after mutation returns null, never stale");
+        assertEquals(0, teardowns.get(), "B1(a): timeout keeps healthy slot alive for future frames");
+
+        // Stale buffered image with timestamp <= mutation time is rejected even if acquired after mutation.
+        nextFrame.set(fakeFrame(2, 2, 1_999L, (byte) 0x22));
+        clockNs.set(3_000L);
+        byte[] afterMutStaleImg;
+        synchronized (poolLock) {
+            afterMutStaleImg = slot.captureLocked(
+                    () -> nextFrame.getAndSet(null),
+                    2, 2, 100L, 40L, ShimLogic.SNAP_POOL_IDLE_TTL_MS,
+                    () -> false, realMs, clockNs::get,
+                    lastScheduledDelay::set,
+                    rgba -> rgba.clone(),
+                    () -> { teardowns.incrementAndGet(); slot.teardownLocked(null); });
+        }
+        assertNull(afterMutStaleImg, "B1(a): pre-mutation image timestamp rejected");
+
+        // Fresh image strictly after mutation is accepted.
+        nextFrame.set(fakeFrame(2, 2, 2_001L, (byte) 0x33));
+        clockNs.set(3_100L);
+        byte[] afterMutFreshImg;
+        synchronized (poolLock) {
+            afterMutFreshImg = slot.captureLocked(
+                    () -> nextFrame.getAndSet(null),
+                    2, 2, 100L, 40L, ShimLogic.SNAP_POOL_IDLE_TTL_MS,
+                    () -> false, realMs, clockNs::get,
+                    lastScheduledDelay::set,
+                    rgba -> rgba.clone(),
+                    () -> { teardowns.incrementAndGet(); slot.teardownLocked(null); });
+        }
+        assertTrue(afterMutFreshImg != null && afterMutFreshImg[0] == (byte) 0x33,
+                "post-mutation frame accepted");
+
+        // M1: early idle expiry callback rearms for exact remaining TTL, then tears down after remaining elapses.
+        assertEquals(Long.valueOf(500L),
+                Long.valueOf(ShimLogic.SnapPoolPolicy.remainingIdleMs(10_500L, 1_000L, 10_000L)),
+                "remainingIdleMs exact at 9500ms elapsed");
+        assertEquals(Long.valueOf(0L),
+                Long.valueOf(ShimLogic.SnapPoolPolicy.remainingIdleMs(11_000L, 1_000L, 10_000L)),
+                "remainingIdleMs zero at 10000ms elapsed");
+        java.util.concurrent.atomic.AtomicLong clockMs = new java.util.concurrent.atomic.AtomicLong(1_500L);
+        nextFrame.set(fakeFrame(2, 2, 4_000L, (byte) 0x44));
+        clockNs.set(4_100L);
+        synchronized (poolLock) {
+            byte[] captured = slot.captureLocked(
+                    () -> nextFrame.getAndSet(null),
+                    2, 2, 100L, 40L, ShimLogic.SNAP_POOL_IDLE_TTL_MS,
+                    () -> false, clockMs::get, clockNs::get,
+                    lastScheduledDelay::set,
+                    rgba -> rgba.clone(),
+                    () -> { teardowns.incrementAndGet(); slot.teardownLocked(null); });
+            assertTrue(captured != null, "M1 capture succeeded");
+        }
+        assertEquals(Long.valueOf(1_500L), Long.valueOf(slot.lastUsedMonoMs()), "lastUsed updated");
+        lastScheduledDelay.set(-1L);
+        synchronized (poolLock) {
+            boolean tornDownEarly = slot.onIdleTimerLocked(
+                    11_000L, ShimLogic.SNAP_POOL_IDLE_TTL_MS, lastScheduledDelay::set,
+                    () -> { teardowns.incrementAndGet(); slot.teardownLocked(null); });
+            assertFalse(tornDownEarly, "M1: early idle callback does not tear down");
+        }
+        assertEquals(Long.valueOf(500L), Long.valueOf(lastScheduledDelay.get()),
+                "M1: early idle callback rearms for exact remaining 500ms");
+        assertEquals(0, teardowns.get(), "M1: no teardown yet");
+        synchronized (poolLock) {
+            boolean tornDownAtTtl = slot.onIdleTimerLocked(
+                    11_500L, ShimLogic.SNAP_POOL_IDLE_TTL_MS, lastScheduledDelay::set,
+                    () -> { teardowns.incrementAndGet(); slot.teardownLocked(null); });
+            assertTrue(tornDownAtTtl, "M1: rearmed callback tears down after remaining TTL elapses");
+        }
+        assertEquals(1, teardowns.get(), "M1: torn down exactly once");
+
+        // B1: null DisplayListener refuses pool creation and cleans up partial resources.
+        java.util.concurrent.atomic.AtomicInteger cleanedPartial =
+                new java.util.concurrent.atomic.AtomicInteger();
+        assertFalse(ShimLogic.SnapPoolPolicy.acceptDisplayListenerOrCleanup(null,
+                cleanedPartial::incrementAndGet),
+                "B1: null DisplayListener refuses pool slot creation");
+        assertEquals(1, cleanedPartial.get(), "B1: partial VirtualDisplay/ImageReader cleaned up");
+        assertTrue(ShimLogic.SnapPoolPolicy.acceptDisplayListenerOrCleanup(new Object(),
+                cleanedPartial::incrementAndGet),
+                "B1: non-null DisplayListener allows pool slot creation");
+        assertEquals(1, cleanedPartial.get(), "B1: cleanup not invoked when listener present");
+
+        // M1: exception on very first capture still arms idle expiry timer and closes slot at TTL.
+        ShimLogic.SnapFreshnessTracker errFresh = new ShimLogic.SnapFreshnessTracker();
+        ShimLogic.SnapPoolSlotState errSlot = new ShimLogic.SnapPoolSlotState(
+                errFresh, errFresh.displayGen(), 16, 2_000L);
+        java.util.concurrent.atomic.AtomicLong errScheduled =
+                new java.util.concurrent.atomic.AtomicLong(-1L);
+        java.util.concurrent.atomic.AtomicInteger errTeardowns =
+                new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicBoolean threwOnFirst =
+                new java.util.concurrent.atomic.AtomicBoolean();
+        ShimLogic.SnapPoolSlotState.Frame errFrame = fakeFrame(2, 2, 2_000L, (byte) 0x66);
+        try {
+            synchronized (poolLock) {
+                errSlot.captureLocked(
+                        () -> errFrame,
+                        2, 2, 100L, 40L, ShimLogic.SNAP_POOL_IDLE_TTL_MS,
+                        () -> false, () -> 2_100L, () -> 2_500L,
+                        errScheduled::set,
+                        rgba -> { throw new IllegalStateException("first encode failed"); },
+                        () -> { errTeardowns.incrementAndGet(); errSlot.teardownLocked(null); });
+            }
+        } catch (IllegalStateException expected) {
+            threwOnFirst.set(true);
+            passed++;
+        }
+        assertTrue(threwOnFirst.get(), "M1: first-capture encoder exception propagated");
+        assertEquals(Long.valueOf(ShimLogic.SNAP_POOL_IDLE_TTL_MS), Long.valueOf(errScheduled.get()),
+                "M1: idle timer armed even when first capture throws");
+        assertEquals(0, errTeardowns.get(), "M1: live slot not prematurely torn down");
+        synchronized (poolLock) {
+            assertTrue(errSlot.onIdleTimerLocked(
+                    2_100L + ShimLogic.SNAP_POOL_IDLE_TTL_MS,
+                    ShimLogic.SNAP_POOL_IDLE_TTL_MS,
+                    errScheduled::set,
+                    () -> { errTeardowns.incrementAndGet(); errSlot.teardownLocked(null); }),
+                    "M1: slot torn down once TTL elapses after first-capture exception");
+        }
+        assertEquals(1, errTeardowns.get(), "M1: torn down exactly once after exception TTL");
+
+        // B1(b): display invalidation during warm capture/copy returns null and tears down.
+        ShimLogic.SnapFreshnessTracker invFresh = new ShimLogic.SnapFreshnessTracker();
+        ShimLogic.SnapPoolSlotState invSlot = new ShimLogic.SnapPoolSlotState(
+                invFresh, invFresh.displayGen(), 16, 100L);
+        java.util.concurrent.atomic.AtomicBoolean invTorn = new java.util.concurrent.atomic.AtomicBoolean();
+        ShimLogic.SnapPoolSlotState.Frame invalidatingCopyFrame = new ShimLogic.SnapPoolSlotState.Frame() {
+            @Override public int width() { return 2; }
+            @Override public int height() { return 2; }
+            @Override public long imageTsNs() { return 100L; }
+            @Override public void copyInto(byte[] dst) {
+                java.util.Arrays.fill(dst, (byte) 0x55);
+                invFresh.invalidateDisplay();
+                invSlot.markInvalidatedAndNotify();
+            }
+            @Override public void close() {}
+        };
+        java.util.concurrent.atomic.AtomicBoolean gaveInvFrame = new java.util.concurrent.atomic.AtomicBoolean();
+        byte[] invResult;
+        synchronized (poolLock) {
+            invResult = invSlot.captureLocked(
+                    () -> gaveInvFrame.compareAndSet(false, true) ? invalidatingCopyFrame : null,
+                    2, 2, 40L, 40L, ShimLogic.SNAP_POOL_IDLE_TTL_MS,
+                    () -> false, realMs, () -> 200L,
+                    d -> {}, rgba -> rgba.clone(),
+                    () -> { invTorn.set(true); invSlot.teardownLocked(null); });
+        }
+        assertNull(invResult, "B1(b): display invalidation during copy returns null");
+        assertTrue(invTorn.get(), "B1(b): invalidated slot torn down");
+
+        // B2: concurrent capture + drain + invalidation + teardown completes without deadlock.
+        try {
+            final int iterations = 200;
+            for (int i = 0; i < iterations; i++) {
+                Object lck = new Object();
+                ShimLogic.SnapFreshnessTracker f = new ShimLogic.SnapFreshnessTracker();
+                ShimLogic.SnapPoolSlotState s = new ShimLogic.SnapPoolSlotState(f, f.displayGen(), 16, 1L);
+                java.util.concurrent.atomic.AtomicBoolean done = new java.util.concurrent.atomic.AtomicBoolean();
+                ShimLogic.SnapPoolSlotState.Frame fr = fakeFrame(2, 2, 10L + i, (byte) 0x77);
+                Thread drainer = new Thread(() -> {
+                    while (!done.get() && !s.isSlotClosed()) {
+                        s.drainLatestImage(() -> fr, 2, 2, () -> 20L);
+                    }
+                }, "test-b2-drain");
+                Thread capturer = new Thread(() -> {
+                    synchronized (lck) {
+                        s.captureLocked(() -> fr, 2, 2, 20L, 20L, 10_000L,
+                                () -> false, realMs, () -> 20L,
+                                d -> {}, rgba -> rgba.clone(),
+                                () -> s.teardownLocked(null));
+                    }
+                }, "test-b2-capture");
+                Thread killer = new Thread(() -> {
+                    f.invalidateDisplay();
+                    s.markInvalidatedAndNotify();
+                    synchronized (lck) {
+                        s.teardownLocked(null);
+                    }
+                }, "test-b2-killer");
+                drainer.start();
+                capturer.start();
+                killer.start();
+                capturer.join(2_000L);
+                killer.join(2_000L);
+                done.set(true);
+                drainer.join(2_000L);
+                assertFalse(capturer.isAlive() || killer.isAlive() || drainer.isAlive(),
+                        "B2: no deadlock on iteration " + i);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("Interrupted in B2 deadlock test", e);
+        }
+    }
+
+    private static void testEventStreamHelpers() {
+        // Request parsing defaults
+        ShimLogic.StreamEventsReq def1 = ShimLogic.parseStreamEventsReq(new byte[0]);
+        assertEquals(ShimLogic.ALL_EVENT_KINDS, def1.kinds, "empty body subscribes all 5 kinds");
+        assertEquals(64, def1.maxQueue, "default max_queue == 64");
+        assertTrue(def1.needsUiAutomation(), "all kinds needs UiAutomation");
+
+        ShimLogic.StreamEventsReq def2 = ShimLogic.parseStreamEventsReq(utf8("{\"kinds\":[]}"));
+        assertEquals(ShimLogic.ALL_EVENT_KINDS, def2.kinds, "empty kinds array subscribes all 5 kinds");
+
+        ShimLogic.StreamEventsReq sub = ShimLogic.parseStreamEventsReq(
+                utf8("{\"kinds\":[\"display\",\"crash\",\"display\"],\"max_queue\":128}"));
+        assertEquals(java.util.Arrays.asList("crash", "display"), sub.kinds, "deduped canonical order");
+        assertEquals(128, sub.maxQueue, "explicit max_queue == 128");
+        assertFalse(sub.needsUiAutomation(), "crash+display does not need UiAutomation");
+        assertTrue(sub.wants("crash") && sub.wants("display") && !sub.wants("toast"), "wants() exact match");
+
+        assertEquals(1, ShimLogic.parseStreamEventsReq(utf8("{\"max_queue\":1}")).maxQueue, "max_queue min 1");
+        assertEquals(256, ShimLogic.parseStreamEventsReq(utf8("{\"max_queue\":256}")).maxQueue, "max_queue max 256");
+
+        expectThrows(() -> ShimLogic.parseStreamEventsReq(utf8("{\"kinds\":[\"battery\"]}")),
+                "reject unknown event kind");
+        expectThrows(() -> ShimLogic.parseStreamEventsReq(utf8("{\"kinds\":\"activity\"}")),
+                "reject non-array kinds");
+        expectThrows(() -> ShimLogic.parseStreamEventsReq(utf8("{\"kinds\":[\"activity\",1]}")),
+                "reject non-string kind entry");
+        expectThrows(() -> ShimLogic.parseStreamEventsReq(utf8("{\"max_queue\":0}")),
+                "reject max_queue 0");
+        expectThrows(() -> ShimLogic.parseStreamEventsReq(utf8("{\"max_queue\":257}")),
+                "reject max_queue 257");
+        expectThrows(() -> ShimLogic.parseStreamEventsReq(utf8("{\"max_queue\":10.5}")),
+                "reject float max_queue");
+        expectThrows(() -> ShimLogic.parseStreamEventsReq(utf8("{\"unknown\":true}")),
+                "reject unknown field");
+        expectThrows(() -> ShimLogic.parseStreamEventsReq(utf8("{\"max_queue\":1,\"max_queue\":2}")),
+                "reject duplicate key");
+        expectThrows(() -> ShimLogic.parseStreamEventsReq(utf8("{} trailing")),
+                "reject trailing tokens");
+
+        // Ack & event JSON formatting
+        assertEquals("{\"ok\":true,\"subscribed\":true,\"kinds\":[\"activity\",\"crash\"]}",
+                ShimLogic.formatStreamEventsAckJson(java.util.Arrays.asList("activity", "crash")),
+                "ack JSON exact format");
+
+        String evJson = ShimLogic.formatStreamEventJson(
+                7L, 1735300000000L, "activity", "com.example.app", ".MainActivity",
+                "Bearer secret-tok-123\nline2\thttps://example.com/cb?code=xyz", 2L);
+        assertFalse(evJson.contains("\n") || evJson.contains("\r"), "event JSON is single-line");
+        assertTrue(evJson.startsWith("{\"seq\":7,\"ts_ms\":1735300000000,\"kind\":\"activity\","), "event prefix");
+        assertFalse(evJson.contains("secret-tok-123"), "bearer secret redacted in event summary");
+        assertFalse(evJson.contains("code=xyz"), "query secret redacted in event summary");
+        assertTrue(evJson.endsWith(",\"dropped\":2}"), "event dropped suffix");
+
+        String hbJson = ShimLogic.formatStreamEventJson(8L, 1735300015000L, "heartbeat", "", "", "", 0L);
+        assertTrue(hbJson.contains("\"kind\":\"heartbeat\""), "heartbeat wire kind accepted");
+        expectThrows(() -> ShimLogic.formatStreamEventJson(1L, 0L, "bogus", "", "", "", 0L),
+                "invalid wire kind rejected");
+
+        String longSummary = ShimLogic.sanitizeEventSummary(repeatChar('x', 800));
+        assertEquals(512, longSummary.length(), "summary truncated to 512 chars");
+
+        // Surrogate pair truncation boundary check (511 'a' + emoji pair => keeps 511 'a' without lone high surrogate)
+        String emojiInput = repeatChar('a', 511) + "\uD83D\uDE00";
+        String emojiTrunc = ShimLogic.sanitizeEventSummary(emojiInput);
+        assertEquals(511, emojiTrunc.length(), "surrogate pair not split at 512 char cap");
+
+        // Bounded FIFO queue overflow, drop counter, and close wakeup
+        ShimLogic.EventStreamQueue q = new ShimLogic.EventStreamQueue(3);
+        assertTrue(q.offer(1L, "activity", "p", "a", "e1"), "offer e1");
+        assertTrue(q.offer(2L, "activity", "p", "a", "e2"), "offer e2");
+        assertTrue(q.offer(3L, "activity", "p", "a", "e3"), "offer e3");
+        assertTrue(q.offer(4L, "activity", "p", "a", "e4"), "offer e4 drops e1");
+        assertTrue(q.offer(5L, "activity", "p", "a", "e5"), "offer e5 drops e2");
+        assertEquals(3, q.size(), "queue stays bounded at 3");
+        assertEquals(Long.valueOf(2L), Long.valueOf(q.droppedCount()), "dropped oldest count == 2");
+        assertEquals("e3", q.pollWait(10L).summary, "FIFO kept e3");
+        assertEquals("e4", q.pollWait(10L).summary, "FIFO kept e4");
+        assertEquals("e5", q.pollWait(10L).summary, "FIFO kept e5");
+        assertNull(q.pollWait(15L), "empty queue returns null after timeout");
+
+        try {
+            java.util.concurrent.atomic.AtomicReference<ShimLogic.StreamEventItem> woken =
+                    new java.util.concurrent.atomic.AtomicReference<>(new ShimLogic.StreamEventItem(0L, "activity", "", "", "s"));
+            Thread waiter = new Thread(() -> woken.set(q.pollWait(5_000L)), "test-eq-waiter");
+            long t0 = System.nanoTime();
+            waiter.start();
+            Thread.sleep(20L);
+            q.close();
+            waiter.join(500L);
+            long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+            assertFalse(waiter.isAlive(), "close wakes blocked pollWait");
+            assertNull(woken.get(), "closed pollWait returns null");
+            assertTrue(elapsedMs < 1_000L, "close wakeup was prompt");
+            assertFalse(q.offer(6L, "activity", "p", "a", "after-close"), "offer after close returns false");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("Interrupted in queue close test", e);
+        }
+
+        // Crash logcat parser
+        assertNull(ShimLogic.parseCrashLogcatLine(null), "null crash line ignored");
+        assertNull(ShimLogic.parseCrashLogcatLine("   "), "blank crash line ignored");
+        assertNull(ShimLogic.parseCrashLogcatLine("--------- beginning of crash"), "crash banner ignored");
+        assertNull(ShimLogic.parseCrashLogcatLine("E/AndroidRuntime( 1234): \tat com.example.Foo.bar(Foo.java:42)"),
+                "stack frame noise ignored");
+        assertNull(ShimLogic.parseCrashLogcatLine("E/AndroidRuntime( 1234): \t... 12 more"),
+                "truncated stack frame noise ignored");
+
+        String[] procLine = ShimLogic.parseCrashLogcatLine(
+                "E/AndroidRuntime( 1234): Process: com.example.app, PID: 1234");
+        assertTrue(procLine != null, "Process line parsed");
+        assertEquals("com.example.app", procLine[0], "Process pkg extracted");
+
+        String[] anrLine = ShimLogic.parseCrashLogcatLine(
+                "E/ActivityManager(  800): ANR in com.example.anr (com.example.anr/.MainActivity)");
+        assertTrue(anrLine != null, "ANR line parsed");
+        assertEquals("com.example.anr", anrLine[0], "ANR pkg extracted");
+
+        String[] cmdLine = ShimLogic.parseCrashLogcatLine(
+                "F/DEBUG   ( 2000): Cmdline: com.example.nativecrash");
+        assertTrue(cmdLine != null, "Cmdline parsed");
+        assertEquals("com.example.nativecrash", cmdLine[0], "Cmdline pkg extracted");
+
+        String[] fatalLine = ShimLogic.parseCrashLogcatLine(
+                "E/AndroidRuntime( 1234): java.lang.RuntimeException: failed token=supersecret123");
+        assertTrue(fatalLine != null, "fatal exception line parsed");
+        assertEquals("", fatalLine[0], "fatal line has empty pkg");
+        assertFalse(fatalLine[1].contains("supersecret123"), "secret redacted in crash summary");
+
+        // M3-android: crash monitor restart/backoff & terminal failure policy
+        ShimLogic.CrashMonitorDecision r1 = ShimLogic.decideCrashMonitorRestart(
+                false, 1, true, false, 100L, 0, 5, 250L, 4_000L, 30_000L);
+        assertTrue(r1.shouldRestart && !r1.terminalFailure, "unexpected exit restarts monitor");
+        assertEquals(Long.valueOf(250L), Long.valueOf(r1.backoffMs), "attempt 1 backoff == 250ms");
+        assertEquals(1, r1.nextConsecutiveFailures, "failure count == 1");
+
+        ShimLogic.CrashMonitorDecision r2 = ShimLogic.decideCrashMonitorRestart(
+                false, 1, true, false, 100L, r1.nextConsecutiveFailures, 5, 250L, 4_000L, 30_000L);
+        assertTrue(r2.shouldRestart && r2.backoffMs == 500L && r2.nextConsecutiveFailures == 2,
+                "attempt 2 exponential backoff == 500ms");
+
+        ShimLogic.CrashMonitorDecision rHealthyReset = ShimLogic.decideCrashMonitorRestart(
+                false, 1, true, false, 35_000L, 4, 5, 250L, 4_000L, 30_000L);
+        assertTrue(rHealthyReset.shouldRestart && rHealthyReset.backoffMs == 250L
+                && rHealthyReset.nextConsecutiveFailures == 1, "healthy run resets backoff counter");
+
+        ShimLogic.CrashMonitorDecision rTerm = ShimLogic.decideCrashMonitorRestart(
+                false, 1, true, false, 50L, 5, 5, 250L, 4_000L, 30_000L);
+        assertFalse(rTerm.shouldRestart, "exceeding maxRestarts stops restarting");
+        assertTrue(rTerm.terminalFailure, "exceeding maxRestarts flags terminalFailure");
+
+        ShimLogic.CrashMonitorDecision rNoSub = ShimLogic.decideCrashMonitorRestart(
+                false, 0, true, false, 50L, 0, 5, 250L, 4_000L, 30_000L);
+        assertFalse(rNoSub.shouldRestart || rNoSub.terminalFailure, "clean exit when subscribers == 0");
+        ShimLogic.CrashMonitorDecision rShutdown = ShimLogic.decideCrashMonitorRestart(
+                true, 2, true, false, 50L, 0, 5, 250L, 4_000L, 30_000L);
+        assertFalse(rShutdown.shouldRestart || rShutdown.terminalFailure, "clean exit on shutdown");
+        ShimLogic.CrashMonitorDecision rStaleGen = ShimLogic.decideCrashMonitorRestart(
+                false, 2, false, false, 50L, 0, 5, 250L, 4_000L, 30_000L);
+        assertFalse(rStaleGen.shouldRestart || rStaleGen.terminalFailure, "clean exit on stale generation");
+
+        // M4(a): null display listener fails cleanly
+        boolean threwNullListener = false;
+        try {
+            ShimLogic.requireDisplayListener(null);
+        } catch (IllegalStateException expected) {
+            threwNullListener = true;
+            passed++;
+        }
+        assertTrue(threwNullListener, "M4(a): null DisplayListener throws IllegalStateException");
+        Object dummyListener = new Object();
+        assertTrue(ShimLogic.requireDisplayListener(dummyListener) == dummyListener,
+                "M4(a): non-null DisplayListener passes");
+
+        // M4(b): accessibility disconnect handling for UI-auto event streams
+        java.util.concurrent.atomic.AtomicInteger closedStreams =
+                new java.util.concurrent.atomic.AtomicInteger();
+        assertTrue(ShimLogic.handleUiAutoDisconnectForStreams(false, true, () -> true,
+                closedStreams::incrementAndGet), "M4(b): successful reconnect keeps streams open");
+        assertEquals(0, closedStreams.get(), "M4(b): no stream closed on successful reconnect");
+        assertFalse(ShimLogic.handleUiAutoDisconnectForStreams(false, true, () -> false,
+                closedStreams::incrementAndGet), "M4(b): failed reconnect returns false");
+        assertEquals(1, closedStreams.get(), "M4(b): affected streams closed on failed reconnect");
+        assertFalse(ShimLogic.handleUiAutoDisconnectForStreams(false, true, () -> {
+            throw new IllegalStateException("binder dead");
+        }, closedStreams::incrementAndGet), "M4(b): throwing reconnect returns false");
+        assertEquals(2, closedStreams.get(), "M4(b): affected streams closed on throwing reconnect");
+        assertTrue(ShimLogic.handleUiAutoDisconnectForStreams(false, false, () -> false,
+                closedStreams::incrementAndGet), "M4(b): no UI-auto subscribers skips reconnect");
+        assertEquals(2, closedStreams.get(), "M4(b): non-UI-auto streams untouched");
+
+        // M4(c): toast vs Notification classification (exact class match, never substring)
+        assertTrue(ShimLogic.isToastEvent(true, "android.widget.Toast$TN", false),
+                "M4(c): real Toast$TN event accepted");
+        assertTrue(ShimLogic.isToastEvent(true, "android.widget.Toast", false),
+                "M4(c): android.widget.Toast accepted");
+        assertTrue(ShimLogic.isToastEvent(true, "Toast", false),
+                "M4(c): exact simple Toast accepted");
+        assertTrue(ShimLogic.isToastEvent(true, "Toast$TN", false),
+                "M4(c): exact simple Toast$TN accepted");
+        assertFalse(ShimLogic.isToastEvent(true, "android.widget.Toast", true),
+                "M4(c): android.widget.Toast rejected when parcelable is Notification");
+        assertFalse(ShimLogic.isToastEvent(true, "android.widget.Toast$TN", true),
+                "M4(c): android.widget.Toast$TN rejected when parcelable is Notification");
+        assertFalse(ShimLogic.isToastEvent(true, "android.app.Notification", true),
+                "M4(c): Notification with parcelable Notification rejected");
+        assertFalse(ShimLogic.isToastEvent(true, "android.app.Notification", false),
+                "M4(c): arbitrary non-Toast className rejected even with text");
+        assertFalse(ShimLogic.isToastEvent(true, "com.example.NotAToast", false),
+                "M4(c): substring NotAToast rejected");
+        assertFalse(ShimLogic.isToastEvent(true, "com.example.MyToast", false),
+                "M4(c): substring MyToast rejected");
+        assertFalse(ShimLogic.isToastEvent(true, "com.example.Foo$NotAToast", false),
+                "M4(c): inner substring NotAToast rejected");
+        assertFalse(ShimLogic.isToastEvent(true, "com.example.ToastNotification", true),
+                "M4(c): parcelable Notification rejected even if className contains Toast");
+        assertFalse(ShimLogic.isToastEvent(false, "android.widget.Toast$TN", false),
+                "M4(c): non-notification event type rejected");
+
+        // M4(d): password suppression
+        assertEquals("", ShimLogic.extractSafeEventSummary(true, "hunter2", "Password field"),
+                "M4(d): password event suppresses text and contentDescription");
+        assertEquals("Sign in", ShimLogic.extractSafeEventSummary(false, "Sign in", "Button"),
+                "M4(d): non-password event prefers joinedText");
+        assertEquals("Close", ShimLogic.extractSafeEventSummary(false, "", "Close"),
+                "M4(d): non-password event falls back to contentDescription");
     }
 
     private static String repeatChar(char c, int count) {

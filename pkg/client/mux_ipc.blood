@@ -12,8 +12,77 @@ pub const MUX_DEFAULT_IDLE_TTL_MS: u64 = 120_000
 /// Default idle TTL for persistent SSH peer tunnels pooled by `hydraulics-mux` (300 s).
 pub const MUX_DEFAULT_PEER_TTL_MS: u64 = 300_000
 
+/// Maximum allowed JSON-lines frame size for `subscribe_events` on `mux.sock` (64 KiB).
+pub const MUX_EVENTS_MAX_LINE_BYTES: u64 = 65_536
+
+/// Maximum number of event kind entries allowed in a `subscribe_events` request or response.
+pub const MUX_MAX_EVENT_KINDS: u64 = 16
+
 const MUX_MAX_TOP_LEVEL_KEYS: u64 = 32
 const MUX_MAX_STATUS_ENTRIES: u64 = 256
+
+/// Reports whether `kind` is a defined `device_event` kind (including `heartbeat`).
+pub fn is_valid_device_event_kind(kind: str) -> bool {
+    match kind {
+        "activity" | "toast" | "focus" | "crash" | "display" | "heartbeat" => true
+        _ => false
+    }
+}
+
+/// Reports whether `kind` is a valid `subscribe_events` filter kind.
+pub fn is_valid_subscribe_event_kind(kind: str) -> bool {
+    match kind {
+        "activity" | "toast" | "focus" | "crash" | "display" => true
+        _ => false
+    }
+}
+
+priv fn truncate_error_token(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let end = max_bytes
+    while end > 0 && (s.byte(end) & 0xC0) == 0x80 {
+        end -= 1
+    }
+    let raw = std.bytes.of_str(s)
+    let prefix = std.text.from_utf8_lossy(raw[0..end])
+    "${prefix}..."
+}
+
+/// Validates and canonicalizes `subscribe_events` filter kinds, returning deduplicated
+/// entries in canonical order (`activity`, `toast`, `focus`, `crash`, `display`).
+/// An empty input expands to all five subscribable kinds.
+pub fn canonical_subscribe_event_kinds(kinds: [str]) -> Result<Vec<str>, str> {
+    if kinds.is_empty() {
+        return .Ok(["activity", "toast", "focus", "crash", "display"])
+    }
+    let want_activity = false
+    let want_toast = false
+    let want_focus = false
+    let want_crash = false
+    let want_display = false
+    for kind in kinds {
+        if !has_no_ctrl_bytes(kind) || !is_valid_subscribe_event_kind(kind) {
+            return .Err("invalid subscribe_events kind '${truncate_error_token(kind, 128)}'")
+        }
+        match kind {
+            "activity" => want_activity = true
+            "toast" => want_toast = true
+            "focus" => want_focus = true
+            "crash" => want_crash = true
+            "display" => want_display = true
+            _ => return .Err("invalid subscribe_events kind '${truncate_error_token(kind, 128)}'")
+        }
+    }
+    let out: Vec<str> = []
+    if want_activity { out.push("activity") }
+    if want_toast { out.push("toast") }
+    if want_focus { out.push("focus") }
+    if want_crash { out.push("crash") }
+    if want_display { out.push("display") }
+    .Ok(out)
+}
 
 /// Resolves the Unix domain socket path for `hydraulics-mux`, preferring a non-empty
 /// explicit override and otherwise defaulting to `<sessions_dir>/mux.sock`.
@@ -32,6 +101,12 @@ pub enum MuxRequest {
     Ping
     Status
     Shutdown
+    LastInputMs {
+        serial: str
+        peer: str
+        adb_endpoint: str
+        direct_usb: bool
+    }
     Rpc {
         opcode: u16
         body_json: str
@@ -40,10 +115,52 @@ pub enum MuxRequest {
         adb_endpoint: str
         select_usb: bool
         select_tcpip: bool
+        direct_usb: bool = false
         timeout_ms: u64
         cold_timeout_ms: u64
         daemon_idle_ms: u32
         server_jar: str
+    }
+    SubscribeEvents {
+        serial: str
+        peer: str
+        adb_endpoint: str
+        select_usb: bool
+        select_tcpip: bool
+        direct_usb: bool
+        kinds: Vec<str>
+    }
+}
+
+/// Server-to-client JSON-lines frame emitted on a `subscribe_events` `mux.sock` stream.
+@derive(Eq, Show)
+pub enum MuxEventFrame {
+    Subscribed {
+        ok: bool
+        serial: str
+        peer: str
+        kinds: Vec<str>
+    }
+    Error {
+        ok: bool
+        code: str
+        error: str
+    }
+    DeviceEvent {
+        seq: u64
+        ts_ms: u64
+        serial: str
+        peer: str
+        kind: str
+        package_name: str
+        activity: str
+        summary: str
+        dropped: u64
+    }
+    Closed {
+        serial: str
+        peer: str
+        reason: str
     }
 }
 
@@ -67,6 +184,7 @@ pub struct MuxConnInfo {
     pub serial: str
     pub rpc_count: u64
     pub idle_ms: u64
+    pub direct_usb: bool = false
 }
 
 /// Status snapshot for one pooled SSH peer tunnel.
@@ -103,7 +221,7 @@ priv fn has_no_ctrl_bytes(s: str) -> bool {
 priv fn record_unique_key(mut seen: Vec<str>, move key: str) -> Result<(), str> {
     for existing in seen {
         if existing == key {
-            return .Err("duplicate top-level JSON key '$key'")
+            return .Err("duplicate top-level JSON key '${truncate_error_token(key, 128)}'")
         }
     }
     if seen.len() >= MUX_MAX_TOP_LEVEL_KEYS {
@@ -155,6 +273,13 @@ pub fn encode_mux_request(req: MuxRequest) -> str {
         .Ping => w.field_str("op", "ping")
         .Status => w.field_str("op", "status")
         .Shutdown => w.field_str("op", "shutdown")
+        .LastInputMs { serial, peer, adb_endpoint, direct_usb } => {
+            w.field_str("op", "last_input_ms")
+            w.field_str("serial", serial)
+            w.field_str("peer", peer)
+            w.field_str("adb_endpoint", adb_endpoint)
+            w.field_bool("direct_usb", direct_usb)
+        }
         .Rpc {
             opcode,
             body_json,
@@ -163,6 +288,7 @@ pub fn encode_mux_request(req: MuxRequest) -> str {
             adb_endpoint,
             select_usb,
             select_tcpip,
+            direct_usb,
             timeout_ms,
             cold_timeout_ms,
             daemon_idle_ms,
@@ -176,10 +302,34 @@ pub fn encode_mux_request(req: MuxRequest) -> str {
             w.field_str("adb_endpoint", adb_endpoint)
             w.field_bool("select_usb", select_usb)
             w.field_bool("select_tcpip", select_tcpip)
+            w.field_bool("direct_usb", direct_usb)
             w.field_u64("timeout_ms", timeout_ms)
             w.field_u64("cold_timeout_ms", cold_timeout_ms)
             w.field_u64("daemon_idle_ms", daemon_idle_ms.to_u64())
             w.field_str("server_jar", server_jar)
+        }
+        .SubscribeEvents {
+            serial,
+            peer,
+            adb_endpoint,
+            select_usb,
+            select_tcpip,
+            direct_usb,
+            kinds,
+        } => {
+            w.field_str("op", "subscribe_events")
+            w.field_str("serial", serial)
+            w.field_str("peer", peer)
+            w.field_str("adb_endpoint", adb_endpoint)
+            w.field_bool("select_usb", select_usb)
+            w.field_bool("select_tcpip", select_tcpip)
+            w.field_bool("direct_usb", direct_usb)
+            w.key("kinds")
+            w.begin_array()
+            for kind in kinds {
+                w.str(kind)
+            }
+            w.end_array()
         }
     }
     w.end_object()
@@ -187,21 +337,84 @@ pub fn encode_mux_request(req: MuxRequest) -> str {
     w.finish()
 }
 
-/// Decodes and strictly validates a single `MuxRequest` JSON line from raw bytes.
-/// Rejects invalid UTF-8, oversized lines, trailing tokens, and duplicate top-level keys
-/// (including Unicode-escaped duplicates such as `"o\u0070"`).
-pub fn decode_mux_request_bytes(raw: [u8]) -> Result<MuxRequest, str> {
-    let line = validate_mux_line_bytes(raw, MUX_MAX_REQ_BYTES)?
+/// Structured decode error preserving whether `"op":"subscribe_events"` was identified
+/// so mux servers can reply with the frozen event-stream error envelope.
+@derive(Eq, Show)
+pub struct MuxDecodeError {
+    pub is_subscribe_events: bool
+    pub code: str
+    pub message: str
+}
+
+priv fn peek_op_is_subscribe_events(line: [u8]) -> bool {
+    let text = std.text.from_utf8_slice(line) catch {
+        std.Malformed { .. } => return false,
+    }
+    let c = std.json.Cursor.new(text)
+    let rk = c.kind() catch {
+        std.json.Bad { .. } => return false,
+    }
+    if !(rk is .Object) {
+        return false
+    }
+    let seen: u64 = 0
+    loop {
+        if seen >= MUX_MAX_TOP_LEVEL_KEYS {
+            return false
+        }
+        seen += 1
+        let fo = c.next_field() catch {
+            std.json.Bad { .. } => return false,
+        }
+        let .Some(f) = fo else { break }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return false,
+        }
+        if key == "op" {
+            let op_s = f.value.as_str() catch {
+                std.json.Bad { .. } => return false,
+            }
+            return op_s == "subscribe_events"
+        }
+        f.value.skip_value() catch {
+            std.json.Bad { .. } => return false,
+        }
+    }
+    false
+}
+
+priv fn mux_decode_err(
+    is_sub: bool,
+    code: str,
+    message: str,
+) -> MuxDecodeError {
+    MuxDecodeError { is_subscribe_events: is_sub, code: code.clone(), message: message.clone() }
+}
+
+/// Decodes and strictly validates a single `MuxRequest` JSON line from raw bytes,
+/// returning a `MuxDecodeError` that preserves `"op":"subscribe_events"` identity.
+/// Rejects invalid UTF-8, oversized lines, trailing tokens, duplicate top-level keys
+/// (including Unicode-escaped duplicates such as `"o\u0070"`), and streaming opcode 21 on `rpc`.
+pub fn decode_mux_request_bytes_typed(raw: [u8]) -> Result<MuxRequest, MuxDecodeError> {
+    let raw_is_sub = match strip_single_trailing_newline(raw) {
+        .Ok(stripped) => peek_op_is_subscribe_events(stripped)
+        .Err(_) => false
+    }
+    let line = match validate_mux_line_bytes(raw, MUX_MAX_REQ_BYTES) {
+        .Ok(l) => l
+        .Err(msg) => return .Err(mux_decode_err(raw_is_sub, "invalid_request", msg)),
+    }
     let c = std.json.Cursor.new(line)
     let root_kind = c.kind() catch {
-        std.json.Bad { .. } => return .Err("malformed mux request JSON"),
+        std.json.Bad { .. } => return .Err(mux_decode_err(raw_is_sub, "invalid_request", "malformed mux request JSON")),
     }
     if !(root_kind is .Object) {
-        return .Err("mux request must be a JSON object")
+        return .Err(mux_decode_err(false, "invalid_request", "mux request must be a JSON object"))
     }
     let seen: Vec<str> = []
     let op = ""
     let has_op = false
+    let is_sub = raw_is_sub
     let opcode_u64: u64 = 0
     let has_opcode = false
     let body_json = "{}"
@@ -210,6 +423,8 @@ pub fn decode_mux_request_bytes(raw: [u8]) -> Result<MuxRequest, str> {
     let adb_endpoint = ""
     let select_usb = false
     let select_tcpip = false
+    let direct_usb = false
+    let kinds: Vec<str> = []
     let timeout_ms: u64 = 5_000
     let cold_timeout_ms: u64 = 10_000
     let daemon_idle_ms_u64: u64 = 300_000
@@ -217,114 +432,169 @@ pub fn decode_mux_request_bytes(raw: [u8]) -> Result<MuxRequest, str> {
 
     loop {
         let field_opt = c.next_field() catch {
-            std.json.Bad { .. } => return .Err("malformed mux request JSON"),
+            std.json.Bad { .. } => return .Err(mux_decode_err(is_sub, "invalid_request", "malformed mux request JSON")),
         }
         let .Some(f) = field_opt else { break }
         let key = f.key_str() catch {
-            std.json.Bad { .. } => return .Err("malformed mux request key"),
+            std.json.Bad { .. } => return .Err(mux_decode_err(is_sub, "invalid_request", "malformed mux request key")),
         }
-        record_unique_key(mut seen, key.clone())?
+        if record_unique_key(mut seen, key.clone()) is .Err(msg) {
+            return .Err(mux_decode_err(is_sub, "invalid_request", msg))
+        }
         match key {
             "op" => {
                 op = f.value.as_str() catch {
-                    std.json.Bad { .. } => return .Err("op must be a string"),
+                    std.json.Bad { .. } => return .Err(mux_decode_err(is_sub, "invalid_request", "op must be a string")),
                 }
                 has_op = true
+                if op == "subscribe_events" {
+                    is_sub = true
+                }
             }
             "opcode" => {
                 opcode_u64 = f.value.as_u64() catch {
-                    std.json.Bad { .. } => return .Err("opcode must be a non-negative integer"),
+                    std.json.Bad { .. } => return .Err(mux_decode_err(is_sub, "invalid_request", "opcode must be a non-negative integer")),
                 }
                 has_opcode = true
             }
             "body_json" => {
                 body_json = f.value.as_str() catch {
-                    std.json.Bad { .. } => return .Err("body_json must be a string"),
+                    std.json.Bad { .. } => return .Err(mux_decode_err(is_sub, "invalid_request", "body_json must be a string")),
                 }
             }
             "serial" => {
                 serial = f.value.as_str() catch {
-                    std.json.Bad { .. } => return .Err("serial must be a string"),
+                    std.json.Bad { .. } => return .Err(mux_decode_err(is_sub, "invalid_request", "serial must be a string")),
                 }
             }
             "peer" => {
                 peer = f.value.as_str() catch {
-                    std.json.Bad { .. } => return .Err("peer must be a string"),
+                    std.json.Bad { .. } => return .Err(mux_decode_err(is_sub, "invalid_request", "peer must be a string")),
                 }
             }
             "adb_endpoint" => {
                 adb_endpoint = f.value.as_str() catch {
-                    std.json.Bad { .. } => return .Err("adb_endpoint must be a string"),
+                    std.json.Bad { .. } => return .Err(mux_decode_err(is_sub, "invalid_request", "adb_endpoint must be a string")),
                 }
             }
             "select_usb" => {
                 select_usb = f.value.as_bool() catch {
-                    std.json.Bad { .. } => return .Err("select_usb must be a boolean"),
+                    std.json.Bad { .. } => return .Err(mux_decode_err(is_sub, "invalid_request", "select_usb must be a boolean")),
                 }
             }
             "select_tcpip" => {
                 select_tcpip = f.value.as_bool() catch {
-                    std.json.Bad { .. } => return .Err("select_tcpip must be a boolean"),
+                    std.json.Bad { .. } => return .Err(mux_decode_err(is_sub, "invalid_request", "select_tcpip must be a boolean")),
+                }
+            }
+            "direct_usb" => {
+                direct_usb = f.value.as_bool() catch {
+                    std.json.Bad { .. } => return .Err(mux_decode_err(is_sub, "invalid_request", "direct_usb must be a boolean")),
+                }
+            }
+            "kinds" => {
+                let ak = f.value.kind() catch {
+                    std.json.Bad { .. } => return .Err(mux_decode_err(is_sub, "invalid_request", "malformed kinds array in mux request")),
+                }
+                if !(ak is .Array) {
+                    return .Err(mux_decode_err(is_sub, "invalid_request", "kinds must be a JSON array"))
+                }
+                loop {
+                    let elem_opt = f.value.next_elem() catch {
+                        std.json.Bad { .. } => return .Err(mux_decode_err(is_sub, "invalid_request", "malformed kinds array in mux request")),
+                    }
+                    let .Some(elem) = elem_opt else { break }
+                    if kinds.len() >= MUX_MAX_EVENT_KINDS {
+                        return .Err(mux_decode_err(is_sub, "invalid_request", "too many entries in mux request kinds"))
+                    }
+                    let item = elem.as_str() catch {
+                        std.json.Bad { .. } => return .Err(mux_decode_err(is_sub, "invalid_request", "kinds entries must be strings")),
+                    }
+                    kinds.push(item)
                 }
             }
             "timeout_ms" => {
                 timeout_ms = f.value.as_u64() catch {
-                    std.json.Bad { .. } => return .Err("timeout_ms must be a non-negative integer"),
+                    std.json.Bad { .. } => return .Err(mux_decode_err(is_sub, "invalid_request", "timeout_ms must be a non-negative integer")),
                 }
             }
             "cold_timeout_ms" => {
                 cold_timeout_ms = f.value.as_u64() catch {
-                    std.json.Bad { .. } => return .Err("cold_timeout_ms must be a non-negative integer"),
+                    std.json.Bad { .. } => return .Err(mux_decode_err(is_sub, "invalid_request", "cold_timeout_ms must be a non-negative integer")),
                 }
             }
             "daemon_idle_ms" => {
                 daemon_idle_ms_u64 = f.value.as_u64() catch {
-                    std.json.Bad { .. } => return .Err("daemon_idle_ms must be a non-negative integer"),
+                    std.json.Bad { .. } => return .Err(mux_decode_err(is_sub, "invalid_request", "daemon_idle_ms must be a non-negative integer")),
                 }
             }
             "server_jar" => {
                 server_jar = f.value.as_str() catch {
-                    std.json.Bad { .. } => return .Err("server_jar must be a string"),
+                    std.json.Bad { .. } => return .Err(mux_decode_err(is_sub, "invalid_request", "server_jar must be a string")),
                 }
             }
             _ => {
                 f.value.skip_value() catch {
-                    std.json.Bad { .. } => return .Err("malformed mux request JSON"),
+                    std.json.Bad { .. } => return .Err(mux_decode_err(is_sub, "invalid_request", "malformed mux request JSON")),
                 }
             }
         }
     }
     if !c.at_end() {
-        return .Err("trailing data after mux request JSON object")
+        return .Err(mux_decode_err(is_sub, "invalid_request", "trailing data after mux request JSON object"))
     }
     if !has_op || op.is_empty() {
-        return .Err("missing op field in mux request")
+        return .Err(mux_decode_err(false, "invalid_request", "missing op field in mux request"))
     }
     match op {
         "ping" => .Ok(.Ping)
         "status" => .Ok(.Status)
         "shutdown" => .Ok(.Shutdown)
-        "rpc" => {
-            if !has_opcode || opcode_u64 == 0 || opcode_u64 > std.u16.MAX.to_u64() {
-                return .Err("rpc opcode must be in 1..=65535")
-            }
-            if select_usb && select_tcpip {
-                return .Err("select_usb and select_tcpip are mutually exclusive")
+        "last_input_ms" => {
+            if direct_usb && !peer.is_empty() {
+                return .Err(mux_decode_err(false, "invalid_config", "direct_usb cannot be combined with peer"))
             }
             if !serial.is_empty() && !has_no_ctrl_bytes(serial) {
-                return .Err("invalid serial in mux request")
+                return .Err(mux_decode_err(false, "invalid_request", "invalid serial in mux request"))
             }
             if !peer.is_empty() && !hydraulics.core.is_valid_ssh_peer(peer) {
-                return .Err("invalid peer in mux request")
+                return .Err(mux_decode_err(false, "invalid_request", "invalid peer in mux request"))
             }
             if !adb_endpoint.is_empty() && !has_no_ctrl_bytes(adb_endpoint) {
-                return .Err("invalid adb_endpoint in mux request")
+                return .Err(mux_decode_err(false, "invalid_request", "invalid adb_endpoint in mux request"))
+            }
+            .Ok(.LastInputMs { serial, peer, adb_endpoint, direct_usb })
+        }
+        "rpc" => {
+            if !has_opcode || opcode_u64 == 0 || opcode_u64 > std.u16.MAX.to_u64() {
+                return .Err(mux_decode_err(false, "invalid_request", "rpc opcode must be in 1..=65535"))
+            }
+            if opcode_u64 == hydraulics.proto.HYD1_RPC_STREAM_EVENTS.to_u64() {
+                return .Err(mux_decode_err(false, "invalid_request", "streaming opcode 21 (HYD1_RPC_STREAM_EVENTS) is not allowed on rpc; use subscribe_events"))
+            }
+            if select_usb && select_tcpip {
+                return .Err(mux_decode_err(false, "invalid_config", "select_usb and select_tcpip are mutually exclusive"))
+            }
+            if direct_usb && !peer.is_empty() {
+                return .Err(mux_decode_err(false, "invalid_config", "direct_usb cannot be combined with peer"))
+            }
+            if direct_usb && select_tcpip {
+                return .Err(mux_decode_err(false, "invalid_config", "direct_usb cannot be combined with select_tcpip"))
+            }
+            if !serial.is_empty() && !has_no_ctrl_bytes(serial) {
+                return .Err(mux_decode_err(false, "invalid_request", "invalid serial in mux request"))
+            }
+            if !peer.is_empty() && !hydraulics.core.is_valid_ssh_peer(peer) {
+                return .Err(mux_decode_err(false, "invalid_request", "invalid peer in mux request"))
+            }
+            if !adb_endpoint.is_empty() && !has_no_ctrl_bytes(adb_endpoint) {
+                return .Err(mux_decode_err(false, "invalid_request", "invalid adb_endpoint in mux request"))
             }
             if !server_jar.is_empty() && !has_no_ctrl_bytes(server_jar) {
-                return .Err("invalid server_jar in mux request")
+                return .Err(mux_decode_err(false, "invalid_request", "invalid server_jar in mux request"))
             }
             if daemon_idle_ms_u64 > std.u32.MAX.to_u64() {
-                return .Err("daemon_idle_ms out of u32 range")
+                return .Err(mux_decode_err(false, "invalid_request", "daemon_idle_ms out of u32 range"))
             }
             .Ok(.Rpc {
                 opcode: opcode_u64.to_u16()
@@ -334,13 +604,61 @@ pub fn decode_mux_request_bytes(raw: [u8]) -> Result<MuxRequest, str> {
                 adb_endpoint
                 select_usb
                 select_tcpip
+                direct_usb
                 timeout_ms
                 cold_timeout_ms
                 daemon_idle_ms: daemon_idle_ms_u64.to_u32()
                 server_jar
             })
         }
-        _ => .Err("unknown mux op '$op'")
+        "subscribe_events" => {
+            if raw.len() > MUX_EVENTS_MAX_LINE_BYTES {
+                return .Err(mux_decode_err(true, "invalid_request", "subscribe_events mux request exceeds maximum length ($MUX_EVENTS_MAX_LINE_BYTES bytes)"))
+            }
+            if select_usb && select_tcpip {
+                return .Err(mux_decode_err(true, "invalid_config", "select_usb and select_tcpip are mutually exclusive"))
+            }
+            if direct_usb && !peer.is_empty() {
+                return .Err(mux_decode_err(true, "invalid_config", "direct_usb cannot be combined with peer"))
+            }
+            if direct_usb && select_tcpip {
+                return .Err(mux_decode_err(true, "invalid_config", "direct_usb cannot be combined with select_tcpip"))
+            }
+            if !serial.is_empty() && !has_no_ctrl_bytes(serial) {
+                return .Err(mux_decode_err(true, "invalid_request", "invalid serial in mux request"))
+            }
+            if !peer.is_empty() && !hydraulics.core.is_valid_ssh_peer(peer) {
+                return .Err(mux_decode_err(true, "invalid_request", "invalid peer in mux request"))
+            }
+            if !adb_endpoint.is_empty() && !has_no_ctrl_bytes(adb_endpoint) {
+                return .Err(mux_decode_err(true, "invalid_request", "invalid adb_endpoint in mux request"))
+            }
+            for kind in kinds {
+                if !has_no_ctrl_bytes(kind) || !is_valid_subscribe_event_kind(kind) {
+                    return .Err(mux_decode_err(true, "invalid_request", "invalid subscribe_events kind '${truncate_error_token(kind, 128)}'"))
+                }
+            }
+            .Ok(.SubscribeEvents {
+                serial
+                peer
+                adb_endpoint
+                select_usb
+                select_tcpip
+                direct_usb
+                kinds
+            })
+        }
+        _ => .Err(mux_decode_err(false, "invalid_request", "unknown mux op '${truncate_error_token(op, 128)}'")),
+    }
+}
+
+/// Decodes and strictly validates a single `MuxRequest` JSON line from raw bytes.
+/// Rejects invalid UTF-8, oversized lines, trailing tokens, and duplicate top-level keys
+/// (including Unicode-escaped duplicates such as `"o\u0070"`).
+pub fn decode_mux_request_bytes(raw: [u8]) -> Result<MuxRequest, str> {
+    match decode_mux_request_bytes_typed(raw) {
+        .Ok(req) => .Ok(req)
+        .Err(err) => .Err(err.message)
     }
 }
 
@@ -526,6 +844,299 @@ pub fn decode_mux_response(raw: str) -> Result<MuxResponse, str> {
     decode_mux_response_bytes(raw)
 }
 
+/// Encodes a `MuxEventFrame` as a single `\n`-terminated JSON line matching the frozen
+/// Cradle Phase 3 schema (max `MUX_EVENTS_MAX_LINE_BYTES` bytes, zero embedded newlines).
+pub fn encode_mux_event_line(frame: MuxEventFrame) -> Result<str, str> {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    match frame {
+        .Subscribed { ok, serial, peer, kinds } => {
+            w.field_str("event", "subscribed")
+            w.field_bool("ok", ok)
+            w.field_str("serial", serial)
+            w.field_str("peer", peer)
+            w.key("kinds")
+            w.begin_array()
+            for kind in kinds {
+                w.str(kind)
+            }
+            w.end_array()
+        }
+        .Error { ok, code, error } => {
+            w.field_str("event", "error")
+            w.field_bool("ok", ok)
+            w.field_str("code", code)
+            w.field_str("error", error)
+        }
+        .DeviceEvent {
+            seq,
+            ts_ms,
+            serial,
+            peer,
+            kind,
+            package_name,
+            activity,
+            summary,
+            dropped,
+        } => {
+            w.field_str("event", "device_event")
+            w.field_u64("seq", seq)
+            w.field_u64("ts_ms", ts_ms)
+            w.field_str("serial", serial)
+            w.field_str("peer", peer)
+            w.field_str("kind", kind)
+            w.field_str("package", package_name)
+            w.field_str("activity", activity)
+            w.field_str("summary", summary)
+            w.field_u64("dropped", dropped)
+        }
+        .Closed { serial, peer, reason } => {
+            w.field_str("event", "closed")
+            w.field_str("serial", serial)
+            w.field_str("peer", peer)
+            w.field_str("reason", reason)
+        }
+    }
+    w.end_object()
+    w.newline()
+    let out = w.finish()
+    if out.len() > MUX_EVENTS_MAX_LINE_BYTES {
+        return .Err("mux event line exceeds maximum length ($MUX_EVENTS_MAX_LINE_BYTES bytes)")
+    }
+    for i in 0..(out.len() - 1) {
+        let b = out.byte(i)
+        if b == '\r' || b == '\n' {
+            return .Err("unexpected embedded newline in encoded mux event line")
+        }
+    }
+    .Ok(out)
+}
+
+/// Decodes and strictly validates a single `MuxEventFrame` JSON line from raw bytes.
+/// Rejects oversized lines (>65,536 bytes), embedded newlines, invalid UTF-8, trailing tokens,
+/// duplicate top-level keys (including Unicode-escaped duplicates), >32 keys, and wrong types.
+/// Unknown extra fields are skipped cleanly.
+pub fn decode_mux_event_line_bytes(raw: [u8]) -> Result<MuxEventFrame, str> {
+    let line = validate_mux_line_bytes(raw, MUX_EVENTS_MAX_LINE_BYTES)?
+    let c = std.json.Cursor.new(line)
+    let root_kind = c.kind() catch {
+        std.json.Bad { .. } => return .Err("malformed mux event JSON"),
+    }
+    if !(root_kind is .Object) {
+        return .Err("mux event must be a JSON object")
+    }
+    let seen: Vec<str> = []
+    let event_name = ""
+    let has_event = false
+    let ok_val = false
+    let has_ok = false
+    let serial_val = ""
+    let has_serial = false
+    let peer_val = ""
+    let kinds_val: Vec<str> = []
+    let code_val = ""
+    let error_val = ""
+    let seq_val: u64 = 0
+    let has_seq = false
+    let ts_ms_val: u64 = 0
+    let has_ts_ms = false
+    let kind_val = ""
+    let has_kind = false
+    let package_name = ""
+    let activity_val = ""
+    let summary_val = ""
+    let dropped_val: u64 = 0
+    let reason_val = ""
+
+    loop {
+        let field_opt = c.next_field() catch {
+            std.json.Bad { .. } => return .Err("malformed mux event JSON"),
+        }
+        let .Some(f) = field_opt else { break }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .Err("malformed mux event key"),
+        }
+        record_unique_key(mut seen, key.clone())?
+        match key {
+            "event" => {
+                event_name = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("event must be a string"),
+                }
+                has_event = true
+            }
+            "ok" => {
+                ok_val = f.value.as_bool() catch {
+                    std.json.Bad { .. } => return .Err("ok must be a boolean"),
+                }
+                has_ok = true
+            }
+            "serial" => {
+                serial_val = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("serial must be a string"),
+                }
+                has_serial = true
+            }
+            "peer" => {
+                peer_val = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("peer must be a string"),
+                }
+            }
+            "kinds" => {
+                let ak = f.value.kind() catch {
+                    std.json.Bad { .. } => return .Err("malformed kinds array in mux event"),
+                }
+                if !(ak is .Array) {
+                    return .Err("kinds must be a JSON array")
+                }
+                loop {
+                    let elem_opt = f.value.next_elem() catch {
+                        std.json.Bad { .. } => return .Err("malformed kinds array in mux event"),
+                    }
+                    let .Some(elem) = elem_opt else { break }
+                    if kinds_val.len() >= MUX_MAX_EVENT_KINDS {
+                        return .Err("too many entries in mux event kinds")
+                    }
+                    let item = elem.as_str() catch {
+                        std.json.Bad { .. } => return .Err("kinds entries must be strings"),
+                    }
+                    kinds_val.push(item)
+                }
+            }
+            "code" => {
+                code_val = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("code must be a string"),
+                }
+            }
+            "error" => {
+                error_val = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("error must be a string"),
+                }
+            }
+            "seq" => {
+                seq_val = f.value.as_u64() catch {
+                    std.json.Bad { .. } => return .Err("seq must be a non-negative integer"),
+                }
+                has_seq = true
+            }
+            "ts_ms" => {
+                ts_ms_val = f.value.as_u64() catch {
+                    std.json.Bad { .. } => return .Err("ts_ms must be a non-negative integer"),
+                }
+                has_ts_ms = true
+            }
+            "kind" => {
+                kind_val = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("kind must be a string"),
+                }
+                has_kind = true
+            }
+            "package" => {
+                package_name = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("package must be a string"),
+                }
+            }
+            "activity" => {
+                activity_val = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("activity must be a string"),
+                }
+            }
+            "summary" => {
+                summary_val = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("summary must be a string"),
+                }
+            }
+            "dropped" => {
+                dropped_val = f.value.as_u64() catch {
+                    std.json.Bad { .. } => return .Err("dropped must be a non-negative integer"),
+                }
+            }
+            "reason" => {
+                reason_val = f.value.as_str() catch {
+                    std.json.Bad { .. } => return .Err("reason must be a string"),
+                }
+            }
+            _ => {
+                f.value.skip_value() catch {
+                    std.json.Bad { .. } => return .Err("malformed mux event JSON"),
+                }
+            }
+        }
+    }
+    if !c.at_end() {
+        return .Err("trailing data after mux event JSON object")
+    }
+    if !has_event {
+        return .Err("missing event field in mux event")
+    }
+    match event_name {
+        "subscribed" => {
+            if !has_ok || !ok_val {
+                return .Err("subscribed mux event requires ok=true")
+            }
+            if !has_serial {
+                return .Err("subscribed mux event requires serial")
+            }
+            .Ok(.Subscribed {
+                ok: ok_val
+                serial: serial_val
+                peer: peer_val
+                kinds: kinds_val
+            })
+        }
+        "error" => {
+            if !has_ok || ok_val {
+                return .Err("error mux event requires ok=false")
+            }
+            .Ok(.Error {
+                ok: ok_val
+                code: code_val
+                error: error_val
+            })
+        }
+        "device_event" => {
+            if !has_seq {
+                return .Err("device_event mux event requires seq")
+            }
+            if !has_ts_ms {
+                return .Err("device_event mux event requires ts_ms")
+            }
+            if !has_serial {
+                return .Err("device_event mux event requires serial")
+            }
+            if !has_kind {
+                return .Err("device_event mux event requires kind")
+            }
+            .Ok(.DeviceEvent {
+                seq: seq_val
+                ts_ms: ts_ms_val
+                serial: serial_val
+                peer: peer_val
+                kind: kind_val
+                package_name
+                activity: activity_val
+                summary: summary_val
+                dropped: dropped_val
+            })
+        }
+        "closed" => {
+            if !has_serial {
+                return .Err("closed mux event requires serial")
+            }
+            .Ok(.Closed {
+                serial: serial_val
+                peer: peer_val
+                reason: reason_val
+            })
+        }
+        _ => .Err("unknown mux event type '${truncate_error_token(event_name, 128)}'"),
+    }
+}
+
+/// Decodes and strictly validates a single `MuxEventFrame` JSON line from `str`.
+pub fn decode_mux_event_line(raw: str) -> Result<MuxEventFrame, str> {
+    decode_mux_event_line_bytes(raw)
+}
+
 /// Encodes a `MuxStatus` snapshot as a single newline-terminated JSON line.
 /// Never contains authentication tokens.
 pub fn encode_mux_status(st: MuxStatus) -> str {
@@ -545,6 +1156,7 @@ pub fn encode_mux_status(st: MuxStatus) -> str {
         w.field_str("serial", conn.serial)
         w.field_u64("rpc_count", conn.rpc_count)
         w.field_u64("idle_ms", conn.idle_ms)
+        w.field_bool("direct_usb", conn.direct_usb)
         w.end_object()
     }
     w.end_array()
@@ -575,6 +1187,7 @@ priv fn decode_mux_conn_info(mut c: std.json.Cursor) -> Result<MuxConnInfo, str>
     let serial = ""
     let rpc_count: u64 = 0
     let idle_ms: u64 = 0
+    let direct_usb = false
     loop {
         let field_opt = c.next_field() catch {
             std.json.Bad { .. } => return .Err("malformed connection entry"),
@@ -605,6 +1218,11 @@ priv fn decode_mux_conn_info(mut c: std.json.Cursor) -> Result<MuxConnInfo, str>
                     std.json.Bad { .. } => return .Err("connection idle_ms must be an integer"),
                 }
             }
+            "direct_usb" => {
+                direct_usb = f.value.as_bool() catch {
+                    std.json.Bad { .. } => return .Err("connection direct_usb must be a boolean"),
+                }
+            }
             _ => {
                 f.value.skip_value() catch {
                     std.json.Bad { .. } => return .Err("malformed connection entry"),
@@ -612,7 +1230,7 @@ priv fn decode_mux_conn_info(mut c: std.json.Cursor) -> Result<MuxConnInfo, str>
             }
         }
     }
-    .Ok(MuxConnInfo { peer, serial, rpc_count, idle_ms })
+    .Ok(MuxConnInfo { peer, serial, rpc_count, idle_ms, direct_usb })
 }
 
 priv fn decode_mux_peer_info(mut c: std.json.Cursor) -> Result<MuxPeerInfo, str> {

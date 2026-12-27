@@ -2976,7 +2976,7 @@ priv fn fake_b1_replay_mux_server(
 }
 
 test "B1 end-to-end replay heals not_found tap using Android displays[] response" {
-    provide { std.sys.Host, std.tasks.PoolTasks, hydraulics.media.native.IoSinkSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, hydraulics.media.native.IoSinkSys, hydraulics.media.native.UsbSys } {
         let pid = std.os.current_pid()
         let nonce = std.sys.Clock.now() & 0xffff_ffff
         let dir = "/tmp/hyd-b1-${pid}-${nonce}"
@@ -3124,4 +3124,167 @@ test "B4 run_rpc_bytes_on_state_typed_until honours tight 100ms absolute deadlin
         assert outcome is .Err(_)
         assert elapsed_ms < 500
     }
+}
+
+test "phase 4 should_try_mux allows direct_usb and respects no_mux" {
+    provide { std.sys.Host } {
+        let opts = hydraulics.core.Options.default()
+        opts.direct_usb = true
+        assert should_try_mux(opts)
+
+        opts.no_mux = true
+        assert !should_try_mux(opts)
+
+        let off_daemon = hydraulics.core.Options.default()
+        off_daemon.direct_usb = true
+        off_daemon.use_daemon = false
+        assert !should_try_mux(off_daemon)
+    }
+}
+
+test "phase 4 parse_hyd1_event_json, build_rpc_stream_events_json, and format_device_event_text" {
+    let raw = r#"{"seq":4,"ts_ms":1700000123456,"kind":"activity","package":"com.example.app","activity":".MainActivity","summary":"resumed","dropped":2,"extra_ignored":true}"#
+    let ev = match parse_hyd1_event_json(raw) {
+        .Ok(e) => e
+        .Err(m) => {
+            dbg(m)
+            assert false
+            return
+        }
+    }
+    assert ev.ts_ms == 1700000123456
+    assert ev.kind == "activity"
+    assert ev.package_name == "com.example.app"
+    assert ev.activity == ".MainActivity"
+    assert ev.summary == "resumed"
+    assert ev.dropped == 2
+
+    let hb_raw = r#"{"seq":5,"ts_ms":1700000124000,"kind":"heartbeat","package":"","activity":"","summary":"","dropped":0}"#
+    assert parse_hyd1_event_json(hb_raw) is .Ok(ParsedHyd1Event { kind: "heartbeat", .. })
+    assert parse_hyd1_event_json(r#"{"ts_ms":1,"kind":"bogus"}"#) is .Err(_)
+    assert parse_hyd1_event_json(r#"{"kind":"activity"}"#) is .Err(_)
+    assert parse_hyd1_event_json(r#"{"ts_ms":1,"kind":"activity"} trailing"#) is .Err(_)
+
+    let req = build_rpc_stream_events_json(["activity", "crash"], 0)
+    assert req == "{\"kinds\":[\"activity\",\"crash\"],\"max_queue\":64}"
+
+    let txt = format_device_event_text(.DeviceEvent {
+        seq: 7
+        ts_ms: 1700000123456
+        serial: "emu-5554"
+        peer: "mac"
+        kind: "activity"
+        package_name: "com.example.app"
+        activity: ".Main"
+        summary: "ok"
+        dropped: 3
+    })
+    assert txt == "1700000123456 [7] activity mac:emu-5554 com.example.app/.Main ok (dropped=3)"
+}
+
+test "phase 4 parse_hyd1_snapshot_req_for_mirror accepts png/jpeg/rgba and rejects webp/non-zero display" {
+    assert parse_hyd1_snapshot_req_for_mirror("{\"display_id\":0,\"format\":\"png\",\"quality\":80,\"max_size\":720}")
+        is .Some(MirrorHyd1SnapReq { format: "png", quality: 80, max_size: 720, crop_set: false, .. })
+    assert parse_hyd1_snapshot_req_for_mirror("{\"display_id\":0,\"format\":\"rgba\",\"crop\":{\"x\":10,\"y\":20,\"w\":100,\"h\":50}}")
+        is .Some(MirrorHyd1SnapReq { format: "rgba", crop_set: true, crop_x: 10, crop_y: 20, crop_w: 100, crop_h: 50, .. })
+    assert parse_hyd1_snapshot_req_for_mirror("{\"display_id\":0,\"format\":\"jpg\",\"quality\":55}")
+        is .Some(MirrorHyd1SnapReq { format: "jpeg", quality: 55, .. })
+    assert parse_hyd1_snapshot_req_for_mirror("{\"display_id\":0,\"format\":\"webp\"}") is .None
+    assert parse_hyd1_snapshot_req_for_mirror("{\"display_id\":2,\"format\":\"png\"}")
+        is .Some(MirrorHyd1SnapReq { display_id: 2, format: "png", .. })
+    assert parse_hyd1_snapshot_req_for_mirror("{\"display_id\":0,\"format\":\"png\",\"quality\":0}") is .None
+    assert parse_hyd1_snapshot_req_for_mirror("{\"display_id\":0,\"format\":\"png\",\"crop\":{\"x\":0,\"y\":0,\"w\":0,\"h\":10}}") is .None
+    assert parse_hyd1_snapshot_req_for_mirror("{") is .None
+
+    // M7: duplicate inner JSON keys rejected cleanly.
+    assert parse_hyd1_snapshot_req_for_mirror("{\"display_id\":0,\"display_id\":0,\"format\":\"png\"}") is .None
+    assert parse_hyd1_snapshot_req_for_mirror("{\"display_id\":0,\"format\":\"png\",\"crop\":{\"x\":1,\"x\":2,\"y\":0,\"w\":10,\"h\":10}}") is .None
+    assert parse_hyd1_event_json(r#"{"ts_ms":1,"kind":"activity","kind":"crash"}"#) is .Err(_)
+    assert parse_hyd1_event_json(r#"{"ts_ms":1,"ts_ms":2,"kind":"activity"}"#) is .Err(_)
+
+    // Plain (non-annotated) mirror snapshot reply verification accepts unannotated replies and rejects dimension mismatch.
+    let plain_expect = MirrorSnapshotExpect {
+        require_crop: false
+        require_annotated: false
+        expected_w: 320
+        expected_h: 240
+    }
+    assert verify_mirror_snapshot_reply("{\"ok\":true,\"path\":\"/tmp/x.png\",\"width\":320,\"height\":240,\"bytes\":1234,\"cropped\":false,\"annotated\":false}\n", plain_expect)
+        == .Accepted { width: 320, height: 240, bytes: 1234 }
+    assert verify_mirror_snapshot_reply("{\"ok\":true,\"path\":\"/tmp/x.png\",\"width\":640,\"height\":480,\"bytes\":1234}\n", plain_expect)
+        == .Rejected { mirror_wrote_file: true }
+    assert verify_mirror_snapshot_reply("{\"ok\":true,\"ok\":true,\"width\":320,\"height\":240,\"bytes\":1234}\n", plain_expect)
+        == .Rejected { mirror_wrote_file: true }
+}
+
+test "wave 4 B3 validate_mirror_stats_equiv enforces transport/display/source/crop/res/freshness" {
+    let base_ok = "{\"ok\":true,\"width\":1080,\"height\":2400,\"adb_endpoint\":\"127.0.0.1:5037\",\"direct_usb\":false,\"display_id\":0,\"capture_source\":\"display\",\"cropped\":false,\"transformed\":false,\"native_width\":1080,\"native_height\":2400,\"last_frame_ms\":500,\"frame_seq\":12,\"last_input_ms\":400}\n"
+    assert validate_mirror_stats_equiv(base_ok, "127.0.0.1:5037", false, 0, 0, 450) == .Some((1080, 2400))
+    assert validate_mirror_stats_equiv(base_ok, "127.0.0.1:5037", false, 0, 720, 0) == .Some((1080, 2400))
+    // Wrong adb_endpoint or direct_usb.
+    assert validate_mirror_stats_equiv(base_ok, "127.0.0.1:5038", false, 0, 0, 0) is .None
+    assert validate_mirror_stats_equiv(base_ok, "127.0.0.1:5037", true, 0, 0, 0) is .None
+    // Wrong display_id.
+    assert validate_mirror_stats_equiv(base_ok, "127.0.0.1:5037", false, 2, 0, 0) is .None
+    // Stale frame after mux-tracked mutation.
+    assert validate_mirror_stats_equiv(base_ok, "127.0.0.1:5037", false, 0, 0, 501) is .None
+    // Camera source, cropped, transformed.
+    let cam = "{\"ok\":true,\"width\":1080,\"height\":2400,\"adb_endpoint\":\"127.0.0.1:5037\",\"direct_usb\":false,\"display_id\":0,\"capture_source\":\"camera\",\"cropped\":false,\"transformed\":false,\"native_width\":1080,\"native_height\":2400,\"last_frame_ms\":500,\"frame_seq\":1,\"last_input_ms\":0}\n"
+    assert validate_mirror_stats_equiv(cam, "127.0.0.1:5037", false, 0, 0, 0) is .None
+    let cropped = "{\"ok\":true,\"width\":1080,\"height\":2400,\"adb_endpoint\":\"127.0.0.1:5037\",\"direct_usb\":false,\"display_id\":0,\"capture_source\":\"display\",\"cropped\":true,\"transformed\":false,\"native_width\":1080,\"native_height\":2400,\"last_frame_ms\":500,\"frame_seq\":1,\"last_input_ms\":0}\n"
+    assert validate_mirror_stats_equiv(cropped, "127.0.0.1:5037", false, 0, 0, 0) is .None
+    let transformed = "{\"ok\":true,\"width\":1080,\"height\":2400,\"adb_endpoint\":\"127.0.0.1:5037\",\"direct_usb\":false,\"display_id\":0,\"capture_source\":\"display\",\"cropped\":false,\"transformed\":true,\"native_width\":1080,\"native_height\":2400,\"last_frame_ms\":500,\"frame_seq\":1,\"last_input_ms\":0}\n"
+    assert validate_mirror_stats_equiv(transformed, "127.0.0.1:5037", false, 0, 0, 0) is .None
+    // Downscaled mirror rejects full-res (max_size==0) and larger max_size (upscaling), allows smaller.
+    let scaled = "{\"ok\":true,\"width\":324,\"height\":720,\"adb_endpoint\":\"127.0.0.1:5037\",\"direct_usb\":false,\"display_id\":0,\"capture_source\":\"display\",\"cropped\":false,\"transformed\":false,\"native_width\":0,\"native_height\":0,\"last_frame_ms\":500,\"frame_seq\":1,\"last_input_ms\":0}\n"
+    assert validate_mirror_stats_equiv(scaled, "127.0.0.1:5037", false, 0, 0, 0) is .None
+    assert validate_mirror_stats_equiv(scaled, "127.0.0.1:5037", false, 0, 1080, 0) is .None
+    assert validate_mirror_stats_equiv(scaled, "127.0.0.1:5037", false, 0, 720, 0) == .Some((324, 720))
+    // Stale mirror internal last_input_ms and missing frame_seq.
+    let stale_in = "{\"ok\":true,\"width\":1080,\"height\":2400,\"adb_endpoint\":\"127.0.0.1:5037\",\"direct_usb\":false,\"display_id\":0,\"capture_source\":\"display\",\"cropped\":false,\"transformed\":false,\"native_width\":1080,\"native_height\":2400,\"last_frame_ms\":400,\"frame_seq\":2,\"last_input_ms\":500}\n"
+    assert validate_mirror_stats_equiv(stale_in, "127.0.0.1:5037", false, 0, 0, 0) is .None
+    let legacy = "{\"ok\":true,\"width\":1080,\"height\":2400}\n"
+    assert validate_mirror_stats_equiv(legacy, "127.0.0.1:5037", false, 0, 0, 0) is .None
+}
+
+test "wave 4 M7 and N3 event identity and pre-ACK deadline timeout" {
+    assert validate_subscribed_event_identity(
+        EventDeviceIdentity { serial: "USB1", peer: "mac" },
+        EventDeviceIdentity { serial: "USB1", peer: "mac" },
+    ) is .Ok(())
+    assert validate_subscribed_event_identity(
+        EventDeviceIdentity { serial: "", peer: "" },
+        EventDeviceIdentity { serial: "emu-5554", peer: "" },
+    ) is .Ok(())
+    assert validate_subscribed_event_identity(
+        EventDeviceIdentity { serial: "USB1", peer: "" },
+        EventDeviceIdentity { serial: "emu-5554", peer: "" },
+    ) is .Err(_)
+    assert validate_subscribed_event_identity(
+        EventDeviceIdentity { serial: "USB1", peer: "mac" },
+        EventDeviceIdentity { serial: "USB1", peer: "" },
+    ) is .Err(_)
+    assert validate_subscribed_event_identity(
+        EventDeviceIdentity { serial: "", peer: "" },
+        EventDeviceIdentity { serial: "", peer: "" },
+    ) is .Err(_)
+
+    assert validate_stream_event_identity(
+        EventDeviceIdentity { serial: "USB1", peer: "mac" },
+        EventDeviceIdentity { serial: "USB1", peer: "mac" },
+    ) is .Ok(())
+    assert validate_stream_event_identity(
+        EventDeviceIdentity { serial: "USB1", peer: "mac" },
+        EventDeviceIdentity { serial: "USB2", peer: "mac" },
+    ) is .Err(_)
+    assert validate_stream_event_identity(
+        EventDeviceIdentity { serial: "USB1", peer: "mac" },
+        EventDeviceIdentity { serial: "USB1", peer: "other" },
+    ) is .Err(_)
+
+    assert events_deadline_exit_action(false, 50, .Some(100), 200) == 0
+    assert events_deadline_exit_action(false, 100, .Some(100), 200) == 2
+    assert events_deadline_exit_action(false, 200, .None, 200) == 2
+    assert events_deadline_exit_action(true, 100, .Some(100), 200) == 1
+    assert events_deadline_exit_action(true, 250, .None, 200) == 0
 }

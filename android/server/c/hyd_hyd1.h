@@ -28,6 +28,7 @@ extern "C" {
 #define HYD1_FRAME_AUDIO        0x11u
 #define HYD1_FRAME_CONTROL      0x20u
 #define HYD1_FRAME_DEVICE_MSG   0x21u
+#define HYD1_FRAME_EVENT        0x22u
 #define HYD1_FRAME_STREAM_CTRL  0x30u
 #define HYD1_FRAME_PING         0x40u
 #define HYD1_FRAME_PONG         0x41u
@@ -86,6 +87,7 @@ extern "C" {
 #define HYD1_RPC_BATCH           18u
 #define HYD1_RPC_LOGCAT          19u
 #define HYD1_RPC_APP_STATE       20u
+#define HYD1_RPC_STREAM_EVENTS   21u
 
 /* Snapshot RPC response header constants */
 #define HYD1_SNAP_HEADER_LEN 12u
@@ -184,6 +186,7 @@ void hyd_hyd1_daemon_close(uint64_t daemon_handle);
  * ========================================================================== */
 
 uint64_t hyd_hyd1_conn_wrap(int fd);
+uint64_t hyd_hyd1_conn_try_retain(uint64_t conn_handle);
 void hyd_hyd1_conn_retain(uint64_t conn_handle);
 void hyd_hyd1_conn_release(uint64_t conn_handle);
 int32_t hyd_hyd1_conn_get_fd(uint64_t conn_handle);

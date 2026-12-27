@@ -35,11 +35,13 @@ import android.view.MotionEvent;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
@@ -56,6 +58,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 
@@ -70,7 +73,8 @@ final class AgentRpcBridge {
 
     private static final long SNAP_FALLBACK_TIMEOUT_MS = 1500L;
     private static final long UI_AUTO_INITIAL_RETRY_SLEEP_MS = 50L;
-    private static final long UI_AUTO_IDLE_DISCONNECT_MS = 15_000L;
+    private static final long UI_AUTO_IDLE_DISCONNECT_MS = ShimLogic.UI_AUTO_IDLE_DISCONNECT_MS;
+    private static final long CRASH_LOGCAT_JOIN_TIMEOUT_MS = 500L;
     private static final int UI_TREE_MAX_BYTES = 8 * 1024 * 1024;
     private static final int UI_TREE_MAX_VISITED_SAFETY = 50_000;
     private static final int UI_SEARCH_MAX_DEPTH = 60;
@@ -117,28 +121,227 @@ final class AgentRpcBridge {
     }
 
     private final Object uiAutoLock = new Object();
+    private final ShimLogic.UiAutoCoordinator<UiAutomation> uiAutoCoordinator =
+            new ShimLogic.UiAutoCoordinator<>(
+                    uiAutoLock,
+                    ShimLogic.UI_AUTO_PREWARM_MAX_ATTEMPTS,
+                    ShimLogic.UI_AUTO_PREWARM_BACKOFF_MS);
     private final Object snapLock = new Object();
+    private final ShimLogic.SnapFreshnessTracker snapFreshness = new ShimLogic.SnapFreshnessTracker();
     private final Object inputLock = new Object();
     private final Object swipeCancelLock = new Object();
+    private final Object crashLock = new Object();
     private final ReentrantLock mutationLock = new ReentrantLock(true);
     private final ShimLogic.SnapshotCache snapshotCache = new ShimLogic.SnapshotCache(ShimLogic.MAX_SNAPSHOT_CACHE);
     private final CopyOnWriteArrayList<AccessibilityWaiter> waitListeners = new CopyOnWriteArrayList<>();
+    private final CopyOnWriteArrayList<EventStreamSession> eventStreams = new CopyOnWriteArrayList<>();
     private volatile boolean closed;
+    private volatile SnapPoolSlot activeSnapSlot;
 
     private HandlerThread uiAutoThread;
     private Handler uiAutoHandler;
-    private UiAutomation uiAutomation;
-    private int activeUiUsers;
+    private Thread uiAutoPrewarmThread;
     private final Runnable uiAutoIdleTask = () -> {
         synchronized (uiAutoLock) {
-            if (activeUiUsers == 0) {
-                disconnectUiAutomationLocked();
-            }
+            uiAutoCoordinator.runIdleDisconnectLocked(this::disconnectUiAutomationQuietly);
         }
     };
     private HandlerThread snapThread;
     private Handler snapHandler;
+    private SnapPoolSlot snapPoolSlot;
     private KeyCharacterMap charMap;
+    private int crashSubscribers;
+    private long crashGen;
+    private Process crashProc;
+    private Thread crashThread;
+
+    static final class EventStreamSession implements AutoCloseable {
+        final ShimLogic.StreamEventsReq req;
+        final ShimLogic.EventStreamQueue queue;
+        private final AgentRpcBridge owner;
+        private final AtomicBoolean closed = new AtomicBoolean();
+        private final AtomicLong seq = new AtomicLong();
+        boolean holdsUiAuto;
+        Object displayListener;
+        boolean holdsCrash;
+
+        EventStreamSession(AgentRpcBridge owner, ShimLogic.StreamEventsReq req) {
+            this.owner = owner;
+            this.req = req;
+            this.queue = new ShimLogic.EventStreamQueue(req.maxQueue);
+        }
+
+        long nextSeq() {
+            return seq.incrementAndGet();
+        }
+
+        long droppedCount() {
+            return queue.droppedCount();
+        }
+
+        boolean isClosed() {
+            return closed.get() || queue.isClosed();
+        }
+
+        ShimLogic.StreamEventItem pollWait(long timeoutMs) {
+            return queue.pollWait(timeoutMs);
+        }
+
+        void emit(String kind, String pkg, String activity, String summary) {
+            if (!isClosed() && req.wants(kind)) {
+                queue.offer(System.currentTimeMillis(), kind, pkg, activity, summary);
+            }
+        }
+
+        @Override
+        public void close() {
+            if (!closed.compareAndSet(false, true)) {
+                return;
+            }
+            owner.closeEventStream(this);
+        }
+    }
+
+    private final class SnapPoolSlot {
+        final ShimLogic.SnapPoolSpec spec;
+        final ShimLogic.SnapPoolSlotState state;
+        final Handler handler;
+        final ImageReader reader;
+        final VirtualDisplay vd;
+        final Object displayListener;
+        final int width;
+        final int height;
+        final ShimLogic.SnapPoolSlotState.FrameSource frameSource;
+        final ShimLogic.SnapPoolSlotState.SlotResources resources;
+        Bitmap reusableBmp;
+        ByteArrayOutputStream reusableBaos;
+        Runnable idleTask;
+
+        SnapPoolSlot(ShimLogic.SnapPoolSpec spec, long createdDisplayGen, Handler handler,
+                     ImageReader reader, VirtualDisplay vd, Object displayListener, int byteLen) {
+            this.spec = spec;
+            this.state = new ShimLogic.SnapPoolSlotState(
+                    snapFreshness, createdDisplayGen, byteLen, SystemClock.elapsedRealtime());
+            this.handler = handler;
+            this.reader = reader;
+            this.vd = vd;
+            this.displayListener = displayListener;
+            this.width = spec.targetW;
+            this.height = spec.targetH;
+            this.frameSource = () -> {
+                Image image;
+                try {
+                    image = reader.acquireLatestImage();
+                } catch (IllegalStateException ignored) {
+                    return null;
+                }
+                if (image == null) {
+                    return null;
+                }
+                Image.Plane[] planes;
+                ByteBuffer buf;
+                int pixelStride;
+                int rowStride;
+                int imgW;
+                int imgH;
+                long imgTsNs;
+                try {
+                    imgW = image.getWidth();
+                    imgH = image.getHeight();
+                    imgTsNs = image.getTimestamp();
+                    planes = image.getPlanes();
+                    if (planes == null || planes.length == 0 || planes[0] == null) {
+                        image.close();
+                        return null;
+                    }
+                    buf = planes[0].getBuffer();
+                    if (buf == null) {
+                        image.close();
+                        return null;
+                    }
+                    pixelStride = planes[0].getPixelStride();
+                    rowStride = planes[0].getRowStride();
+                } catch (Throwable t) {
+                    Log.d("SnapPoolSlot frame acquire failed: " + t.getMessage());
+                    try { image.close(); } catch (Throwable ignored) {}
+                    return null;
+                }
+                final Image acquired = image;
+                return new ShimLogic.SnapPoolSlotState.Frame() {
+                    @Override
+                    public int width() {
+                        return imgW;
+                    }
+
+                    @Override
+                    public int height() {
+                        return imgH;
+                    }
+
+                    @Override
+                    public long imageTsNs() {
+                        return imgTsNs;
+                    }
+
+                    @Override
+                    public void copyInto(byte[] dst) {
+                        buf.rewind();
+                        ShimLogic.SnapPoolPolicy.packRgbaRows(
+                                buf, imgW, imgH, width, height, pixelStride, rowStride, dst);
+                    }
+
+                    @Override
+                    public void close() {
+                        try { acquired.close(); } catch (Throwable ignored) {}
+                    }
+                };
+            };
+            this.resources = new ShimLogic.SnapPoolSlotState.SlotResources() {
+                @Override
+                public void removeIdleCallback() {
+                    if (handler != null && idleTask != null) {
+                        handler.removeCallbacks(idleTask);
+                    }
+                }
+
+                @Override
+                public void unregisterDisplayListener() {
+                    if (displayListener != null) {
+                        try { BinderShim.displayManager().unregisterDisplayListener(displayListener); }
+                        catch (Throwable ignored) {}
+                    }
+                }
+
+                @Override
+                public void releaseReaderAndDisplay() {
+                    try { reader.setOnImageAvailableListener(null, null); } catch (Throwable ignored) {}
+                    try { vd.release(); } catch (Throwable ignored) {}
+                    try { reader.close(); } catch (Throwable ignored) {}
+                }
+
+                @Override
+                public void releaseBuffers() {
+                    if (reusableBmp != null) {
+                        try { reusableBmp.recycle(); } catch (Throwable ignored) {}
+                        reusableBmp = null;
+                    }
+                    reusableBaos = null;
+                }
+            };
+        }
+
+        void markClosedAndNotify() {
+            state.markClosedAndNotify();
+        }
+
+        void drainLatestImage() {
+            try {
+                state.drainLatestImage(frameSource, width, height, System::nanoTime);
+            } catch (Throwable t) {
+                Log.d("SnapPoolSlot frame copy failed: " + t.getMessage());
+            }
+        }
+    }
 
     private static final class AcquiredUi {
         final UiAutomation uia;
@@ -339,6 +542,142 @@ final class AgentRpcBridge {
                 + ",\"error\":\"" + ShimLogic.escapeJsonString(safe) + "\"}";
     }
 
+    void startUiAutomationPrewarm() {
+        if (!uiAutoCoordinator.beginPrewarmStart()) {
+            return;
+        }
+        Thread t = new Thread(() -> {
+            try {
+                boolean ok = uiAutoCoordinator.runPrewarm(
+                        this::connectUiAutomation,
+                        this::disconnectUiAutomationQuietly,
+                        this::scheduleUiAutoIdleLocked);
+                if (ok && !closed) {
+                    prewarmUiTreeCache();
+                } else if (!ok && !closed) {
+                    Log.d("UiAutomation pre-warm did not complete; foreground callers will retry");
+                }
+            } finally {
+                UiAutomation lateUia = null;
+                HandlerThread lateThreadToQuit = null;
+                synchronized (uiAutoLock) {
+                    if (uiAutoPrewarmThread == Thread.currentThread()) {
+                        uiAutoPrewarmThread = null;
+                    }
+                    if (closed) {
+                        lateUia = uiAutoCoordinator.clearLocked();
+                        if (uiAutoThread != null) {
+                            lateThreadToQuit = uiAutoThread;
+                            uiAutoThread = null;
+                        }
+                    }
+                }
+                if (lateUia != null) {
+                    disconnectUiAutomationQuietly(lateUia);
+                }
+                if (lateThreadToQuit != null) {
+                    lateThreadToQuit.quitSafely();
+                }
+            }
+        }, "hyd-uiauto-prewarm");
+        t.setDaemon(true);
+        t.setPriority(Thread.MIN_PRIORITY);
+        boolean interruptNow;
+        synchronized (uiAutoLock) {
+            uiAutoPrewarmThread = t;
+            interruptNow = closed;
+        }
+        if (interruptNow) {
+            t.interrupt();
+            return;
+        }
+        try {
+            t.start();
+        } catch (Throwable err) {
+            Log.d("Failed to start UiAutomation pre-warm thread: " + err.getMessage());
+        }
+    }
+
+    private void prewarmUiTreeCache() {
+        if (closed || Thread.currentThread().isInterrupted()) {
+            return;
+        }
+        try {
+            BinderShim.displayManager().getDisplayInfo(0);
+            AcquiredUi acquired = acquireUiAutomation();
+            if (acquired == null) {
+                return;
+            }
+            List<AccessibilityNodeInfo> roots = null;
+            try {
+                UiAutomation curUia;
+                synchronized (uiAutoLock) {
+                    if (closed || Thread.currentThread().isInterrupted()
+                            || uiAutoCoordinator.activeUsersLocked() > 1) {
+                        return;
+                    }
+                    curUia = uiAutoCoordinator.getLocked();
+                }
+                if (curUia != null) {
+                    // Binder getWindows()/getWindowsOnAllDisplays() runs outside uiAutoLock so
+                    // signalShutdown()/close() never block behind a slow accessibility query.
+                    roots = collectRootsLocked(curUia, 0);
+                }
+                if ((roots == null || roots.isEmpty()) && !closed
+                        && !Thread.currentThread().isInterrupted()) {
+                    if (roots != null) {
+                        for (AccessibilityNodeInfo r : roots) {
+                            recycleQuietly(r);
+                        }
+                        roots = null;
+                    }
+                    try {
+                        Thread.sleep(UI_AUTO_INITIAL_RETRY_SLEEP_MS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    synchronized (uiAutoLock) {
+                        if (closed || Thread.currentThread().isInterrupted()
+                                || uiAutoCoordinator.activeUsersLocked() > 1) {
+                            return;
+                        }
+                        curUia = uiAutoCoordinator.getLocked();
+                    }
+                    if (curUia != null) {
+                        roots = collectRootsLocked(curUia, 0);
+                    }
+                }
+                if (roots != null && !roots.isEmpty() && !closed
+                        && !Thread.currentThread().isInterrupted()) {
+                    ShimLogic.UiTreeReq warmReq = ShimLogic.parseUiTreeReq(
+                            "{\"compact\":true,\"display_id\":0}".getBytes(StandardCharsets.UTF_8));
+                    UiDumpState state = new UiDumpState();
+                    StringBuilder scratch = new StringBuilder(512);
+                    boolean wrote = false;
+                    for (AccessibilityNodeInfo root : roots) {
+                        if (root == null || closed || Thread.currentThread().isInterrupted()) {
+                            break;
+                        }
+                        wrote = appendCompactUiNodes(scratch, root, 0, -1, -1, warmReq, state, wrote);
+                    }
+                    if (!closed && !Thread.currentThread().isInterrupted()) {
+                        uiAutoCoordinator.markTreeReady(curUia);
+                    }
+                }
+            } finally {
+                if (roots != null) {
+                    for (AccessibilityNodeInfo r : roots) {
+                        recycleQuietly(r);
+                    }
+                }
+                releaseUiAutomation();
+            }
+        } catch (Throwable ignored) {
+            // Best-effort background warm-up; never disrupt daemon readiness or foreground RPCs.
+        }
+    }
+
     void signalShutdown() {
         closed = true;
         synchronized (swipeCancelLock) {
@@ -347,27 +686,78 @@ final class AgentRpcBridge {
         for (AccessibilityWaiter waiter : waitListeners) {
             waiter.cancel();
         }
+        SnapPoolSlot snap = activeSnapSlot;
+        if (snap != null) {
+            snap.markClosedAndNotify();
+        }
+        Thread prewarm;
+        synchronized (uiAutoLock) {
+            uiAutoCoordinator.signalShutdownLocked();
+            prewarm = uiAutoPrewarmThread;
+        }
+        if (prewarm != null) {
+            prewarm.interrupt();
+        }
+        for (EventStreamSession s : eventStreams) {
+            s.close();
+        }
+        stopCrashMonitor(true);
     }
 
     void close() {
         signalShutdown();
+        Thread prewarm;
+        UiAutomation uia;
         synchronized (uiAutoLock) {
+            prewarm = uiAutoPrewarmThread;
             if (uiAutoHandler != null) {
                 uiAutoHandler.removeCallbacks(uiAutoIdleTask);
                 uiAutoHandler = null;
             }
-            disconnectUiAutomationLocked();
-            if (uiAutoThread != null) {
-                uiAutoThread.quitSafely();
+            uia = uiAutoCoordinator.clearLocked();
+        }
+        // Disconnect outside uiAutoLock before joining so an in-flight Binder query unblocks
+        // immediately, and cap the daemon pre-warm join well below 500 ms.
+        if (uia != null) {
+            disconnectUiAutomationQuietly(uia);
+        }
+        if (prewarm != null && prewarm != Thread.currentThread()) {
+            try {
+                prewarm.join(ShimLogic.UI_AUTO_PREWARM_JOIN_MS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        HandlerThread threadToQuit = null;
+        synchronized (uiAutoLock) {
+            if (uiAutoThread != null && (prewarm == null || !prewarm.isAlive())) {
+                threadToQuit = uiAutoThread;
                 uiAutoThread = null;
             }
         }
+        if (threadToQuit != null) {
+            threadToQuit.quitSafely();
+        }
         synchronized (snapLock) {
+            teardownSnapPoolLocked();
             if (snapThread != null) {
                 snapThread.quitSafely();
                 snapThread = null;
                 snapHandler = null;
             }
+        }
+        stopCrashMonitor(true);
+    }
+
+    private void recordMutation() {
+        snapFreshness.recordMutation(System.nanoTime(), SystemClock.elapsedRealtimeNanos());
+    }
+
+    private static boolean isDisplayScreenOn(int displayId) {
+        try {
+            return BinderShim.powerManager().isScreenOn(displayId);
+        } catch (Throwable ignored) {
+            return true;
         }
     }
 
@@ -380,7 +770,21 @@ final class AgentRpcBridge {
         }
         int displayW = (info != null && info.width > 0) ? info.width : 0;
         int displayH = (info != null && info.height > 0) ? info.height : 0;
+        int rotation = info != null ? info.rotation : 0;
         ShimLogic.SnapshotCapturePlan plan = ShimLogic.planSnapshotCapture(displayW, displayH, req);
+
+        boolean screenOn = isDisplayScreenOn(req.displayId);
+        if (!screenOn) {
+            synchronized (snapLock) {
+                teardownSnapPoolLocked();
+            }
+        } else if (ShimLogic.SnapPoolPolicy.isPoolEligible(
+                req.crop != null, screenOn, displayW, displayH, plan.targetW, plan.targetH)) {
+            byte[] pooled = captureViaSnapPool(req, displayW, displayH, rotation, plan.targetW, plan.targetH);
+            if (pooled != null) {
+                return RpcOutcome.ok(pooled);
+            }
+        }
 
         if (req.displayId == 0 && Build.VERSION.SDK_INT >= 29) {
             byte[] fast = capturePrimarySurfaceControl(req, displayW, displayH, plan);
@@ -395,6 +799,190 @@ final class AgentRpcBridge {
         }
         byte[] fallback = captureViaVirtualDisplay(req, displayW, displayH, plan.targetW, plan.targetH);
         return RpcOutcome.ok(fallback);
+    }
+
+    private byte[] captureViaSnapPool(ShimLogic.SnapshotReq req, int displayW, int displayH,
+                                      int rotation, int targetW, int targetH) {
+        ShimLogic.SnapPoolSpec spec = new ShimLogic.SnapPoolSpec(
+                req.displayId, displayW, displayH, rotation, targetW, targetH);
+        long byteLenLong = (long) targetW * (long) targetH * 4L;
+        if (byteLenLong <= 0L || byteLenLong > Integer.MAX_VALUE) {
+            return null;
+        }
+        synchronized (snapLock) {
+            if (closed) {
+                return null;
+            }
+            if (ShimLogic.SnapPoolPolicy.shouldInvalidate(
+                    snapPoolSlot != null ? snapPoolSlot.spec : null,
+                    spec,
+                    snapPoolSlot != null && (snapPoolSlot.state.isInvalidated()
+                            || snapPoolSlot.state.createdDisplayGen != snapFreshness.displayGen()),
+                    true)) {
+                teardownSnapPoolLocked();
+            }
+            SnapPoolSlot slot = snapPoolSlot;
+            if (slot == null) {
+                slot = createSnapPoolSlotLocked(spec, (int) byteLenLong);
+                if (slot == null) {
+                    return null;
+                }
+                snapPoolSlot = slot;
+                activeSnapSlot = slot;
+            }
+            final SnapPoolSlot curSlot = slot;
+            return curSlot.state.captureLocked(
+                    curSlot.frameSource,
+                    curSlot.width,
+                    curSlot.height,
+                    ShimLogic.SNAP_POOL_COLD_TIMEOUT_MS,
+                    ShimLogic.SNAP_POOL_MUTATION_WAIT_MS,
+                    ShimLogic.SNAP_POOL_IDLE_TTL_MS,
+                    () -> closed,
+                    SystemClock::elapsedRealtime,
+                    System::nanoTime,
+                    delayMs -> rescheduleSnapPoolIdleLocked(curSlot, delayMs),
+                    rgba -> encodePooledRgbaResponse(curSlot, rgba, req.formatCode, req.quality),
+                    this::teardownSnapPoolLocked);
+        }
+    }
+
+    private SnapPoolSlot createSnapPoolSlotLocked(ShimLogic.SnapPoolSpec spec, int byteLen) {
+        Handler handler = getSnapHandlerLocked();
+        ImageReader reader = null;
+        VirtualDisplay vd = null;
+        Object displayListener = null;
+        try {
+            reader = ImageReader.newInstance(spec.targetW, spec.targetH, PixelFormat.RGBA_8888, 3);
+            vd = BinderShim.displayManager().createVirtualDisplay(
+                    "hyd-snap-pool", spec.targetW, spec.targetH, spec.displayId, reader.getSurface());
+            if (vd == null) {
+                reader.close();
+                return null;
+            }
+            final long createdDisplayGen = snapFreshness.displayGen();
+            final SnapPoolSlot[] slotRef = new SnapPoolSlot[1];
+            displayListener = BinderShim.displayManager().registerDisplayListener(
+                    spec.displayId,
+                    () -> {
+                        snapFreshness.invalidateDisplay();
+                        SnapPoolSlot s = slotRef[0];
+                        if (s == null) {
+                            return;
+                        }
+                        s.state.markInvalidatedAndNotify();
+                        handler.post(() -> {
+                            synchronized (snapLock) {
+                                if (snapPoolSlot == s && s.state.isInvalidated()) {
+                                    teardownSnapPoolLocked();
+                                }
+                            }
+                        });
+                    },
+                    handler);
+            final VirtualDisplay vdFinal = vd;
+            final ImageReader readerFinal = reader;
+            if (!ShimLogic.SnapPoolPolicy.acceptDisplayListenerOrCleanup(displayListener, () -> {
+                try { vdFinal.release(); } catch (Throwable ignored) {}
+                try { readerFinal.close(); } catch (Throwable ignored) {}
+            })) {
+                Log.d("SnapPoolSlot unavailable: display listener registration returned null");
+                return null;
+            }
+            final SnapPoolSlot slot = new SnapPoolSlot(
+                    spec, createdDisplayGen, handler, reader, vd, displayListener, byteLen);
+            slotRef[0] = slot;
+            slot.idleTask = () -> {
+                synchronized (snapLock) {
+                    if (snapPoolSlot != slot) {
+                        return;
+                    }
+                    slot.state.onIdleTimerLocked(
+                            SystemClock.elapsedRealtime(),
+                            ShimLogic.SNAP_POOL_IDLE_TTL_MS,
+                            delayMs -> rescheduleSnapPoolIdleLocked(slot, delayMs),
+                            this::teardownSnapPoolLocked);
+                }
+            };
+            reader.setOnImageAvailableListener(r -> slot.drainLatestImage(), handler);
+            rescheduleSnapPoolIdleLocked(slot, ShimLogic.SNAP_POOL_IDLE_TTL_MS);
+            return slot;
+        } catch (Throwable t) {
+            Log.d("SnapPoolSlot unavailable, falling back: " + t.getMessage());
+            if (displayListener != null) {
+                try { BinderShim.displayManager().unregisterDisplayListener(displayListener); }
+                catch (Throwable ignored) {}
+            }
+            if (vd != null) {
+                try { vd.release(); } catch (Throwable ignored) {}
+            }
+            if (reader != null) {
+                try { reader.close(); } catch (Throwable ignored) {}
+            }
+            return null;
+        }
+    }
+
+    private void rescheduleSnapPoolIdleLocked(SnapPoolSlot slot, long delayMs) {
+        if (slot != null && slot.handler != null && slot.idleTask != null) {
+            slot.handler.removeCallbacks(slot.idleTask);
+            slot.handler.postDelayed(slot.idleTask, Math.max(1L, delayMs));
+        }
+    }
+
+    private void teardownSnapPoolLocked() {
+        SnapPoolSlot slot = snapPoolSlot;
+        snapPoolSlot = null;
+        activeSnapSlot = null;
+        if (slot == null) {
+            return;
+        }
+        slot.state.teardownLocked(slot.resources);
+    }
+
+    private static byte[] encodePooledRgbaResponse(SnapPoolSlot slot, byte[] rgba,
+                                                   int formatCode, int quality) {
+        int outFormat = formatCode;
+        if (formatCode == ShimLogic.HYD1_SNAP_FMT_RGBA) {
+            if ((long) rgba.length <= ShimLogic.HYD1_MAX_RPC_BODY_LEN - ShimLogic.HYD1_SNAP_HEADER_LEN) {
+                return ShimLogic.encodeSnapshotResponse(
+                        slot.width, slot.height, ShimLogic.HYD1_SNAP_FMT_RGBA, rgba);
+            }
+            outFormat = ShimLogic.HYD1_SNAP_FMT_PNG;
+        }
+        if (outFormat == ShimLogic.HYD1_SNAP_FMT_PNG) {
+            byte[] fastPng = NativeBridge.nativeEncodePngRgba(rgba, slot.width, slot.height, false);
+            if (fastPng != null && fastPng.length > 0) {
+                return ShimLogic.encodeSnapshotResponse(
+                        slot.width, slot.height, ShimLogic.HYD1_SNAP_FMT_PNG, fastPng);
+            }
+        }
+        if (slot.reusableBmp == null || slot.reusableBmp.isRecycled()) {
+            slot.reusableBmp = Bitmap.createBitmap(slot.width, slot.height, Bitmap.Config.ARGB_8888);
+        }
+        slot.reusableBmp.copyPixelsFromBuffer(ByteBuffer.wrap(rgba));
+        Bitmap.CompressFormat fmt;
+        int q;
+        if (outFormat == ShimLogic.HYD1_SNAP_FMT_JPEG) {
+            fmt = Bitmap.CompressFormat.JPEG;
+            q = quality;
+        } else if (outFormat == ShimLogic.HYD1_SNAP_FMT_WEBP) {
+            fmt = webpCompressFormat();
+            q = quality;
+        } else {
+            fmt = Bitmap.CompressFormat.PNG;
+            q = 100;
+        }
+        if (slot.reusableBaos == null) {
+            slot.reusableBaos = new ByteArrayOutputStream(65536);
+        } else {
+            slot.reusableBaos.reset();
+        }
+        if (!slot.reusableBmp.compress(fmt, q, slot.reusableBaos)) {
+            throw new IllegalStateException("Bitmap.compress failed");
+        }
+        return ShimLogic.encodeSnapshotResponse(
+                slot.width, slot.height, outFormat, slot.reusableBaos.toByteArray());
     }
 
     private static Method findMethod(Class<?> cls, String name, Class<?>... paramTypes) {
@@ -732,30 +1320,16 @@ final class AgentRpcBridge {
             bmp.copyPixelsFromBuffer(buf);
             return bmp;
         }
-        int[] argb = new int[w * h];
-        byte[] rowBytes = new byte[rowStride];
-        int basePos = buf.position();
-        for (int y = 0; y < h; y++) {
-            int rowPos = basePos + y * rowStride;
-            int toRead = Math.min(rowStride, buf.limit() - rowPos);
-            if (toRead < (w - 1) * pixelStride + 4) {
-                bmp.recycle();
-                throw new IllegalStateException("truncated RGBA image buffer at row " + y);
-            }
-            buf.position(rowPos);
-            buf.get(rowBytes, 0, toRead);
-            int dstRow = y * w;
-            for (int x = 0; x < w; x++) {
-                int off = x * pixelStride;
-                int r = rowBytes[off] & 0xFF;
-                int g = rowBytes[off + 1] & 0xFF;
-                int b = rowBytes[off + 2] & 0xFF;
-                int a = rowBytes[off + 3] & 0xFF;
-                argb[dstRow + x] = (a << 24) | (r << 16) | (g << 8) | b;
-            }
+        byte[] packed = new byte[w * h * 4];
+        try {
+            ShimLogic.SnapPoolPolicy.packRgbaRows(
+                    buf, image.getWidth(), image.getHeight(), reqW, reqH, pixelStride, rowStride, packed);
+            bmp.copyPixelsFromBuffer(ByteBuffer.wrap(packed));
+            return bmp;
+        } catch (RuntimeException e) {
+            bmp.recycle();
+            throw e;
         }
-        bmp.setPixels(argb, 0, w, 0, 0, w, h);
-        return bmp;
     }
 
     private static Bitmap maybeScaleBitmap(Bitmap src, int maxSize) {
@@ -866,10 +1440,23 @@ final class AgentRpcBridge {
                         if (closed) {
                             return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, "daemon shutting down");
                         }
-                        if (uiAutomation == null) {
-                            boolean f = ensureUiAutomationLocked();
-                            curUia = uiAutomation;
-                            fresh = f;
+                        curUia = uiAutoCoordinator.getLocked();
+                    }
+                    if (curUia == null) {
+                        ShimLogic.UiAutoCoordinator.Lease<UiAutomation> ensured = ensureUiAutomationConnected();
+                        if (ensured == null) {
+                            return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, "daemon shutting down");
+                        }
+                        curUia = ensured.instance;
+                        fresh = ensured.fresh;
+                    }
+                    synchronized (uiAutoLock) {
+                        if (closed) {
+                            return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, "daemon shutting down");
+                        }
+                        curUia = uiAutoCoordinator.getLocked();
+                        if (curUia == null) {
+                            throw new IllegalStateException("UiAutomation disconnected concurrently");
                         }
                         roots = collectRootsLocked(curUia, req.displayId);
                     }
@@ -883,8 +1470,9 @@ final class AgentRpcBridge {
                             if (closed) {
                                 return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, "daemon shutting down");
                             }
-                            if (uiAutomation != null) {
-                                curUia = uiAutomation;
+                            UiAutomation retryUia = uiAutoCoordinator.getLocked();
+                            if (retryUia != null) {
+                                curUia = retryUia;
                                 roots = collectRootsLocked(curUia, req.displayId);
                             } else {
                                 roots = new ArrayList<>();
@@ -892,6 +1480,9 @@ final class AgentRpcBridge {
                         }
                     }
                     String json = serializeUiTree(req, width, height, roots);
+                    if (!roots.isEmpty()) {
+                        uiAutoCoordinator.markTreeReady(curUia);
+                    }
                     return RpcOutcome.okJson(json);
                 } catch (IllegalStateException | DeadObjectException e) {
                     reconnectUiAutomationIfCurrent(curUia);
@@ -924,41 +1515,89 @@ final class AgentRpcBridge {
     }
 
     private AcquiredUi acquireUiAutomation() {
+        ShimLogic.UiAutoCoordinator.Lease<UiAutomation> lease = uiAutoCoordinator.acquire(
+                this::connectUiAutomation,
+                this::disconnectUiAutomationQuietly,
+                this::cancelUiAutoIdleLocked);
+        return lease != null ? new AcquiredUi(lease.instance, lease.fresh) : null;
+    }
+
+    private ShimLogic.UiAutoCoordinator.Lease<UiAutomation> ensureUiAutomationConnected() {
+        return uiAutoCoordinator.ensureConnected(
+                this::connectUiAutomation,
+                this::disconnectUiAutomationQuietly,
+                this::cancelUiAutoIdleLocked);
+    }
+
+    private UiAutomation getOrEnsureUiAutomation() {
         synchronized (uiAutoLock) {
             if (closed) {
                 return null;
             }
-            if (uiAutoHandler != null) {
-                uiAutoHandler.removeCallbacks(uiAutoIdleTask);
+            UiAutomation cur = uiAutoCoordinator.getLocked();
+            if (cur != null) {
+                return cur;
             }
-            boolean fresh = ensureUiAutomationLocked();
-            activeUiUsers++;
-            return new AcquiredUi(uiAutomation, fresh);
+        }
+        ShimLogic.UiAutoCoordinator.Lease<UiAutomation> ensured = ensureUiAutomationConnected();
+        return ensured != null ? ensured.instance : null;
+    }
+
+    private void cancelUiAutoIdleLocked() {
+        if (uiAutoHandler != null) {
+            uiAutoHandler.removeCallbacks(uiAutoIdleTask);
+        }
+    }
+
+    private void scheduleUiAutoIdleLocked() {
+        if (uiAutoHandler != null) {
+            uiAutoHandler.removeCallbacks(uiAutoIdleTask);
+            uiAutoHandler.postDelayed(uiAutoIdleTask, UI_AUTO_IDLE_DISCONNECT_MS);
         }
     }
 
     private void releaseUiAutomation() {
-        synchronized (uiAutoLock) {
-            if (activeUiUsers > 0) {
-                activeUiUsers--;
-            }
-            if (activeUiUsers == 0 && !closed && uiAutomation != null && uiAutoHandler != null) {
-                uiAutoHandler.removeCallbacks(uiAutoIdleTask);
-                uiAutoHandler.postDelayed(uiAutoIdleTask, UI_AUTO_IDLE_DISCONNECT_MS);
-            }
-        }
+        uiAutoCoordinator.release(this::scheduleUiAutoIdleLocked);
     }
 
     private void reconnectUiAutomationIfCurrent(UiAutomation failed) {
+        boolean disconnected;
         synchronized (uiAutoLock) {
-            if (failed != null && uiAutomation == failed) {
-                disconnectUiAutomationLocked();
+            disconnected = uiAutoCoordinator.disconnectIfCurrentLocked(
+                    failed, this::disconnectUiAutomationQuietly);
+        }
+        if (disconnected) {
+            handleUiAutomationDisconnectedForEventStreams();
+        }
+    }
+
+    private void handleUiAutomationDisconnectedForEventStreams() {
+        boolean hasUiAutoStreams = false;
+        for (EventStreamSession s : eventStreams) {
+            if (!s.isClosed() && s.req.needsUiAutomation()) {
+                hasUiAutoStreams = true;
+                break;
             }
+        }
+        boolean ok = ShimLogic.handleUiAutoDisconnectForStreams(
+                closed,
+                hasUiAutoStreams,
+                () -> ensureUiAutomationConnected() != null,
+                () -> {
+                    Log.w("UiAutomation reconnect failed; closing affected event streams");
+                    for (EventStreamSession s : eventStreams) {
+                        if (s.req.needsUiAutomation()) {
+                            s.close();
+                        }
+                    }
+                });
+        if (!ok) {
+            Log.d("Closed UI-automation event streams after disconnect");
         }
     }
 
     private void onAccessibilityEvent(AccessibilityEvent event) {
-        if (event == null || waitListeners.isEmpty()) {
+        if (event == null || (waitListeners.isEmpty() && eventStreams.isEmpty())) {
             return;
         }
         int eventType = event.getEventType();
@@ -968,26 +1607,116 @@ final class AgentRpcBridge {
         for (AccessibilityWaiter waiter : waitListeners) {
             waiter.onEvent(eventType, pkg, cls, nowMs);
         }
-    }
-
-    private boolean ensureUiAutomationLocked() {
-        if (uiAutomation != null) {
-            return false;
+        if (eventStreams.isEmpty()) {
+            return;
         }
         try {
+            boolean isActivity = (eventType & AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) != 0;
+            boolean isToastCandidate = (eventType & AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED) != 0;
+            boolean isFocus = (eventType & (AccessibilityEvent.TYPE_VIEW_FOCUSED
+                    | AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED)) != 0;
+            if (!isActivity && !isToastCandidate && !isFocus) {
+                return;
+            }
+            boolean wantActivity = false;
+            boolean wantToast = false;
+            boolean wantFocus = false;
+            for (EventStreamSession s : eventStreams) {
+                if (isActivity && s.req.wants("activity")) { wantActivity = true; }
+                if (isToastCandidate && s.req.wants("toast")) { wantToast = true; }
+                if (isFocus && s.req.wants("focus")) { wantFocus = true; }
+            }
+            if (!wantActivity && !wantToast && !wantFocus) {
+                return;
+            }
+            boolean parcelableIsNotification = false;
+            if (wantToast) {
+                try {
+                    parcelableIsNotification =
+                            event.getParcelableData() instanceof android.app.Notification;
+                } catch (Throwable ignored) {}
+            }
+            boolean emitToast = wantToast && ShimLogic.isToastEvent(
+                    isToastCandidate, cls, parcelableIsNotification);
+            if (!wantActivity && !emitToast && !wantFocus) {
+                return;
+            }
+            boolean isPassword = event.isPassword();
+            String joinedText = isPassword ? "" : joinEventText(event);
+            if (wantActivity) {
+                String actSummary = ShimLogic.extractSafeEventSummary(isPassword, joinedText, "");
+                for (EventStreamSession s : eventStreams) {
+                    s.emit("activity", pkg, cls, actSummary);
+                }
+            }
+            if (emitToast) {
+                String toastSummary = ShimLogic.extractSafeEventSummary(isPassword, joinedText, "");
+                for (EventStreamSession s : eventStreams) {
+                    s.emit("toast", pkg, cls, toastSummary);
+                }
+            }
+            if (wantFocus) {
+                String contentDesc = isPassword ? "" : seqToString(event.getContentDescription());
+                String summary = ShimLogic.extractSafeEventSummary(isPassword, joinedText, contentDesc);
+                for (EventStreamSession s : eventStreams) {
+                    s.emit("focus", pkg, cls, summary);
+                }
+            }
+        } catch (Throwable ignored) {
+            // Never let event-stream extraction disrupt wait listeners.
+        }
+    }
+
+    private static String joinEventText(AccessibilityEvent event) {
+        List<CharSequence> texts = event.getText();
+        if (texts == null || texts.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(64);
+        for (CharSequence cs : texts) {
+            if (cs == null || cs.length() == 0) {
+                continue;
+            }
+            if (sb.length() > 0) {
+                sb.append(' ');
+            }
+            int remaining = ShimLogic.MAX_EVENT_SUMMARY_CHARS - sb.length();
+            if (remaining <= 0) {
+                break;
+            }
+            if (cs.length() > remaining) {
+                sb.append(cs, 0, remaining);
+                break;
+            }
+            sb.append(cs);
+        }
+        return sb.toString();
+    }
+
+    private UiAutomation connectUiAutomation() {
+        Looper looper;
+        synchronized (uiAutoLock) {
+            if (closed || Thread.currentThread().isInterrupted()) {
+                return null;
+            }
             if (uiAutoThread == null || !uiAutoThread.isAlive()) {
                 uiAutoThread = new HandlerThread("hyd-uiauto");
+                uiAutoThread.setDaemon(true);
                 uiAutoThread.start();
                 uiAutoHandler = new Handler(uiAutoThread.getLooper());
             } else if (uiAutoHandler == null) {
                 uiAutoHandler = new Handler(uiAutoThread.getLooper());
             }
+            looper = uiAutoThread.getLooper();
+        }
+        // Connect OUTSIDE uiAutoLock so shutdown/close never deadlock on Binder connect().
+        try {
             Class<?> connCls = Class.forName("android.app.UiAutomationConnection");
             Class<?> ifaceCls = Class.forName("android.app.IUiAutomationConnection");
             Object conn = connCls.getDeclaredConstructor().newInstance();
             Constructor<UiAutomation> ctor = UiAutomation.class.getDeclaredConstructor(Looper.class, ifaceCls);
             ctor.setAccessible(true);
-            UiAutomation uia = ctor.newInstance(uiAutoThread.getLooper(), conn);
+            UiAutomation uia = ctor.newInstance(looper, conn);
             try {
                 Method connectFlag = UiAutomation.class.getMethod("connect", int.class);
                 connectFlag.invoke(uia, UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES);
@@ -1002,8 +1731,7 @@ final class AgentRpcBridge {
                 }
             } catch (Throwable ignored) {}
             uia.setOnAccessibilityEventListener(this::onAccessibilityEvent);
-            uiAutomation = uia;
-            return true;
+            return uia;
         } catch (ReflectiveOperationException e) {
             Throwable cause = (e instanceof InvocationTargetException && e.getCause() != null)
                     ? e.getCause() : e;
@@ -1011,16 +1739,316 @@ final class AgentRpcBridge {
         }
     }
 
-    private void disconnectUiAutomationLocked() {
-        UiAutomation uia = uiAutomation;
-        uiAutomation = null;
-        if (uia != null) {
+    private void disconnectUiAutomationQuietly(UiAutomation uia) {
+        if (uia == null) {
+            return;
+        }
+        try {
+            uia.setOnAccessibilityEventListener(null);
+        } catch (Throwable ignored) {}
+        try {
+            UiAutomation.class.getMethod("disconnect").invoke(uia);
+        } catch (Throwable ignored) {}
+    }
+
+    // ---------- HYD1_RPC_STREAM_EVENTS (21) ----------
+
+    EventStreamSession openEventStream(ShimLogic.StreamEventsReq req) {
+        if (closed) {
+            throw new IllegalStateException("daemon shutting down");
+        }
+        EventStreamSession session = new EventStreamSession(this, req);
+        try {
+            if (req.needsUiAutomation()) {
+                AcquiredUi acquired = acquireUiAutomation();
+                if (acquired == null) {
+                    throw new IllegalStateException("daemon shutting down");
+                }
+                session.holdsUiAuto = true;
+            }
+            if (req.wants("display")) {
+                Handler handler;
+                synchronized (snapLock) {
+                    handler = getSnapHandlerLocked();
+                }
+                int initW = 0;
+                int initH = 0;
+                int initRot = 0;
+                try {
+                    BinderShim.DisplayInfo info = BinderShim.displayManager().getDisplayInfo(0);
+                    if (info != null) {
+                        initW = info.width;
+                        initH = info.height;
+                        initRot = info.rotation;
+                    }
+                } catch (Throwable ignored) {}
+                int initScreenOn = isDisplayScreenOn(0) ? 1 : 0;
+                final int[] lastState = new int[]{initW, initH, initRot, initScreenOn};
+                Object listener = BinderShim.displayManager().registerDisplayListener(
+                        0,
+                        () -> {
+                            if (session.isClosed()) {
+                                return;
+                            }
+                            int w = 0;
+                            int h = 0;
+                            int rot = 0;
+                            try {
+                                BinderShim.DisplayInfo info = BinderShim.displayManager().getDisplayInfo(0);
+                                if (info != null) {
+                                    w = info.width;
+                                    h = info.height;
+                                    rot = info.rotation;
+                                }
+                            } catch (Throwable ignored) {}
+                            int screenOnInt = isDisplayScreenOn(0) ? 1 : 0;
+                            boolean changed;
+                            synchronized (lastState) {
+                                changed = (w != lastState[0] || h != lastState[1]
+                                        || rot != lastState[2] || screenOnInt != lastState[3]);
+                                if (changed) {
+                                    lastState[0] = w;
+                                    lastState[1] = h;
+                                    lastState[2] = rot;
+                                    lastState[3] = screenOnInt;
+                                }
+                            }
+                            if (changed) {
+                                String summary = w + "x" + h + " rot=" + rot
+                                        + " screen_on=" + (screenOnInt != 0);
+                                session.emit("display", "", "", summary);
+                            }
+                        },
+                        handler);
+                session.displayListener = ShimLogic.requireDisplayListener(listener);
+            }
+            if (req.wants("crash")) {
+                addCrashSubscriber();
+                session.holdsCrash = true;
+            }
+            eventStreams.add(session);
+            if (closed) {
+                throw new IllegalStateException("daemon shutting down");
+            }
+            return session;
+        } catch (RuntimeException e) {
+            session.close();
+            throw e;
+        } catch (Throwable t) {
+            session.close();
+            throw new IllegalStateException("failed to open event stream: " + t.getMessage(), t);
+        }
+    }
+
+    private void closeEventStream(EventStreamSession session) {
+        eventStreams.remove(session);
+        session.queue.close();
+        if (session.displayListener != null) {
+            Object listener = session.displayListener;
+            session.displayListener = null;
             try {
-                uia.setOnAccessibilityEventListener(null);
+                BinderShim.displayManager().unregisterDisplayListener(listener);
             } catch (Throwable ignored) {}
+        }
+        if (session.holdsCrash) {
+            session.holdsCrash = false;
+            removeCrashSubscriber();
+        }
+        if (session.holdsUiAuto) {
+            session.holdsUiAuto = false;
+            releaseUiAutomation();
+        }
+    }
+
+    private void addCrashSubscriber() {
+        Thread toStart = null;
+        synchronized (crashLock) {
+            crashSubscribers++;
+            if (crashSubscribers > 0 && !closed && crashThread == null) {
+                final long myGen = ++crashGen;
+                Thread t = new Thread(() -> runCrashLogcatMonitor(myGen), "hyd-crash-logcat");
+                t.setDaemon(true);
+                crashThread = t;
+                toStart = t;
+            }
+        }
+        if (toStart != null) {
             try {
-                UiAutomation.class.getMethod("disconnect").invoke(uia);
-            } catch (Throwable ignored) {}
+                toStart.start();
+            } catch (Throwable err) {
+                synchronized (crashLock) {
+                    if (crashThread == toStart) {
+                        crashThread = null;
+                    }
+                }
+                Log.w("Failed to start crash logcat monitor", err);
+            }
+        }
+    }
+
+    private void removeCrashSubscriber() {
+        boolean shouldStop;
+        synchronized (crashLock) {
+            if (crashSubscribers > 0) {
+                crashSubscribers--;
+            }
+            shouldStop = (crashSubscribers == 0);
+        }
+        if (shouldStop) {
+            stopCrashMonitor(false);
+        }
+    }
+
+    private void stopCrashMonitor(boolean force) {
+        Process proc;
+        Thread t;
+        synchronized (crashLock) {
+            if (!force && crashSubscribers > 0) {
+                return;
+            }
+            crashGen++;
+            proc = crashProc;
+            t = crashThread;
+            crashProc = null;
+            crashThread = null;
+            crashLock.notifyAll();
+        }
+        if (proc != null) {
+            try { proc.destroyForcibly(); } catch (Throwable ignored) {}
+            try { proc.getInputStream().close(); } catch (Throwable ignored) {}
+            try { proc.getOutputStream().close(); } catch (Throwable ignored) {}
+            try { proc.getErrorStream().close(); } catch (Throwable ignored) {}
+        }
+        if (t != null && t != Thread.currentThread()) {
+            t.interrupt();
+            try {
+                t.join(CRASH_LOGCAT_JOIN_TIMEOUT_MS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private void runCrashLogcatMonitor(long myGen) {
+        int consecutiveFailures = 0;
+        List<EventStreamSession> toCloseOnFailure = null;
+        try {
+            while (true) {
+                synchronized (crashLock) {
+                    if (closed || crashSubscribers == 0 || crashGen != myGen
+                            || Thread.currentThread().isInterrupted()) {
+                        return;
+                    }
+                }
+                long attemptStartMs = SystemClock.elapsedRealtime();
+                Process proc = null;
+                try {
+                    ProcessBuilder pb = new ProcessBuilder("logcat", "-b", "crash", "-v", "brief", "-T", "1");
+                    pb.redirectErrorStream(false);
+                    pb.redirectError(ProcessBuilder.Redirect.to(DEV_NULL));
+                    proc = pb.start();
+                    boolean stale;
+                    synchronized (crashLock) {
+                        stale = closed || crashSubscribers == 0 || crashGen != myGen;
+                        if (!stale) {
+                            crashProc = proc;
+                        }
+                    }
+                    if (stale) {
+                        return;
+                    }
+                    try (BufferedReader br = new BufferedReader(
+                            new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
+                        String line;
+                        while (!closed && !Thread.currentThread().isInterrupted()
+                                && (line = br.readLine()) != null) {
+                            synchronized (crashLock) {
+                                if (crashSubscribers == 0 || crashGen != myGen) {
+                                    break;
+                                }
+                            }
+                            String[] parsed = ShimLogic.parseCrashLogcatLine(line);
+                            if (parsed == null) {
+                                continue;
+                            }
+                            for (EventStreamSession s : eventStreams) {
+                                s.emit("crash", parsed[0], "", parsed[1]);
+                            }
+                        }
+                    }
+                } catch (IOException ignored) {
+                    // Handled by restart/backoff policy below unless shutting down.
+                } catch (Throwable t) {
+                    Log.d("Crash logcat monitor exited: " + t.getMessage());
+                } finally {
+                    if (proc != null) {
+                        try { proc.destroyForcibly(); } catch (Throwable ignored) {}
+                        try { proc.getInputStream().close(); } catch (Throwable ignored) {}
+                        try { proc.getOutputStream().close(); } catch (Throwable ignored) {}
+                        try { proc.getErrorStream().close(); } catch (Throwable ignored) {}
+                    }
+                    synchronized (crashLock) {
+                        if (crashGen == myGen && crashProc == proc) {
+                            crashProc = null;
+                        }
+                    }
+                }
+
+                long runDurationMs = Math.max(0L, SystemClock.elapsedRealtime() - attemptStartMs);
+                ShimLogic.CrashMonitorDecision decision;
+                synchronized (crashLock) {
+                    decision = ShimLogic.decideCrashMonitorRestart(
+                            closed,
+                            crashSubscribers,
+                            crashGen == myGen,
+                            Thread.currentThread().isInterrupted(),
+                            runDurationMs,
+                            consecutiveFailures,
+                            ShimLogic.CRASH_LOGCAT_MAX_RESTARTS,
+                            ShimLogic.CRASH_LOGCAT_BASE_BACKOFF_MS,
+                            ShimLogic.CRASH_LOGCAT_MAX_BACKOFF_MS,
+                            ShimLogic.CRASH_LOGCAT_HEALTHY_RUN_MS);
+                    consecutiveFailures = decision.nextConsecutiveFailures;
+                    if (!decision.shouldRestart) {
+                        if (decision.terminalFailure) {
+                            toCloseOnFailure = new ArrayList<>();
+                            for (EventStreamSession s : eventStreams) {
+                                if (s.req.wants("crash")) {
+                                    toCloseOnFailure.add(s);
+                                }
+                            }
+                        }
+                        if (crashGen == myGen && crashThread == Thread.currentThread()) {
+                            crashThread = null;
+                        }
+                        break;
+                    }
+                    if (decision.backoffMs > 0L) {
+                        try {
+                            crashLock.wait(decision.backoffMs);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            if (crashGen == myGen && crashThread == Thread.currentThread()) {
+                                crashThread = null;
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        } finally {
+            synchronized (crashLock) {
+                if (crashGen == myGen && crashThread == Thread.currentThread()) {
+                    crashThread = null;
+                }
+            }
+            if (toCloseOnFailure != null && !toCloseOnFailure.isEmpty()) {
+                Log.w("Crash logcat monitor exited repeatedly; closing "
+                        + toCloseOnFailure.size() + " affected event stream(s)");
+                for (EventStreamSession s : toCloseOnFailure) {
+                    s.close();
+                }
+            }
         }
     }
 
@@ -1609,14 +2637,18 @@ final class AgentRpcBridge {
             boolean transferred = false;
             boolean deferredHasRoots = false;
             try {
+                curUia = getOrEnsureUiAutomation();
+                if (curUia == null) {
+                    return ResolveResult.missing("rpc_failed", "daemon shutting down", false);
+                }
                 synchronized (uiAutoLock) {
                     if (closed) {
                         return ResolveResult.missing("rpc_failed", "daemon shutting down", false);
                     }
-                    if (uiAutomation == null) {
-                        ensureUiAutomationLocked();
+                    curUia = uiAutoCoordinator.getLocked();
+                    if (curUia == null) {
+                        throw new IllegalStateException("UiAutomation disconnected concurrently");
                     }
-                    curUia = uiAutomation;
                     roots = collectRootsLocked(curUia, displayId);
                     if (retryIfEmptyOnFresh && attempt == 0 && roots.isEmpty()) {
                         // Retry once after cold connect.
@@ -1749,14 +2781,18 @@ final class AgentRpcBridge {
             SearchState st = new SearchState();
             boolean transferred = false;
             try {
+                curUia = getOrEnsureUiAutomation();
+                if (curUia == null) {
+                    return ResolveResult.missing("rpc_failed", "daemon shutting down", false);
+                }
                 synchronized (uiAutoLock) {
                     if (closed) {
                         return ResolveResult.missing("rpc_failed", "daemon shutting down", false);
                     }
-                    if (uiAutomation == null) {
-                        ensureUiAutomationLocked();
+                    curUia = uiAutoCoordinator.getLocked();
+                    if (curUia == null) {
+                        throw new IllegalStateException("UiAutomation disconnected concurrently");
                     }
-                    curUia = uiAutomation;
                     roots = collectRootsLocked(curUia, displayId);
                     if (retryIfEmptyOnFresh && attempt == 0 && roots.isEmpty()) {
                         // Retry once after cold connect.
@@ -1856,14 +2892,18 @@ final class AgentRpcBridge {
             UiAutomation curUia = null;
             List<AccessibilityNodeInfo> roots = null;
             try {
+                curUia = getOrEnsureUiAutomation();
+                if (curUia == null) {
+                    return 0L;
+                }
                 synchronized (uiAutoLock) {
                     if (closed) {
                         return 0L;
                     }
-                    if (uiAutomation == null) {
-                        ensureUiAutomationLocked();
+                    curUia = uiAutoCoordinator.getLocked();
+                    if (curUia == null) {
+                        throw new IllegalStateException("UiAutomation disconnected concurrently");
                     }
-                    curUia = uiAutomation;
                     roots = collectRootsLocked(curUia, displayId);
                     ShimLogic.Fnv1a64 hasher = new ShimLogic.Fnv1a64();
                     Rect bounds = new Rect();
@@ -2668,6 +3708,9 @@ final class AgentRpcBridge {
             String safe = (msg != null && !msg.isEmpty()) ? msg : t.getClass().getSimpleName();
             return semanticError(req.action, "rpc_failed", dispatched, startMs, 0, safe);
         } finally {
+            if (dispatched) {
+                recordMutation();
+            }
             releaseUiAutomation();
         }
     }
@@ -3057,83 +4100,89 @@ final class AgentRpcBridge {
                 codeOut[0] = "timeout";
                 return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, "timeout");
             }
-            switch (req.kind) {
-                case "tap": {
-                    dispatchedOut[0] = true;
-                    String err = performTapLocked(req.x, req.y, req.displayId);
-                    if (err != null) {
-                        return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, err);
-                    }
-                    return RpcOutcome.okJson("{\"ok\":true}");
-                }
-                case "swipe": {
-                    long rem = deadlineOverrideMs > 0L
-                            ? (deadlineOverrideMs - SystemClock.elapsedRealtime()) : Long.MAX_VALUE;
-                    String budgetErr = ShimLogic.checkGestureBudget(
-                            rem, req.durationMs, deadlineOverrideMs > 0L, isCancelled(cancelled));
-                    if (budgetErr != null) {
-                        codeOut[0] = "cancelled".equals(budgetErr) ? cancelCode() : "timeout";
-                        String msg = "cancelled".equals(budgetErr) ? cancelMessage() : "timeout";
-                        return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, msg);
-                    }
-                    dispatchedOut[0] = true;
-                    String err = performSwipeLocked(req.x1, req.y1, req.x2, req.y2,
-                            req.durationMs, req.displayId, deadlineOverrideMs, cancelled);
-                    if (err != null) {
-                        if ("timeout".equals(err)) {
-                            codeOut[0] = "timeout";
-                        } else if ("cancelled".equals(err)) {
-                            codeOut[0] = cancelCode();
+            try {
+                switch (req.kind) {
+                    case "tap": {
+                        dispatchedOut[0] = true;
+                        String err = performTapLocked(req.x, req.y, req.displayId);
+                        if (err != null) {
+                            return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, err);
                         }
-                        return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, err);
+                        return RpcOutcome.okJson("{\"ok\":true}");
                     }
-                    return RpcOutcome.okJson("{\"ok\":true}");
-                }
-                case "key": {
-                    dispatchedOut[0] = true;
-                    if (!BinderShim.pressReleaseKey(req.keycode, req.displayId, BinderShim.INJECT_ASYNC)) {
-                        return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, "injectInputEvent rejected by Android");
+                    case "swipe": {
+                        long rem = deadlineOverrideMs > 0L
+                                ? (deadlineOverrideMs - SystemClock.elapsedRealtime()) : Long.MAX_VALUE;
+                        String budgetErr = ShimLogic.checkGestureBudget(
+                                rem, req.durationMs, deadlineOverrideMs > 0L, isCancelled(cancelled));
+                        if (budgetErr != null) {
+                            codeOut[0] = "cancelled".equals(budgetErr) ? cancelCode() : "timeout";
+                            String msg = "cancelled".equals(budgetErr) ? cancelMessage() : "timeout";
+                            return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, msg);
+                        }
+                        dispatchedOut[0] = true;
+                        String err = performSwipeLocked(req.x1, req.y1, req.x2, req.y2,
+                                req.durationMs, req.displayId, deadlineOverrideMs, cancelled);
+                        if (err != null) {
+                            if ("timeout".equals(err)) {
+                                codeOut[0] = "timeout";
+                            } else if ("cancelled".equals(err)) {
+                                codeOut[0] = cancelCode();
+                            }
+                            return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, err);
+                        }
+                        return RpcOutcome.okJson("{\"ok\":true}");
                     }
-                    return RpcOutcome.okJson("{\"ok\":true}");
-                }
-                case "text": {
-                    final KeyEvent[][] prepared = new KeyEvent[1][];
-                    ShimLogic.ActionOutcome textOut = ShimLogic.executeTextInput(
-                            req.text,
-                            deadlineOverrideMs,
-                            SystemClock::elapsedRealtime,
-                            () -> isCancelled(cancelled),
-                            new ShimLogic.TextInputOps() {
-                                @Override
-                                public boolean hasMappableEvents(String text) {
-                                    KeyEvent[] evs = prepareTextEventsLocked(text);
-                                    if (evs == null) {
-                                        return false;
+                    case "key": {
+                        dispatchedOut[0] = true;
+                        if (!BinderShim.pressReleaseKey(req.keycode, req.displayId, BinderShim.INJECT_ASYNC)) {
+                            return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, "injectInputEvent rejected by Android");
+                        }
+                        return RpcOutcome.okJson("{\"ok\":true}");
+                    }
+                    case "text": {
+                        final KeyEvent[][] prepared = new KeyEvent[1][];
+                        ShimLogic.ActionOutcome textOut = ShimLogic.executeTextInput(
+                                req.text,
+                                deadlineOverrideMs,
+                                SystemClock::elapsedRealtime,
+                                () -> isCancelled(cancelled),
+                                new ShimLogic.TextInputOps() {
+                                    @Override
+                                    public boolean hasMappableEvents(String text) {
+                                        KeyEvent[] evs = prepareTextEventsLocked(text);
+                                        if (evs == null) {
+                                            return false;
+                                        }
+                                        prepared[0] = evs;
+                                        return true;
                                     }
-                                    prepared[0] = evs;
-                                    return true;
-                                }
 
-                                @Override
-                                public String injectPreparedEvents() {
-                                    dispatchedOut[0] = true;
-                                    return injectPreparedEventsLocked(prepared[0], req.displayId);
-                                }
-                            });
-                    dispatchedOut[0] = textOut.dispatched;
-                    if (!textOut.ok) {
-                        codeOut[0] = (closed && "cancelled".equals(textOut.code)) ? "rpc_failed" : textOut.code;
-                        String msg = (closed && "cancelled".equals(textOut.code))
-                                ? "daemon shutting down" : textOut.error;
-                        int errStatus = "invalid_config".equals(textOut.code)
-                                ? ShimLogic.HYD1_ERR_INVALID_CONFIG : ShimLogic.HYD1_ERR_RPC_FAILED;
-                        return RpcOutcome.err(errStatus, msg);
+                                    @Override
+                                    public String injectPreparedEvents() {
+                                        dispatchedOut[0] = true;
+                                        return injectPreparedEventsLocked(prepared[0], req.displayId);
+                                    }
+                                });
+                        dispatchedOut[0] = textOut.dispatched;
+                        if (!textOut.ok) {
+                            codeOut[0] = (closed && "cancelled".equals(textOut.code)) ? "rpc_failed" : textOut.code;
+                            String msg = (closed && "cancelled".equals(textOut.code))
+                                    ? "daemon shutting down" : textOut.error;
+                            int errStatus = "invalid_config".equals(textOut.code)
+                                    ? ShimLogic.HYD1_ERR_INVALID_CONFIG : ShimLogic.HYD1_ERR_RPC_FAILED;
+                            return RpcOutcome.err(errStatus, msg);
+                        }
+                        return RpcOutcome.okJson("{\"ok\":true}");
                     }
-                    return RpcOutcome.okJson("{\"ok\":true}");
+                    default:
+                        codeOut[0] = "invalid_config";
+                        return RpcOutcome.err(ShimLogic.HYD1_ERR_INVALID_CONFIG, "unsupported input kind: " + req.kind);
                 }
-                default:
-                    codeOut[0] = "invalid_config";
-                    return RpcOutcome.err(ShimLogic.HYD1_ERR_INVALID_CONFIG, "unsupported input kind: " + req.kind);
+            } finally {
+                if (dispatchedOut[0]) {
+                    recordMutation();
+                }
             }
         }
     }
@@ -3382,6 +4431,10 @@ final class AgentRpcBridge {
             }
             return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED,
                     "open_url failed for " + redacted + (msg != null && !msg.isEmpty() ? ": " + msg : ""));
+        } finally {
+            if (dispatchedOut[0]) {
+                recordMutation();
+            }
         }
     }
 
@@ -3456,6 +4509,9 @@ final class AgentRpcBridge {
                     }
                 });
         dispatchedOut[0] = out.dispatched;
+        if (dispatchedOut[0]) {
+            recordMutation();
+        }
         if (!out.ok) {
             codeOut[0] = (closed && "cancelled".equals(out.code)) ? "rpc_failed" : out.code;
             String msg = (closed && "cancelled".equals(out.code)) ? "daemon shutting down" : out.error;

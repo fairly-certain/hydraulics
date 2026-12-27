@@ -279,6 +279,10 @@ final class BinderShim {
         }
 
         Object registerDisplayListener(final int filterDisplayId, final Runnable onChanged, Handler handler) {
+            if (global == null || onChanged == null) {
+                Log.w("Could not register display listener: DisplayManagerGlobal or callback unavailable");
+                return null;
+            }
             try {
                 Class<?> iface = Class.forName("android.hardware.display.DisplayManager$DisplayListener");
                 Object proxy = Proxy.newProxyInstance(ClassLoader.getSystemClassLoader(), new Class<?>[]{iface}, (p, m, a) -> {
@@ -300,7 +304,9 @@ final class BinderShim {
                 else { m.invoke(global, proxy, handler); }
                 return proxy;
             } catch (Exception e) {
-                Log.w("Could not register display listener", e);
+                Throwable cause = (e instanceof InvocationTargetException && e.getCause() != null)
+                        ? e.getCause() : e;
+                Log.w("Could not register display listener: " + cause.getMessage(), cause);
                 return null;
             }
         }

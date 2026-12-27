@@ -644,7 +644,8 @@ void hyd_hyd1_daemon_close(uint64_t daemon_handle) {
  * ========================================================================== */
 
 typedef struct Hyd1Conn {
-    int fd;
+    atomic_int fd;
+    pthread_mutex_t fd_mu;
     pthread_mutex_t write_mu;
     atomic_int closed;
     atomic_int refcount;
@@ -665,7 +666,8 @@ uint64_t hyd_hyd1_conn_wrap(int fd) {
     if (!c) {
         return 0u;
     }
-    c->fd = fd;
+    atomic_init(&c->fd, fd);
+    pthread_mutex_init(&c->fd_mu, NULL);
     pthread_mutex_init(&c->write_mu, NULL);
     atomic_init(&c->closed, 0);
     atomic_init(&c->refcount, 1);
@@ -674,12 +676,23 @@ uint64_t hyd_hyd1_conn_wrap(int fd) {
     return (uint64_t)(uintptr_t)c;
 }
 
-void hyd_hyd1_conn_retain(uint64_t conn_handle) {
+uint64_t hyd_hyd1_conn_try_retain(uint64_t conn_handle) {
     Hyd1Conn *c = (Hyd1Conn *)(uintptr_t)conn_handle;
     if (!c) {
-        return;
+        return 0u;
     }
-    (void)atomic_fetch_add_explicit(&c->refcount, 1, memory_order_relaxed);
+    int cur = atomic_load_explicit(&c->refcount, memory_order_acquire);
+    while (cur > 0) {
+        if (atomic_compare_exchange_weak_explicit(
+                &c->refcount, &cur, cur + 1, memory_order_acq_rel, memory_order_acquire)) {
+            return conn_handle;
+        }
+    }
+    return 0u;
+}
+
+void hyd_hyd1_conn_retain(uint64_t conn_handle) {
+    (void)hyd_hyd1_conn_try_retain(conn_handle);
 }
 
 void hyd_hyd1_conn_release(uint64_t conn_handle) {
@@ -692,25 +705,32 @@ void hyd_hyd1_conn_release(uint64_t conn_handle) {
         return;
     }
     atomic_store_explicit(&c->closed, 1, memory_order_release);
-    if (c->fd >= 0) {
-        close(c->fd);
-        c->fd = -1;
+    pthread_mutex_lock(&c->fd_mu);
+    int fd = atomic_exchange_explicit(&c->fd, -1, memory_order_acq_rel);
+    pthread_mutex_unlock(&c->fd_mu);
+    if (fd >= 0) {
+        close(fd);
     }
     free(c->rx_scratch);
     c->rx_scratch = NULL;
     c->rx_scratch_cap = 0u;
+    pthread_mutex_destroy(&c->fd_mu);
     pthread_mutex_destroy(&c->write_mu);
     free(c);
 }
 
 int32_t hyd_hyd1_conn_get_fd(uint64_t conn_handle) {
     Hyd1Conn *c = (Hyd1Conn *)(uintptr_t)conn_handle;
-    return c ? c->fd : -1;
+    return c ? atomic_load_explicit(&c->fd, memory_order_acquire) : -1;
 }
 
 int32_t hyd_hyd1_peer_disconnected(uint64_t conn_handle) {
     Hyd1Conn *c = (Hyd1Conn *)(uintptr_t)conn_handle;
-    if (!c || c->fd < 0) {
+    if (!c) {
+        return 1;
+    }
+    int fd = atomic_load_explicit(&c->fd, memory_order_acquire);
+    if (fd < 0) {
         return 1;
     }
     if (atomic_load_explicit(&c->closed, memory_order_acquire) != 0) {
@@ -721,7 +741,7 @@ int32_t hyd_hyd1_peer_disconnected(uint64_t conn_handle) {
     events |= POLLRDHUP;
 #endif
     struct pollfd pfd;
-    pfd.fd = c->fd;
+    pfd.fd = fd;
     pfd.events = events;
     pfd.revents = 0;
     int pr = poll(&pfd, 1u, 0);
@@ -741,7 +761,7 @@ int32_t hyd_hyd1_peer_disconnected(uint64_t conn_handle) {
         }
     }
     uint8_t tmp = 0u;
-    ssize_t rn = recv(c->fd, &tmp, 1u, MSG_PEEK | MSG_DONTWAIT);
+    ssize_t rn = recv(fd, &tmp, 1u, MSG_PEEK | MSG_DONTWAIT);
     if (rn == 0) {
         return 1;
     }
@@ -760,9 +780,12 @@ void hyd_hyd1_conn_shutdown(uint64_t conn_handle) {
         return;
     }
     atomic_store_explicit(&c->closed, 1, memory_order_release);
-    if (c->fd >= 0) {
-        (void)shutdown(c->fd, SHUT_RDWR);
+    pthread_mutex_lock(&c->fd_mu);
+    int fd = atomic_load_explicit(&c->fd, memory_order_acquire);
+    if (fd >= 0) {
+        (void)shutdown(fd, SHUT_RDWR);
     }
+    pthread_mutex_unlock(&c->fd_mu);
 }
 
 void hyd_hyd1_conn_close(uint64_t conn_handle) {
@@ -770,11 +793,16 @@ void hyd_hyd1_conn_close(uint64_t conn_handle) {
 }
 
 static int32_t hyd1_send_iov(Hyd1Conn *c, struct iovec *iov, int iov_count) {
-    if (!c || c->fd < 0) {
+    if (!c) {
+        return -EINVAL;
+    }
+    int fd = atomic_load_explicit(&c->fd, memory_order_acquire);
+    if (fd < 0) {
         return -EINVAL;
     }
     pthread_mutex_lock(&c->write_mu);
-    if (atomic_load_explicit(&c->closed, memory_order_acquire) != 0) {
+    fd = atomic_load_explicit(&c->fd, memory_order_acquire);
+    if (fd < 0 || atomic_load_explicit(&c->closed, memory_order_acquire) != 0) {
         pthread_mutex_unlock(&c->write_mu);
         return -EPIPE;
     }
@@ -785,7 +813,7 @@ static int32_t hyd1_send_iov(Hyd1Conn *c, struct iovec *iov, int iov_count) {
         memset(&msg, 0, sizeof(msg));
         msg.msg_iov = &iov[start];
         msg.msg_iovlen = (size_t)(iov_count - start);
-        ssize_t n = sendmsg(c->fd, &msg, MSG_NOSIGNAL);
+        ssize_t n = sendmsg(fd, &msg, MSG_NOSIGNAL);
         if (n > 0) {
             size_t rem = (size_t)n;
             while (start < iov_count && rem >= iov[start].iov_len) {
@@ -973,6 +1001,10 @@ static int32_t hyd1_read_exact(
         if (atomic_load_explicit(&c->closed, memory_order_acquire) != 0) {
             return -EPIPE;
         }
+        int fd = atomic_load_explicit(&c->fd, memory_order_acquire);
+        if (fd < 0) {
+            return -EPIPE;
+        }
         int wait_ms = -1;
         if (has_deadline) {
             uint64_t now = hyd_hyd1_mono_us();
@@ -983,7 +1015,7 @@ static int32_t hyd1_read_exact(
             wait_ms = rem_ms > (uint64_t)INT_MAX ? INT_MAX : (int)rem_ms;
         }
         struct pollfd pfd;
-        pfd.fd = c->fd;
+        pfd.fd = fd;
         pfd.events = POLLIN;
         pfd.revents = 0;
         int pr = poll(&pfd, 1u, wait_ms);
@@ -999,7 +1031,7 @@ static int32_t hyd1_read_exact(
         if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) {
             return -EPIPE;
         }
-        ssize_t n = recv(c->fd, dst + got, len - got, 0);
+        ssize_t n = recv(fd, dst + got, len - got, 0);
         if (n > 0) {
             got += (size_t)n;
         } else if (n == 0) {
@@ -1025,8 +1057,8 @@ int32_t hyd_hyd1_read_frame(
     size_t *out_len,
     int32_t timeout_ms) {
     Hyd1Conn *c = (Hyd1Conn *)(uintptr_t)conn_handle;
-    if (!c || c->fd < 0 || !out_type || !out_flags || !out_stream_id || !out_len ||
-        (!out_buf && max_cap > 0u)) {
+    if (!c || atomic_load_explicit(&c->fd, memory_order_acquire) < 0 || !out_type || !out_flags ||
+        !out_stream_id || !out_len || (!out_buf && max_cap > 0u)) {
         return -EINVAL;
     }
     bool has_deadline = timeout_ms >= 0;
@@ -1072,7 +1104,8 @@ int32_t hyd_hyd1_read_frame_cached(
     size_t *out_len,
     int32_t timeout_ms) {
     Hyd1Conn *c = (Hyd1Conn *)(uintptr_t)conn_handle;
-    if (!c || c->fd < 0 || !out_type || !out_flags || !out_stream_id || !out_payload || !out_len) {
+    if (!c || atomic_load_explicit(&c->fd, memory_order_acquire) < 0 || !out_type || !out_flags ||
+        !out_stream_id || !out_payload || !out_len) {
         return -EINVAL;
     }
     *out_payload = NULL;
