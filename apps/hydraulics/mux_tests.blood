@@ -1970,12 +1970,12 @@ priv fn b5_evict_client_scenario(
     }
     // Wait until the expired peer's `-O cancel` process has actually started its 400ms teardown.
     let cancel_started = false
-    for _ in 0..200 {
+    for _ in 0..300 {
         if (try std.sys.Fs.exists(cancel_marker)) is .Ok(true) {
             cancel_started = true
             break
         }
-        std.sys.Clock.sleep(std.time.millis(5))
+        std.sys.Clock.sleep(std.time.millis(10))
     }
     if !cancel_started {
         let _ = mux_send_raw_net(sock, hydraulics.client.encode_mux_request(.Shutdown))

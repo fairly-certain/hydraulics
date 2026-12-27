@@ -2937,8 +2937,22 @@ priv fn mux_handle_client(
     }
 }
 
+priv linear enum MuxWorkItem {
+    Client { fd: std.os.Fd }
+    EvictPeer { entry: MuxPeerEntry }
+}
+
+priv fn close_mux_work_item_quiet(
+    move item: MuxWorkItem,
+) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    match move item {
+        .Client { fd } => std.sys.Net.close_quiet(move fd)
+        .EvictPeer { entry } => close_peer_entry_quiet(move entry)
+    }
+}
+
 priv fn mux_worker_loop(
-    accept_ch: std.sync.Channel<std.os.Fd>,
+    work_ch: std.sync.Channel<MuxWorkItem>,
     backend: MuxBackend,
     move pool_s: std.sync.Shared<std.sync.Mutex<MuxPool>>,
     host_env: MuxHostEnv,
@@ -2963,31 +2977,27 @@ priv fn mux_worker_loop(
         std.sys.Waker.release(move stop_waker)
     }
     loop {
-        let cfd = accept_ch.recv() catch {
+        let item = work_ch.recv() catch {
             std.sync.ChannelClosed { .. } => return,
         }
-        mux_handle_client(
-            move cfd,
-            backend,
-            pool_s,
-            host_env,
-            stop_flag,
-            active_clients,
-            stop_waker,
-            pid,
-            sock_path,
-            start_ns,
-        )
-    }
-}
-
-priv fn mux_peer_evict_loop(
-    evict_ch: std.sync.Channel<MuxPeerEntry>,
-) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
-    loop {
-        match try std.sync.Channel.recv(evict_ch) {
-            .Ok(pt) => close_peer_entry_quiet(move pt)
-            .Err(_) => break
+        match move item {
+            .Client { fd } => {
+                mux_handle_client(
+                    move fd,
+                    backend,
+                    pool_s,
+                    host_env,
+                    stop_flag,
+                    active_clients,
+                    stop_waker,
+                    pid,
+                    sock_path,
+                    start_ns,
+                )
+            }
+            .EvictPeer { entry } => {
+                close_peer_entry_quiet(move entry)
+            }
         }
     }
 }
@@ -2997,8 +3007,7 @@ priv fn run_mux_accept_loop(
     mut poller: std.sys.Poller,
     mut listener_registered: bool,
     sig_watcher_opt: Option<std.sys.SignalWatcher>,
-    accept_ch: std.sync.Channel<std.os.Fd>,
-    evict_ch: std.sync.Channel<MuxPeerEntry>,
+    work_ch: std.sync.Channel<MuxWorkItem>,
     pool_s: view std.sync.Shared<std.sync.Mutex<MuxPool>>,
     stop_flag: std.sync.Atomic<bool>,
     active_clients: std.sync.Atomic<u64>,
@@ -3024,10 +3033,15 @@ priv fn run_mux_accept_loop(
         })
         let requeue_peers: Vec<MuxPeerEntry> = Vec.new_linear()
         expired_peers.drain_with({ move pt =>
-            match evict_ch.try_send(move pt) {
+            match work_ch.try_send(.EvictPeer { entry: move pt }) {
                 .Ok(()) => ()
-                .Err(.Full { item: back }) => requeue_peers.push_linear(move back)
-                .Err(.Closed { item: dropped }) => close_peer_entry_quiet(move dropped)
+                .Err(.Full { item }) => {
+                    match move item {
+                        .EvictPeer { entry: back } => requeue_peers.push_linear(move back)
+                        .Client { fd } => std.sys.Net.close_quiet(move fd)
+                    }
+                }
+                .Err(.Closed { item }) => close_mux_work_item_quiet(move item)
             }
         })
         if !requeue_peers.is_empty() {
@@ -3106,18 +3120,23 @@ priv fn run_mux_accept_loop(
                             std.sys.Net.close_quiet(move cfd)
                             continue
                         }
-                        match accept_ch.try_send(move cfd) {
+                        match work_ch.try_send(.Client { fd: move cfd }) {
                             .Ok(()) => ()
-                            .Err(.Full { item: dropped }) | .Err(.Closed { item: dropped }) => {
+                            .Err(.Full { item }) | .Err(.Closed { item }) => {
                                 let _ = active_clients.fetch_sub(1, .AcqRel)
-                                let busy_reply = hydraulics.client.encode_mux_err(
-                                    "worker_queue_full",
-                                    hydraulics.client.MuxResponseMeta {},
-                                    "mux client queue closed or full",
-                                )
-                                let dl = std.sys.Clock.now().saturating_add(500_000_000)
-                                let _ = send_all_unix_deadline(dropped, std.bytes.of_str(busy_reply).view_of(), dl)
-                                std.sys.Net.close_quiet(move dropped)
+                                match move item {
+                                    .Client { fd: dropped } => {
+                                        let busy_reply = hydraulics.client.encode_mux_err(
+                                            "worker_queue_full",
+                                            hydraulics.client.MuxResponseMeta {},
+                                            "mux client queue closed or full",
+                                        )
+                                        let dl = std.sys.Clock.now().saturating_add(500_000_000)
+                                        let _ = send_all_unix_deadline(dropped, std.bytes.of_str(busy_reply).view_of(), dl)
+                                        std.sys.Net.close_quiet(move dropped)
+                                    }
+                                    .EvictPeer { entry } => close_peer_entry_quiet(move entry)
+                                }
                             }
                         }
                     }
@@ -3134,8 +3153,7 @@ priv fn run_mux_accept_loop(
         deregister_quiet(mut poller, listener)
         listener_registered = false
     }
-    std.sync.Channel.close(accept_ch)
-    std.sync.Channel.close(evict_ch)
+    std.sync.Channel.close(work_ch)
     exit_code
 }
 
@@ -3145,8 +3163,7 @@ priv fn spawn_mux_workers_and_serve(
     mut poller: std.sys.Poller,
     mut listener_registered: bool,
     sig_watcher_opt: Option<std.sys.SignalWatcher>,
-    accept_ch: std.sync.Channel<std.os.Fd>,
-    evict_ch: std.sync.Channel<MuxPeerEntry>,
+    work_ch: std.sync.Channel<MuxWorkItem>,
     host_env: MuxHostEnv,
     backend: MuxBackend,
     pool_s: view std.sync.Shared<std.sync.Mutex<MuxPool>>,
@@ -3174,8 +3191,7 @@ priv fn spawn_mux_workers_and_serve(
             mut poller,
             mut listener_registered,
             sig_watcher_opt,
-            accept_ch,
-            evict_ch,
+            work_ch,
             pool_s,
             stop_flag,
             active_clients,
@@ -3184,7 +3200,7 @@ priv fn spawn_mux_workers_and_serve(
     scope {
         let wt = fork {
             mux_worker_loop(
-                accept_ch,
+                work_ch,
                 backend.clone(),
                 pool_s.share(),
                 host_env.clone(),
@@ -3202,8 +3218,7 @@ priv fn spawn_mux_workers_and_serve(
             mut poller,
             mut listener_registered,
             sig_watcher_opt,
-            accept_ch,
-            evict_ch,
+            work_ch,
             host_env,
             backend,
             pool_s,
@@ -3394,34 +3409,26 @@ pub fn run_mux_serve_with_backend_and_env(
         }
     }
 
-    let accept_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(MAX_CONCURRENT_MUX_CLIENTS)
-    defer std.sync.Channel.close_drain(move accept_ch, { move fd => std.sys.Net.close_quiet(move fd) })
-    let evict_ch: std.sync.Channel<MuxPeerEntry> = std.sync.Channel.new(64)
-    defer std.sync.Channel.close_drain(move evict_ch, { move pt => close_peer_entry_quiet(move pt) })
+    let work_ch: std.sync.Channel<MuxWorkItem> = std.sync.Channel.new(MAX_CONCURRENT_MUX_CLIENTS + 64)
+    defer std.sync.Channel.close_drain(move work_ch, { move item => close_mux_work_item_quiet(move item) })
 
-    scope {
-        let et = fork { mux_peer_evict_loop(evict_ch) }
-        let rc = spawn_mux_workers_and_serve(
-            MAX_CONCURRENT_MUX_CLIENTS,
-            listener,
-            mut poller,
-            mut listener_registered,
-            sig_watcher_opt,
-            accept_ch,
-            evict_ch,
-            host_env,
-            backend,
-            pool_shared,
-            stop_flag,
-            active_clients,
-            wake_waker,
-            pid,
-            sock_path,
-            start_ns,
-        )
-        std.tasks.Task.join_ok(move et)
-        rc
-    }
+    spawn_mux_workers_and_serve(
+        MAX_CONCURRENT_MUX_CLIENTS,
+        listener,
+        mut poller,
+        mut listener_registered,
+        sig_watcher_opt,
+        work_ch,
+        host_env,
+        backend,
+        pool_shared,
+        stop_flag,
+        active_clients,
+        wake_waker,
+        pid,
+        sock_path,
+        start_ns,
+    )
 }
 
 /// Core concurrent event loop for `hydraulics-mux`, snapshotting host environment once at startup.
