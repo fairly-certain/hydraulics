@@ -10,14 +10,77 @@ pub struct ControlExecError {
     pub message: str
 }
 
+priv fn parse_adb_online_serial_token(line: str) -> Option<str> {
+    let n = line.len()
+    let i = 0
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t' || line.byte(i) == '\r') { i += 1 }
+    let s0 = i
+    while i < n && line.byte(i) != ' ' && line.byte(i) != '\t' && line.byte(i) != '\r' { i += 1 }
+    if i == s0 { return .None }
+    let e0 = i
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t' || line.byte(i) == '\r') { i += 1 }
+    let s1 = i
+    while i < n && line.byte(i) != ' ' && line.byte(i) != '\t' && line.byte(i) != '\r' { i += 1 }
+    if i == s1 { return .None }
+    if line[s1..i] != "device" {
+        return .None
+    }
+    .Some(line[s0..e0].clone())
+}
+
+/// Resolves device serial from explicit `--serial`, `ANDROID_SERIAL`, or ADB device list
+/// (honouring `-d`/`--select-usb` and `-e`/`--select-tcpip`).
+priv fn resolve_host_cmd_serial(
+    explicit_serial: Option<str>,
+    env_serial: Option<str>,
+    select_usb: bool,
+    select_tcpip: bool,
+    adb_host: str,
+    adb_port: u16,
+    deadline_ns: u64,
+) -> Result<str, ControlExecError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if explicit_serial is .Some(s) && !s.is_empty() {
+        return .Ok(s.clone())
+    }
+    if !select_usb && !select_tcpip {
+        if env_serial is .Some(es) && !es.is_empty() {
+            return .Ok(es.clone())
+        }
+    }
+    let ep = if adb_port > 0 && !adb_host.is_empty() {
+        hydraulics.adb.Endpoint { host: adb_host.clone(), port: adb_port }
+    } else {
+        hydraulics.adb.Endpoint { host: "127.0.0.1", port: 5037 }
+    }
+    let raw = match try hydraulics.adb.smart_devices_l_deadline(ep, deadline_ns) {
+        .Ok(s) => s
+        .Err(e) => return .Err(ControlExecError { code: "daemon_unavailable", dispatched: false, message: "failed listing ADB devices: ${e}" }),
+    }
+    let online: Vec<str> = []
+    for line in raw.lines() {
+        let .Some(tok0) = parse_adb_online_serial_token(line) else { continue }
+        let is_emu = hydraulics.core.is_emulator_serial(tok0) || tok0.contains(":")
+        if select_usb && is_emu { continue }
+        if select_tcpip && !is_emu { continue }
+        online.push(tok0)
+    }
+    if online.len() == 1 {
+        return .Ok(online[0].clone())
+    }
+    if online.is_empty() {
+        return .Err(ControlExecError { code: "daemon_unavailable", dispatched: false, message: "no matching online ADB device found" })
+    }
+    .Err(ControlExecError { code: "invalid_config", dispatched: false, message: "multiple online ADB devices found; specify -s <serial>, -d, or -e" })
+}
+
 /// Executes a targeted non-clipboard `ControlAction` using safe non-interpolated `adb` argv
-/// under one shared monotonic deadline across multi-step controls (such as `battery`).
-pub fn execute_control_action_adb_targeted(
+/// under one explicit monotonic `deadline_ns` (never resetting an exhausted deadline).
+pub fn execute_control_action_adb_until(
     adb_host: str,
     adb_port: u16,
     serial: str,
     act: hydraulics.core.ControlAction,
-    timeout_ns: u64,
+    deadline_ns: u64,
 ) -> Result<str, ControlExecError> needs { std.sys.Process, std.sys.Clock } {
     let is_emu = hydraulics.core.is_emulator_serial(serial)
     if act is .List {
@@ -30,8 +93,6 @@ pub fn execute_control_action_adb_targeted(
             return .Err(ControlExecError { code, dispatched: false, message: msg })
         }
     }
-    let eff_timeout = if timeout_ns == 0 { CONTROL_EXEC_TIMEOUT_NS } else { timeout_ns }
-    let deadline_ns = std.sys.Clock.now().saturating_add(eff_timeout)
     let dispatched = false
     let stdout_parts: Vec<str> = []
     for argv in plan.commands {
@@ -91,7 +152,7 @@ priv fn parse_clipboard_rpc_response(raw_bytes: [u8]) -> Result<str, ControlExec
     }
     let (ok, code, _) = match hydraulics.host.validate_strict_rpc_result_json(raw_bytes) {
         .Ok(t) => t
-        .Err(_) => (true, "", json.clone()),
+        .Err(msg) => return .Err(ControlExecError { code: "io_error", dispatched: true, message: msg }),
     }
     if !ok {
         return .Err(ControlExecError { code, dispatched: false, message: json })
@@ -219,8 +280,18 @@ pub fn handle_mux_control_op(
     defer if leased_peer {
         release_peer_lease_shared(pool_s, peer, stop_waker)
     }
-    let rem_ns = if dl > std.sys.Clock.now() { dl - std.sys.Clock.now() } else { 0 }
-    match execute_control_action_adb_targeted(adb_host, adb_port, serial, act, rem_ns) {
+    if std.sys.Clock.now() >= dl {
+        let elapsed_ms = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
+        return MuxDispatchResult {
+            reply: hydraulics.client.encode_mux_err(
+                "timeout",
+                hydraulics.client.MuxResponseMeta { dispatched: false, elapsed_ms },
+                "adb control deadline expired before dispatch",
+            )
+            client_disconnected: false
+        }
+    }
+    match execute_control_action_adb_until(adb_host, adb_port, serial, act, dl) {
         .Ok(json) => {
             let elapsed_ms = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
             MuxDispatchResult {
@@ -375,13 +446,21 @@ pub fn run_rpc_control(
             message: "--direct-usb does not support adb shell/emu control '${act.name()}'"
         })
     }
-    let serial = options.serial.clone().unwrap_or("")
+    let dl = std.sys.Clock.now().saturating_add(CONTROL_EXEC_TIMEOUT_NS)
+    let env_serial = std.sys.Env.var_non_empty("ANDROID_SERIAL")
+    let serial = if options.serial is .Some(s) && !s.is_empty() {
+        s.clone()
+    } else if !options.select_usb && !options.select_tcpip && env_serial is .Some(es) && !es.is_empty() {
+        es.clone()
+    } else {
+        ""
+    }
     let adb_ep = if options.peer.is_empty() {
         hydraulics.host.format_adb_endpoint(resolve_adb_endpoint())
     } else {
         ""
     }
-    if hydraulics.host.should_try_mux(options) {
+    if hydraulics.host.should_try_mux(options) && (!serial.is_empty() || (act is .List)) {
         let req_json = match control_action_to_json(act) {
             .Ok(j) => j
             .Err(msg) => return emit_control_err(options.json_output, ControlExecError { code: "invalid_config", dispatched: false, message: msg }),
@@ -416,7 +495,15 @@ pub fn run_rpc_control(
         let ep = resolve_adb_endpoint()
         (ep.host, ep.port)
     }
-    match execute_control_action_adb_targeted(adb_host, adb_port, serial, act, CONTROL_EXEC_TIMEOUT_NS) {
+    let eff_serial = if serial.is_empty() && !(act is .List) {
+        match resolve_host_cmd_serial(options.serial, env_serial, options.select_usb, options.select_tcpip, adb_host, adb_port, dl) {
+            .Ok(s) => s
+            .Err(err) => return emit_control_err(options.json_output, err),
+        }
+    } else {
+        serial
+    }
+    match execute_control_action_adb_until(adb_host, adb_port, eff_serial, act, dl) {
         .Ok(json) => if write_out_line(json) { 0 } else { 1 }
         .Err(err) => emit_control_err(options.json_output, err),
     }

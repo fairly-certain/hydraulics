@@ -118,36 +118,95 @@ pub fn sweep_vdisplays_on_shutdown(
     )
 }
 
-/// Checks `VirtualDisplayTable` ownership, state, and expiry for `display_id > 0`
-/// across full target `(peer, adb_endpoint, serial)` on `launch`, `input`, `ui`, `act`, and `shot`.
+priv fn verify_display_destroy_reply(raw_bytes: [u8], expected_display_id: u32) -> Result<(), (str, bool, str)> {
+    let json = match hydraulics.host.validate_rpc_json_payload(raw_bytes) {
+        .Ok(s) => s
+        .Err(msg) => return .Err(("io_error", true, msg)),
+    }
+    let c = std.json.Cursor.new(json)
+    let kind = c.kind() catch {
+        std.json.Bad { .. } => return .Err(("io_error", true, "malformed display destroy response")),
+    }
+    if !(kind is .Object) {
+        return .Err(("io_error", true, "display destroy response must be a JSON object"))
+    }
+    let ok = false
+    let has_ok = false
+    let destroyed = false
+    let disp_id: u64 = 0
+    let code = "rpc_failed"
+    let err_msg = ""
+    loop {
+        let field_opt = c.next_field() catch {
+            std.json.Bad { .. } => return .Err(("io_error", true, "malformed display destroy field")),
+        }
+        let .Some(f) = field_opt else { break }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .Err(("io_error", true, "malformed display destroy key")),
+        }
+        match key {
+            "ok" => {
+                ok = f.value.as_bool() catch { std.json.Bad { .. } => return .Err(("io_error", true, "ok must be bool")) }
+                has_ok = true
+            }
+            "destroyed" => destroyed = f.value.as_bool() catch { std.json.Bad { .. } => return .Err(("io_error", true, "destroyed must be bool")) }
+            "display_id" => disp_id = f.value.as_u64() catch { std.json.Bad { .. } => return .Err(("io_error", true, "display_id must be integer")) }
+            "code" => code = f.value.as_str() catch { std.json.Bad { .. } => "rpc_failed" }
+            "error" => err_msg = f.value.as_str() catch { std.json.Bad { .. } => "display destroy failed" }
+            _ => f.value.skip_value() catch { std.json.Bad { .. } => return .Err(("io_error", true, "malformed display destroy value")) },
+        }
+    }
+    if !has_ok {
+        return .Err(("io_error", true, "display destroy response missing required 'ok' field"))
+    }
+    if !ok {
+        let msg = if err_msg.is_empty() { code.clone() } else { err_msg }
+        return .Err((code, true, msg))
+    }
+    if !destroyed || disp_id != expected_display_id.to_u64() {
+        return .Err(("rpc_failed", true, "display destroy did not confirm destruction of display_id $expected_display_id"))
+    }
+    .Ok(())
+}
+
+/// Checks `VirtualDisplayTable` ownership, state, and expiry across full target
+/// `(peer, adb_endpoint, serial)` on `launch`, `input`, `ui`, `act`, `shot`, and every
+/// `display_id > 0` referenced by top-level or per-step fields in `batch`.
 pub fn check_mux_vdisplay_access(
     pool_s: view std.sync.Shared<std.sync.Mutex<MuxPool>>,
     opcode: u16,
     target: hydraulics.core.VDisplayTarget,
-    display_id: u32,
+    body_json: str,
     caller_owner: str,
     now_ms: u64,
     t0_ns: u64,
 ) -> Option<MuxDispatchResult> needs { std.sys.Clock } {
-    if display_id == 0 {
-        return .None
-    }
     let enforced = opcode == hydraulics.proto.HYD1_RPC_LAUNCH_APP
         || opcode == hydraulics.proto.HYD1_RPC_INPUT
         || opcode == hydraulics.proto.HYD1_RPC_UI_TREE
         || opcode == hydraulics.proto.HYD1_RPC_SEMANTIC_ACTION
         || opcode == hydraulics.proto.HYD1_RPC_SNAPSHOT
+        || opcode == hydraulics.proto.HYD1_RPC_BATCH
     if !enforced {
         return .None
     }
-    let check_res = std.sync.Shared.with_mutex(pool_s, { mut pool =>
-        pool.vdisplays.check_display_access_for_target(target, display_id, caller_owner, now_ms)
-    })
-    match check_res {
-        .Ok(()) => .None
-        .Err(err) => {
+    let display_ids: Vec<u32> = if opcode == hydraulics.proto.HYD1_RPC_BATCH {
+        hydraulics.host.extract_batch_display_ids(body_json)
+    } else {
+        let d = hydraulics.host.extract_json_u32_field(body_json, "display_id").unwrap_or(0)
+        if d > 0 { [d] } else { [] }
+    }
+    if display_ids.is_empty() {
+        return .None
+    }
+    for disp_id in display_ids {
+        if disp_id == 0 { continue }
+        let check_res = std.sync.Shared.with_mutex(pool_s, { mut pool =>
+            pool.vdisplays.check_display_access_for_target(target, disp_id, caller_owner, now_ms)
+        })
+        if check_res is .Err(err) {
             let elapsed_ms = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
-            .Some(MuxDispatchResult {
+            return .Some(MuxDispatchResult {
                 reply: hydraulics.client.encode_mux_err(
                     err.code(),
                     hydraulics.client.MuxResponseMeta { elapsed_ms },
@@ -157,6 +216,7 @@ pub fn check_mux_vdisplay_access(
             })
         }
     }
+    .None
 }
 
 priv fn extract_json_u32_ok_display_id(raw_json: str) -> Result<u32, (str, str)> {
@@ -253,14 +313,7 @@ priv fn destroy_display_on_daemon(
         .Ok(b) => b
         .Err(msg) => return .Err(("io_error", true, msg)),
     }
-    let (ok, code, json) = match hydraulics.host.validate_strict_rpc_result_json(payload_bytes.view_of()) {
-        .Ok(t) => t
-        .Err(_) => return .Ok(()),
-    }
-    if !ok {
-        return .Err((code, false, json))
-    }
-    .Ok(())
+    verify_display_destroy_reply(payload_bytes.view_of(), display_id)
 }
 
 priv fn resolve_vdisplay_target_ep(peer: str, adb_endpoint: str, host_env: MuxHostEnv) -> Result<str, str> {
@@ -457,7 +510,7 @@ pub fn handle_mux_v5_client_line(
                 }
             }
         }
-        .DisplayDestroy { serial: _, peer: _, adb_endpoint: _, lease_id, owner, force } => {
+        .DisplayDestroy { serial, peer, adb_endpoint, lease_id, owner, force } => {
             let pending = match std.sync.Shared.with_mutex(pool_s, { mut pool =>
                 pool.vdisplays.begin_destroy_lease(lease_id, owner, force, now_ms)
             }) {
@@ -468,6 +521,23 @@ pub fn handle_mux_v5_client_line(
                         reply: hydraulics.client.encode_mux_err(err.code(), hydraulics.client.MuxResponseMeta { elapsed_ms }, err.message())
                         client_disconnected: false
                     }
+                }
+            }
+            let target_mismatch = (!serial.is_empty() && serial != pending.serial)
+                || (!peer.is_empty() && peer != pending.peer)
+                || (!adb_endpoint.is_empty() && adb_endpoint != pending.adb_endpoint)
+            if target_mismatch {
+                std.sync.Shared.with_mutex(pool_s, { mut pool =>
+                    pool.vdisplays.abort_destroy_lease(lease_id)
+                })
+                let elapsed_ms = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
+                return MuxDispatchResult {
+                    reply: hydraulics.client.encode_mux_err(
+                        "invalid_config",
+                        hydraulics.client.MuxResponseMeta { elapsed_ms },
+                        "target mismatch for virtual display lease '$lease_id'",
+                    )
+                    client_disconnected: false
                 }
             }
             if pending.display_id > 0 {

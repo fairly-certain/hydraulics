@@ -27,6 +27,19 @@ test "finalize_ui_tree_reply attaches tag/frame_ts_ns, preserves snapshot_id, an
     }
     assert !trunc_out.contains("\"unchanged\":true")
     assert trunc_out.contains("\"truncated\":true")
+
+    // Already-finalised mux unchanged replies and untrimmed tagged replies pass through verbatim.
+    let .Ok(mux_unch_pass) = finalize_ui_tree_reply(unch, true, "", 12345) else {
+        assert false
+        return
+    }
+    assert mux_unch_pass == unch
+    let mux_full = "{\"display_id\":0,\"width\":1080,\"height\":2400,\"tag\":\"$expected_tag\",\"frame_ts_ns\":555,\"truncated\":false,\"elements\":[{\"text\":\"Hello\",\"bounds\":[0,0,100,50]}]}"
+    let .Ok(mux_full_pass) = finalize_ui_tree_reply(mux_full, false, expected_tag, 12345) else {
+        assert false
+        return
+    }
+    assert mux_full_pass == mux_full
 }
 
 test "classify_mux_if_tag_outcome reuses clean semantic mismatch and closes dirty transport failure" {
@@ -88,19 +101,20 @@ test "strip_mux_v5_body_meta extracts previous_tag, if_tag, and owner cleanly" {
 }
 
 @tag("uncached")
-test "execute_control_action_adb_targeted serves catalog and rejects emulator-only controls on physical devices" {
+test "execute_control_action_adb_until serves catalog and rejects emulator-only controls on physical devices" {
     provide { std.sys.Host } {
-        let .Ok(phys_cat) = execute_control_action_adb_targeted("", 0, "R58M123456A", .List, 1_000_000_000) else {
+        let dl = std.sys.Clock.now().saturating_add(1_000_000_000)
+        let .Ok(phys_cat) = execute_control_action_adb_until("", 0, "R58M123456A", .List, dl) else {
             assert false
             return
         }
         assert phys_cat.contains("\"is_emulator\":false")
-        let .Ok(emu_cat) = execute_control_action_adb_targeted("", 0, "emulator-5554", .List, 1_000_000_000) else {
+        let .Ok(emu_cat) = execute_control_action_adb_until("", 0, "emulator-5554", .List, dl) else {
             assert false
             return
         }
         assert emu_cat.contains("\"is_emulator\":true")
-        let res = execute_control_action_adb_targeted("", 0, "R58M123456A", .Gps { latitude: 53.3, longitude: -6.2, altitude: .None }, 1_000_000_000)
+        let res = execute_control_action_adb_until("", 0, "R58M123456A", .Gps { latitude: 53.3, longitude: -6.2, altitude: .None }, dl)
         assert res is .Err(ControlExecError { code: "Unsupported", dispatched: false, .. })
     }
 }
@@ -152,19 +166,52 @@ test "check_mux_vdisplay_access enforces owner across all 5 display-routed ops a
             hydraulics.proto.HYD1_RPC_SNAPSHOT,
         ]
         for op in ops {
-            assert check_mux_vdisplay_access(pool_s, op, local_t, 0, "agent-b", 2_000, 0) is .None
-            assert check_mux_vdisplay_access(pool_s, op, local_t, 5, "agent-a", 2_000, 0) is .None
-            assert check_mux_vdisplay_access(pool_s, op, mac_t, 5, "agent-b", 2_000, 0) is .None
-            let .Some(denied_wrong) = check_mux_vdisplay_access(pool_s, op, local_t, 5, "agent-b", 2_000, 0) else {
+            assert check_mux_vdisplay_access(pool_s, op, local_t, "{\"display_id\":0}", "agent-b", 2_000, 0) is .None
+            assert check_mux_vdisplay_access(pool_s, op, local_t, "{\"display_id\":5}", "agent-a", 2_000, 0) is .None
+            assert check_mux_vdisplay_access(pool_s, op, mac_t, "{\"display_id\":5}", "agent-b", 2_000, 0) is .None
+            let .Some(denied_wrong) = check_mux_vdisplay_access(pool_s, op, local_t, "{\"display_id\":5}", "agent-b", 2_000, 0) else {
                 assert false
                 return
             }
             assert denied_wrong.reply.contains("DisplayOwnerMismatch")
-            let .Some(denied_empty) = check_mux_vdisplay_access(pool_s, op, local_t, 5, "", 2_000, 0) else {
+            let .Some(denied_empty) = check_mux_vdisplay_access(pool_s, op, local_t, "{\"display_id\":5}", "", 2_000, 0) else {
                 assert false
                 return
             }
             assert denied_empty.reply.contains("DisplayOwnerMismatch")
         }
+        // Batch targeting display 0 with a step targeting leased display 5 must enforce ownership.
+        let batch_body = "{\"display_id\":0,\"steps\":[{\"kind\":\"tap\",\"display_id\":5}]}"
+        let .Some(batch_denied) = check_mux_vdisplay_access(pool_s, hydraulics.proto.HYD1_RPC_BATCH, local_t, batch_body, "agent-b", 2_000, 0) else {
+            assert false
+            return
+        }
+        assert batch_denied.reply.contains("DisplayOwnerMismatch")
+        assert check_mux_vdisplay_access(pool_s, hydraulics.proto.HYD1_RPC_BATCH, local_t, batch_body, "agent-a", 2_000, 0) is .None
+    }
+}
+
+@tag("uncached")
+test "execute_control_action_adb_until fails immediately on an already-exhausted deadline" {
+    provide { std.sys.Host } {
+        let now_ns = std.sys.Clock.now()
+        let res = execute_control_action_adb_until("127.0.0.1", 5037, "emulator-5554", .Theme { mode: "dark" }, now_ns)
+        assert res is .Err(ControlExecError { code: "timeout", dispatched: false, .. })
+    }
+}
+
+@tag("uncached")
+test "verify_display_destroy_reply rejects missing ok, wrong display_id, and destroyed false" {
+    provide { std.sys.Host } {
+        let ok_reply = std.bytes.of_str("{\"ok\":true,\"destroyed\":true,\"display_id\":7}")
+        assert verify_display_destroy_reply(ok_reply.view_of(), 7) is .Ok(())
+        let wrong_id = std.bytes.of_str("{\"ok\":true,\"destroyed\":true,\"display_id\":8}")
+        assert verify_display_destroy_reply(wrong_id.view_of(), 7) is .Err(_)
+        let not_destroyed = std.bytes.of_str("{\"ok\":true,\"destroyed\":false,\"display_id\":7}")
+        assert verify_display_destroy_reply(not_destroyed.view_of(), 7) is .Err(_)
+        let bad_json = std.bytes.of_str("{bad")
+        assert verify_display_destroy_reply(bad_json.view_of(), 7) is .Err(_)
+        let clip_bad = parse_clipboard_rpc_response(bad_json.view_of())
+        assert clip_bad is .Err(ControlExecError { code: "io_error", dispatched: true, .. })
     }
 }

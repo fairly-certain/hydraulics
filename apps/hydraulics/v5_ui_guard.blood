@@ -8,6 +8,83 @@ pub enum MuxGuardOutcome {
     RejectClose(MuxDispatchResult)
 }
 
+/// Verifies that a running `hydraulics-mux` advertises `v5_guards: true` when the caller
+/// passes `--if-tag` or `--owner` so legacy v4 mux daemons never silently drop guards.
+pub fn verify_mux_v5_guards_if_needed(
+    options: hydraulics.core.Options,
+    sock_path: str,
+    is_default_sock: bool,
+) -> Option<MuxClientCallResult> needs {
+    std.sys.Clock,
+    hydraulics.media.native.IoSinkSys,
+} {
+    if options.v5.if_tag.is_empty() && options.v5.owner.is_empty() {
+        return .None
+    }
+    match mux_fetch_status(sock_path, is_default_sock) {
+        .Ok(.None) => .Some(.NotRunning)
+        .Ok(.Some(st)) => {
+            if st.v5_guards {
+                .None
+            } else {
+                .Some(.RpcErr {
+                    code: "unsupported_mux_version"
+                    dispatched: false
+                    message: "running hydraulics-mux lacks v5_guards support (restart with 'hydraulics mux stop && hydraulics mux start')"
+                })
+            }
+        }
+        .Err(msg) => .Some(.RpcErr {
+            code: "daemon_unavailable"
+            dispatched: false
+            message: "failed verifying mux v5_guards capability: $msg"
+        }),
+    }
+}
+
+/// Acquires a per-device mutation gate inside `MuxPool` so concurrent mux workers cannot
+/// interleave another mutation on a second `HYD1` connection between `if_tag` peek and dispatch.
+pub fn acquire_device_mutation_gate(
+    pool_s: view std.sync.Shared<std.sync.Mutex<MuxPool>>,
+    device_key: str,
+    deadline_ns: u64,
+) -> Result<(), str> needs { std.sys.Clock } {
+    loop {
+        let got = std.sync.Shared.with_mutex(pool_s, { mut pool =>
+            if pool.mutation_locks.contains(device_key) {
+                false
+            } else {
+                pool.mutation_locks.push(device_key.clone())
+                true
+            }
+        })
+        if got {
+            return .Ok(())
+        }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            return .Err("deadline expired waiting for per-device mutation gate")
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// Releases the per-device mutation gate acquired by `acquire_device_mutation_gate`.
+pub fn release_device_mutation_gate(
+    pool_s: view std.sync.Shared<std.sync.Mutex<MuxPool>>,
+    device_key: str,
+) {
+    std.sync.Shared.with_mutex(pool_s, { mut pool =>
+        let kept: Vec<str> = []
+        for k in pool.mutation_locks {
+            if k != device_key {
+                kept.push(k.clone())
+            }
+        }
+        pool.mutation_locks = move kept
+    })
+}
+
 /// Injects optional CLI `owner`, `if_tag`, and `previous_tag` metadata into the JSON
 /// payload sent to `hydraulics-mux` without mutating direct-daemon payloads.
 pub fn inject_v5_cli_meta(options: hydraulics.core.Options, req_json: str) -> Result<str, str> {
@@ -18,16 +95,52 @@ pub fn inject_v5_cli_meta(options: hydraulics.core.Options, req_json: str) -> Re
     })
 }
 
-/// Finalises a UI tree JSON reply by computing its canonical FNV-1a 64-bit tag,
-/// preserving any server-provided `frame_ts_ns` (or falling back to `now_ns`) and
-/// `snapshot_id`, returning `unchanged: true` ONLY when the fresh tree is complete
-/// AND `previous_tag` matches.
+/// Reports whether a UI JSON reply is already finalised by `hydraulics-mux`
+/// (either `"unchanged":true` or carrying a valid top-level `"tag"`).
+pub fn is_ui_reply_already_finalized(raw_json: str) -> (bool, bool) {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() {
+        return (false, false)
+    }
+    let c = std.json.Cursor.new(trimmed)
+    let kind = c.kind() catch { std.json.Bad { .. } => return (false, false) }
+    if !(kind is .Object) {
+        return (false, false)
+    }
+    let is_unchanged = false
+    let has_tag = false
+    loop {
+        let field_opt = c.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = field_opt else { break }
+        let key = f.key_str() catch { std.json.Bad { .. } => break }
+        if key == "unchanged" {
+            is_unchanged = f.value.as_bool() catch { std.json.Bad { .. } => false }
+        } else if key == "tag" {
+            let t = f.value.as_str() catch { std.json.Bad { .. } => return (false, false) }
+            has_tag = hydraulics.core.is_valid_ui_tag(t)
+        } else {
+            f.value.skip_value() catch { std.json.Bad { .. } => break }
+        }
+    }
+    (is_unchanged, has_tag)
+}
+
+/// Finalises a UI tree JSON reply once: preserves already-finalised mux `unchanged: true`
+/// replies verbatim, preserves existing `tag` when not re-compacting, requires completeness
+/// before returning `unchanged: true`, and includes `snapshot_id` when present.
 pub fn finalize_ui_tree_reply(
     raw_json: str,
     compact: bool,
     previous_tag: str,
     now_ns: u64,
 ) -> Result<str, str> {
+    let (is_unchanged, has_tag) = is_ui_reply_already_finalized(raw_json)
+    if is_unchanged {
+        return .Ok(raw_json.clone())
+    }
+    if has_tag && !compact {
+        return .Ok(raw_json.clone())
+    }
     let tag = hydraulics.core.compute_ui_tree_tag(raw_json)
     let frame_ts_ns = hydraulics.core.extract_ui_tree_frame_ts_ns(raw_json).unwrap_or(now_ns)
     let snapshot_id = hydraulics.core.extract_ui_tree_snapshot_id(raw_json).unwrap_or("")
@@ -75,7 +188,7 @@ pub fn verify_if_tag_snapshot(
 
 /// Runs a guarded RPC (`act`, `input`, `batch`):
 /// - When `hydraulics-mux` is available, forwards `if_tag` + `owner` into mux so the
-///   `peek: true` guard read and mutation run atomically on the single pooled connection.
+///   `peek: true` guard read and mutation run atomically under the per-device mutation gate.
 /// - When bypassing mux or when mux is not running, runs a direct `peek: true` guard read
 ///   before dispatching directly to `hydraulicsd`.
 pub fn run_guarded_rpc_with_mux_or_direct(
@@ -98,6 +211,14 @@ pub fn run_guarded_rpc_with_mux_or_direct(
     hydraulics.media.native.IoSinkSys,
     hydraulics.media.native.UsbSys,
 } {
+    if !options.v5.if_tag.is_empty() && opcode == hydraulics.proto.HYD1_RPC_BATCH {
+        if hydraulics.host.batch_has_mismatched_display_id(req_json, options.display_id) is .Some(bad_disp) {
+            return .PreDispatchErr {
+                code: "invalid_config"
+                message: "batch step display_id $bad_disp does not match guarded display_id ${options.display_id}"
+            }
+        }
+    }
     if hydraulics.host.should_try_mux(options) {
         match try_run_rpc_via_mux(
             options,
@@ -227,7 +348,8 @@ pub fn classify_mux_if_tag_outcome(
 }
 
 /// Verifies `if_tag` atomically with `peek: true` directly on the already-connected
-/// mux `HYD1` fd before dispatching `act`, `input`, or `batch`.
+/// mux `HYD1` fd before dispatching `act`, `input`, or `batch`, rejecting batch steps
+/// that target a different `display_id` than the guarded display.
 pub fn check_mux_if_tag_on_conn(
     fd: std.os.Fd,
     opcode: u16,
@@ -255,6 +377,20 @@ pub fn check_mux_if_tag_on_conn(
         return .Proceed
     }
     let display_id = hydraulics.host.extract_json_u32_field(clean_body, "display_id").unwrap_or(0)
+    if opcode == hydraulics.proto.HYD1_RPC_BATCH {
+        if hydraulics.host.batch_has_mismatched_display_id(clean_body, display_id) is .Some(bad_disp) {
+            let elapsed_ms = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
+            let eff_meta = hydraulics.client.MuxResponseMeta { warm: meta.warm, mux_hit: meta.mux_hit, elapsed_ms }
+            return .RejectReuse(MuxDispatchResult {
+                reply: hydraulics.client.encode_mux_err(
+                    "invalid_config",
+                    eff_meta,
+                    "batch step display_id $bad_disp does not match guarded display_id $display_id",
+                )
+                client_disconnected: false
+            })
+        }
+    }
     let peek_req = hydraulics.host.build_rpc_ui_tree_peek_json(display_id, 48, 2_000)
     let ui_outcome = hyd1_rpc_call_bytes_outcome_cancellable_into(
         fd,

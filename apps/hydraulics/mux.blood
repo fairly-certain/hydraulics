@@ -193,6 +193,7 @@ pub linear struct MuxPool {
     rpc_rx_buf: std.bytes.Bytes
     rpc_payload_buf: std.bytes.Bytes
     vdisplays: hydraulics.core.VirtualDisplayTable
+    mutation_locks: Vec<str>
 }
 
 priv fn MuxPool.new_with_floor(
@@ -221,6 +222,7 @@ priv fn MuxPool.new_with_floor(
         rpc_rx_buf: std.bytes.Bytes.with_capacity(4_096)
         rpc_payload_buf: std.bytes.Bytes.with_capacity(4_096)
         vdisplays: hydraulics.core.VirtualDisplayTable.new()
+        mutation_locks: []
     }
 }
 
@@ -277,7 +279,7 @@ pub fn MuxPool.close_all(
         last_input_stamps: _,
         evicted_input_floor_ms: _,
         probe_poller,
-        rpc_req_buf: _, rpc_rx_buf: _, rpc_payload_buf: _, vdisplays: _,
+        rpc_req_buf: _, rpc_rx_buf: _, rpc_payload_buf: _, vdisplays: _, mutation_locks: _,
     } = pool
     device_conns.drain_with({ move dc => close_device_entry_quiet(move dc) })
     direct_usb_bridges.drain_with({ move b => close_direct_usb_entry_quiet(move b) })
@@ -654,11 +656,8 @@ pub fn MuxPool.take_expired_peers_with_active_usb(
     let old_conns = std.mem.replace(mut pool.device_conns, Vec.new_linear())
     let kept_conns: Vec<MuxDeviceEntry> = Vec.new_linear()
     old_conns.drain_with({ move dc =>
-        if now_ns.saturating_sub(dc.last_used_ns) >= idle_ttl_ns {
-            close_device_entry_quiet(move dc)
-        } else {
-            kept_conns.push_linear(move dc)
-        }
+        let has_vd = pool.vdisplays.has_active_lease_for_conn(dc.peer, dc.adb_endpoint, dc.serial, now_ns / 1_000_000)
+        if !has_vd && now_ns.saturating_sub(dc.last_used_ns) >= idle_ttl_ns { close_device_entry_quiet(move dc) } else { kept_conns.push_linear(move dc) }
     })
     let leftover_conns = std.mem.replace(mut pool.device_conns, move kept_conns)
     leftover_conns.drain_with({ move dc => close_device_entry_quiet(move dc) })
@@ -789,14 +788,9 @@ pub fn MuxPool.status_info(
         })
     }
     hydraulics.client.MuxStatus {
-        ok: true
-        running: true
-        pid
-        socket: socket.clone()
-        uptime_ms: now_ns.saturating_sub(start_ns) / 1_000_000
-        idle_ttl_ms: pool.idle_ttl_ms
-        connections
-        peer_tunnels
+        ok: true, running: true, pid, socket: socket.clone(),
+        uptime_ms: now_ns.saturating_sub(start_ns) / 1_000_000,
+        idle_ttl_ms: pool.idle_ttl_ms, connections, peer_tunnels, v5_guards: true,
     }
 }
 
@@ -2551,8 +2545,16 @@ priv fn dispatch_mux_rpc_shared(
         (ep_key, local_ep, resolved_serial)
     }
 
-    let req_disp_id = hydraulics.host.extract_json_u32_field(clean_body_json, "display_id").unwrap_or(0)
-    if check_mux_vdisplay_access(pool_s, opcode, hydraulics.core.VDisplayTarget { peer: peer.clone(), adb_endpoint: eff_adb_endpoint.clone(), serial: eff_serial.clone() }, req_disp_id, v5_meta.owner, std.sys.Clock.now() / 1_000_000, t0_ns) is .Some(denied) { return denied }
+    if check_mux_vdisplay_access(pool_s, opcode, hydraulics.core.VDisplayTarget { peer: peer.clone(), adb_endpoint: eff_adb_endpoint.clone(), serial: eff_serial.clone() }, clean_body_json, v5_meta.owner, std.sys.Clock.now() / 1_000_000, t0_ns) is .Some(denied) { return denied }
+    let need_mut_gate = hydraulics.host.is_mutating_hyd1_rpc(opcode) || !v5_meta.if_tag.is_empty()
+    let mut_gate_key = if need_mut_gate { "$peer|$eff_adb_endpoint|$eff_serial|$direct_usb" } else { "" }
+    if need_mut_gate {
+        if acquire_device_mutation_gate(pool_s, mut_gate_key, rpc_dl) is .Err(gmsg) {
+            let elapsed_ms = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
+            return MuxDispatchResult { reply: hydraulics.client.encode_mux_err("timeout", hydraulics.client.MuxResponseMeta { elapsed_ms }, gmsg), client_disconnected: false }
+        }
+    }
+    defer if need_mut_gate { release_device_mutation_gate(pool_s, mut_gate_key) }
     if opcode == hydraulics.proto.HYD1_RPC_SNAPSHOT {
         let min_input_ms = std.sync.Shared.with_mutex(pool_s, { mut pool =>
             get_device_last_input_ms(pool, eff_adb_endpoint, peer, eff_serial, direct_usb)
@@ -3427,33 +3429,21 @@ pub fn try_run_rpc_via_mux_with_deadline(
         .Some(options.mux_socket.clone())
     }
     let (sock_path, is_default_sock) = resolve_active_mux_socket_kind(override_opt)
+    if verify_mux_v5_guards_if_needed(options, sock_path, is_default_sock) is .Some(err_res) { return err_res }
     let serial = hydraulics.host.resolve_caller_mux_serial(options, std.sys.Env.var_non_empty("ANDROID_SERIAL"))
     let server_jar = match resolve_caller_server_jar_for_mux(options.server_jar) {
         .Ok(p) => p
         .Err(msg) => return .RpcErr { code: "invalid_config", dispatched: false, message: msg },
     }
-    let adb_endpoint = if !options.direct_usb && options.peer.is_empty() {
-        hydraulics.host.format_adb_endpoint(resolve_adb_endpoint())
-    } else {
-        ""
-    }
+    let adb_endpoint = if !options.direct_usb && options.peer.is_empty() { hydraulics.host.format_adb_endpoint(resolve_adb_endpoint()) } else { "" }
     let fwd_json = match inject_v5_cli_meta(options, req_json) {
         .Ok(j) => j
         .Err(msg) => return .RpcErr { code: "invalid_config", dispatched: false, message: msg },
     }
     let req_line = hydraulics.client.encode_mux_request(.Rpc {
-        opcode
-        body_json: fwd_json
-        serial
-        peer: options.peer.clone()
-        adb_endpoint
-        select_usb: options.select_usb
-        select_tcpip: options.select_tcpip
-        direct_usb: options.direct_usb
-        timeout_ms: eff_warm_ms
-        cold_timeout_ms: eff_cold_ms
-        daemon_idle_ms: options.daemon_idle_ms
-        server_jar
+        opcode, body_json: fwd_json, serial, peer: options.peer.clone(), adb_endpoint,
+        select_usb: options.select_usb, select_tcpip: options.select_tcpip, direct_usb: options.direct_usb,
+        timeout_ms: eff_warm_ms, cold_timeout_ms: eff_cold_ms, daemon_idle_ms: options.daemon_idle_ms, server_jar,
     })
     match mux_raw_exchange(sock_path, req_line, hydraulics.client.MUX_MAX_RESP_BYTES, wait_ns, is_default_sock) {
         .NotRunning => .NotRunning
@@ -3503,33 +3493,21 @@ pub fn try_run_rpc_via_mux(
         .Some(options.mux_socket.clone())
     }
     let (sock_path, is_default_sock) = resolve_active_mux_socket_kind(override_opt)
+    if verify_mux_v5_guards_if_needed(options, sock_path, is_default_sock) is .Some(err_res) { return err_res }
     let serial = hydraulics.host.resolve_caller_mux_serial(options, std.sys.Env.var_non_empty("ANDROID_SERIAL"))
     let server_jar = match resolve_caller_server_jar_for_mux(options.server_jar) {
         .Ok(p) => p
         .Err(msg) => return .RpcErr { code: "invalid_config", dispatched: false, message: msg },
     }
-    let adb_endpoint = if !options.direct_usb && options.peer.is_empty() {
-        hydraulics.host.format_adb_endpoint(resolve_adb_endpoint())
-    } else {
-        ""
-    }
+    let adb_endpoint = if !options.direct_usb && options.peer.is_empty() { hydraulics.host.format_adb_endpoint(resolve_adb_endpoint()) } else { "" }
     let fwd_json = match inject_v5_cli_meta(options, req_json) {
         .Ok(j) => j
         .Err(msg) => return .RpcErr { code: "invalid_config", dispatched: false, message: msg },
     }
     let req_line = hydraulics.client.encode_mux_request(.Rpc {
-        opcode
-        body_json: fwd_json
-        serial
-        peer: options.peer.clone()
-        adb_endpoint
-        select_usb: options.select_usb
-        select_tcpip: options.select_tcpip
-        direct_usb: options.direct_usb
-        timeout_ms: warm_timeout_ms
-        cold_timeout_ms
-        daemon_idle_ms: options.daemon_idle_ms
-        server_jar
+        opcode, body_json: fwd_json, serial, peer: options.peer.clone(), adb_endpoint,
+        select_usb: options.select_usb, select_tcpip: options.select_tcpip, direct_usb: options.direct_usb,
+        timeout_ms: warm_timeout_ms, cold_timeout_ms, daemon_idle_ms: options.daemon_idle_ms, server_jar,
     })
     let wait_ms = hydraulics.host.compute_mux_wait_ms(warm_timeout_ms, cold_timeout_ms)
     let wait_ns = wait_ms.saturating_mul(1_000_000)

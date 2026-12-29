@@ -3894,6 +3894,7 @@ pub fn run_rpc_shot(
     // Fast mirrored-session path for PNG/JPEG shots when target serial and transport
     // are explicitly resolved; unqualified requests go through mux/ADB resolution first.
     if options.rpc_shot_diff_path.is_empty()
+        && options.display_id == 0
         && options.serial is .Some(mir_ser)
         && !mir_ser.is_empty()
         && !options.select_tcpip
