@@ -192,6 +192,7 @@ pub linear struct MuxPool {
     rpc_req_buf: std.bytes.Bytes
     rpc_rx_buf: std.bytes.Bytes
     rpc_payload_buf: std.bytes.Bytes
+    vdisplays: hydraulics.core.VirtualDisplayTable
 }
 
 priv fn MuxPool.new_with_floor(
@@ -219,6 +220,7 @@ priv fn MuxPool.new_with_floor(
         rpc_req_buf: std.bytes.Bytes.with_capacity(4_096)
         rpc_rx_buf: std.bytes.Bytes.with_capacity(4_096)
         rpc_payload_buf: std.bytes.Bytes.with_capacity(4_096)
+        vdisplays: hydraulics.core.VirtualDisplayTable.new()
     }
 }
 
@@ -275,9 +277,7 @@ pub fn MuxPool.close_all(
         last_input_stamps: _,
         evicted_input_floor_ms: _,
         probe_poller,
-        rpc_req_buf: _,
-        rpc_rx_buf: _,
-        rpc_payload_buf: _,
+        rpc_req_buf: _, rpc_rx_buf: _, rpc_payload_buf: _, vdisplays: _,
     } = pool
     device_conns.drain_with({ move dc => close_device_entry_quiet(move dc) })
     direct_usb_bridges.drain_with({ move b => close_direct_usb_entry_quiet(move b) })
@@ -2407,38 +2407,22 @@ priv fn dispatch_mux_rpc_shared(
     hydraulics.media.native.UsbSys,
 } {
     if opcode == hydraulics.proto.HYD1_RPC_STREAM_EVENTS {
-        return MuxDispatchResult {
-            reply: hydraulics.client.encode_mux_err(
-                "invalid_request",
-                hydraulics.client.MuxResponseMeta {},
-                "streaming opcode 21 (HYD1_RPC_STREAM_EVENTS) is not allowed on rpc; use subscribe_events",
-            )
-            client_disconnected: false
-        }
+        return MuxDispatchResult { reply: hydraulics.client.encode_mux_err("invalid_request", hydraulics.client.MuxResponseMeta {}, "streaming opcode 21 (HYD1_RPC_STREAM_EVENTS) is not allowed on rpc; use subscribe_events"), client_disconnected: false }
     }
+    let v5_meta = match strip_mux_v5_body_meta(body_json) {
+        .Ok(m) => m
+        .Err(msg) => return MuxDispatchResult { reply: hydraulics.client.encode_mux_err("invalid_request", hydraulics.client.MuxResponseMeta {}, msg), client_disconnected: false },
+    }
+    let clean_body_json = v5_meta.clean_body
     let serial = target_req.serial
     let peer = target_req.peer
     let req_adb_endpoint = target_req.adb_endpoint
     let direct_usb = target_req.direct_usb
     if direct_usb && !peer.is_empty() {
-        return MuxDispatchResult {
-            reply: hydraulics.client.encode_mux_err(
-                "invalid_config",
-                hydraulics.client.MuxResponseMeta {},
-                "direct_usb cannot be combined with peer",
-            )
-            client_disconnected: false
-        }
+        return MuxDispatchResult { reply: hydraulics.client.encode_mux_err("invalid_config", hydraulics.client.MuxResponseMeta {}, "direct_usb cannot be combined with peer"), client_disconnected: false }
     }
     if direct_usb && select_tcpip {
-        return MuxDispatchResult {
-            reply: hydraulics.client.encode_mux_err(
-                "invalid_config",
-                hydraulics.client.MuxResponseMeta {},
-                "direct_usb cannot be combined with select_tcpip",
-            )
-            client_disconnected: false
-        }
+        return MuxDispatchResult { reply: hydraulics.client.encode_mux_err("invalid_config", hydraulics.client.MuxResponseMeta {}, "direct_usb cannot be combined with select_tcpip"), client_disconnected: false }
     }
     let raw_warm_ms = if timeout_ms > 0 { timeout_ms } else { hydraulics.host.MUX_DEFAULT_WARM_TIMEOUT_MS }
     let raw_cold_ms = if cold_timeout_ms > 0 { cold_timeout_ms } else { hydraulics.host.MUX_DEFAULT_COLD_TIMEOUT_MS }
@@ -2567,6 +2551,8 @@ priv fn dispatch_mux_rpc_shared(
         (ep_key, local_ep, resolved_serial)
     }
 
+    let req_disp_id = hydraulics.host.extract_json_u32_field(clean_body_json, "display_id").unwrap_or(0)
+    if check_mux_vdisplay_access(pool_s, opcode, eff_serial, req_disp_id, v5_meta.owner, std.sys.Clock.now() / 1_000_000, t0_ns) is .Some(denied) { return denied }
     if opcode == hydraulics.proto.HYD1_RPC_SNAPSHOT {
         let min_input_ms = std.sync.Shared.with_mutex(pool_s, { mut pool =>
             get_device_last_input_ms(pool, eff_adb_endpoint, peer, eff_serial, direct_usb)
@@ -2578,7 +2564,7 @@ priv fn dispatch_mux_rpc_shared(
             adb_endpoint: eff_adb_endpoint.clone()
             direct_usb
             last_input_ms: min_input_ms
-            req_json: body_json.clone()
+            req_json: clean_body_json.clone()
         }) is .Some(snap_payload) {
             let elapsed_ms = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
             return MuxDispatchResult {
@@ -2596,14 +2582,7 @@ priv fn dispatch_mux_rpc_shared(
             .Ok((_, _, sha)) => .Some(sha)
             .Err(msg) => {
                 let elapsed_ms = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
-                return MuxDispatchResult {
-                    reply: hydraulics.client.encode_mux_err(
-                        "daemon_unavailable",
-                        hydraulics.client.MuxResponseMeta { elapsed_ms },
-                        msg,
-                    )
-                    client_disconnected: false
-                }
+                return MuxDispatchResult { reply: hydraulics.client.encode_mux_err("daemon_unavailable", hydraulics.client.MuxResponseMeta { elapsed_ms }, msg), client_disconnected: false }
             }
         }
     } else {
@@ -2614,14 +2593,7 @@ priv fn dispatch_mux_rpc_shared(
         let now_ns = std.sys.Clock.now()
         if now_ns >= rpc_dl {
             let elapsed_ms = now_ns.saturating_sub(t0_ns) / 1_000_000
-            return MuxDispatchResult {
-                reply: hydraulics.client.encode_mux_err(
-                    "timeout",
-                    hydraulics.client.MuxResponseMeta { elapsed_ms },
-                    "mux RPC deadline expired before connect",
-                )
-                client_disconnected: false
-            }
+            return MuxDispatchResult { reply: hydraulics.client.encode_mux_err("timeout", hydraulics.client.MuxResponseMeta { elapsed_ms }, "mux RPC deadline expired before connect"), client_disconnected: false }
         }
         let entry_opt = std.sync.Shared.with_mutex(pool_s, { mut pool =>
             let taken = take_device_conn(mut pool, eff_adb_endpoint, peer, eff_serial, direct_usb)
@@ -2839,10 +2811,14 @@ priv fn dispatch_mux_rpc_shared(
                 record_device_last_input_ms(mut pool, eff_adb_endpoint, peer, entry.serial, direct_usb, mut_ms)
             })
         }
+        if check_mux_if_tag_on_conn(entry.fd, opcode, clean_body_json, v5_meta.if_tag, eff_rpc_dl, cancel_fd, hydraulics.client.MuxResponseMeta { warm: warm_conn, mux_hit }, t0_ns, mut worker_req_buf, mut worker_rx_buf, mut worker_payload_buf) is .Some(tag_err) {
+            std.sync.Shared.with_mutex(pool_s, { mut pool => put_device_conn(mut pool, move entry) })
+            return tag_err
+        }
         let outcome = hyd1_rpc_call_bytes_outcome_cancellable_into(
             entry.fd,
             opcode,
-            body_json,
+            clean_body_json,
             eff_rpc_dl,
             cancel_fd,
             mut worker_req_buf,
@@ -2880,11 +2856,11 @@ priv fn dispatch_mux_rpc_shared(
                         touch_direct_usb_bridge(mut pool, es, after_ns)
                     }
                 })
+                let reply_body: Vec<u8> = if opcode == hydraulics.proto.HYD1_RPC_UI_TREE {
+                    finalize_mux_ui_reply_bytes(body.view_of(), v5_meta.previous_tag, after_ns).unwrap_or(body)
+                } else { body }
                 return MuxDispatchResult {
-                    reply: hydraulics.client.encode_mux_ok_bytes(
-                        body.view_of(),
-                        hydraulics.client.MuxResponseMeta { warm: warm_conn, mux_hit, elapsed_ms },
-                    )
+                    reply: hydraulics.client.encode_mux_ok_bytes(reply_body.view_of(), hydraulics.client.MuxResponseMeta { warm: warm_conn, mux_hit, elapsed_ms })
                     client_disconnected: false
                 }
             }
@@ -6348,7 +6324,16 @@ priv fn mux_handle_client(
     }
     let t0_ns = std.sys.Clock.now()
     let should_stop = false
-    let dispatch_res = match hydraulics.client.decode_mux_request_bytes_typed(req_bytes.view_of()) {
+    let dispatch_res = if hydraulics.client.is_v5_mux_op(req_bytes.view_of()) {
+        let max_nc = MAX_MUX_WORKERS - MUX_CTRL_RESERVE
+        if active_non_ctrl.fetch_add(1, .AcqRel) >= max_nc {
+            let _ = active_non_ctrl.fetch_sub(1, .AcqRel)
+            MuxDispatchResult { reply: hydraulics.client.encode_mux_err("worker_queue_full", hydraulics.client.MuxResponseMeta {}, "mux non-control worker limit reached ($max_nc)"), client_disconnected: false }
+        } else {
+            non_ctrl_held = true
+            handle_mux_v5_client_line(req_bytes.view_of(), backend, pool_s, usb_cfg, host_env, stop_flag, stop_waker, active_cold_setups, t0_ns, cfd_opt)
+        }
+    } else { match hydraulics.client.decode_mux_request_bytes_typed(req_bytes.view_of()) {
         .Err(derr) => {
             // B7: Preserve frozen subscription error envelope for any identifiable subscribe_events failure.
             if derr.is_subscribe_events {
@@ -6531,7 +6516,7 @@ priv fn mux_handle_client(
                 res
             }
         }
-    }
+    } }
     if !dispatch_res.client_disconnected {
         if cfd_opt is .Some(rcfd) {
             let send_dl = std.sys.Clock.now().saturating_add(5_000_000_000)

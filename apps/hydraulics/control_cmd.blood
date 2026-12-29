@@ -1,0 +1,202 @@
+namespace hydraulics
+
+const CONTROL_EXEC_TIMEOUT_NS: u64 = 10_000_000_000
+
+/// Executes a typed `ControlAction` using safe non-interpolated `adb` argv commands.
+/// Emulator-only actions fail cleanly with `("Unsupported", msg)` on non-emulator serials.
+pub fn execute_control_action_adb(
+    serial: str,
+    act: hydraulics.core.ControlAction,
+    timeout_ns: u64,
+) -> Result<str, (str, str)> needs { std.sys.Process } {
+    let is_emu = hydraulics.core.is_emulator_serial(serial)
+    if act is .List {
+        return .Ok(hydraulics.core.control_catalog_json(is_emu))
+    }
+    let plan = match hydraulics.host.build_adb_control_plan(serial, act, is_emu) {
+        .Ok(p) => p
+        .Err(msg) => {
+            let code = if msg.starts_with("Unsupported:") { "Unsupported" } else { "invalid_config" }
+            return .Err((code, msg))
+        }
+    }
+    let eff_timeout = if timeout_ns == 0 { CONTROL_EXEC_TIMEOUT_NS } else { timeout_ns }
+    let stdout_parts: Vec<str> = []
+    for argv in plan.commands {
+        let cmd = std.sys.command("adb")
+        for a in argv {
+            std.sys.arg(mut cmd, a)
+        }
+        cmd.timeout_ns = eff_timeout
+        let out = std.sys.Process.run(cmd) catch {
+            std.sys.IoError { kind, path: ep } => {
+                return .Err(("io_error", "failed executing adb ($ep): ${kind.message()}"))
+            }
+            std.sys.Nonzero { output } => {
+                let err_s = output.stderr.trim()
+                let detail = if err_s.is_empty() { output.stdout.trim() } else { err_s }
+                return .Err(("rpc_failed", "adb control '${act.name()}' failed: $detail"))
+            }
+        }
+        let trimmed = out.stdout.trim()
+        if !trimmed.is_empty() {
+            stdout_parts.push(trimmed)
+        }
+    }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("action", act.name())
+    w.field_bool("is_emulator", is_emu)
+    if act is .ClipboardGet {
+        w.field_str("text", std.text.join(stdout_parts, "\n"))
+    } else if !stdout_parts.is_empty() {
+        w.field_str("output", std.text.join(stdout_parts, "\n"))
+    }
+    w.end_object()
+    .Ok(w.finish())
+}
+
+/// Handles `{"op":"control",...}` inside `hydraulics-mux`.
+pub fn handle_mux_control_op(
+    req: hydraulics.client.MuxV5Request,
+    t0_ns: u64,
+) -> MuxDispatchResult needs { std.sys.Process, std.sys.Clock } {
+    let .Control { serial, peer: _, adb_endpoint: _, request_json } = req else {
+        return MuxDispatchResult {
+            reply: hydraulics.client.encode_mux_err("invalid_request", hydraulics.client.MuxResponseMeta {}, "expected control request")
+            client_disconnected: false
+        }
+    }
+    let act = match hydraulics.core.parse_control_request_json(request_json) {
+        .Ok(a) => a
+        .Err(msg) => {
+            let elapsed_ms = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
+            return MuxDispatchResult {
+                reply: hydraulics.client.encode_mux_err("invalid_config", hydraulics.client.MuxResponseMeta { elapsed_ms }, msg)
+                client_disconnected: false
+            }
+        }
+    }
+    match execute_control_action_adb(serial, act, CONTROL_EXEC_TIMEOUT_NS) {
+        .Ok(json) => {
+            let elapsed_ms = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
+            MuxDispatchResult {
+                reply: hydraulics.client.encode_mux_ok_bytes(
+                    std.bytes.of_str(json).view_of(),
+                    hydraulics.client.MuxResponseMeta { elapsed_ms },
+                )
+                client_disconnected: false
+            }
+        }
+        .Err((code, msg)) => {
+            let elapsed_ms = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
+            MuxDispatchResult {
+                reply: hydraulics.client.encode_mux_err(code, hydraulics.client.MuxResponseMeta { elapsed_ms }, msg)
+                client_disconnected: false
+            }
+        }
+    }
+}
+
+priv fn control_action_to_json(act: hydraulics.core.ControlAction) -> Result<str, str> {
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_str("action", act.name())
+    match act {
+        .List => (),
+        .Theme { mode } => w.field_str("mode", mode)
+        .FontScale { scale } => {
+            w.field_raw("scale", "$scale") catch {
+                std.json.Bad { .. } => return .Err("invalid numeric scale value"),
+            }
+        }
+        .Permission { op, package_name, permission } => {
+            w.field_str("op", op)
+            w.field_str("package", package_name)
+            w.field_str("permission", permission)
+        }
+        .ClipboardGet => w.field_str("op", "get")
+        .ClipboardSet { text } => {
+            w.field_str("op", "set")
+            w.field_str("text", text)
+        }
+        .Locale { tag } => w.field_str("tag", tag)
+        .StayAwake { enabled } => w.field_bool("enabled", enabled)
+        .Battery { level, ac, usb, reset } => {
+            if reset { w.field_bool("reset", true) }
+            if level is .Some(lv) { w.field_u64("level", lv.to_u64()) }
+            if ac is .Some(v) { w.field_bool("ac", v) }
+            if usb is .Some(v) { w.field_bool("usb", v) }
+        }
+        .Gps { latitude, longitude, altitude } => {
+            w.field_raw("latitude", "$latitude") catch {
+                std.json.Bad { .. } => return .Err("invalid numeric latitude value"),
+            }
+            w.field_raw("longitude", "$longitude") catch {
+                std.json.Bad { .. } => return .Err("invalid numeric longitude value"),
+            }
+            if altitude is .Some(alt) {
+                w.field_raw("altitude", "$alt") catch {
+                    std.json.Bad { .. } => return .Err("invalid numeric altitude value"),
+                }
+            }
+        }
+        .Network { profile } => w.field_str("profile", profile)
+    }
+    w.end_object()
+    .Ok(w.finish())
+}
+
+/// Implements `hydraulics control ...`.
+pub fn run_rpc_control(
+    options: hydraulics.core.Options,
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+} {
+    let act = match hydraulics.core.build_control_action_from_options(options) {
+        .Ok(a) => a
+        .Err(msg) => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, msg, 2),
+    }
+    let is_readonly = (act is .List) || (act is .ClipboardGet)
+    if options.no_control && !is_readonly {
+        return emit_rpc_error(
+            options.json_output,
+            "control_disabled",
+            .PreDispatch,
+            "--no-control cannot be combined with mutating control '${act.name()}'",
+        )
+    }
+    let serial = options.serial.clone().unwrap_or("")
+    if hydraulics.host.should_try_mux(options) {
+        let req_json = match control_action_to_json(act) {
+            .Ok(j) => j
+            .Err(msg) => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, msg, 2),
+        }
+        let req = hydraulics.client.MuxV5Request.Control {
+            serial: serial.clone()
+            peer: options.peer.clone()
+            adb_endpoint: ""
+            request_json: req_json
+        }
+        match try_run_v5_via_mux(options, req, 12_000) {
+            .Ok(json) => return if write_out_line(json) { 0 } else { 1 }
+            .Err((code, msg)) => {
+                let ec: u8 = if code == "invalid_config" { 2 } else { 1 }
+                return emit_rpc_error_exit(options.json_output, code, .PreDispatch, msg, ec)
+            }
+            .NotRunning => (),
+        }
+    }
+    match execute_control_action_adb(serial, act, CONTROL_EXEC_TIMEOUT_NS) {
+        .Ok(json) => if write_out_line(json) { 0 } else { 1 }
+        .Err((code, msg)) => {
+            let ec: u8 = if code == "invalid_config" { 2 } else { 1 }
+            emit_rpc_error_exit(options.json_output, code, .PreDispatch, msg, ec)
+        }
+    }
+}

@@ -1,0 +1,268 @@
+namespace hydraulics
+
+const TRACE_STDERR_CAP_BYTES: u64 = 4_096
+const TRACE_MIN_TIMEOUT_SLACK_NS: u64 = 10_000_000_000
+
+/// Writes Perfetto trace bytes atomically via a same-directory sibling temp file and `rename`.
+/// Rejects empty (`0`-byte) outputs loudly and cleans up temp files on failure.
+pub fn write_trace_atomic(
+    dest_path: str,
+    data: [u8],
+    pid: u32,
+    nonce: u64,
+) -> Result<(u64, str), str> needs { std.sys.Fs } {
+    if data.is_empty() {
+        return .Err("perfetto produced 0 bytes")
+    }
+    let clean_dest = hydraulics.host.validate_trace_output_path(dest_path)?
+    let tmp_path = hydraulics.host.trace_atomic_tmp_path(clean_dest, pid, nonce)?
+    let vec_copy = std.bytes.Bytes.with_capacity(data.len())
+    vec_copy.push_bytes(data)
+    std.sys.Fs.write(tmp_path, std.bytes.Bytes.into_vec(move vec_copy)) catch {
+        std.sys.IoError { kind, path: ep } => {
+            return .Err("failed writing temp trace '$ep': ${kind.message()}")
+        }
+    }
+    if (try std.sys.Fs.rename(tmp_path, clean_dest)) is .Err(std.sys.IoError { kind, path: ep }) {
+        let rm_note = match try std.sys.Fs.remove(tmp_path) {
+            .Ok(()) => ""
+            .Err(rm_err) => " (cleanup failed: ${rm_err})"
+        }
+        return .Err("failed renaming trace '$ep': ${kind.message()}$rm_note")
+    }
+    .Ok((data.len(), hydraulics.host.full_sha256_hex(data)))
+}
+
+priv fn drain_trace_stdout(
+    mut child: std.sys.IoChild,
+    max_bytes: u64,
+    deadline_ns: u64,
+) -> Result<Vec<u8>, str> needs { std.sys.Clock } {
+    let out = std.bytes.Bytes.with_capacity(16_384)
+    loop {
+        if out.len() > max_bytes {
+            return .Err("perfetto trace exceeded max size ($max_bytes bytes)")
+        }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            return .Err("perfetto trace stdout timed out")
+        }
+        let rem_ns = deadline_ns - now_ns
+        let chunk: Result<u64, std.sys.IoError> = try {
+            .Ok(child.read_stdout_within(mut out, rem_ns)?)
+        } catch {
+            e => .Err(e),
+        }
+        match chunk {
+            .Ok(0) => break,
+            .Ok(_) => continue,
+            .Err(err) => return .Err("perfetto trace stdout read failed: ${err}"),
+        }
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn drain_trace_stderr(
+    mut child: std.sys.IoChild,
+    deadline_ns: u64,
+) -> str needs { std.sys.Clock } {
+    let err_buf = std.bytes.Bytes.with_capacity(512)
+    loop (reads: u64 = 0) {
+        if reads >= 16 || err_buf.len() >= TRACE_STDERR_CAP_BYTES {
+            break
+        }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            break
+        }
+        let rem_ns = std.num.min(deadline_ns - now_ns, 50_000_000)
+        let chunk: Result<u64, std.sys.IoError> = try {
+            .Ok(child.read_stderr_within(mut err_buf, rem_ns)?)
+        } catch {
+            e => .Err(e),
+        }
+        match chunk {
+            .Ok(0) => break,
+            .Ok(_) => continue(reads + 1),
+            .Err(_) => break,
+        }
+    }
+    std.text.from_utf8_lossy(err_buf.view_of()).trim()
+}
+
+/// Captures a bounded Perfetto trace slice from Android via `adb shell perfetto --txt -c - -o -`,
+/// piping the generated textproto config over stdin and writing the trace file atomically.
+pub fn capture_perfetto_trace_adb(
+    serial: str,
+    preset: str,
+    duration_ms: u64,
+    buffer_kb: u64,
+    out_path: str,
+) -> Result<str, (str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let cfg = match hydraulics.host.build_perfetto_config(preset, duration_ms, buffer_kb) {
+        .Ok(c) => c
+        .Err(msg) => return .Err(("invalid_config", msg)),
+    }
+    let clean_out = match hydraulics.host.validate_trace_output_path(out_path) {
+        .Ok(p) => p
+        .Err(msg) => return .Err(("invalid_config", msg)),
+    }
+    let timeout_ns = duration_ms.saturating_mul(1_000_000).saturating_add(TRACE_MIN_TIMEOUT_SLACK_NS)
+    let deadline_ns = std.sys.Clock.now().saturating_add(timeout_ns)
+    let cmd = std.sys.command("adb")
+    if !serial.is_empty() {
+        std.sys.arg(mut cmd, "-s")
+        std.sys.arg(mut cmd, serial)
+    }
+    std.sys.arg(mut cmd, "shell")
+    std.sys.arg(mut cmd, "perfetto")
+    std.sys.arg(mut cmd, "--txt")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "-")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, "-")
+    cmd.timeout_ns = timeout_ns
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        e => return .Err(("io_error", "failed spawning adb perfetto: ${e}")),
+    }
+    let cfg_bytes: [u8] = cfg
+    if (try child.write_all(cfg_bytes)) is .Err(e) {
+        child.abort()
+        return .Err(("io_error", "failed writing perfetto config to stdin: ${e}"))
+    }
+    child.close_stdin()
+
+    let data_res = drain_trace_stdout(mut child, hydraulics.host.MAX_TRACE_BYTES, deadline_ns)
+    let stderr_text = drain_trace_stderr(mut child, deadline_ns)
+    let now_w = std.sys.Clock.now()
+    let wait_ns = if deadline_ns > now_w { deadline_ns - now_w } else { 0 }
+    let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = if wait_ns == 0 {
+        .Ok(.None)
+    } else {
+        try { .Ok(child.wait_within(wait_ns)?) } catch { e => .Err(e) }
+    }
+    match move waited {
+        .Ok(.Some(exit)) => {
+            let final_exit = child.wait() catch {
+                e => return .Err(("io_error", "failed reaping adb perfetto: ${e}")),
+            }
+            if !(exit is .Code { code: 0 }) || !(final_exit is .Code { code: 0 }) {
+                let detail = if stderr_text.is_empty() { "exit=${final_exit}" } else { stderr_text }
+                return .Err(("trace_failed", "perfetto failed: $detail"))
+            }
+        }
+        .Ok(.None) => {
+            child.abort()
+            return .Err(("timeout", "perfetto capture timed out after ${duration_ms}ms"))
+        }
+        .Err(e) => {
+            child.abort()
+            return .Err(("io_error", "failed waiting for adb perfetto: ${e}"))
+        }
+    }
+    let data = match data_res {
+        .Ok(d) => d
+        .Err(msg) => return .Err(("trace_failed", msg)),
+    }
+    let pid = std.os.current_pid()
+    let nonce = std.sys.Clock.now() & 0xffff_ffff
+    let (bytes_len, sha256) = match write_trace_atomic(clean_out, data.view_of(), pid, nonce) {
+        .Ok(pair) => pair
+        .Err(msg) => return .Err(("trace_failed", msg)),
+    }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("out_path", clean_out)
+    w.field_u64("bytes", bytes_len)
+    w.field_str("preset", preset)
+    w.field_u64("duration_ms", duration_ms)
+    w.field_str("sha256", sha256)
+    w.end_object()
+    .Ok(w.finish())
+}
+
+/// Handles `{"op":"trace_capture",...}` inside `hydraulics-mux`.
+pub fn handle_mux_trace_op(
+    req: hydraulics.client.MuxV5Request,
+    t0_ns: u64,
+) -> MuxDispatchResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .TraceCapture { serial, peer: _, adb_endpoint: _, preset, duration_ms, buffer_kb, out_path } = req else {
+        return MuxDispatchResult {
+            reply: hydraulics.client.encode_mux_err("invalid_request", hydraulics.client.MuxResponseMeta {}, "expected trace_capture request")
+            client_disconnected: false
+        }
+    }
+    match capture_perfetto_trace_adb(serial, preset, duration_ms, buffer_kb, out_path) {
+        .Ok(json) => {
+            let elapsed_ms = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
+            MuxDispatchResult {
+                reply: hydraulics.client.encode_mux_ok_bytes(
+                    std.bytes.of_str(json).view_of(),
+                    hydraulics.client.MuxResponseMeta { elapsed_ms },
+                )
+                client_disconnected: false
+            }
+        }
+        .Err((code, msg)) => {
+            let elapsed_ms = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
+            MuxDispatchResult {
+                reply: hydraulics.client.encode_mux_err(code, hydraulics.client.MuxResponseMeta { elapsed_ms }, msg)
+                client_disconnected: false
+            }
+        }
+    }
+}
+
+/// Implements `hydraulics trace capture`.
+pub fn run_rpc_trace(
+    options: hydraulics.core.Options,
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+} {
+    let serial = options.serial.clone().unwrap_or("")
+    if hydraulics.host.should_try_mux(options) {
+        let req = hydraulics.client.MuxV5Request.TraceCapture {
+            serial: serial.clone()
+            peer: options.peer.clone()
+            adb_endpoint: ""
+            preset: options.v5.trace_preset.clone()
+            duration_ms: options.v5.trace_duration_ms
+            buffer_kb: options.v5.trace_buffer_kb
+            out_path: options.v5.trace_out_path.clone()
+        }
+        match try_run_v5_via_mux(options, req, options.v5.trace_duration_ms.saturating_add(15_000)) {
+            .Ok(json) => return if write_out_line(json) { 0 } else { 1 }
+            .Err((code, msg)) => {
+                let ec: u8 = if code == "invalid_config" { 2 } else { 1 }
+                return emit_rpc_error_exit(options.json_output, code, .PreDispatch, msg, ec)
+            }
+            .NotRunning => (),
+        }
+    }
+    match capture_perfetto_trace_adb(
+        serial,
+        options.v5.trace_preset,
+        options.v5.trace_duration_ms,
+        options.v5.trace_buffer_kb,
+        options.v5.trace_out_path,
+    ) {
+        .Ok(json) => if write_out_line(json) { 0 } else { 1 }
+        .Err((code, msg)) => {
+            let ec: u8 = if code == "invalid_config" { 2 } else { 1 }
+            emit_rpc_error_exit(options.json_output, code, .PreDispatch, msg, ec)
+        }
+    }
+}

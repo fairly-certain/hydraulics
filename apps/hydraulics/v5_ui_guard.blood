@@ -1,0 +1,256 @@
+namespace hydraulics
+
+/// Finalises a UI tree JSON reply by computing its canonical FNV-1a 64-bit tag,
+/// preserving any server-provided `frame_ts_ns` (or falling back to `now_ns`),
+/// returning the compact `unchanged: true` envelope when `previous_tag` matches,
+/// and otherwise compacting (when requested) and injecting `tag` and `frame_ts_ns`.
+pub fn finalize_ui_tree_reply(
+    raw_json: str,
+    compact: bool,
+    previous_tag: str,
+    now_ns: u64,
+) -> Result<str, str> {
+    let tag = hydraulics.core.compute_ui_tree_tag(raw_json)
+    let frame_ts_ns = hydraulics.core.extract_ui_tree_frame_ts_ns(raw_json).unwrap_or(now_ns)
+    if !previous_tag.is_empty() && previous_tag == tag {
+        return hydraulics.core.format_ui_unchanged_json(tag, frame_ts_ns)
+    }
+    let base_json = if compact {
+        hydraulics.core.compact_ui_tree_json(raw_json)?
+    } else {
+        raw_json.clone()
+    }
+    hydraulics.core.inject_ui_tree_tag_and_ts(base_json, tag, frame_ts_ns)
+}
+
+/// Verifies a fresh UI tree dump against an `if_tag` precondition.
+/// Returns `Err((error_code, actual_tag, message))` on invalid tag, incomplete dump, or mismatch.
+pub fn verify_if_tag_snapshot(
+    expected_tag: str,
+    tree_json: str,
+) -> Result<(), (str, str, str)> {
+    if !hydraulics.core.is_valid_ui_tag(expected_tag) {
+        return .Err((
+            "invalid_config",
+            "",
+            "invalid if_tag '$expected_tag' (expected 16 lowercase hex chars)",
+        ))
+    }
+    if !hydraulics.core.is_complete_ui_tree(tree_json) {
+        return .Err((
+            "IncompleteSnapshot",
+            "",
+            "fresh UI snapshot is empty, errored, or truncated",
+        ))
+    }
+    let actual = hydraulics.core.compute_ui_tree_tag(tree_json)
+    if actual != expected_tag {
+        return .Err((
+            "SnapshotChanged",
+            actual.clone(),
+            "UI snapshot changed before dispatch (expected $expected_tag, got $actual)",
+        ))
+    }
+    .Ok(())
+}
+
+/// Checks `options.v5.if_tag` before dispatching CLI `act`, `input`, or `batch`.
+/// Returns `Some(exit_code)` when dispatch MUST be aborted (`dispatched: false`).
+pub fn check_if_tag_before_mutation(
+    options: hydraulics.core.Options,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
+) -> Option<u8> needs {
+    std.tasks.Tasks,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+    hydraulics.media.native.UsbSys,
+} {
+    let expected = options.v5.if_tag.clone()
+    if expected.is_empty() {
+        return .None
+    }
+    let ui_req = hydraulics.host.build_rpc_ui_tree_json_ex(hydraulics.host.UiTreeRpcArgs {
+        display_id: options.display_id
+        max_depth: options.rpc_max_depth
+        max_nodes: options.rpc_max_nodes
+        include_invisible: false
+        compact: true
+    })
+    let ui_bytes = match run_rpc_with_mux_or_direct(
+        options,
+        hydraulics.proto.HYD1_RPC_UI_TREE,
+        ui_req,
+        hydraulics.host.DAEMON_AGENT_RPC_TIMEOUT_NS,
+        hydraulics.host.DAEMON_AGENT_COLD_RPC_TIMEOUT_NS,
+        sig_watcher_opt,
+    ) {
+        .Ok { payload, warm: _, elapsed_ms: _ } => payload
+        .PreDispatchErr { code, message } | .PostDispatchErr { code, message } => {
+            let err_json = hydraulics.host.build_if_tag_error_json(hydraulics.host.IfTagError { code: code.clone(), expected_tag: expected, actual_tag: "", message: message.clone() })
+            if options.json_output {
+                let _ = write_out_line(err_json)
+            } else {
+                std.sys.Stdio.eprintln("[hydraulics] error: if_tag fetch failed ($code): $message")
+            }
+            return .Some(1)
+        }
+    }
+    let tree_json = match hydraulics.host.validate_rpc_json_payload(ui_bytes.view_of()) {
+        .Ok(s) => s
+        .Err(msg) => {
+            let err_json = hydraulics.host.build_if_tag_error_json(hydraulics.host.IfTagError { code: "IncompleteSnapshot", expected_tag: expected, actual_tag: "", message: msg.clone() })
+            if options.json_output {
+                let _ = write_out_line(err_json)
+            } else {
+                std.sys.Stdio.eprintln("[hydraulics] error: if_tag snapshot invalid: $msg")
+            }
+            return .Some(1)
+        }
+    }
+    match verify_if_tag_snapshot(expected, tree_json) {
+        .Ok(()) => .None
+        .Err((code, actual, msg)) => {
+            let err_json = hydraulics.host.build_if_tag_error_json(hydraulics.host.IfTagError { code: code.clone(), expected_tag: expected, actual_tag: actual, message: msg.clone() })
+            let exit_code: u8 = if code == "invalid_config" { 2 } else { 1 }
+            if options.json_output {
+                let _ = write_out_line(err_json)
+            } else {
+                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
+            }
+            .Some(exit_code)
+        }
+    }
+}
+
+/// Optional Hydraulics v5 guard/ownership fields stripped from mux `body_json`.
+pub struct MuxV5BodyMeta {
+    pub clean_body: str
+    pub previous_tag: str = ""
+    pub if_tag: str = ""
+    pub owner: str = ""
+}
+
+/// Strips optional `previous_tag`, `if_tag`, and `owner` fields from a mux RPC `body_json`
+/// before forwarding the payload to `hydraulicsd`.
+pub fn strip_mux_v5_body_meta(body_json: str) -> Result<MuxV5BodyMeta, str> {
+    if !body_json.contains("previous_tag") && !body_json.contains("if_tag") && !body_json.contains("owner") {
+        return .Ok(MuxV5BodyMeta { clean_body: body_json.clone() })
+    }
+    let (s1, prev_opt) = hydraulics.host.strip_json_string_field(body_json, "previous_tag")?
+    let (s2, if_opt) = hydraulics.host.strip_json_string_field(s1, "if_tag")?
+    let (s3, owner_opt) = hydraulics.host.strip_json_string_field(s2, "owner")?
+    .Ok(MuxV5BodyMeta {
+        clean_body: s3
+        previous_tag: prev_opt.unwrap_or("")
+        if_tag: if_opt.unwrap_or("")
+        owner: owner_opt.unwrap_or("")
+    })
+}
+
+/// Checks whether a mux RPC response for `HYD1_RPC_UI_TREE` should be tagged / compacted to `unchanged: true`.
+pub fn finalize_mux_ui_reply_bytes(
+    body: [u8],
+    previous_tag: str,
+    now_ns: u64,
+) -> Result<Vec<u8>, str> {
+    let raw_json = hydraulics.host.validate_rpc_json_payload(body)?
+    let out_json = finalize_ui_tree_reply(raw_json, false, previous_tag, now_ns)?
+    .Ok(std.bytes.of_str(out_json))
+}
+
+/// Verifies `if_tag` directly over an already-connected mux `HYD1` fd before dispatching mutation.
+/// Returns `Some(MuxDispatchResult)` with `dispatched: false` on mismatch or incomplete snapshot.
+pub fn check_mux_if_tag_on_conn(
+    fd: std.os.Fd,
+    opcode: u16,
+    clean_body: str,
+    if_tag: str,
+    eff_rpc_dl: u64,
+    cancel_fd: Option<std.os.Fd>,
+    meta: hydraulics.client.MuxResponseMeta,
+    t0_ns: u64,
+    mut req_buf: std.bytes.Bytes,
+    mut rx_buf: std.bytes.Bytes,
+    mut payload_buf: std.bytes.Bytes,
+) -> Option<MuxDispatchResult> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    if if_tag.is_empty() {
+        return .None
+    }
+    let is_guarded = opcode == hydraulics.proto.HYD1_RPC_SEMANTIC_ACTION
+        || opcode == hydraulics.proto.HYD1_RPC_INPUT
+        || opcode == hydraulics.proto.HYD1_RPC_BATCH
+    if !is_guarded {
+        return .None
+    }
+    let display_id = hydraulics.host.extract_json_u32_field(clean_body, "display_id").unwrap_or(0)
+    let ui_req = hydraulics.host.build_rpc_ui_tree_json_ex(hydraulics.host.UiTreeRpcArgs {
+        display_id
+        max_depth: 48
+        max_nodes: 2_000
+        include_invisible: false
+        compact: true
+    })
+    let ui_outcome = hyd1_rpc_call_bytes_outcome_cancellable_into(
+        fd,
+        hydraulics.proto.HYD1_RPC_UI_TREE,
+        ui_req,
+        eff_rpc_dl,
+        cancel_fd,
+        mut req_buf,
+        mut rx_buf,
+        mut payload_buf,
+    )
+    let elapsed_ms = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
+    let eff_meta = hydraulics.client.MuxResponseMeta { warm: meta.warm, mux_hit: meta.mux_hit, elapsed_ms }
+    let tree_json = match move ui_outcome {
+        .Ok { status: 0, body } => match hydraulics.host.validate_rpc_json_payload(body.view_of()) {
+            .Ok(s) => s
+            .Err(msg) => {
+                let err_json = hydraulics.host.build_if_tag_error_json(hydraulics.host.IfTagError { code: "IncompleteSnapshot", expected_tag: if_tag.clone(), actual_tag: "", message: msg })
+                return .Some(MuxDispatchResult {
+                    reply: hydraulics.client.encode_mux_ok_bytes(std.bytes.of_str(err_json).view_of(), eff_meta)
+                    client_disconnected: false
+                })
+            }
+        }
+        .Ok { status: _, body } => {
+            let msg = std.text.from_utf8_lossy(body.view_of())
+            let err_json = hydraulics.host.build_if_tag_error_json(hydraulics.host.IfTagError { code: "IncompleteSnapshot", expected_tag: if_tag.clone(), actual_tag: "", message: msg })
+            return .Some(MuxDispatchResult {
+                reply: hydraulics.client.encode_mux_ok_bytes(std.bytes.of_str(err_json).view_of(), eff_meta)
+                client_disconnected: false
+            })
+        }
+        .PreDispatchErr { code: _, message } | .PostDispatchErr { code: _, message } => {
+            let err_json = hydraulics.host.build_if_tag_error_json(hydraulics.host.IfTagError { code: "IncompleteSnapshot", expected_tag: if_tag.clone(), actual_tag: "", message: message.clone() })
+            return .Some(MuxDispatchResult {
+                reply: hydraulics.client.encode_mux_ok_bytes(std.bytes.of_str(err_json).view_of(), eff_meta)
+                client_disconnected: false
+            })
+        }
+        .ClientDisconnected => {
+            return .Some(MuxDispatchResult { reply: "", client_disconnected: true })
+        }
+    }
+    match verify_if_tag_snapshot(if_tag, tree_json) {
+        .Ok(()) => .None
+        .Err((code, actual, msg)) => {
+            let err_json = hydraulics.host.build_if_tag_error_json(hydraulics.host.IfTagError { code, expected_tag: if_tag.clone(), actual_tag: actual, message: msg })
+            .Some(MuxDispatchResult {
+                reply: hydraulics.client.encode_mux_ok_bytes(std.bytes.of_str(err_json).view_of(), eff_meta)
+                client_disconnected: false
+            })
+        }
+    }
+}

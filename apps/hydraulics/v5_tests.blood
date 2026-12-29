@@ -1,0 +1,117 @@
+namespace hydraulics
+
+test "finalize_ui_tree_reply attaches tag and frame_ts_ns and returns compact unchanged reply" {
+    let raw = "{\"display_id\":0,\"width\":1080,\"height\":2400,\"snapshot_id\":\"snap-1\",\"frame_ts_ns\":555,\"truncated\":false,\"elements\":[{\"text\":\"Hello\",\"bounds\":[0,0,100,50]}]}"
+    let expected_tag = hydraulics.core.compute_ui_tree_tag(raw)
+    let .Ok(full_out) = finalize_ui_tree_reply(raw, true, "", 999) else {
+        assert false
+        return
+    }
+    assert full_out.contains("\"tag\":\"$expected_tag\"")
+    assert full_out.contains("\"frame_ts_ns\":555")
+    assert full_out.contains("Hello")
+
+    let .Ok(unch) = finalize_ui_tree_reply(raw, true, expected_tag, 999) else {
+        assert false
+        return
+    }
+    assert unch == "{\"ok\":true,\"unchanged\":true,\"tag\":\"$expected_tag\",\"frame_ts_ns\":555}"
+    assert !unch.contains("Hello")
+
+    let .Ok(changed) = finalize_ui_tree_reply(raw, false, "0000000000000000", 999) else {
+        assert false
+        return
+    }
+    assert changed.contains("\"tag\":\"$expected_tag\"")
+    assert changed.contains("Hello")
+}
+
+test "verify_if_tag_snapshot rejects invalid tag, incomplete dumps, and mismatches" {
+    let complete = "{\"display_id\":0,\"width\":1080,\"height\":2400,\"truncated\":false,\"elements\":[{\"text\":\"Pay\",\"bounds\":[0,0,100,50]}]}"
+    let tag = hydraulics.core.compute_ui_tree_tag(complete)
+    assert verify_if_tag_snapshot(tag, complete) is .Ok(())
+    assert verify_if_tag_snapshot("bad", complete) is .Err(("invalid_config", _, _))
+    assert verify_if_tag_snapshot(tag, "") is .Err(("IncompleteSnapshot", _, _))
+    let trunc = "{\"display_id\":0,\"width\":1080,\"height\":2400,\"truncated\":true,\"elements\":[{\"text\":\"Pay\",\"bounds\":[0,0,100,50]}]}"
+    assert verify_if_tag_snapshot(tag, trunc) is .Err(("IncompleteSnapshot", _, _))
+    let other = "{\"display_id\":0,\"width\":1080,\"height\":2400,\"truncated\":false,\"elements\":[{\"text\":\"Cancel\",\"bounds\":[0,0,100,50]}]}"
+    let other_tag = hydraulics.core.compute_ui_tree_tag(other)
+    assert verify_if_tag_snapshot(tag, other) is .Err(("SnapshotChanged", actual, _)) && actual == other_tag
+}
+
+test "strip_mux_v5_body_meta extracts previous_tag, if_tag, and owner cleanly" {
+    let .Ok(meta) = strip_mux_v5_body_meta("{\"display_id\":3,\"if_tag\":\"0123456789abcdef\",\"owner\":\"agent-1\",\"kind\":\"tap\"}") else {
+        assert false
+        return
+    }
+    assert meta.if_tag == "0123456789abcdef"
+    assert meta.owner == "agent-1"
+    assert meta.previous_tag.is_empty()
+    assert !meta.clean_body.contains("if_tag")
+    assert !meta.clean_body.contains("owner")
+    assert hydraulics.host.extract_json_u32_field(meta.clean_body, "display_id") == .Some(3)
+}
+
+@tag("uncached")
+test "execute_control_action_adb serves catalog and rejects emulator-only controls on physical devices" {
+    provide { std.sys.Host } {
+        let .Ok(phys_cat) = execute_control_action_adb("R58M123456A", .List, 1_000_000_000) else {
+            assert false
+            return
+        }
+        assert phys_cat.contains("\"is_emulator\":false")
+        let .Ok(emu_cat) = execute_control_action_adb("emulator-5554", .List, 1_000_000_000) else {
+            assert false
+            return
+        }
+        assert emu_cat.contains("\"is_emulator\":true")
+        let res = execute_control_action_adb("R58M123456A", .Gps { latitude: 53.3, longitude: -6.2, altitude: .None }, 1_000_000_000)
+        assert res is .Err(("Unsupported", _))
+    }
+}
+
+@tag("uncached")
+test "write_trace_atomic rejects empty traces and atomically persists valid bytes with sha256" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hyd-v5-trace-")?
+        defer { let _ = try dir.close() }
+        let dest = std.path.join(dir.path(), "ui.perfetto-trace")
+        assert write_trace_atomic(dest, b"", 1, 1) is .Err(_)
+        let payload = b"perfetto-test-bytes"
+        let .Ok((bytes_len, sha)) = write_trace_atomic(dest, payload, 1, 2) else {
+            assert false
+            return
+        }
+        assert bytes_len == payload.len()
+        assert sha == hydraulics.host.full_sha256_hex(payload)
+        let read_back = std.sys.Fs.read(dest)?
+        assert read_back.view_of() == payload
+    }
+}
+
+@tag("uncached")
+test "check_mux_vdisplay_access enforces lease ownership inside MuxPool" {
+    provide { std.sys.Host } {
+        let pool = MuxPool.new(60_000, 60_000, "")
+        let .Ok(lease) = pool.vdisplays.create_lease("emulator-5554", "agent-a", 720, 1280, 320, 60_000, 1_000) else {
+            pool.close_all()
+            assert false
+            return
+        }
+        assert pool.vdisplays.bind_device_display_id(lease.lease_id, 5) is .Ok(())
+        let pool_s = std.sync.Shared.new_mutex(move pool)
+        defer {
+            match move std.sync.Shared.try_unwrap_mutex(move pool_s) {
+                .Ok(p) => p.close_all()
+                .Err(still_shared) => std.sync.Shared.release_mutex_with(move still_shared, { move p => p.close_all() })
+            }
+        }
+        assert check_mux_vdisplay_access(pool_s, hydraulics.proto.HYD1_RPC_LAUNCH_APP, "emulator-5554", 0, "agent-b", 2_000, 0) is .None
+        assert check_mux_vdisplay_access(pool_s, hydraulics.proto.HYD1_RPC_LAUNCH_APP, "emulator-5554", 5, "agent-a", 2_000, 0) is .None
+        let .Some(denied) = check_mux_vdisplay_access(pool_s, hydraulics.proto.HYD1_RPC_LAUNCH_APP, "emulator-5554", 5, "agent-b", 2_000, 0) else {
+            assert false
+            return
+        }
+        assert denied.reply.contains("DisplayOwnerMismatch")
+    }
+}

@@ -4254,31 +4254,18 @@ pub fn run_rpc_ui(
     }
     let out_json = if !options.rpc_ui_diff_path.is_empty() {
         let prev_json = std.sys.Fs.read_text(options.rpc_ui_diff_path) catch {
-            std.sys.IoError { kind, path: ep } => return emit_rpc_error(
-                options.json_output,
-                "io_error",
-                .PreDispatch,
-                "failed reading --diff '$ep': ${kind.message()}",
-            ),
-            std.Malformed { .. } => return emit_rpc_error_exit(
-                options.json_output,
-                "invalid_config",
-                .PreDispatch,
-                "previous UI JSON '${options.rpc_ui_diff_path}' is not valid UTF-8",
-                2,
-            ),
+            std.sys.IoError { kind, path: ep } => return emit_rpc_error(options.json_output, "io_error", .PreDispatch, "failed reading --diff '$ep': ${kind.message()}"),
+            std.Malformed { .. } => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, "previous UI JSON '${options.rpc_ui_diff_path}' is not valid UTF-8", 2),
         }
         match hydraulics.core.diff_ui_trees_json(prev_json, raw_json) {
             .Ok(d) => d
             .Err(msg) => return emit_rpc_error_exit(options.json_output, "invalid_config", .PostDispatch, msg, 2),
         }
-    } else if options.rpc_ui_compact {
-        match hydraulics.core.compact_ui_tree_json(raw_json) {
+    } else {
+        match finalize_ui_tree_reply(raw_json, options.rpc_ui_compact, options.v5.previous_tag, std.sys.Clock.now()) {
             .Ok(c) => c
             .Err(msg) => return emit_rpc_error(options.json_output, "io_error", .PostDispatch, msg),
         }
-    } else {
-        raw_json
     }
     if write_out_line(out_json) { 0 } else { 1 }
 }
@@ -4328,13 +4315,9 @@ pub fn run_rpc_act(
     hydraulics.media.native.UsbSys,
 } {
     if options.no_control {
-        return emit_rpc_error(
-            options.json_output,
-            "control_disabled",
-            .PreDispatch,
-            "--no-control cannot be combined with mutating RPC 'act'",
-        )
+        return emit_rpc_error(options.json_output, "control_disabled", .PreDispatch, "--no-control cannot be combined with mutating RPC 'act'")
     }
+    if check_if_tag_before_mutation(options, sig_watcher_opt) is .Some(rc) { return rc }
     let req = match hydraulics.host.build_rpc_semantic_action_json(options) {
         .Ok(s) => s
         .Err(msg) => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, msg, 2),
@@ -4420,13 +4403,9 @@ pub fn run_rpc_batch(
     hydraulics.media.native.UsbSys,
 } {
     if options.no_control {
-        return emit_rpc_error(
-            options.json_output,
-            "control_disabled",
-            .PreDispatch,
-            "--no-control cannot be combined with mutating RPC 'batch'",
-        )
+        return emit_rpc_error(options.json_output, "control_disabled", .PreDispatch, "--no-control cannot be combined with mutating RPC 'batch'")
     }
+    if check_if_tag_before_mutation(options, sig_watcher_opt) is .Some(rc) { return rc }
     let raw_steps = if !options.rpc_batch_file.is_empty() {
         std.sys.Fs.read_text(options.rpc_batch_file) catch {
             std.sys.IoError { kind, path: ep } => return emit_rpc_error(
@@ -4498,13 +4477,9 @@ pub fn run_rpc_input(
     hydraulics.media.native.UsbSys,
 } {
     if options.no_control {
-        return emit_rpc_error(
-            options.json_output,
-            "control_disabled",
-            .PreDispatch,
-            "--no-control cannot be combined with mutating RPC 'input'",
-        )
+        return emit_rpc_error(options.json_output, "control_disabled", .PreDispatch, "--no-control cannot be combined with mutating RPC 'input'")
     }
+    if check_if_tag_before_mutation(options, sig_watcher_opt) is .Some(rc) { return rc }
     let req = match hydraulics.host.build_rpc_input_json(options) {
         .Ok(s) => s
         .Err(msg) => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, msg, 2),
