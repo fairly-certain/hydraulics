@@ -1,0 +1,379 @@
+namespace hydraulics.core
+
+/// Maximum concurrent leased virtual displays per Android device.
+pub const MAX_VDISPLAY_LEASES_PER_DEVICE: u64 = 4
+
+/// Default virtual display lease TTL (5 minutes).
+pub const DEFAULT_VDISPLAY_TTL_MS: u64 = 300_000
+
+/// Maximum virtual display lease TTL (1 hour).
+pub const MAX_VDISPLAY_TTL_MS: u64 = 3_600_000
+
+/// Minimum and maximum allowed virtual display dimensions and density.
+pub const MIN_VDISPLAY_DIM: u32 = 320
+pub const MAX_VDISPLAY_DIM: u32 = 2_560
+pub const MIN_VDISPLAY_DPI: u32 = 120
+pub const MAX_VDISPLAY_DPI: u32 = 640
+
+const MAX_EXPIRED_TOMBSTONES: u64 = 64
+
+/// Validates a virtual display lease owner identifier (`[A-Za-z0-9._-]{1,64}`).
+pub fn is_valid_vdisplay_owner(owner: str) -> bool {
+    let n = owner.len()
+    if n == 0 || n > 64 {
+        return false
+    }
+    for i in 0..n {
+        let b = owner.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '_'
+            || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates virtual display dimensions and DPI bounds.
+pub fn validate_vdisplay_geometry(width: u32, height: u32, dpi: u32) -> Result<(), str> {
+    if width < MIN_VDISPLAY_DIM || width > MAX_VDISPLAY_DIM {
+        return .Err("virtual display width $width out of range ($MIN_VDISPLAY_DIM..=$MAX_VDISPLAY_DIM)")
+    }
+    if height < MIN_VDISPLAY_DIM || height > MAX_VDISPLAY_DIM {
+        return .Err("virtual display height $height out of range ($MIN_VDISPLAY_DIM..=$MAX_VDISPLAY_DIM)")
+    }
+    if dpi < MIN_VDISPLAY_DPI || dpi > MAX_VDISPLAY_DPI {
+        return .Err("virtual display dpi $dpi out of range ($MIN_VDISPLAY_DPI..=$MAX_VDISPLAY_DPI)")
+    }
+    .Ok(())
+}
+
+/// Active lease record for one agent-owned Android `VirtualDisplay`.
+@derive(Eq, Show)
+pub struct VirtualDisplayLease {
+    pub lease_id: str
+    pub serial: str
+    pub owner: str
+    pub slot: u32
+    pub display_id: u32 = 0
+    pub width: u32
+    pub height: u32
+    pub dpi: u32
+    pub created_ms: u64
+    pub expires_ms: u64
+}
+
+priv struct ExpiredDisplayTombstone {
+    serial: str
+    display_id: u32
+}
+
+/// Structured error variants returned by `VirtualDisplayTable`.
+@derive(Eq, Show)
+pub enum VDisplayError {
+    InvalidConfig(str)
+    CapacityExceeded(str)
+    LeaseNotFound(str)
+    DisplayOwnerMismatch(str)
+    DisplayExpired(str)
+}
+
+pub fn VDisplayError.code(err: VDisplayError) -> str {
+    match err {
+        .InvalidConfig(_) => "invalid_config"
+        .CapacityExceeded(_) => "capacity_exceeded"
+        .LeaseNotFound(_) => "lease_not_found"
+        .DisplayOwnerMismatch(_) => "DisplayOwnerMismatch"
+        .DisplayExpired(_) => "display_expired"
+    }
+}
+
+pub fn VDisplayError.message(err: VDisplayError) -> str {
+    match err {
+        .InvalidConfig(m) => m.clone()
+        .CapacityExceeded(m) => m.clone()
+        .LeaseNotFound(m) => m.clone()
+        .DisplayOwnerMismatch(m) => m.clone()
+        .DisplayExpired(m) => m.clone()
+    }
+}
+
+/// Deterministic in-memory lease table tracking per-device virtual displays.
+@derive(Eq, Show)
+pub struct VirtualDisplayTable {
+    leases: Vec<VirtualDisplayLease> = []
+    expired_tombstones: Vec<ExpiredDisplayTombstone> = []
+    next_seq: u64 = 1
+}
+
+pub fn VirtualDisplayTable.new() -> VirtualDisplayTable {
+    VirtualDisplayTable {}
+}
+
+priv fn record_expired_tombstone(mut table: VirtualDisplayTable, serial: str, display_id: u32) {
+    if display_id == 0 {
+        return
+    }
+    if table.expired_tombstones.len() >= MAX_EXPIRED_TOMBSTONES {
+        let kept: Vec<ExpiredDisplayTombstone> = []
+        for i in 1..table.expired_tombstones.len() {
+            kept.push(ExpiredDisplayTombstone {
+                serial: table.expired_tombstones[i].serial.clone()
+                display_id: table.expired_tombstones[i].display_id
+            })
+        }
+        table.expired_tombstones = move kept
+    }
+    table.expired_tombstones.push(ExpiredDisplayTombstone {
+        serial: serial.clone()
+        display_id
+    })
+}
+
+priv fn clear_expired_tombstone(mut table: VirtualDisplayTable, serial: str, display_id: u32) {
+    if display_id == 0 {
+        return
+    }
+    let kept: Vec<ExpiredDisplayTombstone> = []
+    for t in table.expired_tombstones {
+        if !(t.serial == serial && t.display_id == display_id) {
+            kept.push(ExpiredDisplayTombstone {
+                serial: t.serial.clone()
+                display_id: t.display_id
+            })
+        }
+    }
+    table.expired_tombstones = move kept
+}
+
+priv fn has_expired_tombstone(table: VirtualDisplayTable, serial: str, display_id: u32) -> bool {
+    for t in table.expired_tombstones {
+        if t.serial == serial && t.display_id == display_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Evicts all leases with `expires_ms <= now_ms` and returns the evicted records so
+/// callers can destroy their corresponding Android `VirtualDisplay` instances.
+pub fn VirtualDisplayTable.evict_expired(
+    mut table: VirtualDisplayTable,
+    now_ms: u64,
+) -> Vec<VirtualDisplayLease> {
+    let kept: Vec<VirtualDisplayLease> = []
+    let evicted: Vec<VirtualDisplayLease> = []
+    for lease in table.leases {
+        if lease.expires_ms <= now_ms {
+            record_expired_tombstone(mut table, lease.serial, lease.display_id)
+            evicted.push(lease.clone())
+        } else {
+            kept.push(lease.clone())
+        }
+    }
+    table.leases = move kept
+    evicted
+}
+
+priv fn find_free_slot(leases: [VirtualDisplayLease], serial: str) -> Option<u32> {
+    let used0 = false
+    let used1 = false
+    let used2 = false
+    let used3 = false
+    let count: u64 = 0
+    for lease in leases {
+        if lease.serial == serial {
+            count += 1
+            match lease.slot {
+                0 => used0 = true
+                1 => used1 = true
+                2 => used2 = true
+                3 => used3 = true
+                _ => (),
+            }
+        }
+    }
+    if count >= MAX_VDISPLAY_LEASES_PER_DEVICE {
+        return .None
+    }
+    if !used0 { return .Some(0) }
+    if !used1 { return .Some(1) }
+    if !used2 { return .Some(2) }
+    if !used3 { return .Some(3) }
+    .None
+}
+
+/// Validates and allocates a deterministic virtual display lease on `serial`.
+/// If `ttl_ms == 0`, `DEFAULT_VDISPLAY_TTL_MS` is used.
+pub fn VirtualDisplayTable.create_lease(
+    mut table: VirtualDisplayTable,
+    serial: str,
+    owner: str,
+    width: u32,
+    height: u32,
+    dpi: u32,
+    ttl_ms: u64,
+    now_ms: u64,
+) -> Result<VirtualDisplayLease, VDisplayError> {
+    if serial.is_empty() || serial.len() > 128 || !has_no_ascii_ctrl(serial) {
+        return .Err(.InvalidConfig("invalid device serial for virtual display lease"))
+    }
+    if !is_valid_vdisplay_owner(owner) {
+        return .Err(.InvalidConfig("invalid virtual display owner '$owner' (expected [A-Za-z0-9._-]{1,64})"))
+    }
+    if validate_vdisplay_geometry(width, height, dpi) is .Err(msg) {
+        return .Err(.InvalidConfig(msg))
+    }
+    let eff_ttl = if ttl_ms == 0 { DEFAULT_VDISPLAY_TTL_MS } else { ttl_ms }
+    if eff_ttl > MAX_VDISPLAY_TTL_MS {
+        return .Err(.InvalidConfig("virtual display ttl_ms $eff_ttl exceeds max $MAX_VDISPLAY_TTL_MS"))
+    }
+    let _ = table.evict_expired(now_ms)
+    let .Some(slot) = find_free_slot(table.leases.view_of(), serial) else {
+        return .Err(.CapacityExceeded("device '$serial' already holds $MAX_VDISPLAY_LEASES_PER_DEVICE active virtual display leases"))
+    }
+    let seq = table.next_seq
+    table.next_seq = seq.saturating_add(1)
+    let lease = VirtualDisplayLease {
+        lease_id: "vd-${seq}-s${slot}"
+        serial: serial.clone()
+        owner: owner.clone()
+        slot
+        display_id: 0
+        width
+        height
+        dpi
+        created_ms: now_ms
+        expires_ms: now_ms.saturating_add(eff_ttl)
+    }
+    table.leases.push(lease.clone())
+    .Ok(lease)
+}
+
+/// Binds the Android-assigned `display_id` (> 0) to an existing lease.
+pub fn VirtualDisplayTable.bind_device_display_id(
+    mut table: VirtualDisplayTable,
+    lease_id: str,
+    display_id: u32,
+) -> Result<(), VDisplayError> {
+    if display_id == 0 {
+        return .Err(.InvalidConfig("virtual display_id must be > 0"))
+    }
+    for i in 0..table.leases.len() {
+        if table.leases[i].lease_id == lease_id {
+            let serial = table.leases[i].serial.clone()
+            clear_expired_tombstone(mut table, serial, display_id)
+            table.leases[i].display_id = display_id
+            return .Ok(())
+        }
+    }
+    .Err(.LeaseNotFound("virtual display lease '$lease_id' not found"))
+}
+
+/// Enforces owner access checks for `display_id`. Display `0` is always permitted.
+/// Leased virtual displays require `caller_owner == lease.owner`.
+pub fn VirtualDisplayTable.check_display_access(
+    mut table: VirtualDisplayTable,
+    serial: str,
+    display_id: u32,
+    caller_owner: str,
+    now_ms: u64,
+) -> Result<(), VDisplayError> {
+    if display_id == 0 {
+        return .Ok(())
+    }
+    let evicted = table.evict_expired(now_ms)
+    for ev in evicted {
+        if ev.serial == serial && ev.display_id == display_id {
+            return .Err(.DisplayExpired("virtual display $display_id on '$serial' has expired"))
+        }
+    }
+    for lease in table.leases {
+        if lease.serial == serial && lease.display_id == display_id {
+            if caller_owner.is_empty() || lease.owner != caller_owner {
+                return .Err(.DisplayOwnerMismatch("virtual display $display_id on '$serial' is owned by '${lease.owner}'"))
+            }
+            return .Ok(())
+        }
+    }
+    if has_expired_tombstone(table, serial, display_id) {
+        return .Err(.DisplayExpired("virtual display $display_id on '$serial' has expired"))
+    }
+    .Ok(())
+}
+
+/// Destroys a virtual display lease by `lease_id` if owned by `caller_owner` or `force == true`.
+pub fn VirtualDisplayTable.destroy_lease(
+    mut table: VirtualDisplayTable,
+    lease_id: str,
+    caller_owner: str,
+    force: bool,
+    now_ms: u64,
+) -> Result<VirtualDisplayLease, VDisplayError> {
+    let evicted = table.evict_expired(now_ms)
+    for ev in evicted {
+        if ev.lease_id == lease_id {
+            return .Ok(ev.clone())
+        }
+    }
+    let found_idx: Option<u64> = .None
+    for i in 0..table.leases.len() {
+        if table.leases[i].lease_id == lease_id {
+            if !force && (caller_owner.is_empty() || table.leases[i].owner != caller_owner) {
+                return .Err(.DisplayOwnerMismatch("virtual display lease '$lease_id' is owned by '${table.leases[i].owner}'"))
+            }
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(target_i) = found_idx else {
+        return .Err(.LeaseNotFound("virtual display lease '$lease_id' not found"))
+    }
+    let removed = table.leases[target_i].clone()
+    let kept: Vec<VirtualDisplayLease> = []
+    for i in 0..table.leases.len() {
+        if i != target_i {
+            kept.push(table.leases[i].clone())
+        }
+    }
+    table.leases = move kept
+    .Ok(removed)
+}
+
+/// Returns active (non-expired) leases, filtered to `serial` when non-empty.
+pub fn VirtualDisplayTable.list_leases(
+    mut table: VirtualDisplayTable,
+    serial: str,
+    now_ms: u64,
+) -> Vec<VirtualDisplayLease> {
+    let _ = table.evict_expired(now_ms)
+    let out: Vec<VirtualDisplayLease> = []
+    for lease in table.leases {
+        if serial.is_empty() || lease.serial == serial {
+            out.push(lease.clone())
+        }
+    }
+    out
+}
+
+/// Formats one lease as JSON.
+pub fn format_vdisplay_lease_json(lease: VirtualDisplayLease) -> str {
+    let w = std.json.Writer.with_capacity(224)
+    w.begin_object()
+    w.field_str("lease_id", lease.lease_id)
+    w.field_str("serial", lease.serial)
+    w.field_str("owner", lease.owner)
+    w.field_u64("slot", lease.slot.to_u64())
+    w.field_u64("display_id", lease.display_id.to_u64())
+    w.field_u64("width", lease.width.to_u64())
+    w.field_u64("height", lease.height.to_u64())
+    w.field_u64("dpi", lease.dpi.to_u64())
+    w.field_u64("created_ms", lease.created_ms)
+    w.field_u64("expires_ms", lease.expires_ms)
+    w.end_object()
+    w.finish()
+}

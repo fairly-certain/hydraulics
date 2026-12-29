@@ -1,0 +1,259 @@
+namespace hydraulics.core
+
+/// Standard 64-bit FNV-1a offset basis (matches Cradle `fnv1a_64_hex`).
+pub const FNV1A_64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+
+/// Standard 64-bit FNV-1a prime (matches Cradle `fnv1a_64_hex`).
+pub const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3
+
+priv fn hex_lower_nibble(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'a' + (n - 10) }
+}
+
+/// Computes lowercase 16-hex 64-bit FNV-1a over raw bytes (identical to Cradle).
+pub fn fnv1a_64_hex(raw: [u8]) -> str {
+    let h: u64 = FNV1A_64_OFFSET
+    for i in 0..raw.len() {
+        h = (h ^ raw[i].to_u64()).wrapping_mul(FNV1A_64_PRIME)
+    }
+    let out = std.bytes.Bytes.with_capacity(16)
+    for k in 0..16 {
+        let shift = (15 - k) * 4
+        let nib = ((h >> shift) & 0x0f).to_u8()
+        out.push_byte(hex_lower_nibble(nib))
+    }
+    out.into_str_lossy()
+}
+
+/// Validates a lowercase 16-character hexadecimal UI tree tag.
+pub fn is_valid_ui_tag(tag: str) -> bool {
+    if tag.len() != 16 {
+        return false
+    }
+    for i in 0..16 {
+        let b = tag.byte(i)
+        let is_hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !is_hex {
+            return false
+        }
+    }
+    true
+}
+
+/// Produces canonical JSON for hashing a UI tree, omitting volatile fields
+/// (`snapshot_id`, `frame_ts_ns`, `tag`, `unchanged`, `ok`).
+pub fn canonicalize_ui_tree_for_tag(tree_json: str) -> Result<str, str> {
+    let tree = parse_ui_tree_elements(tree_json)?
+    let w = std.json.Writer.with_capacity(128 + tree.elements.len() * 96)
+    w.begin_object()
+    w.field_u64("display_id", tree.display_id.to_u64())
+    w.field_u64("width", tree.width.to_u64())
+    w.field_u64("height", tree.height.to_u64())
+    w.field_bool("truncated", tree.truncated)
+    w.key("elements")
+    w.begin_array()
+    for el in tree.elements {
+        w.begin_object()
+        w.field_str("class", el.class_name)
+        w.field_str("package", el.package_name)
+        w.field_str("text", el.text)
+        w.field_str("content_desc", el.content_desc)
+        w.field_str("resource_id", el.resource_id)
+        w.key("bounds")
+        w.begin_array()
+        w.i64(el.left.to_i64())
+        w.i64(el.top.to_i64())
+        w.i64(el.right.to_i64())
+        w.i64(el.bottom.to_i64())
+        w.end_array()
+        w.field_bool("clickable", el.clickable)
+        w.field_bool("scrollable", el.scrollable)
+        w.field_bool("enabled", el.enabled)
+        w.field_bool("focused", el.focused)
+        w.field_bool("selected", el.selected)
+        w.field_bool("checked", el.checked)
+        w.field_bool("editable", el.editable)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    .Ok(w.finish())
+}
+
+/// Computes the deterministic lowercase 16-hex 64-bit FNV-1a UI tree tag over the
+/// canonicalised tree payload (falling back to trimmed raw bytes for non-tree inputs).
+pub fn compute_ui_tree_tag(tree_json: str) -> str {
+    let payload = match canonicalize_ui_tree_for_tag(tree_json) {
+        .Ok(canon) => canon
+        .Err(_) => tree_json.trim()
+    }
+    let raw: [u8] = payload
+    fnv1a_64_hex(raw)
+}
+
+priv fn json_has_error_envelope(trimmed: str) -> bool {
+    let c = std.json.Cursor.new(trimmed)
+    let kind = c.kind() catch {
+        std.json.Bad { .. } => return true,
+    }
+    if !(kind is .Object) {
+        return true
+    }
+    loop {
+        let field_opt = c.next_field() catch {
+            std.json.Bad { .. } => return true,
+        }
+        let .Some(f) = field_opt else { break false }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return true,
+        }
+        match key {
+            "ok" => {
+                let ok_v = f.value.as_bool() catch {
+                    std.json.Bad { .. } => return true,
+                }
+                if !ok_v {
+                    return true
+                }
+            }
+            "error" => {
+                return true
+            }
+            _ => {
+                f.value.skip_value() catch {
+                    std.json.Bad { .. } => return true,
+                }
+            }
+        }
+    }
+}
+
+/// Reports whether `tree_json` is a non-empty, error-free, non-truncated UI tree dump
+/// containing at least one meaningful element.
+pub fn is_complete_ui_tree(tree_json: str) -> bool {
+    let trimmed = tree_json.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    if json_has_error_envelope(trimmed) {
+        return false
+    }
+    let tree = match parse_ui_tree_elements(trimmed) {
+        .Ok(t) => t
+        .Err(_) => return false,
+    }
+    if tree.truncated {
+        return false
+    }
+    if tree.elements.is_empty() {
+        return false
+    }
+    true
+}
+
+/// Reads an optional non-negative `frame_ts_ns` field from a top-level UI tree JSON object.
+pub fn extract_ui_tree_frame_ts_ns(tree_json: str) -> Option<u64> {
+    let trimmed = tree_json.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let c = std.json.Cursor.new(trimmed)
+    let kind = c.kind() catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if !(kind is .Object) {
+        return .None
+    }
+    loop {
+        let field_opt = c.next_field() catch {
+            std.json.Bad { .. } => return .None,
+        }
+        let .Some(f) = field_opt else { break .None }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .None,
+        }
+        if key == "frame_ts_ns" {
+            let v = f.value.as_u64() catch {
+                std.json.Bad { .. } => return .None,
+            }
+            return .Some(v)
+        }
+        f.value.skip_value() catch {
+            std.json.Bad { .. } => return .None,
+        }
+    }
+}
+
+/// Injects `"tag":"<HEX>"` and `"frame_ts_ns":<u64>` into a top-level UI tree JSON object,
+/// replacing any pre-existing `tag` or `frame_ts_ns` fields so duplicate keys are never emitted.
+pub fn inject_ui_tree_tag_and_ts(
+    tree_json: str,
+    tag: str,
+    frame_ts_ns: u64,
+) -> Result<str, str> {
+    if !is_valid_ui_tag(tag) {
+        return .Err("invalid UI tree tag '$tag' (expected 16 lowercase hex chars)")
+    }
+    let trimmed = tree_json.trim()
+    if trimmed.is_empty() {
+        return .Err("empty UI tree JSON")
+    }
+    let c = std.json.Cursor.new(trimmed)
+    let kind = c.kind() catch {
+        std.json.Bad { .. } => return .Err("UI tree JSON is malformed"),
+    }
+    if !(kind is .Object) {
+        return .Err("UI tree JSON must be an object")
+    }
+    let out = std.bytes.Bytes.with_capacity(trimmed.len() + 64)
+    out.push_byte('{')
+    out.push_str("\"tag\":")
+    std.json.push_str_with(mut out, tag, std.json.PutStrOptions {})
+    out.push_str(",\"frame_ts_ns\":")
+    out.push_u64(frame_ts_ns)
+    loop {
+        let field_opt = c.next_field() catch {
+            std.json.Bad { .. } => return .Err("malformed UI tree JSON object"),
+        }
+        let .Some(f) = field_opt else { break }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .Err("malformed UI tree JSON key"),
+        }
+        if key == "tag" || key == "frame_ts_ns" {
+            f.value.skip_value() catch {
+                std.json.Bad { .. } => return .Err("malformed UI tree JSON field"),
+            }
+            continue
+        }
+        let raw_val = f.value.raw() catch {
+            std.json.Bad { .. } => return .Err("malformed UI tree JSON value"),
+        }
+        out.push_byte(',')
+        std.json.push_str_with(mut out, key, std.json.PutStrOptions {})
+        out.push_byte(':')
+        out.push_bytes(raw_val)
+        f.value.skip_value() catch {
+            std.json.Bad { .. } => return .Err("malformed UI tree JSON value"),
+        }
+    }
+    if !c.at_end() {
+        return .Err("trailing data after UI tree JSON object")
+    }
+    out.push_byte('}')
+    .Ok(out.into_str_lossy())
+}
+
+/// Builds the compact unchanged reply emitted when `previous_tag` matches the fresh tree tag.
+pub fn format_ui_unchanged_json(tag: str, frame_ts_ns: u64) -> Result<str, str> {
+    if !is_valid_ui_tag(tag) {
+        return .Err("invalid UI tree tag '$tag'")
+    }
+    let w = std.json.Writer.with_capacity(96)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_bool("unchanged", true)
+    w.field_str("tag", tag)
+    w.field_u64("frame_ts_ns", frame_ts_ns)
+    w.end_object()
+    .Ok(w.finish())
+}

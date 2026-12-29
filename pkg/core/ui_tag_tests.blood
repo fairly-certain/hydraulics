@@ -1,0 +1,56 @@
+namespace hydraulics.core
+
+test "fnv1a_64_hex matches standard FNV-1a 64-bit reference vectors" {
+    assert fnv1a_64_hex(b"") == "cbf29ce484222325"
+    assert fnv1a_64_hex(b"a") == "af63dc4c8601ec8c"
+    assert fnv1a_64_hex(b"foobar") == "85944171f73967e8"
+    assert is_valid_ui_tag("cbf29ce484222325")
+    assert !is_valid_ui_tag("CBF29CE484222325")
+    assert !is_valid_ui_tag("cbf29ce48422232")
+    assert !is_valid_ui_tag("cbf29ce4842223250")
+    assert !is_valid_ui_tag("zzf29ce484222325")
+}
+
+test "compute_ui_tree_tag is stable across volatile snapshot_id and frame_ts_ns" {
+    let t1 = "{\"display_id\":0,\"width\":1080,\"height\":2400,\"snapshot_id\":\"snap-1\",\"frame_ts_ns\":1000,\"compact\":true,\"truncated\":false,\"elements\":[{\"ref\":\"@e1\",\"class\":\"android.widget.Button\",\"text\":\"OK\",\"bounds\":[10,20,100,80],\"clickable\":true}]}"
+    let t2 = "{ \"frame_ts_ns\": 999999, \"snapshot_id\": \"snap-99\", \"height\": 2400, \"display_id\": 0, \"width\": 1080, \"truncated\": false, \"elements\": [ { \"ref\": \"@e9\", \"bounds\": [10,20,100,80], \"text\": \"OK\", \"class\": \"android.widget.Button\", \"clickable\": true } ] }"
+    let t3 = "{\"display_id\":0,\"width\":1080,\"height\":2400,\"snapshot_id\":\"snap-1\",\"compact\":true,\"truncated\":false,\"elements\":[{\"ref\":\"@e1\",\"class\":\"android.widget.Button\",\"text\":\"Cancel\",\"bounds\":[10,20,100,80],\"clickable\":true}]}"
+    let tag1 = compute_ui_tree_tag(t1)
+    let tag2 = compute_ui_tree_tag(t2)
+    let tag3 = compute_ui_tree_tag(t3)
+    assert is_valid_ui_tag(tag1)
+    assert tag1 == tag2
+    assert tag1 != tag3
+}
+
+test "is_complete_ui_tree rejects empty, error, malformed, and truncated dumps" {
+    assert !is_complete_ui_tree("")
+    assert !is_complete_ui_tree("   ")
+    assert !is_complete_ui_tree("not json")
+    assert !is_complete_ui_tree("{\"ok\":false,\"error\":\"boom\"}")
+    assert !is_complete_ui_tree("{\"display_id\":0,\"width\":1080,\"height\":2400,\"truncated\":true,\"elements\":[{\"text\":\"Hi\",\"bounds\":[0,0,10,10]}]}")
+    assert !is_complete_ui_tree("{\"display_id\":0,\"width\":1080,\"height\":2400,\"truncated\":false,\"elements\":[]}")
+    assert is_complete_ui_tree("{\"display_id\":0,\"width\":1080,\"height\":2400,\"truncated\":false,\"elements\":[{\"text\":\"Hi\",\"bounds\":[0,0,10,10]}]}")
+}
+
+test "inject_ui_tree_tag_and_ts adds or replaces top-level tag and frame_ts_ns without duplicates" {
+    let raw = "{\"display_id\":0,\"width\":100,\"height\":200,\"tag\":\"0000000000000000\",\"frame_ts_ns\":5,\"elements\":[]}"
+    let out = match inject_ui_tree_tag_and_ts(raw, "85944171f73967e8", 42_000) {
+        .Ok(s) => s
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert out.contains("\"tag\":\"85944171f73967e8\"")
+    assert !out.contains("0000000000000000")
+    assert extract_ui_tree_frame_ts_ns(out) == .Some(42_000)
+    let unch = match format_ui_unchanged_json("85944171f73967e8", 42_000) {
+        .Ok(s) => s
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert unch == "{\"ok\":true,\"unchanged\":true,\"tag\":\"85944171f73967e8\",\"frame_ts_ns\":42000}"
+}

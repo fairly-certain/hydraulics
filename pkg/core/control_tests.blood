@@ -1,0 +1,78 @@
+namespace hydraulics.core
+
+test "is_emulator_serial accepts only emulator-NNNN and rejects USB/TCP serials" {
+    assert is_emulator_serial("emulator-5554")
+    assert is_emulator_serial("emulator-5556")
+    assert is_emulator_serial("emulator-12345")
+    assert !is_emulator_serial("emulator-55")
+    assert !is_emulator_serial("emulator-5554;id")
+    assert !is_emulator_serial("R58M123456A")
+    assert !is_emulator_serial("192.168.1.10:5555")
+}
+
+test "permission and locale validators reject shell metacharacters and malformed tokens" {
+    assert is_valid_android_permission("android.permission.CAMERA")
+    assert is_valid_android_permission("com.example.app.DYNAMIC_RECEIVER")
+    assert !is_valid_android_permission("CAMERA")
+    assert !is_valid_android_permission("android..permission.CAMERA")
+    assert !is_valid_android_permission("android.permission.CAMERA;reboot")
+    assert !is_valid_android_permission(".android.permission.CAMERA")
+
+    assert is_valid_bcp47_locale("en")
+    assert is_valid_bcp47_locale("en-IE")
+    assert is_valid_bcp47_locale("zh-Hans-CN")
+    assert is_valid_bcp47_locale("es-419")
+    assert !is_valid_bcp47_locale("e")
+    assert !is_valid_bcp47_locale("en-")
+    assert !is_valid_bcp47_locale("en_US")
+    assert !is_valid_bcp47_locale("en-IE;id")
+    assert !is_valid_bcp47_locale("en-a")
+}
+
+test "control_catalog_json marks emulator-only controls unavailable on physical devices" {
+    let phys = control_catalog_json(false)
+    let emu = control_catalog_json(true)
+    assert phys.contains("\"is_emulator\":false")
+    assert phys.contains("\"name\":\"theme\",\"scope\":\"universal\",\"available\":true")
+    assert phys.contains("\"name\":\"gps\",\"scope\":\"emulator_only\",\"available\":false")
+    assert phys.contains("\"name\":\"network\",\"scope\":\"emulator_only\",\"available\":false")
+    assert emu.contains("\"is_emulator\":true")
+    assert emu.contains("\"name\":\"gps\",\"scope\":\"emulator_only\",\"available\":true")
+    assert emu.contains("\"name\":\"network\",\"scope\":\"emulator_only\",\"available\":true")
+}
+
+test "parse_control_request_json handles valid universal and emulator-only requests" {
+    assert parse_control_request_json("{\"action\":\"list\"}") == .Ok(.List)
+    assert parse_control_request_json("{\"action\":\"theme\",\"mode\":\"dark\"}") == .Ok(.Theme { mode: "dark" })
+    assert parse_control_request_json("{\"action\":\"font_scale\",\"scale\":1.25}") == .Ok(.FontScale { scale: 1.25 })
+    assert parse_control_request_json("{\"action\":\"permission\",\"op\":\"grant\",\"package\":\"com.example.app\",\"permission\":\"android.permission.CAMERA\"}")
+        == .Ok(.Permission { op: "grant", package_name: "com.example.app", permission: "android.permission.CAMERA" })
+    assert parse_control_request_json("{\"action\":\"clipboard\",\"op\":\"get\"}") == .Ok(.ClipboardGet)
+    assert parse_control_request_json("{\"action\":\"clipboard\",\"op\":\"set\",\"text\":\"hello\"}") == .Ok(.ClipboardSet { text: "hello" })
+    assert parse_control_request_json("{\"action\":\"locale\",\"tag\":\"ga-IE\"}") == .Ok(.Locale { tag: "ga-IE" })
+    assert parse_control_request_json("{\"action\":\"stay_awake\",\"mode\":\"on\"}") == .Ok(.StayAwake { enabled: true })
+    assert parse_control_request_json("{\"action\":\"battery\",\"level\":80,\"ac\":false,\"usb\":true}")
+        == .Ok(.Battery { level: .Some(80), ac: .Some(false), usb: .Some(true), reset: false })
+    assert parse_control_request_json("{\"action\":\"battery\",\"reset\":true}")
+        == .Ok(.Battery { level: .None, ac: .None, usb: .None, reset: true })
+    assert parse_control_request_json("{\"action\":\"gps\",\"latitude\":53.3498,\"longitude\":-6.2603,\"altitude\":12.0}")
+        == .Ok(.Gps { latitude: 53.3498, longitude: -6.2603, altitude: .Some(12.0) })
+    assert parse_control_request_json("{\"action\":\"network\",\"profile\":\"lte\"}")
+        == .Ok(.Network { profile: "lte" })
+}
+
+test "validate_control_action rejects emulator-only controls on physical devices and bad inputs" {
+    assert validate_control_action(.Gps { latitude: 0.0, longitude: 0.0, altitude: .None }, false) is .Err(_)
+    assert validate_control_action(.Network { profile: "3g" }, false) is .Err(_)
+    assert validate_control_action(.Gps { latitude: 0.0, longitude: 0.0, altitude: .None }, true) is .Ok(())
+    assert parse_control_request_json("{\"action\":\"theme\",\"mode\":\"neon\"}") is .Err(_)
+    assert parse_control_request_json("{\"action\":\"font_scale\",\"scale\":3.0}") is .Err(_)
+    assert parse_control_request_json("{\"action\":\"gps\",\"latitude\":91.0,\"longitude\":0.0}") is .Err(_)
+    assert parse_control_request_json("{\"action\":\"gps\",\"latitude\":0.0,\"longitude\":-181.0}") is .Err(_)
+    assert parse_control_request_json("{\"action\":\"battery\",\"level\":101}") is .Err(_)
+    assert parse_control_request_json("{\"action\":\"battery\",\"reset\":true,\"level\":50}") is .Err(_)
+    assert parse_control_request_json("{\"action\":\"theme\",\"mode\":\"dark\",\"extra\":1}") is .Err(_)
+    assert parse_control_request_json("{\"action\":\"theme\",\"mode\":\"dark\",\"mode\":\"light\"}") is .Err(_)
+    assert parse_control_request_json("{\"action\":\"clipboard\",\"op\":\"get\",\"text\":\"x\"}") is .Err(_)
+    assert parse_control_request_json("{\"action\":\"permission\",\"op\":\"grant\",\"package\":\"bad pkg\",\"permission\":\"android.permission.CAMERA\"}") is .Err(_)
+}

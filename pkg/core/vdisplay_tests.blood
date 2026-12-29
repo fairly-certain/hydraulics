@@ -1,0 +1,63 @@
+namespace hydraulics.core
+
+test "VirtualDisplayTable allocates deterministic slots up to MAX_VDISPLAY_LEASES_PER_DEVICE" {
+    let tbl = VirtualDisplayTable.new()
+    for i in 0..4 {
+        let res = tbl.create_lease("emulator-5554", "agent-a", 720, 1280, 320, 0, 1_000)
+        let .Ok(lease) = res else {
+            assert false
+            return
+        }
+        assert lease.slot == i.to_u32()
+        assert lease.expires_ms == 1_000 + DEFAULT_VDISPLAY_TTL_MS
+        assert tbl.bind_device_display_id(lease.lease_id, (i + 10).to_u32()) is .Ok(())
+    }
+    assert tbl.create_lease("emulator-5554", "agent-a", 720, 1280, 320, 0, 1_000)
+        is .Err(.CapacityExceeded(_))
+    // Separate device still has full capacity.
+    assert tbl.create_lease("emulator-5556", "agent-b", 720, 1280, 320, 60_000, 1_000)
+        is .Ok(_)
+    assert tbl.list_leases("emulator-5554", 1_000).len() == 4
+    assert tbl.list_leases("emulator-5556", 1_000).len() == 1
+}
+
+test "VirtualDisplayTable rejects out-of-bounds geometry, owner, and TTL" {
+    let tbl = VirtualDisplayTable.new()
+    assert tbl.create_lease("emulator-5554", "", 720, 1280, 320, 10_000, 0) is .Err(.InvalidConfig(_))
+    assert tbl.create_lease("emulator-5554", "bad owner!", 720, 1280, 320, 10_000, 0) is .Err(.InvalidConfig(_))
+    assert tbl.create_lease("emulator-5554", "ok", 319, 1280, 320, 10_000, 0) is .Err(.InvalidConfig(_))
+    assert tbl.create_lease("emulator-5554", "ok", 2561, 1280, 320, 10_000, 0) is .Err(.InvalidConfig(_))
+    assert tbl.create_lease("emulator-5554", "ok", 720, 1280, 119, 10_000, 0) is .Err(.InvalidConfig(_))
+    assert tbl.create_lease("emulator-5554", "ok", 720, 1280, 641, 10_000, 0) is .Err(.InvalidConfig(_))
+    assert tbl.create_lease("emulator-5554", "ok", 720, 1280, 320, MAX_VDISPLAY_TTL_MS + 1, 0) is .Err(.InvalidConfig(_))
+}
+
+test "VirtualDisplayTable enforces owner access, deterministic expiration, and destroy rules" {
+    let tbl = VirtualDisplayTable.new()
+    let .Ok(lease) = tbl.create_lease("emulator-5554", "agent-a", 1080, 1920, 420, 10_000, 5_000) else {
+        assert false
+        return
+    }
+    assert tbl.bind_device_display_id(lease.lease_id, 7) is .Ok(())
+    // Primary display 0 always allowed regardless of owner.
+    assert tbl.check_display_access("emulator-5554", 0, "anyone", 6_000) is .Ok(())
+    // Owner matches.
+    assert tbl.check_display_access("emulator-5554", 7, "agent-a", 6_000) is .Ok(())
+    // Wrong or empty owner rejected.
+    assert tbl.check_display_access("emulator-5554", 7, "agent-b", 6_000) is .Err(.DisplayOwnerMismatch(_))
+    assert tbl.check_display_access("emulator-5554", 7, "", 6_000) is .Err(.DisplayOwnerMismatch(_))
+    // Non-owner cannot destroy without force.
+    assert tbl.destroy_lease(lease.lease_id, "agent-b", false, 6_000) is .Err(.DisplayOwnerMismatch(_))
+    // Expiration evicts cleanly and records tombstone.
+    let evicted = tbl.evict_expired(15_000)
+    assert evicted.len() == 1
+    assert evicted[0].lease_id == lease.lease_id
+    assert tbl.check_display_access("emulator-5554", 7, "agent-a", 15_000) is .Err(.DisplayExpired(_))
+    // Fresh lease + force destroy.
+    let .Ok(l2) = tbl.create_lease("emulator-5554", "agent-a", 720, 1280, 320, 10_000, 20_000) else {
+        assert false
+        return
+    }
+    assert tbl.destroy_lease(l2.lease_id, "admin", true, 20_500) is .Ok(_)
+    assert tbl.list_leases("emulator-5554", 20_500).is_empty()
+}
