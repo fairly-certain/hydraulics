@@ -32,6 +32,7 @@ public final class ShimUnitTests {
         testWave3ObservabilityRpcs();
         testWarmEncoderAndCodecRegistry();
         testPhase4PrewarmSnapPoolAndEventStream();
+        testV5DisplayRpcAndFnv1a();
         System.out.println("ShimUnitTests: " + passed + " checks passed");
     }
 
@@ -3917,6 +3918,56 @@ public final class ShimUnitTests {
             sb.append(c);
         }
         return sb.toString();
+    }
+
+    private static void testV5DisplayRpcAndFnv1a() {
+        assertEquals(22, ShimLogic.HYD1_RPC_DISPLAY, "HYD1_RPC_DISPLAY opcode must be 22");
+        assertEquals("cbf29ce484222325",
+                ShimLogic.fnv1a64Hex(new byte[0]), "fnv1a64 empty vector");
+        assertEquals("af63dc4c8601ec8c",
+                ShimLogic.fnv1a64Hex("a".getBytes(java.nio.charset.StandardCharsets.UTF_8)), "fnv1a64 'a'");
+        assertEquals("85944171f73967e8",
+                ShimLogic.fnv1a64Hex("foobar".getBytes(java.nio.charset.StandardCharsets.UTF_8)), "fnv1a64 'foobar'");
+
+        ShimLogic.DisplayRpcReq createReq = ShimLogic.parseDisplayRpcReq(
+                "{\"action\":\"create\",\"name\":\"agent-1\",\"width\":720,\"height\":1280,\"dpi\":320}"
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        assertEquals("create", createReq.action, "display create action");
+        assertEquals("agent-1", createReq.name, "display create name");
+        assertEquals(720, createReq.width, "display create width");
+        assertEquals(1280, createReq.height, "display create height");
+        assertEquals(320, createReq.dpi, "display create dpi");
+
+        ShimLogic.DisplayRpcReq listReq = ShimLogic.parseDisplayRpcReq(
+                "{\"action\":\"list\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        assertEquals("list", listReq.action, "display list action");
+
+        ShimLogic.DisplayRpcReq destroyReq = ShimLogic.parseDisplayRpcReq(
+                "{\"action\":\"destroy\",\"display_id\":7}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        assertEquals("destroy", destroyReq.action, "display destroy action");
+        assertEquals(7, destroyReq.displayId, "display destroy id");
+
+        expectThrows(() -> ShimLogic.parseDisplayRpcReq(
+                "{\"action\":\"create\",\"name\":\"bad name!\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                "invalid display name rejected");
+        expectThrows(() -> ShimLogic.parseDisplayRpcReq(
+                "{\"action\":\"create\",\"width\":319}".getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                "width below min rejected");
+        expectThrows(() -> ShimLogic.parseDisplayRpcReq(
+                "{\"action\":\"create\",\"height\":2561}".getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                "height above max rejected");
+        expectThrows(() -> ShimLogic.parseDisplayRpcReq(
+                "{\"action\":\"create\",\"dpi\":119}".getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                "dpi below min rejected");
+        expectThrows(() -> ShimLogic.parseDisplayRpcReq(
+                "{\"action\":\"destroy\",\"display_id\":0}".getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                "destroy display_id 0 rejected");
+        expectThrows(() -> ShimLogic.parseDisplayRpcReq(
+                "{\"action\":\"list\",\"extra\":true}".getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                "unknown display RPC key rejected");
+        expectThrows(() -> ShimLogic.parseDisplayRpcReq(
+                "{\"action\":\"list\",\"action\":\"create\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                "duplicate display RPC key rejected");
     }
 
     private static void expectThrows(Runnable r, String msg) {

@@ -116,6 +116,14 @@ public final class ShimLogic {
     public static final int HYD1_RPC_LOGCAT = 19;
     public static final int HYD1_RPC_APP_STATE = 20;
     public static final int HYD1_RPC_STREAM_EVENTS = 21;
+    public static final int HYD1_RPC_DISPLAY = 22;
+
+    // VirtualDisplay RPC bounds (must match pkg/core/vdisplay.blood).
+    public static final int MAX_MANAGED_VDISPLAYS = 4;
+    public static final int MIN_VDISPLAY_DIM = 320;
+    public static final int MAX_VDISPLAY_DIM = 2560;
+    public static final int MIN_VDISPLAY_DPI = 120;
+    public static final int MAX_VDISPLAY_DPI = 640;
 
     // Snapshot RPC response header constants
     public static final int HYD1_SNAP_HEADER_LEN = 12;
@@ -1706,6 +1714,109 @@ public final class ShimLogic {
             this.includeInvisible = includeInvisible;
             this.compact = compact;
         }
+    }
+
+    public static final class DisplayRpcReq {
+        public final String action;
+        public final String name;
+        public final int width;
+        public final int height;
+        public final int dpi;
+        public final int displayId;
+
+        DisplayRpcReq(String action, String name, int width, int height, int dpi, int displayId) {
+            this.action = action;
+            this.name = name;
+            this.width = width;
+            this.height = height;
+            this.dpi = dpi;
+            this.displayId = displayId;
+        }
+    }
+
+    public static boolean isSafeVirtualDisplayName(String name) {
+        if (name == null || name.isEmpty() || name.length() > 64) {
+            return false;
+        }
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z')
+                    || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9')
+                    || c == '.'
+                    || c == '_'
+                    || c == '-';
+            if (!ok) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public static DisplayRpcReq parseDisplayRpcReq(byte[] body) {
+        Map<String, Object> obj = parseJsonObject(body, false);
+        for (String key : obj.keySet()) {
+            switch (key) {
+                case "action":
+                case "name":
+                case "width":
+                case "height":
+                case "dpi":
+                case "display_id":
+                    break;
+                default:
+                    throw new IllegalArgumentException("unknown display RPC field: " + key);
+            }
+        }
+        String action = getRequiredString(obj, "action");
+        switch (action) {
+            case "list":
+                return new DisplayRpcReq("list", "", 0, 0, 0, 0);
+            case "create": {
+                String name = getOptionalString(obj, "name", "hyd-vd");
+                if (!isSafeVirtualDisplayName(name)) {
+                    throw new IllegalArgumentException("invalid virtual display name");
+                }
+                int width = getOptionalInt(obj, "width", 1080);
+                int height = getOptionalInt(obj, "height", 1920);
+                int dpi = getOptionalInt(obj, "dpi", 420);
+                if (width < MIN_VDISPLAY_DIM || width > MAX_VDISPLAY_DIM) {
+                    throw new IllegalArgumentException("width out of range " + MIN_VDISPLAY_DIM + ".." + MAX_VDISPLAY_DIM);
+                }
+                if (height < MIN_VDISPLAY_DIM || height > MAX_VDISPLAY_DIM) {
+                    throw new IllegalArgumentException("height out of range " + MIN_VDISPLAY_DIM + ".." + MAX_VDISPLAY_DIM);
+                }
+                if (dpi < MIN_VDISPLAY_DPI || dpi > MAX_VDISPLAY_DPI) {
+                    throw new IllegalArgumentException("dpi out of range " + MIN_VDISPLAY_DPI + ".." + MAX_VDISPLAY_DPI);
+                }
+                return new DisplayRpcReq("create", name, width, height, dpi, 0);
+            }
+            case "destroy": {
+                int displayId = getOptionalInt(obj, "display_id", 0);
+                if (displayId <= 0) {
+                    throw new IllegalArgumentException("display_id must be > 0");
+                }
+                return new DisplayRpcReq("destroy", "", 0, 0, 0, displayId);
+            }
+            default:
+                throw new IllegalArgumentException("unknown display action: " + action);
+        }
+    }
+
+    public static String fnv1a64Hex(byte[] raw) {
+        long h = 0xcbf29ce484222325L;
+        long prime = 0x100000001b3L;
+        for (int i = 0; i < raw.length; i++) {
+            h ^= (raw[i] & 0xffL);
+            h *= prime;
+        }
+        StringBuilder sb = new StringBuilder(16);
+        for (int k = 0; k < 16; k++) {
+            int shift = (15 - k) * 4;
+            int nib = (int) ((h >>> shift) & 0x0fL);
+            sb.append((char) (nib < 10 ? ('0' + nib) : ('a' + (nib - 10))));
+        }
+        return sb.toString();
     }
 
     public static final class InputReq {

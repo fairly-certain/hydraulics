@@ -88,6 +88,7 @@ extern "C" {
 #define HYD1_RPC_LOGCAT          19u
 #define HYD1_RPC_APP_STATE       20u
 #define HYD1_RPC_STREAM_EVENTS   21u
+#define HYD1_RPC_DISPLAY         22u
 
 /* Snapshot RPC response header constants */
 #define HYD1_SNAP_HEADER_LEN 12u

@@ -131,6 +131,8 @@ final class AgentRpcBridge {
     private final Object inputLock = new Object();
     private final Object swipeCancelLock = new Object();
     private final Object crashLock = new Object();
+    private final Object vdisplayLock = new Object();
+    private final Map<Integer, ManagedVirtualDisplay> managedDisplays = new LinkedHashMap<>();
     private final ReentrantLock mutationLock = new ReentrantLock(true);
     private final ShimLogic.SnapshotCache snapshotCache = new ShimLogic.SnapshotCache(ShimLogic.MAX_SNAPSHOT_CACHE);
     private final CopyOnWriteArrayList<AccessibilityWaiter> waitListeners = new CopyOnWriteArrayList<>();
@@ -466,7 +468,8 @@ final class AgentRpcBridge {
         boolean structuredOpcode = obsOpcode
                 || opcode == ShimLogic.HYD1_RPC_WAIT
                 || opcode == ShimLogic.HYD1_RPC_SEMANTIC_ACTION
-                || opcode == ShimLogic.HYD1_RPC_BATCH;
+                || opcode == ShimLogic.HYD1_RPC_BATCH
+                || opcode == ShimLogic.HYD1_RPC_DISPLAY;
         if (isCancelled(cancelled)) {
             if (obsOpcode) {
                 return RpcOutcome.okJson(obsErrorJson(cancelCode(), cancelMessage()));
@@ -501,6 +504,8 @@ final class AgentRpcBridge {
                     return handleLogcat(ShimLogic.parseLogcatReq(body), cancelled);
                 case ShimLogic.HYD1_RPC_APP_STATE:
                     return handleAppState(ShimLogic.parseAppStateReq(body), cancelled);
+                case ShimLogic.HYD1_RPC_DISPLAY:
+                    return handleDisplay(ShimLogic.parseDisplayRpcReq(body));
                 default:
                     return RpcOutcome.err(ShimLogic.HYD1_ERR_RPC_FAILED, "unknown rpc opcode " + opcode);
             }
@@ -746,6 +751,7 @@ final class AgentRpcBridge {
                 snapHandler = null;
             }
         }
+        teardownAllManagedDisplays();
         stopCrashMonitor(true);
     }
 
@@ -2203,10 +2209,12 @@ final class AgentRpcBridge {
                     t.occurrenceIndex, total, t.siblingCount, t.childIndex));
         }
         String snapshotId = snapshotCache.record(req.displayId, finalRefs);
-        StringBuilder sb = new StringBuilder(bodyJson.length() + 192);
+        long frameTsNs = SystemClock.elapsedRealtimeNanos();
+        StringBuilder sb = new StringBuilder(bodyJson.length() + 224);
         sb.append("{\"display_id\":").append(req.displayId)
           .append(",\"width\":").append(width)
           .append(",\"height\":").append(height)
+          .append(",\"frame_ts_ns\":").append(frameTsNs)
           .append(",\"snapshot_id\":\"").append(snapshotId).append('"');
         if (req.compact) {
             sb.append(",\"compact\":true")
@@ -4435,6 +4443,137 @@ final class AgentRpcBridge {
             if (dispatchedOut[0]) {
                 recordMutation();
             }
+        }
+    }
+
+    // ---------- HYD1_RPC_DISPLAY (22) ----------
+
+    private static final class ManagedVirtualDisplay {
+        final int displayId;
+        final String name;
+        final int width;
+        final int height;
+        final int dpi;
+        final VirtualDisplay vd;
+        final ImageReader reader;
+
+        ManagedVirtualDisplay(int displayId, String name, int width, int height, int dpi,
+                              VirtualDisplay vd, ImageReader reader) {
+            this.displayId = displayId;
+            this.name = name;
+            this.width = width;
+            this.height = height;
+            this.dpi = dpi;
+            this.vd = vd;
+            this.reader = reader;
+        }
+
+        void releaseQuietly() {
+            try { vd.release(); } catch (Throwable ignored) {}
+            try { reader.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private void teardownAllManagedDisplays() {
+        List<ManagedVirtualDisplay> toClose;
+        synchronized (vdisplayLock) {
+            toClose = new ArrayList<>(managedDisplays.values());
+            managedDisplays.clear();
+        }
+        for (ManagedVirtualDisplay mvd : toClose) {
+            mvd.releaseQuietly();
+        }
+    }
+
+    private RpcOutcome handleDisplay(ShimLogic.DisplayRpcReq req) {
+        switch (req.action) {
+            case "list": {
+                StringBuilder sb = new StringBuilder(128);
+                sb.append("{\"ok\":true,\"displays\":[");
+                synchronized (vdisplayLock) {
+                    boolean first = true;
+                    for (ManagedVirtualDisplay mvd : managedDisplays.values()) {
+                        if (!first) { sb.append(','); }
+                        first = false;
+                        sb.append("{\"display_id\":").append(mvd.displayId)
+                          .append(",\"name\":\"").append(ShimLogic.escapeJsonString(mvd.name))
+                          .append("\",\"width\":").append(mvd.width)
+                          .append(",\"height\":").append(mvd.height)
+                          .append(",\"dpi\":").append(mvd.dpi).append('}');
+                    }
+                }
+                sb.append("]}");
+                return RpcOutcome.okJson(sb.toString());
+            }
+            case "create": {
+                synchronized (vdisplayLock) {
+                    if (closed) {
+                        return RpcOutcome.okJson(structuredErrorJson("rpc_failed", false, 0L, "daemon shutting down"));
+                    }
+                    if (managedDisplays.size() >= ShimLogic.MAX_MANAGED_VDISPLAYS) {
+                        return RpcOutcome.okJson(structuredErrorJson("capacity_exceeded", false, 0L,
+                                "maximum managed virtual displays reached (" + ShimLogic.MAX_MANAGED_VDISPLAYS + ")"));
+                    }
+                    ImageReader reader = null;
+                    VirtualDisplay vd = null;
+                    try {
+                        reader = ImageReader.newInstance(req.width, req.height, PixelFormat.RGBA_8888, 2);
+                        int flags = android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
+                                | android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+                                | android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION;
+                        vd = BinderShim.displayManager().createNewVirtualDisplay(
+                                req.name, req.width, req.height, req.dpi, reader.getSurface(), flags);
+                        if (vd == null || vd.getDisplay() == null) {
+                            if (vd != null) { try { vd.release(); } catch (Throwable ignored) {} }
+                            try { reader.close(); } catch (Throwable ignored) {}
+                            return RpcOutcome.okJson(structuredErrorJson("unsupported", false, 0L,
+                                    "VirtualDisplay creation returned null display"));
+                        }
+                        int displayId = vd.getDisplay().getDisplayId();
+                        if (displayId <= 0) {
+                            try { vd.release(); } catch (Throwable ignored) {}
+                            try { reader.close(); } catch (Throwable ignored) {}
+                            return RpcOutcome.okJson(structuredErrorJson("unsupported", false, 0L,
+                                    "VirtualDisplay returned invalid display_id " + displayId));
+                        }
+                        managedDisplays.put(Integer.valueOf(displayId), new ManagedVirtualDisplay(
+                                displayId, req.name, req.width, req.height, req.dpi, vd, reader));
+                        return RpcOutcome.okJson("{\"ok\":true,\"display_id\":" + displayId
+                                + ",\"name\":\"" + ShimLogic.escapeJsonString(req.name)
+                                + "\",\"width\":" + req.width
+                                + ",\"height\":" + req.height
+                                + ",\"dpi\":" + req.dpi + "}");
+                    } catch (Throwable t) {
+                        Throwable cause = (t instanceof InvocationTargetException && t.getCause() != null)
+                                ? t.getCause() : t;
+                        if (vd != null) { try { vd.release(); } catch (Throwable ignored) {} }
+                        if (reader != null) { try { reader.close(); } catch (Throwable ignored) {} }
+                        String msg = cause.getMessage();
+                        String safe = (msg != null && !msg.isEmpty()) ? msg : cause.getClass().getSimpleName();
+                        String errCode = (cause instanceof SecurityException
+                                || cause instanceof NoSuchMethodException
+                                || cause instanceof UnsupportedOperationException)
+                                ? "unsupported" : "rpc_failed";
+                        return RpcOutcome.okJson(structuredErrorJson(errCode, false, 0L,
+                                "VirtualDisplay create failed: " + safe));
+                    }
+                }
+            }
+            case "destroy": {
+                ManagedVirtualDisplay removed;
+                synchronized (vdisplayLock) {
+                    removed = managedDisplays.remove(Integer.valueOf(req.displayId));
+                }
+                if (removed == null) {
+                    return RpcOutcome.okJson(structuredErrorJson("not_found", false, 0L,
+                            "managed virtual display " + req.displayId + " not found"));
+                }
+                removed.releaseQuietly();
+                return RpcOutcome.okJson("{\"ok\":true,\"destroyed\":true,\"display_id\":" + req.displayId + "}");
+            }
+            default:
+                return RpcOutcome.okJson(structuredErrorJson("invalid_config", false, 0L,
+                        "unsupported display action: " + req.action));
         }
     }
 
