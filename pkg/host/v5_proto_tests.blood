@@ -85,7 +85,12 @@ test "strip_json_string_field and build_if_tag_error_json handle v5 guard fields
     assert !clean.contains("if_tag")
     assert extract_json_u32_field(clean, "display_id") == .Some(2)
 
-    let err = build_if_tag_error_json("SnapshotChanged", "aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb", "UI changed")
+    let err = build_if_tag_error_json(IfTagError {
+        code: "SnapshotChanged"
+        expected_tag: "aaaaaaaaaaaaaaaa"
+        actual_tag: "bbbbbbbbbbbbbbbb"
+        message: "UI changed"
+    })
     assert err.contains("\"ok\":false")
     assert err.contains("\"dispatched\":false")
     assert err.contains("\"code\":\"SnapshotChanged\"")

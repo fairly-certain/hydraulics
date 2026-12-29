@@ -260,7 +260,11 @@ priv fn push_control_entry(
     try {
         w.field_raw("inputSchema", schema_raw)?
     } catch {
-        std.json.Bad { .. } => (),
+        std.json.Bad { .. } => {
+            w.key("inputSchema")
+            w.begin_object()
+            w.end_object()
+        }
     }
     w.end_object()
 }

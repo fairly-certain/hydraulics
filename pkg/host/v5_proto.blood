@@ -281,23 +281,27 @@ pub fn build_rpc_display_destroy_json(display_id: u32) -> Result<str, str> {
     .Ok(w.finish())
 }
 
+/// Structured fields for a pre-dispatch `if_tag` failure envelope (`dispatched: false`).
+@derive(Eq, Show)
+pub struct IfTagError {
+    pub code: str
+    pub expected_tag: str
+    pub actual_tag: str = ""
+    pub message: str
+}
+
 /// Builds a structured pre-dispatch `if_tag` failure envelope (`dispatched: false`).
-pub fn build_if_tag_error_json(
-    code: str,
-    expected_tag: str,
-    actual_tag: str,
-    message: str,
-) -> str {
+pub fn build_if_tag_error_json(err: IfTagError) -> str {
     let w = std.json.Writer.with_capacity(256)
     w.begin_object()
     w.field_bool("ok", false)
-    w.field_str("code", code)
+    w.field_str("code", err.code)
     w.field_bool("dispatched", false)
-    w.field_str("expected_tag", expected_tag)
-    if !actual_tag.is_empty() {
-        w.field_str("actual_tag", actual_tag)
+    w.field_str("expected_tag", err.expected_tag)
+    if !err.actual_tag.is_empty() {
+        w.field_str("actual_tag", err.actual_tag)
     }
-    w.field_str("error", message)
+    w.field_str("error", err.message)
     w.end_object()
     w.finish()
 }

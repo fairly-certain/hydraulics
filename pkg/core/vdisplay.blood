@@ -67,6 +67,7 @@ pub struct VirtualDisplayLease {
     pub expires_ms: u64
 }
 
+@derive(Eq, Show)
 priv struct ExpiredDisplayTombstone {
     serial: str
     display_id: u32
