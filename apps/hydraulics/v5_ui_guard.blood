@@ -1,9 +1,27 @@
 namespace hydraulics
 
+/// Disposition returned by `check_mux_if_tag_on_conn` determining whether `MuxPool`
+/// may reuse the `HYD1` connection or must close and drop it.
+pub enum MuxGuardOutcome {
+    Proceed
+    RejectReuse(MuxDispatchResult)
+    RejectClose(MuxDispatchResult)
+}
+
+/// Injects optional CLI `owner`, `if_tag`, and `previous_tag` metadata into the JSON
+/// payload sent to `hydraulics-mux` without mutating direct-daemon payloads.
+pub fn inject_v5_cli_meta(options: hydraulics.core.Options, req_json: str) -> Result<str, str> {
+    hydraulics.client.inject_mux_v5_rpc_meta(req_json, hydraulics.client.MuxV5InjectMeta {
+        owner: options.v5.owner.clone()
+        if_tag: options.v5.if_tag.clone()
+        previous_tag: options.v5.previous_tag.clone()
+    })
+}
+
 /// Finalises a UI tree JSON reply by computing its canonical FNV-1a 64-bit tag,
-/// preserving any server-provided `frame_ts_ns` (or falling back to `now_ns`),
-/// returning the compact `unchanged: true` envelope when `previous_tag` matches,
-/// and otherwise compacting (when requested) and injecting `tag` and `frame_ts_ns`.
+/// preserving any server-provided `frame_ts_ns` (or falling back to `now_ns`) and
+/// `snapshot_id`, returning `unchanged: true` ONLY when the fresh tree is complete
+/// AND `previous_tag` matches.
 pub fn finalize_ui_tree_reply(
     raw_json: str,
     compact: bool,
@@ -12,8 +30,9 @@ pub fn finalize_ui_tree_reply(
 ) -> Result<str, str> {
     let tag = hydraulics.core.compute_ui_tree_tag(raw_json)
     let frame_ts_ns = hydraulics.core.extract_ui_tree_frame_ts_ns(raw_json).unwrap_or(now_ns)
-    if !previous_tag.is_empty() && previous_tag == tag {
-        return hydraulics.core.format_ui_unchanged_json(tag, frame_ts_ns)
+    let snapshot_id = hydraulics.core.extract_ui_tree_snapshot_id(raw_json).unwrap_or("")
+    if !previous_tag.is_empty() && previous_tag == tag && hydraulics.core.is_complete_ui_tree(raw_json) {
+        return hydraulics.core.format_ui_unchanged_json_with_snapshot(tag, frame_ts_ns, snapshot_id)
     }
     let base_json = if compact {
         hydraulics.core.compact_ui_tree_json(raw_json)?
@@ -54,12 +73,19 @@ pub fn verify_if_tag_snapshot(
     .Ok(())
 }
 
-/// Checks `options.v5.if_tag` before dispatching CLI `act`, `input`, or `batch`.
-/// Returns `Some(exit_code)` when dispatch MUST be aborted (`dispatched: false`).
-pub fn check_if_tag_before_mutation(
+/// Runs a guarded RPC (`act`, `input`, `batch`):
+/// - When `hydraulics-mux` is available, forwards `if_tag` + `owner` into mux so the
+///   `peek: true` guard read and mutation run atomically on the single pooled connection.
+/// - When bypassing mux or when mux is not running, runs a direct `peek: true` guard read
+///   before dispatching directly to `hydraulicsd`.
+pub fn run_guarded_rpc_with_mux_or_direct(
     options: hydraulics.core.Options,
+    opcode: u16,
+    req_json: str,
+    warm_timeout_ns: u64,
+    cold_timeout_ns: u64,
     sig_watcher_opt: Option<std.sys.SignalWatcher>,
-) -> Option<u8> needs {
+) -> hydraulics.host.Hyd1RpcOutcome needs {
     std.tasks.Tasks,
     std.sys.Net,
     std.sys.Poll,
@@ -72,61 +98,50 @@ pub fn check_if_tag_before_mutation(
     hydraulics.media.native.IoSinkSys,
     hydraulics.media.native.UsbSys,
 } {
-    let expected = options.v5.if_tag.clone()
-    if expected.is_empty() {
-        return .None
-    }
-    let ui_req = hydraulics.host.build_rpc_ui_tree_json_ex(hydraulics.host.UiTreeRpcArgs {
-        display_id: options.display_id
-        max_depth: options.rpc_max_depth
-        max_nodes: options.rpc_max_nodes
-        include_invisible: false
-        compact: true
-    })
-    let ui_bytes = match run_rpc_with_mux_or_direct(
-        options,
-        hydraulics.proto.HYD1_RPC_UI_TREE,
-        ui_req,
-        hydraulics.host.DAEMON_AGENT_RPC_TIMEOUT_NS,
-        hydraulics.host.DAEMON_AGENT_COLD_RPC_TIMEOUT_NS,
-        sig_watcher_opt,
-    ) {
-        .Ok { payload, warm: _, elapsed_ms: _ } => payload
-        .PreDispatchErr { code, message } | .PostDispatchErr { code, message } => {
-            let err_json = hydraulics.host.build_if_tag_error_json(hydraulics.host.IfTagError { code: code.clone(), expected_tag: expected, actual_tag: "", message: message.clone() })
-            if options.json_output {
-                let _ = write_out_line(err_json)
-            } else {
-                std.sys.Stdio.eprintln("[hydraulics] error: if_tag fetch failed ($code): $message")
-            }
-            return .Some(1)
+    if hydraulics.host.should_try_mux(options) {
+        match try_run_rpc_via_mux(
+            options,
+            opcode,
+            req_json,
+            warm_timeout_ns / 1_000_000,
+            cold_timeout_ns / 1_000_000,
+        ) {
+            .Ok { payload, warm, mux_hit: _, elapsed_ms } => return .Ok { payload, warm, elapsed_ms }
+            .RpcErr { code, dispatched: true, message } => return .PostDispatchErr { code, message }
+            .RpcErr { code, dispatched: false, message } => return .PreDispatchErr { code, message }
+            .NotRunning => (),
         }
     }
-    let tree_json = match hydraulics.host.validate_rpc_json_payload(ui_bytes.view_of()) {
-        .Ok(s) => s
-        .Err(msg) => {
-            let err_json = hydraulics.host.build_if_tag_error_json(hydraulics.host.IfTagError { code: "IncompleteSnapshot", expected_tag: expected, actual_tag: "", message: msg.clone() })
-            if options.json_output {
-                let _ = write_out_line(err_json)
-            } else {
-                std.sys.Stdio.eprintln("[hydraulics] error: if_tag snapshot invalid: $msg")
+    let direct_opts = options.clone()
+    direct_opts.no_mux = true
+    if !direct_opts.v5.if_tag.is_empty() {
+        let peek_req = hydraulics.host.build_rpc_ui_tree_peek_json(
+            direct_opts.display_id,
+            direct_opts.rpc_max_depth,
+            direct_opts.rpc_max_nodes,
+        )
+        let ui_bytes = match run_rpc_with_mux_or_direct(
+            direct_opts,
+            hydraulics.proto.HYD1_RPC_UI_TREE,
+            peek_req,
+            hydraulics.host.DAEMON_AGENT_RPC_TIMEOUT_NS,
+            hydraulics.host.DAEMON_AGENT_COLD_RPC_TIMEOUT_NS,
+            sig_watcher_opt,
+        ) {
+            .Ok { payload, .. } => payload
+            .PreDispatchErr { code, message } | .PostDispatchErr { code, message } => {
+                return .PreDispatchErr { code, message }
             }
-            return .Some(1)
+        }
+        let tree_json = match hydraulics.host.validate_rpc_json_payload(ui_bytes.view_of()) {
+            .Ok(s) => s
+            .Err(msg) => return .PreDispatchErr { code: "IncompleteSnapshot", message: msg },
+        }
+        if verify_if_tag_snapshot(direct_opts.v5.if_tag, tree_json) is .Err((code, _, msg)) {
+            return .PreDispatchErr { code, message: msg }
         }
     }
-    match verify_if_tag_snapshot(expected, tree_json) {
-        .Ok(()) => .None
-        .Err((code, actual, msg)) => {
-            let err_json = hydraulics.host.build_if_tag_error_json(hydraulics.host.IfTagError { code: code.clone(), expected_tag: expected, actual_tag: actual, message: msg.clone() })
-            let exit_code: u8 = if code == "invalid_config" { 2 } else { 1 }
-            if options.json_output {
-                let _ = write_out_line(err_json)
-            } else {
-                std.sys.Stdio.eprintln("[hydraulics] error: $msg")
-            }
-            .Some(exit_code)
-        }
-    }
+    run_rpc_with_mux_or_direct(direct_opts, opcode, req_json, warm_timeout_ns, cold_timeout_ns, sig_watcher_opt)
 }
 
 /// Optional Hydraulics v5 guard/ownership fields stripped from mux `body_json`.
@@ -154,7 +169,7 @@ pub fn strip_mux_v5_body_meta(body_json: str) -> Result<MuxV5BodyMeta, str> {
     })
 }
 
-/// Checks whether a mux RPC response for `HYD1_RPC_UI_TREE` should be tagged / compacted to `unchanged: true`.
+/// Finalises a mux `HYD1_RPC_UI_TREE` reply with `tag`, `frame_ts_ns`, and optional `unchanged: true`.
 pub fn finalize_mux_ui_reply_bytes(
     body: [u8],
     previous_tag: str,
@@ -165,8 +180,54 @@ pub fn finalize_mux_ui_reply_bytes(
     .Ok(std.bytes.of_str(out_json))
 }
 
-/// Verifies `if_tag` directly over an already-connected mux `HYD1` fd before dispatching mutation.
-/// Returns `Some(MuxDispatchResult)` with `dispatched: false` on mismatch or incomplete snapshot.
+/// Pure helper classifying a `HYD1_RPC_UI_TREE` guard call outcome into `Proceed`,
+/// `RejectReuse` (clean wire reply with semantic mismatch/incomplete tree), or
+/// `RejectClose` (transport error, timeout, cancellation, or malformed wire payload).
+pub fn classify_mux_if_tag_outcome(
+    if_tag: str,
+    move ui_outcome: hydraulics.host.Hyd1RpcCallOutcome,
+    meta: hydraulics.client.MuxResponseMeta,
+) -> MuxGuardOutcome {
+    match move ui_outcome {
+        .Ok { status: 0, body } => {
+            let tree_json = match hydraulics.host.validate_rpc_json_payload(body.view_of()) {
+                .Ok(s) => s
+                .Err(msg) => {
+                    return .RejectClose(MuxDispatchResult {
+                        reply: hydraulics.client.encode_mux_err("IncompleteSnapshot", meta, msg)
+                        client_disconnected: false
+                    })
+                }
+            }
+            match verify_if_tag_snapshot(if_tag, tree_json) {
+                .Ok(()) => .Proceed
+                .Err((code, _, msg)) => .RejectReuse(MuxDispatchResult {
+                    reply: hydraulics.client.encode_mux_err(code, meta, msg)
+                    client_disconnected: false
+                }),
+            }
+        }
+        .Ok { status: _, body } => {
+            let msg = std.text.from_utf8_lossy(body.view_of())
+            .RejectReuse(MuxDispatchResult {
+                reply: hydraulics.client.encode_mux_err("IncompleteSnapshot", meta, msg)
+                client_disconnected: false
+            })
+        }
+        .PreDispatchErr { code: _, message } | .PostDispatchErr { code: _, message } => {
+            .RejectClose(MuxDispatchResult {
+                reply: hydraulics.client.encode_mux_err("IncompleteSnapshot", meta, message)
+                client_disconnected: false
+            })
+        }
+        .ClientDisconnected => {
+            .RejectClose(MuxDispatchResult { reply: "", client_disconnected: true })
+        }
+    }
+}
+
+/// Verifies `if_tag` atomically with `peek: true` directly on the already-connected
+/// mux `HYD1` fd before dispatching `act`, `input`, or `batch`.
 pub fn check_mux_if_tag_on_conn(
     fd: std.os.Fd,
     opcode: u16,
@@ -179,32 +240,26 @@ pub fn check_mux_if_tag_on_conn(
     mut req_buf: std.bytes.Bytes,
     mut rx_buf: std.bytes.Bytes,
     mut payload_buf: std.bytes.Bytes,
-) -> Option<MuxDispatchResult> needs {
+) -> MuxGuardOutcome needs {
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
 } {
     if if_tag.is_empty() {
-        return .None
+        return .Proceed
     }
     let is_guarded = opcode == hydraulics.proto.HYD1_RPC_SEMANTIC_ACTION
         || opcode == hydraulics.proto.HYD1_RPC_INPUT
         || opcode == hydraulics.proto.HYD1_RPC_BATCH
     if !is_guarded {
-        return .None
+        return .Proceed
     }
     let display_id = hydraulics.host.extract_json_u32_field(clean_body, "display_id").unwrap_or(0)
-    let ui_req = hydraulics.host.build_rpc_ui_tree_json_ex(hydraulics.host.UiTreeRpcArgs {
-        display_id
-        max_depth: 48
-        max_nodes: 2_000
-        include_invisible: false
-        compact: true
-    })
+    let peek_req = hydraulics.host.build_rpc_ui_tree_peek_json(display_id, 48, 2_000)
     let ui_outcome = hyd1_rpc_call_bytes_outcome_cancellable_into(
         fd,
         hydraulics.proto.HYD1_RPC_UI_TREE,
-        ui_req,
+        peek_req,
         eff_rpc_dl,
         cancel_fd,
         mut req_buf,
@@ -213,44 +268,5 @@ pub fn check_mux_if_tag_on_conn(
     )
     let elapsed_ms = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
     let eff_meta = hydraulics.client.MuxResponseMeta { warm: meta.warm, mux_hit: meta.mux_hit, elapsed_ms }
-    let tree_json = match move ui_outcome {
-        .Ok { status: 0, body } => match hydraulics.host.validate_rpc_json_payload(body.view_of()) {
-            .Ok(s) => s
-            .Err(msg) => {
-                let err_json = hydraulics.host.build_if_tag_error_json(hydraulics.host.IfTagError { code: "IncompleteSnapshot", expected_tag: if_tag.clone(), actual_tag: "", message: msg })
-                return .Some(MuxDispatchResult {
-                    reply: hydraulics.client.encode_mux_ok_bytes(std.bytes.of_str(err_json).view_of(), eff_meta)
-                    client_disconnected: false
-                })
-            }
-        }
-        .Ok { status: _, body } => {
-            let msg = std.text.from_utf8_lossy(body.view_of())
-            let err_json = hydraulics.host.build_if_tag_error_json(hydraulics.host.IfTagError { code: "IncompleteSnapshot", expected_tag: if_tag.clone(), actual_tag: "", message: msg })
-            return .Some(MuxDispatchResult {
-                reply: hydraulics.client.encode_mux_ok_bytes(std.bytes.of_str(err_json).view_of(), eff_meta)
-                client_disconnected: false
-            })
-        }
-        .PreDispatchErr { code: _, message } | .PostDispatchErr { code: _, message } => {
-            let err_json = hydraulics.host.build_if_tag_error_json(hydraulics.host.IfTagError { code: "IncompleteSnapshot", expected_tag: if_tag.clone(), actual_tag: "", message: message.clone() })
-            return .Some(MuxDispatchResult {
-                reply: hydraulics.client.encode_mux_ok_bytes(std.bytes.of_str(err_json).view_of(), eff_meta)
-                client_disconnected: false
-            })
-        }
-        .ClientDisconnected => {
-            return .Some(MuxDispatchResult { reply: "", client_disconnected: true })
-        }
-    }
-    match verify_if_tag_snapshot(if_tag, tree_json) {
-        .Ok(()) => .None
-        .Err((code, actual, msg)) => {
-            let err_json = hydraulics.host.build_if_tag_error_json(hydraulics.host.IfTagError { code, expected_tag: if_tag.clone(), actual_tag: actual, message: msg })
-            .Some(MuxDispatchResult {
-                reply: hydraulics.client.encode_mux_ok_bytes(std.bytes.of_str(err_json).view_of(), eff_meta)
-                client_disconnected: false
-            })
-        }
-    }
+    classify_mux_if_tag_outcome(if_tag, move ui_outcome, eff_meta)
 }

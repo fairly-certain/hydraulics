@@ -5,10 +5,11 @@ namespace hydraulics
 pub enum MuxV5ClientResult {
     NotRunning
     Ok(str)
-    Err((str, str))
+    Err((str, bool, str))
 }
 
-/// Sends a `MuxV5Request` to `hydraulics-mux` when running, reusing `mux_raw_exchange`.
+/// Sends a `MuxV5Request` to `hydraulics-mux` when running, reusing `mux_raw_exchange`
+/// and preserving `dispatched` metadata on error responses.
 pub fn try_run_v5_via_mux(
     options: hydraulics.core.Options,
     req: hydraulics.client.MuxV5Request,
@@ -28,34 +29,101 @@ pub fn try_run_v5_via_mux(
     let wait_ns = wait_ms.saturating_mul(1_000_000)
     match mux_raw_exchange(sock_path, req_line, hydraulics.client.MUX_MAX_RESP_BYTES, wait_ns, is_default_sock) {
         .NotRunning => .NotRunning
-        .Err { code, dispatched: _, message } => .Err((code, message))
+        .Err { code, dispatched, message } => .Err((code, dispatched, message))
         .Ok(line) => {
             let resp = match hydraulics.client.decode_mux_response_bytes(line.view_of()) {
                 .Ok(r) => r
-                .Err(msg) => return .Err(("io_error", msg)),
+                .Err(msg) => return .Err(("io_error", true, msg)),
             }
             if !resp.ok {
                 let code = if resp.code.is_empty() { "rpc_failed" } else { resp.code }
-                return .Err((code, resp.error))
+                return .Err((code, resp.dispatched, resp.error))
             }
             match resp.decode_payload() {
                 .Ok(bytes) => {
                     let s = std.text.from_utf8_slice(bytes.view_of()) catch {
-                        std.Malformed { .. } => return .Err(("io_error", "v5 mux response is not valid UTF-8")),
+                        std.Malformed { .. } => return .Err(("io_error", true, "v5 mux response is not valid UTF-8")),
                     }
                     .Ok(s)
                 }
-                .Err(msg) => .Err(("io_error", msg)),
+                .Err(msg) => .Err(("io_error", true, msg)),
             }
         }
     }
 }
 
-/// Checks `VirtualDisplayTable` ownership for `display_id > 0` on `launch`, `input`, `ui`, `act`, and `shot`.
+priv fn destroy_expired_leases_quiet(
+    expired: [hydraulics.core.VirtualDisplayLease],
+    backend: MuxBackend,
+    pool_s: view std.sync.Shared<std.sync.Mutex<MuxPool>>,
+    usb_cfg: MuxUsbCfg,
+    host_env: MuxHostEnv,
+    stop_flag: std.sync.Atomic<bool>,
+    stop_waker: std.sys.Waker,
+    active_cold_setups: std.sync.Atomic<u64>,
+    t0_ns: u64,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Signals,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+    hydraulics.media.native.UsbSys,
+} {
+    for ev in expired {
+        if ev.display_id > 0 {
+            let _ = destroy_display_on_daemon(
+                backend, pool_s, usb_cfg, host_env, stop_flag, stop_waker, active_cold_setups,
+                MuxTargetKey {
+                    adb_endpoint: ev.adb_endpoint.clone()
+                    peer: ev.peer.clone()
+                    serial: ev.serial.clone()
+                    direct_usb: false
+                },
+                ev.display_id, t0_ns,
+            )
+        }
+    }
+}
+
+/// Destroys every remaining leased `VirtualDisplay` on `hydraulics-mux` shutdown.
+pub fn sweep_vdisplays_on_shutdown(
+    pool_s: view std.sync.Shared<std.sync.Mutex<MuxPool>>,
+    backend: MuxBackend,
+    usb_cfg: MuxUsbCfg,
+    host_env: MuxHostEnv,
+    stop_flag: std.sync.Atomic<bool>,
+    stop_waker: std.sys.Waker,
+    active_cold_setups: std.sync.Atomic<u64>,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Signals,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+    hydraulics.media.native.UsbSys,
+} {
+    let all = std.sync.Shared.with_mutex(pool_s, { mut pool =>
+        pool.vdisplays.take_all_leases_for_shutdown()
+    })
+    let now_ns = std.sys.Clock.now()
+    destroy_expired_leases_quiet(
+        all.view_of(), backend, pool_s, usb_cfg, host_env, stop_flag, stop_waker, active_cold_setups, now_ns,
+    )
+}
+
+/// Checks `VirtualDisplayTable` ownership, state, and expiry for `display_id > 0`
+/// across full target `(peer, adb_endpoint, serial)` on `launch`, `input`, `ui`, `act`, and `shot`.
 pub fn check_mux_vdisplay_access(
     pool_s: view std.sync.Shared<std.sync.Mutex<MuxPool>>,
     opcode: u16,
-    serial: str,
+    target: hydraulics.core.VDisplayTarget,
     display_id: u32,
     caller_owner: str,
     now_ms: u64,
@@ -73,7 +141,7 @@ pub fn check_mux_vdisplay_access(
         return .None
     }
     let check_res = std.sync.Shared.with_mutex(pool_s, { mut pool =>
-        pool.vdisplays.check_display_access(serial, display_id, caller_owner, now_ms)
+        pool.vdisplays.check_display_access_for_target(target, display_id, caller_owner, now_ms)
     })
     match check_res {
         .Ok(()) => .None
@@ -133,7 +201,7 @@ priv fn extract_json_u32_ok_display_id(raw_json: str) -> Result<u32, (str, str)>
     .Ok(disp_id)
 }
 
-priv fn destroy_display_on_daemon_quiet(
+priv fn destroy_display_on_daemon(
     backend: MuxBackend,
     pool_s: view std.sync.Shared<std.sync.Mutex<MuxPool>>,
     usb_cfg: MuxUsbCfg,
@@ -144,7 +212,7 @@ priv fn destroy_display_on_daemon_quiet(
     target: MuxTargetKey,
     display_id: u32,
     t0_ns: u64,
-) needs {
+) -> Result<(), (str, bool, str)> needs {
     std.sys.Net,
     std.sys.Poll,
     std.sys.Fs,
@@ -156,10 +224,11 @@ priv fn destroy_display_on_daemon_quiet(
     hydraulics.media.native.UsbSys,
 } {
     if display_id == 0 {
-        return
+        return .Ok(())
     }
-    let .Ok(body_json) = hydraulics.host.build_rpc_display_destroy_json(display_id) else {
-        return
+    let body_json = match hydraulics.host.build_rpc_display_destroy_json(display_id) {
+        .Ok(j) => j
+        .Err(msg) => return .Err(("invalid_config", false, msg)),
     }
     let no_cancel: Option<std.os.Fd> = .None
     defer {
@@ -167,11 +236,38 @@ priv fn destroy_display_on_daemon_quiet(
             std.sys.Net.close_quiet(move fd)
         }
     }
-    let _ = dispatch_mux_rpc_shared(
+    let rpc_res = dispatch_mux_rpc_shared(
         backend, pool_s, usb_cfg, host_env, stop_flag, stop_waker, active_cold_setups,
         hydraulics.proto.HYD1_RPC_DISPLAY, body_json, target,
         false, false, 5_000, 10_000, 300_000, "", t0_ns, no_cancel,
     )
+    let resp = match hydraulics.client.decode_mux_response_bytes(std.bytes.of_str(rpc_res.reply).view_of()) {
+        .Ok(r) => r
+        .Err(msg) => return .Err(("io_error", true, msg)),
+    }
+    if !resp.ok {
+        let code = if resp.code.is_empty() { "rpc_failed" } else { resp.code }
+        return .Err((code, resp.dispatched, resp.error))
+    }
+    let payload_bytes = match resp.decode_payload() {
+        .Ok(b) => b
+        .Err(msg) => return .Err(("io_error", true, msg)),
+    }
+    let (ok, code, json) = match hydraulics.host.validate_strict_rpc_result_json(payload_bytes.view_of()) {
+        .Ok(t) => t
+        .Err(_) => return .Ok(()),
+    }
+    if !ok {
+        return .Err((code, false, json))
+    }
+    .Ok(())
+}
+
+priv fn resolve_vdisplay_target_ep(peer: str, adb_endpoint: str, host_env: MuxHostEnv) -> Result<str, str> {
+    match hydraulics.host.effective_adb_endpoint_key_pure(peer, adb_endpoint, host_env.default_endpoint) {
+        .Ok((ep_key, _)) => .Ok(ep_key)
+        .Err(msg) => .Err(msg),
+    }
 }
 
 /// Handles all Hydraulics v5 mux ops (`control`, `display_create`, `display_list`, `display_destroy`, `trace_capture`).
@@ -204,23 +300,30 @@ pub fn handle_mux_v5_client_line(
             client_disconnected: false
         },
     }
+    let now_ms = std.sys.Clock.now() / 1_000_000
+    let expired = std.sync.Shared.with_mutex(pool_s, { mut pool =>
+        pool.vdisplays.take_expired_leases(now_ms)
+    })
+    destroy_expired_leases_quiet(
+        expired.view_of(), backend, pool_s, usb_cfg, host_env, stop_flag, stop_waker, active_cold_setups, t0_ns,
+    )
     match req {
-        .Control { .. } => return handle_mux_control_op(req, t0_ns)
-        .TraceCapture { .. } => return handle_mux_trace_op(req, t0_ns)
+        .Control { .. } => return handle_mux_control_op(
+            req, backend, pool_s, usb_cfg, host_env, stop_flag, stop_waker, active_cold_setups, t0_ns, cancel_fd,
+        )
+        .TraceCapture { .. } => return handle_mux_trace_op(req, pool_s, host_env, stop_waker, t0_ns)
         .DisplayList { serial, peer, adb_endpoint } => {
-            let now_ms = std.sys.Clock.now() / 1_000_000
-            let (leases, evicted) = std.sync.Shared.with_mutex(pool_s, { mut pool =>
-                let ev = pool.vdisplays.evict_expired(now_ms)
-                let ls = pool.vdisplays.list_leases(serial, now_ms)
-                (ls, ev)
-            })
-            for ev in evicted {
-                destroy_display_on_daemon_quiet(
-                    backend, pool_s, usb_cfg, host_env, stop_flag, stop_waker, active_cold_setups,
-                    MuxTargetKey { adb_endpoint: adb_endpoint.clone(), peer: peer.clone(), serial: ev.serial.clone(), direct_usb: false },
-                    ev.display_id, t0_ns,
-                )
+            let eff_ep = match resolve_vdisplay_target_ep(peer, adb_endpoint, host_env) {
+                .Ok(e) => e
+                .Err(msg) => return MuxDispatchResult {
+                    reply: hydraulics.client.encode_mux_err("invalid_config", hydraulics.client.MuxResponseMeta {}, msg)
+                    client_disconnected: false
+                },
             }
+            let target = hydraulics.core.VDisplayTarget { peer: peer.clone(), adb_endpoint: eff_ep, serial: serial.clone() }
+            let leases = std.sync.Shared.with_mutex(pool_s, { mut pool =>
+                pool.vdisplays.list_leases_for_target(target, now_ms)
+            })
             let out = std.bytes.Bytes.with_capacity(256)
             out.push_str("{\"ok\":true,\"displays\":[")
             for i in 0..leases.len() {
@@ -238,9 +341,16 @@ pub fn handle_mux_v5_client_line(
             }
         }
         .DisplayCreate { serial, peer, adb_endpoint, owner, width, height, dpi, ttl_ms } => {
-            let now_ms = std.sys.Clock.now() / 1_000_000
+            let eff_ep = match resolve_vdisplay_target_ep(peer, adb_endpoint, host_env) {
+                .Ok(e) => e
+                .Err(msg) => return MuxDispatchResult {
+                    reply: hydraulics.client.encode_mux_err("invalid_config", hydraulics.client.MuxResponseMeta {}, msg)
+                    client_disconnected: false
+                },
+            }
+            let target = hydraulics.core.VDisplayTarget { peer: peer.clone(), adb_endpoint: eff_ep.clone(), serial: serial.clone() }
             let lease = match std.sync.Shared.with_mutex(pool_s, { mut pool =>
-                pool.vdisplays.create_lease(serial, owner, width, height, dpi, ttl_ms, now_ms)
+                pool.vdisplays.create_lease_for_target(target, owner, width, height, dpi, ttl_ms, now_ms)
             }) {
                 .Ok(l) => l
                 .Err(err) => {
@@ -251,11 +361,11 @@ pub fn handle_mux_v5_client_line(
                     }
                 }
             }
-            let body_json = match hydraulics.host.build_rpc_display_create_json(lease.lease_id, width, height, dpi) {
+            let body_json = match hydraulics.host.build_rpc_display_create_json_with_ttl(lease.lease_id, width, height, dpi, ttl_ms) {
                 .Ok(j) => j
                 .Err(msg) => {
                     let _ = std.sync.Shared.with_mutex(pool_s, { mut pool =>
-                        pool.vdisplays.destroy_lease(lease.lease_id, owner, true, now_ms)
+                        pool.vdisplays.abort_create_lease(lease.lease_id)
                     })
                     return MuxDispatchResult {
                         reply: hydraulics.client.encode_mux_err("invalid_config", hydraulics.client.MuxResponseMeta {}, msg)
@@ -266,39 +376,61 @@ pub fn handle_mux_v5_client_line(
             let rpc_res = dispatch_mux_rpc_shared(
                 backend, pool_s, usb_cfg, host_env, stop_flag, stop_waker, active_cold_setups,
                 hydraulics.proto.HYD1_RPC_DISPLAY, body_json,
-                MuxTargetKey { adb_endpoint: adb_endpoint.clone(), peer: peer.clone(), serial: serial.clone(), direct_usb: false },
+                MuxTargetKey { adb_endpoint: eff_ep.clone(), peer: peer.clone(), serial: serial.clone(), direct_usb: false },
                 false, false, 5_000, 10_000, 300_000, "", t0_ns, cancel_fd,
             )
-            let parsed_id: Result<u32, (str, str)> = match hydraulics.client.decode_mux_response_bytes(std.bytes.of_str(rpc_res.reply).view_of()) {
+            let parsed_id: Result<u32, (str, bool, str)> = match hydraulics.client.decode_mux_response_bytes(std.bytes.of_str(rpc_res.reply).view_of()) {
                 .Ok(r) => if !r.ok {
-                    .Err((if r.code.is_empty() { "rpc_failed" } else { r.code }, r.error))
+                    .Err((if r.code.is_empty() { "rpc_failed" } else { r.code }, r.dispatched, r.error))
                 } else {
                     match r.decode_payload() {
                         .Ok(bytes) => {
                             let s = std.text.from_utf8_slice(bytes.view_of()) catch {
-                                std.Malformed { .. } => return MuxDispatchResult {
-                                    reply: hydraulics.client.encode_mux_err("io_error", hydraulics.client.MuxResponseMeta {}, "invalid UTF-8 display response")
-                                    client_disconnected: false
-                                },
+                                std.Malformed { .. } => {
+                                    let _ = std.sync.Shared.with_mutex(pool_s, { mut pool => pool.vdisplays.abort_create_lease(lease.lease_id) })
+                                    return MuxDispatchResult {
+                                        reply: hydraulics.client.encode_mux_err("io_error", hydraulics.client.MuxResponseMeta { dispatched: true }, "invalid UTF-8 display response")
+                                        client_disconnected: false
+                                    }
+                                }
                             }
-                            extract_json_u32_ok_display_id(s)
+                            match extract_json_u32_ok_display_id(s) {
+                                .Ok(id) => .Ok(id)
+                                .Err((c, m)) => .Err((c, false, m)),
+                            }
                         }
-                        .Err(msg) => .Err(("io_error", msg)),
+                        .Err(msg) => .Err(("io_error", true, msg)),
                     }
                 }
-                .Err(msg) => .Err(("io_error", msg)),
+                .Err(msg) => .Err(("io_error", true, msg)),
             }
             match parsed_id {
                 .Ok(disp_id) => {
-                    let _ = std.sync.Shared.with_mutex(pool_s, { mut pool =>
+                    let bind_res = std.sync.Shared.with_mutex(pool_s, { mut pool =>
                         pool.vdisplays.bind_device_display_id(lease.lease_id, disp_id)
                     })
+                    if bind_res is .Err(berr) {
+                        let _ = destroy_display_on_daemon(
+                            backend, pool_s, usb_cfg, host_env, stop_flag, stop_waker, active_cold_setups,
+                            MuxTargetKey { adb_endpoint: eff_ep, peer: peer.clone(), serial: serial.clone(), direct_usb: false },
+                            disp_id, t0_ns,
+                        )
+                        let _ = std.sync.Shared.with_mutex(pool_s, { mut pool => pool.vdisplays.abort_create_lease(lease.lease_id) })
+                        let elapsed_ms = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
+                        return MuxDispatchResult {
+                            reply: hydraulics.client.encode_mux_err(berr.code(), hydraulics.client.MuxResponseMeta { dispatched: true, elapsed_ms }, berr.message())
+                            client_disconnected: false
+                        }
+                    }
                     let final_lease = hydraulics.core.VirtualDisplayLease {
                         lease_id: lease.lease_id
+                        peer: lease.peer
+                        adb_endpoint: lease.adb_endpoint
                         serial: lease.serial
                         owner: lease.owner
                         slot: lease.slot
                         display_id: disp_id
+                        state: .Active
                         width: lease.width
                         height: lease.height
                         dpi: lease.dpi
@@ -315,22 +447,19 @@ pub fn handle_mux_v5_client_line(
                         client_disconnected: false
                     }
                 }
-                .Err((code, msg)) => {
-                    let _ = std.sync.Shared.with_mutex(pool_s, { mut pool =>
-                        pool.vdisplays.destroy_lease(lease.lease_id, owner, true, now_ms)
-                    })
+                .Err((code, dispatched, msg)) => {
+                    let _ = std.sync.Shared.with_mutex(pool_s, { mut pool => pool.vdisplays.abort_create_lease(lease.lease_id) })
                     let elapsed_ms = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
                     MuxDispatchResult {
-                        reply: hydraulics.client.encode_mux_err(code, hydraulics.client.MuxResponseMeta { elapsed_ms }, msg)
+                        reply: hydraulics.client.encode_mux_err(code, hydraulics.client.MuxResponseMeta { dispatched, elapsed_ms }, msg)
                         client_disconnected: false
                     }
                 }
             }
         }
-        .DisplayDestroy { serial, peer, adb_endpoint, lease_id, owner, force } => {
-            let now_ms = std.sys.Clock.now() / 1_000_000
-            let removed = match std.sync.Shared.with_mutex(pool_s, { mut pool =>
-                pool.vdisplays.destroy_lease(lease_id, owner, force, now_ms)
+        .DisplayDestroy { serial: _, peer: _, adb_endpoint: _, lease_id, owner, force } => {
+            let pending = match std.sync.Shared.with_mutex(pool_s, { mut pool =>
+                pool.vdisplays.begin_destroy_lease(lease_id, owner, force, now_ms)
             }) {
                 .Ok(r) => r
                 .Err(err) => {
@@ -341,20 +470,34 @@ pub fn handle_mux_v5_client_line(
                     }
                 }
             }
-            if removed.display_id > 0 {
-                destroy_display_on_daemon_quiet(
+            if pending.display_id > 0 {
+                match destroy_display_on_daemon(
                     backend, pool_s, usb_cfg, host_env, stop_flag, stop_waker, active_cold_setups,
-                    MuxTargetKey { adb_endpoint: adb_endpoint.clone(), peer: peer.clone(), serial: removed.serial.clone(), direct_usb: false },
-                    removed.display_id, t0_ns,
-                )
+                    MuxTargetKey { adb_endpoint: pending.adb_endpoint.clone(), peer: pending.peer.clone(), serial: pending.serial.clone(), direct_usb: false },
+                    pending.display_id, t0_ns,
+                ) {
+                    .Ok(()) => (),
+                    .Err((code, dispatched, msg)) => {
+                        std.sync.Shared.with_mutex(pool_s, { mut pool =>
+                            pool.vdisplays.abort_destroy_lease(lease_id)
+                        })
+                        let elapsed_ms = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
+                        return MuxDispatchResult {
+                            reply: hydraulics.client.encode_mux_err(code, hydraulics.client.MuxResponseMeta { dispatched, elapsed_ms }, msg)
+                            client_disconnected: false
+                        }
+                    }
+                }
             }
-            let _ = serial
+            let _ = std.sync.Shared.with_mutex(pool_s, { mut pool =>
+                pool.vdisplays.commit_destroy_lease(lease_id)
+            })
             let w = std.json.Writer.with_capacity(160)
             w.begin_object()
             w.field_bool("ok", true)
             w.field_bool("destroyed", true)
-            w.field_str("lease_id", removed.lease_id)
-            w.field_u64("display_id", removed.display_id.to_u64())
+            w.field_str("lease_id", pending.lease_id)
+            w.field_u64("display_id", pending.display_id.to_u64())
             w.end_object()
             let elapsed_ms = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
             MuxDispatchResult {
@@ -378,11 +521,16 @@ pub fn run_rpc_display(
     hydraulics.media.native.IoSinkSys,
 } {
     let serial = options.serial.clone().unwrap_or("")
+    let adb_ep = if options.peer.is_empty() {
+        hydraulics.host.format_adb_endpoint(resolve_adb_endpoint())
+    } else {
+        ""
+    }
     let req = match options.v5.display_action {
         "create" => hydraulics.client.MuxV5Request.DisplayCreate {
             serial
             peer: options.peer.clone()
-            adb_endpoint: ""
+            adb_endpoint: adb_ep
             owner: options.v5.owner.clone()
             width: options.v5.display_width
             height: options.v5.display_height
@@ -392,12 +540,12 @@ pub fn run_rpc_display(
         "list" => hydraulics.client.MuxV5Request.DisplayList {
             serial
             peer: options.peer.clone()
-            adb_endpoint: ""
+            adb_endpoint: adb_ep
         }
         "destroy" => hydraulics.client.MuxV5Request.DisplayDestroy {
             serial
             peer: options.peer.clone()
-            adb_endpoint: ""
+            adb_endpoint: adb_ep
             lease_id: options.v5.display_lease_id.clone()
             owner: options.v5.owner.clone()
             force: options.v5.display_force
@@ -406,9 +554,10 @@ pub fn run_rpc_display(
     }
     match try_run_v5_via_mux(options, req, 12_000) {
         .Ok(json) => if write_out_line(json) { 0 } else { 1 }
-        .Err((code, msg)) => {
+        .Err((code, dispatched, msg)) => {
             let ec: u8 = if code == "invalid_config" { 2 } else { 1 }
-            emit_rpc_error_exit(options.json_output, code, .PreDispatch, msg, ec)
+            let disp = if dispatched { hydraulics.host.RpcDispatch.PostDispatch } else { hydraulics.host.RpcDispatch.PreDispatch }
+            emit_rpc_error_exit(options.json_output, code, disp, msg, ec)
         }
         .NotRunning => emit_rpc_error(
             options.json_output,

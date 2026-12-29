@@ -2,40 +2,69 @@ namespace hydraulics
 
 const CONTROL_EXEC_TIMEOUT_NS: u64 = 10_000_000_000
 
-/// Executes a typed `ControlAction` using safe non-interpolated `adb` argv commands.
-/// Emulator-only actions fail cleanly with `("Unsupported", msg)` on non-emulator serials.
-pub fn execute_control_action_adb(
+/// Result of executing a typed control action, always preserving `dispatched`.
+@derive(Eq, Show)
+pub struct ControlExecError {
+    pub code: str
+    pub dispatched: bool
+    pub message: str
+}
+
+/// Executes a targeted non-clipboard `ControlAction` using safe non-interpolated `adb` argv
+/// under one shared monotonic deadline across multi-step controls (such as `battery`).
+pub fn execute_control_action_adb_targeted(
+    adb_host: str,
+    adb_port: u16,
     serial: str,
     act: hydraulics.core.ControlAction,
     timeout_ns: u64,
-) -> Result<str, (str, str)> needs { std.sys.Process } {
+) -> Result<str, ControlExecError> needs { std.sys.Process, std.sys.Clock } {
     let is_emu = hydraulics.core.is_emulator_serial(serial)
     if act is .List {
         return .Ok(hydraulics.core.control_catalog_json(is_emu))
     }
-    let plan = match hydraulics.host.build_adb_control_plan(serial, act, is_emu) {
+    let plan = match hydraulics.host.build_adb_control_plan_targeted(adb_host, adb_port, serial, act, is_emu) {
         .Ok(p) => p
         .Err(msg) => {
             let code = if msg.starts_with("Unsupported:") { "Unsupported" } else { "invalid_config" }
-            return .Err((code, msg))
+            return .Err(ControlExecError { code, dispatched: false, message: msg })
         }
     }
     let eff_timeout = if timeout_ns == 0 { CONTROL_EXEC_TIMEOUT_NS } else { timeout_ns }
+    let deadline_ns = std.sys.Clock.now().saturating_add(eff_timeout)
+    let dispatched = false
     let stdout_parts: Vec<str> = []
     for argv in plan.commands {
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            return .Err(ControlExecError {
+                code: "timeout"
+                dispatched
+                message: "adb control '${act.name()}' deadline expired"
+            })
+        }
         let cmd = std.sys.command("adb")
         for a in argv {
             std.sys.arg(mut cmd, a)
         }
-        cmd.timeout_ns = eff_timeout
+        cmd.timeout_ns = deadline_ns - now_ns
+        dispatched = true
         let out = std.sys.Process.run(cmd) catch {
             std.sys.IoError { kind, path: ep } => {
-                return .Err(("io_error", "failed executing adb ($ep): ${kind.message()}"))
+                return .Err(ControlExecError {
+                    code: "io_error"
+                    dispatched
+                    message: "failed executing adb ($ep): ${kind.message()}"
+                })
             }
             std.sys.Nonzero { output } => {
                 let err_s = output.stderr.trim()
                 let detail = if err_s.is_empty() { output.stdout.trim() } else { err_s }
-                return .Err(("rpc_failed", "adb control '${act.name()}' failed: $detail"))
+                return .Err(ControlExecError {
+                    code: "rpc_failed"
+                    dispatched
+                    message: "adb control '${act.name()}' failed: $detail"
+                })
             }
         }
         let trimmed = out.stdout.trim()
@@ -48,21 +77,84 @@ pub fn execute_control_action_adb(
     w.field_bool("ok", true)
     w.field_str("action", act.name())
     w.field_bool("is_emulator", is_emu)
-    if act is .ClipboardGet {
-        w.field_str("text", std.text.join(stdout_parts, "\n"))
-    } else if !stdout_parts.is_empty() {
+    if !stdout_parts.is_empty() {
         w.field_str("output", std.text.join(stdout_parts, "\n"))
     }
     w.end_object()
     .Ok(w.finish())
 }
 
-/// Handles `{"op":"control",...}` inside `hydraulics-mux`.
+priv fn parse_clipboard_rpc_response(raw_bytes: [u8]) -> Result<str, ControlExecError> {
+    let json = match hydraulics.host.validate_rpc_json_payload(raw_bytes) {
+        .Ok(s) => s
+        .Err(msg) => return .Err(ControlExecError { code: "io_error", dispatched: true, message: msg }),
+    }
+    let (ok, code, _) = match hydraulics.host.validate_strict_rpc_result_json(raw_bytes) {
+        .Ok(t) => t
+        .Err(_) => (true, "", json.clone()),
+    }
+    if !ok {
+        return .Err(ControlExecError { code, dispatched: false, message: json })
+    }
+    .Ok(json)
+}
+
+/// Resolves `(adb_host, adb_port)` inside `hydraulics-mux` without ever discarding `peer` or `adb_endpoint`.
+priv fn resolve_mux_adb_host_port(
+    pool_s: view std.sync.Shared<std.sync.Mutex<MuxPool>>,
+    host_env: MuxHostEnv,
+    peer: str,
+    adb_endpoint: str,
+    deadline_ns: u64,
+) -> Result<(str, u16, bool), ControlExecError> needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Signals,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    if !peer.is_empty() {
+        let now_ns = std.sys.Clock.now()
+        match ensure_peer_tunnel_shared(pool_s, host_env, peer, now_ns, deadline_ns, true) {
+            .Ok((port, _)) => return .Ok(("127.0.0.1", port, true)),
+            .Err(msg) => return .Err(ControlExecError { code: "daemon_unavailable", dispatched: false, message: msg }),
+        }
+    }
+    if !adb_endpoint.is_empty() {
+        match hydraulics.host.parse_mux_adb_endpoint(adb_endpoint) {
+            .Ok(ep) => return .Ok((ep.host, ep.port, false)),
+            .Err(msg) => return .Err(ControlExecError { code: "invalid_config", dispatched: false, message: msg }),
+        }
+    }
+    .Ok((host_env.default_endpoint.host.clone(), host_env.default_endpoint.port, false))
+}
+
+/// Handles `{"op":"control",...}` inside `hydraulics-mux`, routing `clipboard` through
+/// `HYD1_RPC_CLIPBOARD` and preserving `peer`/`adb_endpoint` routing and `dispatched`.
 pub fn handle_mux_control_op(
     req: hydraulics.client.MuxV5Request,
+    backend: MuxBackend,
+    pool_s: view std.sync.Shared<std.sync.Mutex<MuxPool>>,
+    usb_cfg: MuxUsbCfg,
+    host_env: MuxHostEnv,
+    stop_flag: std.sync.Atomic<bool>,
+    stop_waker: std.sys.Waker,
+    active_cold_setups: std.sync.Atomic<u64>,
     t0_ns: u64,
-) -> MuxDispatchResult needs { std.sys.Process, std.sys.Clock } {
-    let .Control { serial, peer: _, adb_endpoint: _, request_json } = req else {
+    cancel_fd: Option<std.os.Fd>,
+) -> MuxDispatchResult needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Signals,
+    std.sys.Clock,
+    std.sys.Stdio,
+    hydraulics.media.native.IoSinkSys,
+    hydraulics.media.native.UsbSys,
+} {
+    let .Control { serial, peer, adb_endpoint, request_json } = req else {
         return MuxDispatchResult {
             reply: hydraulics.client.encode_mux_err("invalid_request", hydraulics.client.MuxResponseMeta {}, "expected control request")
             client_disconnected: false
@@ -78,7 +170,57 @@ pub fn handle_mux_control_op(
             }
         }
     }
-    match execute_control_action_adb(serial, act, CONTROL_EXEC_TIMEOUT_NS) {
+    match act {
+        .ClipboardGet => {
+            let .Ok(body_json) = hydraulics.host.build_rpc_clipboard_json("get", "") else {
+                return MuxDispatchResult {
+                    reply: hydraulics.client.encode_mux_err("invalid_config", hydraulics.client.MuxResponseMeta {}, "bad clipboard get")
+                    client_disconnected: false
+                }
+            }
+            return dispatch_mux_rpc_shared(
+                backend, pool_s, usb_cfg, host_env, stop_flag, stop_waker, active_cold_setups,
+                hydraulics.proto.HYD1_RPC_CLIPBOARD, body_json,
+                MuxTargetKey { adb_endpoint: adb_endpoint.clone(), peer: peer.clone(), serial: serial.clone(), direct_usb: false },
+                false, false, 5_000, 10_000, 300_000, "", t0_ns, cancel_fd,
+            )
+        }
+        .ClipboardSet { text } => {
+            let .Ok(body_json) = hydraulics.host.build_rpc_clipboard_json("set", text) else {
+                return MuxDispatchResult {
+                    reply: hydraulics.client.encode_mux_err("invalid_config", hydraulics.client.MuxResponseMeta {}, "bad clipboard set")
+                    client_disconnected: false
+                }
+            }
+            return dispatch_mux_rpc_shared(
+                backend, pool_s, usb_cfg, host_env, stop_flag, stop_waker, active_cold_setups,
+                hydraulics.proto.HYD1_RPC_CLIPBOARD, body_json,
+                MuxTargetKey { adb_endpoint: adb_endpoint.clone(), peer: peer.clone(), serial: serial.clone(), direct_usb: false },
+                false, false, 5_000, 10_000, 300_000, "", t0_ns, cancel_fd,
+            )
+        }
+        _ => (),
+    }
+    let dl = t0_ns.saturating_add(CONTROL_EXEC_TIMEOUT_NS)
+    let (adb_host, adb_port, leased_peer) = match resolve_mux_adb_host_port(pool_s, host_env, peer, adb_endpoint, dl) {
+        .Ok(t) => t
+        .Err(err) => {
+            let elapsed_ms = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
+            return MuxDispatchResult {
+                reply: hydraulics.client.encode_mux_err(
+                    err.code,
+                    hydraulics.client.MuxResponseMeta { dispatched: err.dispatched, elapsed_ms },
+                    err.message,
+                )
+                client_disconnected: false
+            }
+        }
+    }
+    defer if leased_peer {
+        release_peer_lease_shared(pool_s, peer, stop_waker)
+    }
+    let rem_ns = if dl > std.sys.Clock.now() { dl - std.sys.Clock.now() } else { 0 }
+    match execute_control_action_adb_targeted(adb_host, adb_port, serial, act, rem_ns) {
         .Ok(json) => {
             let elapsed_ms = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
             MuxDispatchResult {
@@ -89,10 +231,14 @@ pub fn handle_mux_control_op(
                 client_disconnected: false
             }
         }
-        .Err((code, msg)) => {
+        .Err(err) => {
             let elapsed_ms = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000
             MuxDispatchResult {
-                reply: hydraulics.client.encode_mux_err(code, hydraulics.client.MuxResponseMeta { elapsed_ms }, msg)
+                reply: hydraulics.client.encode_mux_err(
+                    err.code,
+                    hydraulics.client.MuxResponseMeta { dispatched: err.dispatched, elapsed_ms },
+                    err.message,
+                )
                 client_disconnected: false
             }
         }
@@ -121,7 +267,10 @@ priv fn control_action_to_json(act: hydraulics.core.ControlAction) -> Result<str
             w.field_str("op", "set")
             w.field_str("text", text)
         }
-        .Locale { tag } => w.field_str("tag", tag)
+        .Locale { package_name, tag } => {
+            w.field_str("package", package_name)
+            w.field_str("tag", tag)
+        }
         .StayAwake { enabled } => w.field_bool("enabled", enabled)
         .Battery { level, ac, usb, reset } => {
             if reset { w.field_bool("reset", true) }
@@ -148,55 +297,127 @@ priv fn control_action_to_json(act: hydraulics.core.ControlAction) -> Result<str
     .Ok(w.finish())
 }
 
+priv fn emit_control_err(json_output: bool, err: ControlExecError) -> u8 needs { std.sys.Stdio } {
+    let ec: u8 = if err.code == "invalid_config" { 2 } else { 1 }
+    if json_output {
+        let line = hydraulics.host.build_v5_error_json(hydraulics.host.V5ErrorJson {
+            code: err.code.clone()
+            dispatched: err.dispatched
+            message: err.message.clone()
+        })
+        let _ = write_out_line(line)
+    } else {
+        std.sys.Stdio.eprintln("[hydraulics] error: (${err.code}, dispatched=${err.dispatched}): ${err.message}")
+    }
+    ec
+}
+
 /// Implements `hydraulics control ...`.
 pub fn run_rpc_control(
     options: hydraulics.core.Options,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
 ) -> u8 needs {
+    std.tasks.Tasks,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Signals,
     std.sys.Env,
+    std.sys.Fs,
     std.sys.Process,
     std.sys.Clock,
     std.sys.Stdio,
     hydraulics.media.native.IoSinkSys,
+    hydraulics.media.native.UsbSys,
 } {
     let act = match hydraulics.core.build_control_action_from_options(options) {
         .Ok(a) => a
-        .Err(msg) => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, msg, 2),
+        .Err(msg) => return emit_control_err(options.json_output, ControlExecError { code: "invalid_config", dispatched: false, message: msg }),
     }
     let is_readonly = (act is .List) || (act is .ClipboardGet)
     if options.no_control && !is_readonly {
-        return emit_rpc_error(
-            options.json_output,
-            "control_disabled",
-            .PreDispatch,
-            "--no-control cannot be combined with mutating control '${act.name()}'",
-        )
+        return emit_control_err(options.json_output, ControlExecError {
+            code: "control_disabled"
+            dispatched: false
+            message: "--no-control cannot be combined with mutating control '${act.name()}'"
+        })
+    }
+    let is_clipboard = (act is .ClipboardGet) || (act is .ClipboardSet { .. })
+    if is_clipboard {
+        let req_json: Result<str, str> = match act {
+            .ClipboardGet => hydraulics.host.build_rpc_clipboard_json("get", "")
+            .ClipboardSet { text } => hydraulics.host.build_rpc_clipboard_json("set", text)
+            _ => .Err("unexpected clipboard action"),
+        }
+        let body = match req_json {
+            .Ok(j) => j
+            .Err(msg) => return emit_control_err(options.json_output, ControlExecError { code: "invalid_config", dispatched: false, message: msg }),
+        }
+        return match run_rpc_with_mux_or_direct(
+            options,
+            hydraulics.proto.HYD1_RPC_CLIPBOARD,
+            body,
+            hydraulics.host.DAEMON_AGENT_RPC_TIMEOUT_NS,
+            hydraulics.host.DAEMON_AGENT_COLD_RPC_TIMEOUT_NS,
+            sig_watcher_opt,
+        ) {
+            .Ok { payload, .. } => match parse_clipboard_rpc_response(payload.view_of()) {
+                .Ok(json) => if write_out_line(json) { 0 } else { 1 }
+                .Err(err) => emit_control_err(options.json_output, err),
+            }
+            .PreDispatchErr { code, message } => emit_control_err(options.json_output, ControlExecError { code, dispatched: false, message })
+            .PostDispatchErr { code, message } => emit_control_err(options.json_output, ControlExecError { code, dispatched: true, message }),
+        }
+    }
+    if options.direct_usb && !(act is .List) {
+        return emit_control_err(options.json_output, ControlExecError {
+            code: "Unsupported"
+            dispatched: false
+            message: "--direct-usb does not support adb shell/emu control '${act.name()}'"
+        })
     }
     let serial = options.serial.clone().unwrap_or("")
+    let adb_ep = if options.peer.is_empty() {
+        hydraulics.host.format_adb_endpoint(resolve_adb_endpoint())
+    } else {
+        ""
+    }
     if hydraulics.host.should_try_mux(options) {
         let req_json = match control_action_to_json(act) {
             .Ok(j) => j
-            .Err(msg) => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, msg, 2),
+            .Err(msg) => return emit_control_err(options.json_output, ControlExecError { code: "invalid_config", dispatched: false, message: msg }),
         }
         let req = hydraulics.client.MuxV5Request.Control {
             serial: serial.clone()
             peer: options.peer.clone()
-            adb_endpoint: ""
+            adb_endpoint: adb_ep
             request_json: req_json
         }
         match try_run_v5_via_mux(options, req, 12_000) {
             .Ok(json) => return if write_out_line(json) { 0 } else { 1 }
-            .Err((code, msg)) => {
-                let ec: u8 = if code == "invalid_config" { 2 } else { 1 }
-                return emit_rpc_error_exit(options.json_output, code, .PreDispatch, msg, ec)
-            }
+            .Err((code, dispatched, msg)) => return emit_control_err(options.json_output, ControlExecError { code, dispatched, message: msg })
             .NotRunning => (),
         }
     }
-    match execute_control_action_adb(serial, act, CONTROL_EXEC_TIMEOUT_NS) {
-        .Ok(json) => if write_out_line(json) { 0 } else { 1 }
-        .Err((code, msg)) => {
-            let ec: u8 = if code == "invalid_config" { 2 } else { 1 }
-            emit_rpc_error_exit(options.json_output, code, .PreDispatch, msg, ec)
+    let tunnel_opt: Option<hydraulics.adb.SshPeerTunnel> = if !options.peer.is_empty() && !(act is .List) {
+        let cancelled_by: Option<std.sys.Signal> = .None
+        match hydraulics.adb.SshPeerTunnel.open_with_signals(options.peer, sig_watcher_opt, mut cancelled_by) {
+            .Ok(t) => .Some(move t)
+            .Err(msg) => return emit_control_err(options.json_output, ControlExecError { code: "daemon_unavailable", dispatched: false, message: msg }),
         }
+    } else {
+        .None
+    }
+    defer if move tunnel_opt is .Some(t) {
+        let _ = t.close()
+    }
+    let (adb_host, adb_port) = if tunnel_opt is .Some(t) {
+        ("127.0.0.1", t.port)
+    } else {
+        let ep = resolve_adb_endpoint()
+        (ep.host, ep.port)
+    }
+    match execute_control_action_adb_targeted(adb_host, adb_port, serial, act, CONTROL_EXEC_TIMEOUT_NS) {
+        .Ok(json) => if write_out_line(json) { 0 } else { 1 }
+        .Err(err) => emit_control_err(options.json_output, err),
     }
 }

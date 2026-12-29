@@ -1,6 +1,6 @@
 namespace hydraulics
 
-test "finalize_ui_tree_reply attaches tag and frame_ts_ns and returns compact unchanged reply" {
+test "finalize_ui_tree_reply attaches tag/frame_ts_ns, preserves snapshot_id, and never marks incomplete tree unchanged" {
     let raw = "{\"display_id\":0,\"width\":1080,\"height\":2400,\"snapshot_id\":\"snap-1\",\"frame_ts_ns\":555,\"truncated\":false,\"elements\":[{\"text\":\"Hello\",\"bounds\":[0,0,100,50]}]}"
     let expected_tag = hydraulics.core.compute_ui_tree_tag(raw)
     let .Ok(full_out) = finalize_ui_tree_reply(raw, true, "", 999) else {
@@ -15,28 +15,63 @@ test "finalize_ui_tree_reply attaches tag and frame_ts_ns and returns compact un
         assert false
         return
     }
-    assert unch == "{\"ok\":true,\"unchanged\":true,\"tag\":\"$expected_tag\",\"frame_ts_ns\":555}"
+    assert unch == "{\"ok\":true,\"unchanged\":true,\"tag\":\"$expected_tag\",\"frame_ts_ns\":555,\"snapshot_id\":\"snap-1\"}"
     assert !unch.contains("Hello")
 
-    let .Ok(changed) = finalize_ui_tree_reply(raw, false, "0000000000000000", 999) else {
+    // Repeatedly truncated tree must NEVER return unchanged:true even when previous_tag matches.
+    let trunc = "{\"display_id\":0,\"width\":1080,\"height\":2400,\"snapshot_id\":\"snap-2\",\"truncated\":true,\"elements\":[{\"text\":\"Hello\",\"bounds\":[0,0,100,50]}]}"
+    let trunc_tag = hydraulics.core.compute_ui_tree_tag(trunc)
+    let .Ok(trunc_out) = finalize_ui_tree_reply(trunc, false, trunc_tag, 777) else {
         assert false
         return
     }
-    assert changed.contains("\"tag\":\"$expected_tag\"")
-    assert changed.contains("Hello")
+    assert !trunc_out.contains("\"unchanged\":true")
+    assert trunc_out.contains("\"truncated\":true")
 }
 
-test "verify_if_tag_snapshot rejects invalid tag, incomplete dumps, and mismatches" {
-    let complete = "{\"display_id\":0,\"width\":1080,\"height\":2400,\"truncated\":false,\"elements\":[{\"text\":\"Pay\",\"bounds\":[0,0,100,50]}]}"
-    let tag = hydraulics.core.compute_ui_tree_tag(complete)
-    assert verify_if_tag_snapshot(tag, complete) is .Ok(())
-    assert verify_if_tag_snapshot("bad", complete) is .Err(("invalid_config", _, _))
-    assert verify_if_tag_snapshot(tag, "") is .Err(("IncompleteSnapshot", _, _))
-    let trunc = "{\"display_id\":0,\"width\":1080,\"height\":2400,\"truncated\":true,\"elements\":[{\"text\":\"Pay\",\"bounds\":[0,0,100,50]}]}"
-    assert verify_if_tag_snapshot(tag, trunc) is .Err(("IncompleteSnapshot", _, _))
-    let other = "{\"display_id\":0,\"width\":1080,\"height\":2400,\"truncated\":false,\"elements\":[{\"text\":\"Cancel\",\"bounds\":[0,0,100,50]}]}"
-    let other_tag = hydraulics.core.compute_ui_tree_tag(other)
-    assert verify_if_tag_snapshot(tag, other) is .Err(("SnapshotChanged", actual, _)) && actual == other_tag
+test "classify_mux_if_tag_outcome reuses clean semantic mismatch and closes dirty transport failure" {
+    let meta = hydraulics.client.MuxResponseMeta { warm: true, mux_hit: true, elapsed_ms: 1 }
+    let clean_mismatch = hydraulics.host.Hyd1RpcCallOutcome.Ok {
+        status: 0
+        body: std.bytes.of_str("{\"display_id\":0,\"width\":1080,\"height\":2400,\"truncated\":false,\"elements\":[{\"text\":\"Cancel\",\"bounds\":[0,0,100,50]}]}")
+    }
+    assert classify_mux_if_tag_outcome("0000000000000000", move clean_mismatch, meta) is .RejectReuse(_)
+
+    let clean_rpc_err = hydraulics.host.Hyd1RpcCallOutcome.Ok {
+        status: 7
+        body: std.bytes.of_str("UiAutomation disconnected")
+    }
+    assert classify_mux_if_tag_outcome("0000000000000000", move clean_rpc_err, meta) is .RejectReuse(_)
+
+    let bad_wire = hydraulics.host.Hyd1RpcCallOutcome.Ok {
+        status: 0
+        body: std.bytes.of_str("{not valid json")
+    }
+    assert classify_mux_if_tag_outcome("0000000000000000", move bad_wire, meta) is .RejectClose(_)
+
+    let timeout_err = hydraulics.host.Hyd1RpcCallOutcome.PostDispatchErr {
+        code: "timeout"
+        message: "timed out"
+    }
+    assert classify_mux_if_tag_outcome("0000000000000000", move timeout_err, meta) is .RejectClose(_)
+
+    let disc = hydraulics.host.Hyd1RpcCallOutcome.ClientDisconnected
+    assert classify_mux_if_tag_outcome("0000000000000000", move disc, meta) is .RejectClose(_)
+}
+
+test "inject_v5_cli_meta forwards owner, if_tag, and previous_tag into mux RPC body" {
+    let opts = hydraulics.core.Options.default()
+    opts.v5.owner = "agent-a"
+    opts.v5.if_tag = "0123456789abcdef"
+    opts.v5.previous_tag = "fedcba9876543210"
+    let .Ok(out) = inject_v5_cli_meta(opts, "{\"display_id\":7,\"package\":\"com.android.settings\"}") else {
+        assert false
+        return
+    }
+    assert out.contains("\"owner\":\"agent-a\"")
+    assert out.contains("\"if_tag\":\"0123456789abcdef\"")
+    assert out.contains("\"previous_tag\":\"fedcba9876543210\"")
+    assert out.contains("\"display_id\":7")
 }
 
 test "strip_mux_v5_body_meta extracts previous_tag, if_tag, and owner cleanly" {
@@ -53,31 +88,32 @@ test "strip_mux_v5_body_meta extracts previous_tag, if_tag, and owner cleanly" {
 }
 
 @tag("uncached")
-test "execute_control_action_adb serves catalog and rejects emulator-only controls on physical devices" {
+test "execute_control_action_adb_targeted serves catalog and rejects emulator-only controls on physical devices" {
     provide { std.sys.Host } {
-        let .Ok(phys_cat) = execute_control_action_adb("R58M123456A", .List, 1_000_000_000) else {
+        let .Ok(phys_cat) = execute_control_action_adb_targeted("", 0, "R58M123456A", .List, 1_000_000_000) else {
             assert false
             return
         }
         assert phys_cat.contains("\"is_emulator\":false")
-        let .Ok(emu_cat) = execute_control_action_adb("emulator-5554", .List, 1_000_000_000) else {
+        let .Ok(emu_cat) = execute_control_action_adb_targeted("", 0, "emulator-5554", .List, 1_000_000_000) else {
             assert false
             return
         }
         assert emu_cat.contains("\"is_emulator\":true")
-        let res = execute_control_action_adb("R58M123456A", .Gps { latitude: 53.3, longitude: -6.2, altitude: .None }, 1_000_000_000)
-        assert res is .Err(("Unsupported", _))
+        let res = execute_control_action_adb_targeted("", 0, "R58M123456A", .Gps { latitude: 53.3, longitude: -6.2, altitude: .None }, 1_000_000_000)
+        assert res is .Err(ControlExecError { code: "Unsupported", dispatched: false, .. })
     }
 }
 
 @tag("uncached")
-test "write_trace_atomic rejects empty traces and atomically persists valid bytes with sha256" {
+test "write_trace_atomic rejects empty and garbage traces and atomically persists valid protobuf" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("hyd-v5-trace-")?
         defer { let _ = try dir.close() }
         let dest = std.path.join(dir.path(), "ui.perfetto-trace")
         assert write_trace_atomic(dest, b"", 1, 1) is .Err(_)
-        let payload = b"perfetto-test-bytes"
+        assert write_trace_atomic(dest, b"not-a-protobuf-trace", 1, 1) is .Err(_)
+        let payload: Vec<u8> = [0x0a, 0x05, 0x68, 0x65, 0x6c, 0x6c, 0x6f]
         let .Ok((bytes_len, sha)) = write_trace_atomic(dest, payload, 1, 2) else {
             assert false
             return
@@ -90,10 +126,12 @@ test "write_trace_atomic rejects empty traces and atomically persists valid byte
 }
 
 @tag("uncached")
-test "check_mux_vdisplay_access enforces lease ownership inside MuxPool" {
+test "check_mux_vdisplay_access enforces owner across all 5 display-routed ops and isolates targets" {
     provide { std.sys.Host } {
         let pool = MuxPool.new(60_000, 60_000, "")
-        let .Ok(lease) = pool.vdisplays.create_lease("emulator-5554", "agent-a", 720, 1280, 320, 60_000, 1_000) else {
+        let local_t = hydraulics.core.VDisplayTarget { peer: "", adb_endpoint: "127.0.0.1:5037", serial: "emulator-5554" }
+        let mac_t = hydraulics.core.VDisplayTarget { peer: "mac", adb_endpoint: "127.0.0.1:41234", serial: "emulator-5554" }
+        let .Ok(lease) = pool.vdisplays.create_lease_for_target(local_t, "agent-a", 720, 1280, 320, 60_000, 1_000) else {
             pool.close_all()
             assert false
             return
@@ -106,12 +144,27 @@ test "check_mux_vdisplay_access enforces lease ownership inside MuxPool" {
                 .Err(still_shared) => std.sync.Shared.release_mutex_with(move still_shared, { move p => p.close_all() })
             }
         }
-        assert check_mux_vdisplay_access(pool_s, hydraulics.proto.HYD1_RPC_LAUNCH_APP, "emulator-5554", 0, "agent-b", 2_000, 0) is .None
-        assert check_mux_vdisplay_access(pool_s, hydraulics.proto.HYD1_RPC_LAUNCH_APP, "emulator-5554", 5, "agent-a", 2_000, 0) is .None
-        let .Some(denied) = check_mux_vdisplay_access(pool_s, hydraulics.proto.HYD1_RPC_LAUNCH_APP, "emulator-5554", 5, "agent-b", 2_000, 0) else {
-            assert false
-            return
+        let ops = [
+            hydraulics.proto.HYD1_RPC_LAUNCH_APP,
+            hydraulics.proto.HYD1_RPC_INPUT,
+            hydraulics.proto.HYD1_RPC_UI_TREE,
+            hydraulics.proto.HYD1_RPC_SEMANTIC_ACTION,
+            hydraulics.proto.HYD1_RPC_SNAPSHOT,
+        ]
+        for op in ops {
+            assert check_mux_vdisplay_access(pool_s, op, local_t, 0, "agent-b", 2_000, 0) is .None
+            assert check_mux_vdisplay_access(pool_s, op, local_t, 5, "agent-a", 2_000, 0) is .None
+            assert check_mux_vdisplay_access(pool_s, op, mac_t, 5, "agent-b", 2_000, 0) is .None
+            let .Some(denied_wrong) = check_mux_vdisplay_access(pool_s, op, local_t, 5, "agent-b", 2_000, 0) else {
+                assert false
+                return
+            }
+            assert denied_wrong.reply.contains("DisplayOwnerMismatch")
+            let .Some(denied_empty) = check_mux_vdisplay_access(pool_s, op, local_t, 5, "", 2_000, 0) else {
+                assert false
+                return
+            }
+            assert denied_empty.reply.contains("DisplayOwnerMismatch")
         }
-        assert denied.reply.contains("DisplayOwnerMismatch")
     }
 }

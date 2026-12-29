@@ -4317,14 +4317,13 @@ pub fn run_rpc_act(
     if options.no_control {
         return emit_rpc_error(options.json_output, "control_disabled", .PreDispatch, "--no-control cannot be combined with mutating RPC 'act'")
     }
-    if check_if_tag_before_mutation(options, sig_watcher_opt) is .Some(rc) { return rc }
     let req = match hydraulics.host.build_rpc_semantic_action_json(options) {
         .Ok(s) => s
         .Err(msg) => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, msg, 2),
     }
     let warm_ns = hydraulics.host.compute_act_timeout_ns(options.rpc_act_kind, options.rpc_act_max_scrolls, false)
     let cold_ns = hydraulics.host.compute_act_timeout_ns(options.rpc_act_kind, options.rpc_act_max_scrolls, true)
-    let (resp_bytes, warm_hit, elapsed_ms) = match run_rpc_with_mux_or_direct(
+    let (resp_bytes, warm_hit, elapsed_ms) = match run_guarded_rpc_with_mux_or_direct(
         options,
         hydraulics.proto.HYD1_RPC_SEMANTIC_ACTION,
         req,
@@ -4405,7 +4404,6 @@ pub fn run_rpc_batch(
     if options.no_control {
         return emit_rpc_error(options.json_output, "control_disabled", .PreDispatch, "--no-control cannot be combined with mutating RPC 'batch'")
     }
-    if check_if_tag_before_mutation(options, sig_watcher_opt) is .Some(rc) { return rc }
     let raw_steps = if !options.rpc_batch_file.is_empty() {
         std.sys.Fs.read_text(options.rpc_batch_file) catch {
             std.sys.IoError { kind, path: ep } => return emit_rpc_error(
@@ -4440,7 +4438,7 @@ pub fn run_rpc_batch(
     }
     let warm_ns = hydraulics.host.compute_bounded_rpc_timeout_ns(options.rpc_batch_timeout_ms, false)
     let cold_ns = hydraulics.host.compute_bounded_rpc_timeout_ns(options.rpc_batch_timeout_ms, true)
-    let (resp_bytes, warm_hit, elapsed_ms) = match run_rpc_with_mux_or_direct(
+    let (resp_bytes, warm_hit, elapsed_ms) = match run_guarded_rpc_with_mux_or_direct(
         options,
         hydraulics.proto.HYD1_RPC_BATCH,
         req,
@@ -4479,14 +4477,13 @@ pub fn run_rpc_input(
     if options.no_control {
         return emit_rpc_error(options.json_output, "control_disabled", .PreDispatch, "--no-control cannot be combined with mutating RPC 'input'")
     }
-    if check_if_tag_before_mutation(options, sig_watcher_opt) is .Some(rc) { return rc }
     let req = match hydraulics.host.build_rpc_input_json(options) {
         .Ok(s) => s
         .Err(msg) => return emit_rpc_error_exit(options.json_output, "invalid_config", .PreDispatch, msg, 2),
     }
     let warm_timeout_ns = hydraulics.host.compute_input_rpc_timeout_ns(options.rpc_input_kind, options.rpc_duration_ms, false)
     let cold_timeout_ns = hydraulics.host.compute_input_rpc_timeout_ns(options.rpc_input_kind, options.rpc_duration_ms, true)
-    let (_resp_bytes, warm_hit, elapsed_ms) = match run_rpc_with_mux_or_direct(
+    let (_resp_bytes, warm_hit, elapsed_ms) = match run_guarded_rpc_with_mux_or_direct(
         options,
         hydraulics.proto.HYD1_RPC_INPUT,
         req,

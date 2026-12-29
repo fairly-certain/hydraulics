@@ -561,9 +561,9 @@ pub fn main() -> u8 {
                             "open" => run_rpc_open_url(options, sig_watcher_opt)
                             "launch" => run_rpc_launch_app(options, sig_watcher_opt)
                             "device-info" => run_rpc_device_info(options, sig_watcher_opt)
-                            "control" => run_rpc_control(options)
+                            "control" => run_rpc_control(options, sig_watcher_opt)
                             "display" => run_rpc_display(options)
-                            "trace" => run_rpc_trace(options)
+                            "trace" => run_rpc_trace(options, sig_watcher_opt)
                             _ => {
                                 emit_rpc_error_exit(
                                     options.json_output,

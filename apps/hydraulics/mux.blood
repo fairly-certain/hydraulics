@@ -2552,7 +2552,7 @@ priv fn dispatch_mux_rpc_shared(
     }
 
     let req_disp_id = hydraulics.host.extract_json_u32_field(clean_body_json, "display_id").unwrap_or(0)
-    if check_mux_vdisplay_access(pool_s, opcode, eff_serial, req_disp_id, v5_meta.owner, std.sys.Clock.now() / 1_000_000, t0_ns) is .Some(denied) { return denied }
+    if check_mux_vdisplay_access(pool_s, opcode, hydraulics.core.VDisplayTarget { peer: peer.clone(), adb_endpoint: eff_adb_endpoint.clone(), serial: eff_serial.clone() }, req_disp_id, v5_meta.owner, std.sys.Clock.now() / 1_000_000, t0_ns) is .Some(denied) { return denied }
     if opcode == hydraulics.proto.HYD1_RPC_SNAPSHOT {
         let min_input_ms = std.sync.Shared.with_mutex(pool_s, { mut pool =>
             get_device_last_input_ms(pool, eff_adb_endpoint, peer, eff_serial, direct_usb)
@@ -2811,9 +2811,10 @@ priv fn dispatch_mux_rpc_shared(
                 record_device_last_input_ms(mut pool, eff_adb_endpoint, peer, entry.serial, direct_usb, mut_ms)
             })
         }
-        if check_mux_if_tag_on_conn(entry.fd, opcode, clean_body_json, v5_meta.if_tag, eff_rpc_dl, cancel_fd, hydraulics.client.MuxResponseMeta { warm: warm_conn, mux_hit }, t0_ns, mut worker_req_buf, mut worker_rx_buf, mut worker_payload_buf) is .Some(tag_err) {
-            std.sync.Shared.with_mutex(pool_s, { mut pool => put_device_conn(mut pool, move entry) })
-            return tag_err
+        match check_mux_if_tag_on_conn(entry.fd, opcode, clean_body_json, v5_meta.if_tag, eff_rpc_dl, cancel_fd, hydraulics.client.MuxResponseMeta { warm: warm_conn, mux_hit }, t0_ns, mut worker_req_buf, mut worker_rx_buf, mut worker_payload_buf) {
+            .Proceed => (),
+            .RejectReuse(tag_err) => { std.sync.Shared.with_mutex(pool_s, { mut pool => put_device_conn(mut pool, move entry) }); return tag_err }
+            .RejectClose(tag_err) => { close_device_entry_quiet(move entry); return tag_err }
         }
         let outcome = hyd1_rpc_call_bytes_outcome_cancellable_into(
             entry.fd,
@@ -3436,9 +3437,13 @@ pub fn try_run_rpc_via_mux_with_deadline(
     } else {
         ""
     }
+    let fwd_json = match inject_v5_cli_meta(options, req_json) {
+        .Ok(j) => j
+        .Err(msg) => return .RpcErr { code: "invalid_config", dispatched: false, message: msg },
+    }
     let req_line = hydraulics.client.encode_mux_request(.Rpc {
         opcode
-        body_json: req_json.clone()
+        body_json: fwd_json
         serial
         peer: options.peer.clone()
         adb_endpoint
@@ -3508,9 +3513,13 @@ pub fn try_run_rpc_via_mux(
     } else {
         ""
     }
+    let fwd_json = match inject_v5_cli_meta(options, req_json) {
+        .Ok(j) => j
+        .Err(msg) => return .RpcErr { code: "invalid_config", dispatched: false, message: msg },
+    }
     let req_line = hydraulics.client.encode_mux_request(.Rpc {
         opcode
-        body_json: req_json.clone()
+        body_json: fwd_json
         serial
         peer: options.peer.clone()
         adb_endpoint
@@ -7302,7 +7311,7 @@ pub fn run_mux_serve_with_backend_and_env(
         std.sync.Channel.close_drain(move hub_ch, { move cmd => close_hub_cmd_quiet(move cmd, mut leftover_leases) })
     }
 
-    spawn_mux_usb_runners_and_serve(
+    let serve_rc = spawn_mux_usb_runners_and_serve(
         MUX_MAX_DIRECT_USB_BRIDGES,
         usb_cfg,
         listener,
@@ -7328,6 +7337,8 @@ pub fn run_mux_serve_with_backend_and_env(
         sock_path,
         start_ns,
     )
+    sweep_vdisplays_on_shutdown(pool_shared, backend, usb_cfg, host_env, stop_flag, wake_waker, active_cold_setups)
+    serve_rc
 }
 
 /// Core concurrent event loop for `hydraulics-mux`, snapshotting host environment once at startup.
