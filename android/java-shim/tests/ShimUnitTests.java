@@ -3968,6 +3968,60 @@ public final class ShimUnitTests {
         expectThrows(() -> ShimLogic.parseDisplayRpcReq(
                 "{\"action\":\"list\",\"action\":\"create\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8)),
                 "duplicate display RPC key rejected");
+        expectThrows(() -> ShimLogic.parseDisplayRpcReq(
+                "{\"action\":\"create\",\"name\":\"a\",\"ttl_ms\":0}".getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                "display ttl_ms 0 rejected");
+        expectThrows(() -> ShimLogic.parseDisplayRpcReq(
+                "{\"action\":\"create\",\"name\":\"a\",\"ttl_ms\":3600001}".getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                "display ttl_ms above max rejected");
+        expectThrows(() -> ShimLogic.parseDisplayRpcReq(
+                "{\"action\":\"list\",\"width\":720}".getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                "stray width on display list rejected");
+        expectThrows(() -> ShimLogic.parseDisplayRpcReq(
+                "{\"action\":\"destroy\",\"display_id\":7,\"name\":\"x\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                "stray name on display destroy rejected");
+
+        ShimLogic.DisplayRpcReq ttlReq = ShimLogic.parseDisplayRpcReq(
+                "{\"action\":\"create\",\"name\":\"agent-2\",\"ttl_ms\":60000}"
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        assertEquals(60000, (int) ttlReq.ttlMs, "display create ttl_ms parsed");
+
+        // HYD1_RPC_CLIPBOARD = 23 and exact whitespace preservation.
+        assertEquals(23, ShimLogic.HYD1_RPC_CLIPBOARD, "HYD1_RPC_CLIPBOARD opcode must be 23");
+        ShimLogic.ClipboardRpcReq clipGet = ShimLogic.parseClipboardRpcReq(
+                "{\"op\":\"get\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        assertEquals("get", clipGet.op, "clipboard get op");
+        ShimLogic.ClipboardRpcReq clipSet = ShimLogic.parseClipboardRpcReq(
+                "{\"op\":\"set\",\"text\":\"  lead\\nmid\\ttrail  \"}"
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        assertEquals("  lead\nmid\ttrail  ", clipSet.text, "clipboard set preserves exact whitespace");
+        expectThrows(() -> ShimLogic.parseClipboardRpcReq(
+                "{\"op\":\"get\",\"text\":\"x\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                "clipboard get rejects text");
+        expectThrows(() -> ShimLogic.parseClipboardRpcReq(
+                "{\"op\":\"set\",\"text\":\"a\\u0000b\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                "clipboard set rejects NUL");
+        expectThrows(() -> ShimLogic.parseClipboardRpcReq(
+                "{\"op\":\"set\",\"text\":\"x\",\"extra\":1}".getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                "clipboard set rejects extra field");
+
+        // UiTreeReq peek flag must NOT clobber SnapshotCache.
+        ShimLogic.UiTreeReq defaultUi = ShimLogic.parseUiTreeReq(
+                "{}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        assertFalse(defaultUi.peek, "ui peek defaults false");
+        ShimLogic.UiTreeReq peekUi = ShimLogic.parseUiTreeReq(
+                "{\"compact\":true,\"peek\":true}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        assertTrue(peekUi.peek, "ui peek true parsed");
+
+        ShimLogic.SnapshotCache cache = new ShimLogic.SnapshotCache(4, "g00000001-");
+        String s1 = cache.record(0, java.util.Collections.emptyMap());
+        String peeked = cache.recordOrPeek(0, java.util.Collections.emptyMap(), true);
+        assertEquals(s1, peeked, "peek returns existing latest snapshot_id");
+        assertEquals(s1, cache.latestSnapshotId(0), "peek does not advance SnapshotCache");
+        assertTrue(cache.isLatest(0, s1), "s1 remains valid after peek read");
+        String s2 = cache.recordOrPeek(0, java.util.Collections.emptyMap(), false);
+        assertFalse(s1.equals(s2), "non-peek record advances SnapshotCache");
+        assertFalse(cache.isLatest(0, s1), "s1 invalidated only by non-peek record");
     }
 
     private static void expectThrows(Runnable r, String msg) {

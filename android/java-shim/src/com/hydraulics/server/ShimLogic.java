@@ -117,13 +117,17 @@ public final class ShimLogic {
     public static final int HYD1_RPC_APP_STATE = 20;
     public static final int HYD1_RPC_STREAM_EVENTS = 21;
     public static final int HYD1_RPC_DISPLAY = 22;
+    public static final int HYD1_RPC_CLIPBOARD = 23;
 
-    // VirtualDisplay RPC bounds (must match pkg/core/vdisplay.blood).
+    // VirtualDisplay & clipboard RPC bounds (must match pkg/core/vdisplay.blood & control.blood).
     public static final int MAX_MANAGED_VDISPLAYS = 4;
+    public static final long DEFAULT_VDISPLAY_TTL_MS = 300_000L;
+    public static final long MAX_VDISPLAY_TTL_MS = 3_600_000L;
     public static final int MIN_VDISPLAY_DIM = 320;
     public static final int MAX_VDISPLAY_DIM = 2560;
     public static final int MIN_VDISPLAY_DPI = 120;
     public static final int MAX_VDISPLAY_DPI = 640;
+    public static final int MAX_CLIPBOARD_UTF8_BYTES = 16_384;
 
     // Snapshot RPC response header constants
     public static final int HYD1_SNAP_HEADER_LEN = 12;
@@ -1706,13 +1710,19 @@ public final class ShimLogic {
         public final int maxNodes;
         public final boolean includeInvisible;
         public final boolean compact;
+        public final boolean peek;
 
         UiTreeReq(int displayId, int maxDepth, int maxNodes, boolean includeInvisible, boolean compact) {
+            this(displayId, maxDepth, maxNodes, includeInvisible, compact, false);
+        }
+
+        UiTreeReq(int displayId, int maxDepth, int maxNodes, boolean includeInvisible, boolean compact, boolean peek) {
             this.displayId = displayId;
             this.maxDepth = maxDepth;
             this.maxNodes = maxNodes;
             this.includeInvisible = includeInvisible;
             this.compact = compact;
+            this.peek = peek;
         }
     }
 
@@ -1723,15 +1733,54 @@ public final class ShimLogic {
         public final int height;
         public final int dpi;
         public final int displayId;
+        public final long ttlMs;
 
-        DisplayRpcReq(String action, String name, int width, int height, int dpi, int displayId) {
+        DisplayRpcReq(String action, String name, int width, int height, int dpi, int displayId, long ttlMs) {
             this.action = action;
             this.name = name;
             this.width = width;
             this.height = height;
             this.dpi = dpi;
             this.displayId = displayId;
+            this.ttlMs = ttlMs;
         }
+    }
+
+    public static final class ClipboardRpcReq {
+        public final String op;
+        public final String text;
+
+        ClipboardRpcReq(String op, String text) {
+            this.op = op;
+            this.text = text;
+        }
+    }
+
+    public static ClipboardRpcReq parseClipboardRpcReq(byte[] body) {
+        Map<String, Object> obj = parseJsonObject(body, false);
+        String op = getRequiredString(obj, "op");
+        if ("get".equals(op)) {
+            if (obj.size() != 1) {
+                throw new IllegalArgumentException("clipboard get accepts only 'op'");
+            }
+            return new ClipboardRpcReq("get", "");
+        }
+        if ("set".equals(op)) {
+            for (String key : obj.keySet()) {
+                if (!"op".equals(key) && !"text".equals(key)) {
+                    throw new IllegalArgumentException("unknown clipboard field: " + key);
+                }
+            }
+            String text = getRequiredString(obj, "text");
+            if (text.indexOf('\0') >= 0) {
+                throw new IllegalArgumentException("clipboard text must not contain NUL");
+            }
+            if (text.getBytes(StandardCharsets.UTF_8).length > MAX_CLIPBOARD_UTF8_BYTES) {
+                throw new IllegalArgumentException("clipboard text exceeds " + MAX_CLIPBOARD_UTF8_BYTES + " bytes");
+            }
+            return new ClipboardRpcReq("set", text);
+        }
+        throw new IllegalArgumentException("unsupported clipboard op: " + op);
     }
 
     public static boolean isSafeVirtualDisplayName(String name) {
@@ -1763,6 +1812,7 @@ public final class ShimLogic {
                 case "height":
                 case "dpi":
                 case "display_id":
+                case "ttl_ms":
                     break;
                 default:
                     throw new IllegalArgumentException("unknown display RPC field: " + key);
@@ -1771,8 +1821,14 @@ public final class ShimLogic {
         String action = getRequiredString(obj, "action");
         switch (action) {
             case "list":
-                return new DisplayRpcReq("list", "", 0, 0, 0, 0);
+                if (obj.size() != 1) {
+                    throw new IllegalArgumentException("display list accepts only 'action'");
+                }
+                return new DisplayRpcReq("list", "", 0, 0, 0, 0, 0L);
             case "create": {
+                if (obj.containsKey("display_id")) {
+                    throw new IllegalArgumentException("display create does not accept 'display_id'");
+                }
                 String name = getOptionalString(obj, "name", "hyd-vd");
                 if (!isSafeVirtualDisplayName(name)) {
                     throw new IllegalArgumentException("invalid virtual display name");
@@ -1780,6 +1836,17 @@ public final class ShimLogic {
                 int width = getOptionalInt(obj, "width", 1080);
                 int height = getOptionalInt(obj, "height", 1920);
                 int dpi = getOptionalInt(obj, "dpi", 420);
+                long ttlMs = DEFAULT_VDISPLAY_TTL_MS;
+                if (obj.containsKey("ttl_ms")) {
+                    Object rawTtl = obj.get("ttl_ms");
+                    if (!(rawTtl instanceof Long)) {
+                        throw new IllegalArgumentException("ttl_ms must be an integer");
+                    }
+                    ttlMs = ((Long) rawTtl).longValue();
+                    if (ttlMs <= 0L || ttlMs > MAX_VDISPLAY_TTL_MS) {
+                        throw new IllegalArgumentException("ttl_ms out of range 1.." + MAX_VDISPLAY_TTL_MS);
+                    }
+                }
                 if (width < MIN_VDISPLAY_DIM || width > MAX_VDISPLAY_DIM) {
                     throw new IllegalArgumentException("width out of range " + MIN_VDISPLAY_DIM + ".." + MAX_VDISPLAY_DIM);
                 }
@@ -1789,14 +1856,19 @@ public final class ShimLogic {
                 if (dpi < MIN_VDISPLAY_DPI || dpi > MAX_VDISPLAY_DPI) {
                     throw new IllegalArgumentException("dpi out of range " + MIN_VDISPLAY_DPI + ".." + MAX_VDISPLAY_DPI);
                 }
-                return new DisplayRpcReq("create", name, width, height, dpi, 0);
+                return new DisplayRpcReq("create", name, width, height, dpi, 0, ttlMs);
             }
             case "destroy": {
+                for (String key : obj.keySet()) {
+                    if (!"action".equals(key) && !"display_id".equals(key)) {
+                        throw new IllegalArgumentException("display destroy does not accept '" + key + "'");
+                    }
+                }
                 int displayId = getOptionalInt(obj, "display_id", 0);
                 if (displayId <= 0) {
                     throw new IllegalArgumentException("display_id must be > 0");
                 }
-                return new DisplayRpcReq("destroy", "", 0, 0, 0, displayId);
+                return new DisplayRpcReq("destroy", "", 0, 0, 0, displayId, 0L);
             }
             default:
                 throw new IllegalArgumentException("unknown display action: " + action);
@@ -2117,7 +2189,8 @@ public final class ShimLogic {
         }
         boolean includeInvisible = getOptionalBool(obj, "include_invisible", false);
         boolean compact = getOptionalBool(obj, "compact", false);
-        return new UiTreeReq(displayId, maxDepth, maxNodes, includeInvisible, compact);
+        boolean peek = getOptionalBool(obj, "peek", false);
+        return new UiTreeReq(displayId, maxDepth, maxNodes, includeInvisible, compact, peek);
     }
 
     public static OpenUrlReq parseOpenUrlReq(byte[] body) {
@@ -2656,6 +2729,14 @@ public final class ShimLogic {
 
         public synchronized String latestSnapshotId(int displayId) {
             return latestByDisplay.get(Integer.valueOf(displayId));
+        }
+
+        public synchronized String recordOrPeek(int displayId, Map<String, CachedRefTarget> refs, boolean peek) {
+            if (peek) {
+                String existing = latestByDisplay.get(Integer.valueOf(displayId));
+                return existing != null ? existing : "";
+            }
+            return record(displayId, refs);
         }
 
         public synchronized boolean isLatest(int displayId, String snapshotId) {

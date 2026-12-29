@@ -132,6 +132,7 @@ pub const HYD1_RPC_LOGCAT: u16 = 19
 pub const HYD1_RPC_APP_STATE: u16 = 20
 pub const HYD1_RPC_STREAM_EVENTS: u16 = 21
 pub const HYD1_RPC_DISPLAY: u16 = 22
+pub const HYD1_RPC_CLIPBOARD: u16 = 23
 // TLV tags (u16 tag BE + u16 len BE + value)
 
 pub const HYD1_TLV_VIDEO: u16 = 0x0001
