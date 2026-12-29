@@ -126,3 +126,14 @@ test "build_rpc_display builders validate bounds" {
     assert build_rpc_display_list_json() == "{\"action\":\"list\"}"
     assert build_rpc_ui_tree_peek_json(0, 48, 2000).contains("\"peek\":true")
 }
+
+test "extract_batch_display_ids and batch_has_mismatched_display_id inspect top-level and step displays" {
+    let mixed = "{\"display_id\":0,\"steps\":[{\"kind\":\"tap\",\"x\":10,\"y\":20},{\"kind\":\"tap\",\"display_id\":7,\"x\":1,\"y\":2},{\"kind\":\"swipe\",\"display_id\":7}]}"
+    let ids = extract_batch_display_ids(mixed)
+    assert ids == [0, 7]
+    assert batch_has_mismatched_display_id(mixed, 0) == .Some(7)
+    assert batch_has_mismatched_display_id(mixed, 7) == .None
+    let uniform = "{\"display_id\":5,\"steps\":[{\"kind\":\"tap\",\"display_id\":5}]}"
+    assert extract_batch_display_ids(uniform) == [5]
+    assert batch_has_mismatched_display_id(uniform, 5) == .None
+}

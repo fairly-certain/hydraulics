@@ -531,6 +531,111 @@ pub fn strip_json_string_field(raw: str, target_key: str) -> Result<(str, Option
     .Ok((out.into_str_lossy(), found))
 }
 
+/// Extracts top-level `display_id` plus any per-step `display_id` overrides from a batch JSON body.
+pub fn extract_batch_display_ids(raw: str) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ids
+    }
+    let c = std.json.Cursor.new(trimmed)
+    let kind = c.kind() catch { std.json.Bad { .. } => return ids }
+    if !(kind is .Object) {
+        return ids
+    }
+    loop {
+        let field_opt = c.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = field_opt else { break }
+        let key = f.key_str() catch { std.json.Bad { .. } => break }
+        if key == "display_id" {
+            let v = f.value.as_u64() catch { std.json.Bad { .. } => continue }
+            if v <= std.u32.MAX.to_u64() && !ids.contains(v.to_u32()) {
+                ids.push(v.to_u32())
+            }
+        } else if key == "steps" {
+            let sk = f.value.kind() catch { std.json.Bad { .. } => continue }
+            if !(sk is .Array) {
+                f.value.skip_value() catch { std.json.Bad { .. } => break }
+                continue
+            }
+            loop {
+                let elem_opt = f.value.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(elem) = elem_opt else { break }
+                let ek = elem.kind() catch { std.json.Bad { .. } => continue }
+                if !(ek is .Object) {
+                    elem.skip_value() catch { std.json.Bad { .. } => break }
+                    continue
+                }
+                loop {
+                    let sf_opt = elem.next_field() catch { std.json.Bad { .. } => break }
+                    let .Some(sf) = sf_opt else { break }
+                    let skey = sf.key_str() catch { std.json.Bad { .. } => break }
+                    if skey == "display_id" {
+                        let sv = sf.value.as_u64() catch { std.json.Bad { .. } => continue }
+                        if sv <= std.u32.MAX.to_u64() && !ids.contains(sv.to_u32()) {
+                            ids.push(sv.to_u32())
+                        }
+                    } else {
+                        sf.value.skip_value() catch { std.json.Bad { .. } => break }
+                    }
+                }
+            }
+        } else {
+            f.value.skip_value() catch { std.json.Bad { .. } => break }
+        }
+    }
+    ids
+}
+
+/// Checks whether a batch JSON payload contains any per-step `display_id` differing from `guarded_display_id`.
+pub fn batch_has_mismatched_display_id(raw: str, guarded_display_id: u32) -> Option<u32> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let c = std.json.Cursor.new(trimmed)
+    let kind = c.kind() catch { std.json.Bad { .. } => return .None }
+    if !(kind is .Object) {
+        return .None
+    }
+    loop {
+        let field_opt = c.next_field() catch { std.json.Bad { .. } => break .None }
+        let .Some(f) = field_opt else { break .None }
+        let key = f.key_str() catch { std.json.Bad { .. } => break .None }
+        if key == "steps" {
+            let sk = f.value.kind() catch { std.json.Bad { .. } => continue }
+            if !(sk is .Array) {
+                f.value.skip_value() catch { std.json.Bad { .. } => break .None }
+                continue
+            }
+            loop {
+                let elem_opt = f.value.next_elem() catch { std.json.Bad { .. } => return .None }
+                let .Some(elem) = elem_opt else { break }
+                let ek = elem.kind() catch { std.json.Bad { .. } => continue }
+                if !(ek is .Object) {
+                    elem.skip_value() catch { std.json.Bad { .. } => return .None }
+                    continue
+                }
+                loop {
+                    let sf_opt = elem.next_field() catch { std.json.Bad { .. } => return .None }
+                    let .Some(sf) = sf_opt else { break }
+                    let skey = sf.key_str() catch { std.json.Bad { .. } => return .None }
+                    if skey == "display_id" {
+                        let sv = sf.value.as_u64() catch { std.json.Bad { .. } => continue }
+                        if sv != guarded_display_id.to_u64() && sv <= std.u32.MAX.to_u64() {
+                            return .Some(sv.to_u32())
+                        }
+                    } else {
+                        sf.value.skip_value() catch { std.json.Bad { .. } => return .None }
+                    }
+                }
+            }
+        } else {
+            f.value.skip_value() catch { std.json.Bad { .. } => break .None }
+        }
+    }
+}
+
 /// Extracts an optional `u32` field (e.g. `display_id`) from a JSON object without modifying it.
 pub fn extract_json_u32_field(raw: str, target_key: str) -> Option<u32> {
     let trimmed = raw.trim()

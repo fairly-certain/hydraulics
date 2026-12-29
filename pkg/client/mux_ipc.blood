@@ -206,6 +206,7 @@ pub struct MuxStatus {
     pub idle_ttl_ms: u64
     pub connections: Vec<MuxConnInfo>
     pub peer_tunnels: Vec<MuxPeerInfo>
+    pub v5_guards: bool = false
 }
 
 priv fn has_no_ctrl_bytes(s: str) -> bool {
@@ -1148,6 +1149,7 @@ pub fn encode_mux_status(st: MuxStatus) -> str {
     w.field_str("socket", st.socket)
     w.field_u64("uptime_ms", st.uptime_ms)
     w.field_u64("idle_ttl_ms", st.idle_ttl_ms)
+    w.field_bool("v5_guards", st.v5_guards)
     w.key("connections")
     w.begin_array()
     for conn in st.connections {
@@ -1297,6 +1299,7 @@ pub fn decode_mux_status_bytes(raw: [u8]) -> Result<MuxStatus, str> {
     let has_ok = false
     let running = false
     let pid_u64: u64 = 0
+    let v5_guards = false
     let socket = ""
     let uptime_ms: u64 = 0
     let idle_ttl_ms: u64 = 0
@@ -1314,36 +1317,15 @@ pub fn decode_mux_status_bytes(raw: [u8]) -> Result<MuxStatus, str> {
         record_unique_key(mut seen, key.clone())?
         match key {
             "ok" => {
-                ok = f.value.as_bool() catch {
-                    std.json.Bad { .. } => return .Err("ok must be a boolean"),
-                }
+                ok = f.value.as_bool() catch { std.json.Bad { .. } => return .Err("ok must be a boolean") }
                 has_ok = true
             }
-            "running" => {
-                running = f.value.as_bool() catch {
-                    std.json.Bad { .. } => return .Err("running must be a boolean"),
-                }
-            }
-            "pid" => {
-                pid_u64 = f.value.as_u64() catch {
-                    std.json.Bad { .. } => return .Err("pid must be a non-negative integer"),
-                }
-            }
-            "socket" => {
-                socket = f.value.as_str() catch {
-                    std.json.Bad { .. } => return .Err("socket must be a string"),
-                }
-            }
-            "uptime_ms" => {
-                uptime_ms = f.value.as_u64() catch {
-                    std.json.Bad { .. } => return .Err("uptime_ms must be a non-negative integer"),
-                }
-            }
-            "idle_ttl_ms" => {
-                idle_ttl_ms = f.value.as_u64() catch {
-                    std.json.Bad { .. } => return .Err("idle_ttl_ms must be a non-negative integer"),
-                }
-            }
+            "running" => { running = f.value.as_bool() catch { std.json.Bad { .. } => return .Err("running must be a boolean") } }
+            "v5_guards" => { v5_guards = f.value.as_bool() catch { std.json.Bad { .. } => return .Err("v5_guards must be a boolean") } }
+            "pid" => { pid_u64 = f.value.as_u64() catch { std.json.Bad { .. } => return .Err("pid must be a non-negative integer") } }
+            "socket" => { socket = f.value.as_str() catch { std.json.Bad { .. } => return .Err("socket must be a string") } }
+            "uptime_ms" => { uptime_ms = f.value.as_u64() catch { std.json.Bad { .. } => return .Err("uptime_ms must be a non-negative integer") } }
+            "idle_ttl_ms" => { idle_ttl_ms = f.value.as_u64() catch { std.json.Bad { .. } => return .Err("idle_ttl_ms must be a non-negative integer") } }
             "connections" => {
                 let ak = f.value.kind() catch {
                     std.json.Bad { .. } => return .Err("malformed connections array"),
@@ -1405,6 +1387,7 @@ pub fn decode_mux_status_bytes(raw: [u8]) -> Result<MuxStatus, str> {
         idle_ttl_ms
         connections
         peer_tunnels
+        v5_guards
     })
 }
 

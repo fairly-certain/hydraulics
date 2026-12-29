@@ -4662,6 +4662,13 @@ final class AgentRpcBridge {
         }
     }
 
+    boolean hasActiveManagedDisplays() {
+        sweepExpiredManagedDisplays();
+        synchronized (vdisplayLock) {
+            return !managedDisplays.isEmpty();
+        }
+    }
+
     private RpcOutcome handleClipboard(ShimLogic.ClipboardRpcReq req) {
         BinderShim.ClipboardManager cm = BinderShim.clipboardManager();
         if (cm == null) {
@@ -4669,14 +4676,27 @@ final class AgentRpcBridge {
                     "Android ClipboardManager unavailable"));
         }
         if ("get".equals(req.op)) {
-            String text = cm.getText();
-            if (text == null) { text = ""; }
-            return RpcOutcome.okJson("{\"ok\":true,\"op\":\"get\",\"text\":\""
-                    + ShimLogic.escapeJsonString(text) + "\"}");
+            try {
+                String text = cm.getTextChecked();
+                return RpcOutcome.okJson("{\"ok\":true,\"op\":\"get\",\"text\":\""
+                        + ShimLogic.escapeJsonString(text) + "\"}");
+            } catch (Throwable t) {
+                String msg = t.getMessage();
+                String safe = (msg != null && !msg.isEmpty()) ? msg : t.getClass().getSimpleName();
+                return RpcOutcome.okJson(structuredErrorJson("rpc_failed", false, 0L,
+                        "clipboard get failed: " + safe));
+            }
         }
         if ("set".equals(req.op)) {
-            boolean changed = cm.setText(req.text);
-            return RpcOutcome.okJson("{\"ok\":true,\"op\":\"set\",\"changed\":" + changed + "}");
+            try {
+                boolean changed = cm.setTextChecked(req.text);
+                return RpcOutcome.okJson("{\"ok\":true,\"op\":\"set\",\"changed\":" + changed + "}");
+            } catch (Throwable t) {
+                String msg = t.getMessage();
+                String safe = (msg != null && !msg.isEmpty()) ? msg : t.getClass().getSimpleName();
+                return RpcOutcome.okJson(structuredErrorJson("rpc_failed", true, 0L,
+                        "clipboard set failed: " + safe));
+            }
         }
         return RpcOutcome.okJson(structuredErrorJson("invalid_config", false, 0L,
                 "unsupported clipboard op: " + req.op));

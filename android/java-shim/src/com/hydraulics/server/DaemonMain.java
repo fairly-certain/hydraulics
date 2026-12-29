@@ -167,13 +167,18 @@ public final class DaemonMain {
                 int pollMs;
                 synchronized (stateLock) {
                     if (activeClients.get() == 0) {
-                        long remaining = (long) args.idleTimeoutMs - (SystemClock.elapsedRealtime() - lastIdleSinceMs.get());
-                        if (remaining <= 0L) {
-                            shutdownRequested.set(true);
-                            Log.i("hydraulicsd idle timeout reached (" + args.idleTimeoutMs + "ms); exiting");
-                            break;
+                        if (agentRpc.hasActiveManagedDisplays()) {
+                            lastIdleSinceMs.set(SystemClock.elapsedRealtime());
+                            pollMs = Math.min(args.idleTimeoutMs, ACCEPT_POLL_SLICE_MS);
+                        } else {
+                            long remaining = (long) args.idleTimeoutMs - (SystemClock.elapsedRealtime() - lastIdleSinceMs.get());
+                            if (remaining <= 0L) {
+                                shutdownRequested.set(true);
+                                Log.i("hydraulicsd idle timeout reached (" + args.idleTimeoutMs + "ms); exiting");
+                                break;
+                            }
+                            pollMs = (int) Math.min(remaining, ACCEPT_POLL_SLICE_MS);
                         }
-                        pollMs = (int) Math.min(remaining, ACCEPT_POLL_SLICE_MS);
                     } else {
                         pollMs = Math.min(args.idleTimeoutMs, ACCEPT_POLL_SLICE_MS);
                     }
@@ -220,11 +225,15 @@ public final class DaemonMain {
                 if (cfd == -OsConstants.EAGAIN) {
                     synchronized (stateLock) {
                         if (activeClients.get() == 0) {
-                            long remaining = (long) args.idleTimeoutMs - (SystemClock.elapsedRealtime() - lastIdleSinceMs.get());
-                            if (remaining <= 0L) {
-                                shutdownRequested.set(true);
-                                Log.i("hydraulicsd idle timeout reached (" + args.idleTimeoutMs + "ms); exiting");
-                                break;
+                            if (agentRpc.hasActiveManagedDisplays()) {
+                                lastIdleSinceMs.set(SystemClock.elapsedRealtime());
+                            } else {
+                                long remaining = (long) args.idleTimeoutMs - (SystemClock.elapsedRealtime() - lastIdleSinceMs.get());
+                                if (remaining <= 0L) {
+                                    shutdownRequested.set(true);
+                                    Log.i("hydraulicsd idle timeout reached (" + args.idleTimeoutMs + "ms); exiting");
+                                    break;
+                                }
                             }
                         }
                     }

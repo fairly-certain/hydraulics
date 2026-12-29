@@ -666,18 +666,25 @@ final class BinderShim {
                 return c != null ? new ClipboardManager(c) : null;
             } catch (Exception e) { Log.w("ClipboardManager unavailable", e); return null; }
         }
+        String getTextChecked() {
+            ClipData clip = mgr.getPrimaryClip();
+            CharSequence t = (clip != null && clip.getItemCount() > 0) ? clip.getItemAt(0).getText() : null;
+            return t != null ? t.toString() : "";
+        }
         String getText() {
             try {
-                ClipData clip = mgr.getPrimaryClip();
-                CharSequence t = (clip != null && clip.getItemCount() > 0) ? clip.getItemAt(0).getText() : null;
-                return t != null ? t.toString() : null;
+                String t = getTextChecked();
+                return t.isEmpty() ? null : t;
             } catch (Exception e) { Log.w("Could not read clipboard", e); return null; }
+        }
+        boolean setTextChecked(String text) {
+            if (text.equals(getTextChecked())) { return false; }
+            mgr.setPrimaryClip(ClipData.newPlainText(null, text));
+            return true;
         }
         boolean setText(String text) {
             try {
-                if (text.equals(getText())) { return false; }
-                mgr.setPrimaryClip(ClipData.newPlainText(null, text));
-                return true;
+                return setTextChecked(text);
             } catch (Exception e) { Log.w("Could not set clipboard", e); return false; }
         }
         void addListener(android.content.ClipboardManager.OnPrimaryClipChangedListener l) {

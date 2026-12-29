@@ -68,3 +68,21 @@ test "mux_ipc_v5 detects, encodes, and strictly decodes all v5 mux ops" {
     assert inj.contains("\"if_tag\":\"0123456789abcdef\"")
     assert inj.contains("\"display_id\":5")
 }
+
+test "MuxStatus decodes v5_guards as false when omitted and true when advertised" {
+    let legacy = b"{\"ok\":true,\"running\":true,\"pid\":10,\"socket\":\"/tmp/m.sock\",\"uptime_ms\":5,\"idle_ttl_ms\":1000,\"connections\":[],\"peer_tunnels\":[]}"
+    let .Ok(st_old) = decode_mux_status_bytes(legacy) else {
+        assert false
+        return
+    }
+    assert !st_old.v5_guards
+    let modern = encode_mux_status(MuxStatus {
+        ok: true, running: true, pid: 11, socket: "/tmp/m.sock",
+        uptime_ms: 6, idle_ttl_ms: 1000, connections: [], peer_tunnels: [], v5_guards: true,
+    })
+    let .Ok(st_new) = decode_mux_status_bytes(modern) else {
+        assert false
+        return
+    }
+    assert st_new.v5_guards
+}

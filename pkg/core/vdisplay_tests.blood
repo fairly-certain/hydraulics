@@ -74,3 +74,17 @@ test "VirtualDisplayTable enforces PendingCreate, Active, PendingDestroy, expiry
     assert drained.len() == 1 && drained[0].display_id == 9
     assert tbl.list_leases_for_target(t, 20_500).is_empty()
 }
+
+test "VirtualDisplayTable.has_active_lease_for_conn tracks live leases per connection target" {
+    let tbl = VirtualDisplayTable.new()
+    let t = VDisplayTarget { peer: "", adb_endpoint: "127.0.0.1:5037", serial: "emulator-5554" }
+    let .Ok(lease) = tbl.create_lease_for_target(t, "agent-a", 720, 1280, 320, 10_000, 1_000) else {
+        assert false
+        return
+    }
+    assert tbl.bind_device_display_id(lease.lease_id, 4) is .Ok(())
+    assert tbl.has_active_lease_for_conn("", "127.0.0.1:5037", "emulator-5554", 5_000)
+    assert !tbl.has_active_lease_for_conn("mac", "127.0.0.1:5037", "emulator-5554", 5_000)
+    assert !tbl.has_active_lease_for_conn("", "127.0.0.1:5037", "emulator-5556", 5_000)
+    assert !tbl.has_active_lease_for_conn("", "127.0.0.1:5037", "emulator-5554", 11_000)
+}

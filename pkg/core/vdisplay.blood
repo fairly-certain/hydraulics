@@ -449,6 +449,27 @@ pub fn VirtualDisplayTable.check_display_access_for_target(
     .Ok(())
 }
 
+/// Reports whether `(peer, adb_endpoint, serial)` currently holds any non-expired lease
+/// so idle timers keep the backing daemon/mux connection alive.
+pub fn VirtualDisplayTable.has_active_lease_for_conn(
+    table: VirtualDisplayTable,
+    peer: str,
+    adb_endpoint: str,
+    serial: str,
+    now_ms: u64,
+) -> bool {
+    for lease in table.leases {
+        if lease.expires_ms > now_ms
+            && lease.peer == peer
+            && lease.adb_endpoint == adb_endpoint
+            && lease.serial == serial
+        {
+            return true
+        }
+    }
+    false
+}
+
 /// Lists active non-expired leases matching `target` (empty `serial` lists across all serials on that target).
 pub fn VirtualDisplayTable.list_leases_for_target(
     table: VirtualDisplayTable,
