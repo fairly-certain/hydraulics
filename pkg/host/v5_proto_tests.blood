@@ -1,0 +1,103 @@
+namespace hydraulics.host
+
+test "build_perfetto_config generates bounded ui and full presets and rejects out-of-range caps" {
+    let .Ok(ui_cfg) = build_perfetto_config("ui", 2_000, 4_096) else {
+        assert false
+        return
+    }
+    assert ui_cfg.contains("size_kb: 4096")
+    assert ui_cfg.contains("duration_ms: 2000")
+    assert ui_cfg.contains("atrace_categories: \"gfx\"")
+    assert ui_cfg.contains("atrace_categories: \"view\"")
+    assert ui_cfg.contains("atrace_categories: \"sched\"")
+    assert ui_cfg.contains("atrace_categories: \"binder_driver\"")
+    assert ui_cfg.contains("android.surfaceflinger.frametimeline")
+    assert !ui_cfg.contains("atrace_categories: \"am\"")
+    assert !ui_cfg.contains("linux.sys_stats")
+
+    let .Ok(full_cfg) = build_perfetto_config("full", 60_000, 32_768) else {
+        assert false
+        return
+    }
+    assert full_cfg.contains("atrace_categories: \"am\"")
+    assert full_cfg.contains("atrace_categories: \"wm\"")
+    assert full_cfg.contains("atrace_categories: \"input\"")
+    assert full_cfg.contains("linux.sys_stats")
+
+    assert build_perfetto_config("bad", 2_000, 4_096) is .Err(_)
+    assert build_perfetto_config("ui", 499, 4_096) is .Err(_)
+    assert build_perfetto_config("ui", 60_001, 4_096) is .Err(_)
+    assert build_perfetto_config("ui", 2_000, 1_023) is .Err(_)
+    assert build_perfetto_config("ui", 2_000, 32_769) is .Err(_)
+}
+
+test "validate_trace_output_path and trace_atomic_tmp_path enforce safe file paths" {
+    assert validate_trace_output_path("/tmp/ui.perfetto-trace") is .Ok(_)
+    assert validate_trace_output_path("ui.perfetto-trace") is .Ok(_)
+    assert validate_trace_output_path("") is .Err(_)
+    assert validate_trace_output_path(".") is .Err(_)
+    assert validate_trace_output_path("..") is .Err(_)
+    assert validate_trace_output_path("/tmp/") is .Err(_)
+    assert validate_trace_output_path("/tmp/bad\nname") is .Err(_)
+
+    let .Ok(tmp) = trace_atomic_tmp_path("/tmp/traces/ui.perfetto-trace", 42, 99) else {
+        assert false
+        return
+    }
+    assert tmp == "/tmp/traces/.hyd-trace-42-99.tmp"
+}
+
+test "build_adb_control_plan emits non-interpolated argv and gates emulator-only controls" {
+    let .Ok(theme_plan) = build_adb_control_plan("R58M123", .Theme { mode: "dark" }, false) else {
+        assert false
+        return
+    }
+    assert !theme_plan.is_emulator_only
+    assert theme_plan.commands == [["-s", "R58M123", "shell", "cmd", "uimode", "night", "yes"]]
+
+    let .Ok(clip_plan) = build_adb_control_plan("R58M123", .ClipboardSet { text: "a'b;id$(x)" }, false) else {
+        assert false
+        return
+    }
+    assert clip_plan.commands[0][6] == "'a'\\''b;id$(x)'"
+
+    assert build_adb_control_plan("R58M123", .Gps { latitude: 53.3, longitude: -6.2, altitude: .None }, false) is .Err(_)
+    let .Ok(gps_plan) = build_adb_control_plan("emulator-5554", .Gps { latitude: 53.3, longitude: -6.2, altitude: .Some(10.0) }, true) else {
+        assert false
+        return
+    }
+    assert gps_plan.is_emulator_only
+    assert gps_plan.commands == [["-s", "emulator-5554", "emu", "geo", "fix", "-6.2", "53.3", "10.0"]]
+
+    let .Ok(net_plan) = build_adb_control_plan("emulator-5554", .Network { profile: "offline" }, true) else {
+        assert false
+        return
+    }
+    assert net_plan.commands == [["-s", "emulator-5554", "emu", "gsm", "data", "off"]]
+}
+
+test "strip_json_string_field and build_if_tag_error_json handle v5 guard fields cleanly" {
+    let .Ok((clean, val)) = strip_json_string_field("{\"display_id\":2,\"if_tag\":\"0123456789abcdef\",\"kind\":\"tap\"}", "if_tag") else {
+        assert false
+        return
+    }
+    assert val == .Some("0123456789abcdef")
+    assert !clean.contains("if_tag")
+    assert extract_json_u32_field(clean, "display_id") == .Some(2)
+
+    let err = build_if_tag_error_json("SnapshotChanged", "aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb", "UI changed")
+    assert err.contains("\"ok\":false")
+    assert err.contains("\"dispatched\":false")
+    assert err.contains("\"code\":\"SnapshotChanged\"")
+    assert err.contains("\"expected_tag\":\"aaaaaaaaaaaaaaaa\"")
+    assert err.contains("\"actual_tag\":\"bbbbbbbbbbbbbbbb\"")
+}
+
+test "build_rpc_display builders validate bounds" {
+    assert build_rpc_display_create_json("agent-1", 720, 1280, 320) is .Ok(_)
+    assert build_rpc_display_create_json("bad name", 720, 1280, 320) is .Err(_)
+    assert build_rpc_display_create_json("agent-1", 100, 1280, 320) is .Err(_)
+    assert build_rpc_display_destroy_json(0) is .Err(_)
+    assert build_rpc_display_destroy_json(9) == .Ok("{\"action\":\"destroy\",\"display_id\":9}")
+    assert build_rpc_display_list_json() == "{\"action\":\"list\"}"
+}

@@ -1,0 +1,55 @@
+namespace hydraulics.client
+
+test "mux_ipc_v5 detects, encodes, and strictly decodes all v5 mux ops" {
+    let ctrl = MuxV5Request.Control {
+        serial: "emulator-5554"
+        peer: ""
+        adb_endpoint: ""
+        request_json: "{\"action\":\"theme\",\"mode\":\"dark\"}"
+    }
+    let ctrl_line = encode_v5_mux_request(ctrl)
+    assert is_v5_mux_op(ctrl_line)
+    assert decode_v5_mux_request_bytes(ctrl_line) == .Ok(ctrl)
+
+    let dc = MuxV5Request.DisplayCreate {
+        serial: "emulator-5554"
+        peer: ""
+        adb_endpoint: ""
+        owner: "agent-a"
+        width: 720
+        height: 1280
+        dpi: 320
+        ttl_ms: 60_000
+    }
+    let dc_line = encode_v5_mux_request(dc)
+    assert is_v5_mux_op(dc_line)
+    assert decode_v5_mux_request_bytes(dc_line) == .Ok(dc)
+
+    let dl = MuxV5Request.DisplayList { serial: "emulator-5554", peer: "", adb_endpoint: "" }
+    assert decode_v5_mux_request_bytes(encode_v5_mux_request(dl)) == .Ok(dl)
+
+    let dd = MuxV5Request.DisplayDestroy {
+        serial: "emulator-5554"
+        peer: ""
+        adb_endpoint: ""
+        lease_id: "vd-1-s0"
+        owner: "agent-a"
+        force: false
+    }
+    assert decode_v5_mux_request_bytes(encode_v5_mux_request(dd)) == .Ok(dd)
+
+    let tc = MuxV5Request.TraceCapture {
+        serial: "emulator-5554"
+        peer: ""
+        adb_endpoint: ""
+        preset: "ui"
+        duration_ms: 2_000
+        buffer_kb: 4_096
+        out_path: "/tmp/trace.pftrace"
+    }
+    assert decode_v5_mux_request_bytes(encode_v5_mux_request(tc)) == .Ok(tc)
+
+    assert !is_v5_mux_op(b"{\"op\":\"ping\"}\n")
+    assert decode_v5_mux_request_bytes(b"{\"op\":\"control\",\"extra\":1}\n") is .Err(_)
+    assert decode_v5_mux_request_bytes(b"{\"op\":\"control\",\"serial\":\"a\",\"serial\":\"b\"}\n") is .Err(_)
+}

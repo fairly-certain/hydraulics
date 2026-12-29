@@ -1,0 +1,70 @@
+namespace hydraulics.core
+
+test "parse_argv accepts v5 ui/act/input/batch tag flags and rejects malformed hex tags" {
+    let .Ok { options: ui_opts } = parse_argv(["ui", "--compact", "--previous-tag", "0123456789abcdef", "--json"]) else {
+        assert false
+        return
+    }
+    assert ui_opts.rpc_cmd == "ui"
+    assert ui_opts.v5.previous_tag == "0123456789abcdef"
+
+    assert parse_argv(["ui", "--previous-tag", "BAD"]) is .Err(_)
+
+    let .Ok { options: act_opts } = parse_argv(["act", "tap", "--text", "OK", "--if-tag", "fedcba9876543210", "--json"]) else {
+        assert false
+        return
+    }
+    assert act_opts.v5.if_tag == "fedcba9876543210"
+
+    let .Ok { options: inp_opts } = parse_argv(["input", "tap", "10", "20", "--if-tag", "0000000000000001"]) else {
+        assert false
+        return
+    }
+    assert inp_opts.v5.if_tag == "0000000000000001"
+
+    let .Ok { options: bat_opts } = parse_argv(["batch", "--steps", "[{\"op\":\"ui\"}]", "--if-tag", "0000000000000002"]) else {
+        assert false
+        return
+    }
+    assert bat_opts.v5.if_tag == "0000000000000002"
+}
+
+test "parse_argv handles control, display, and trace subcommands strictly" {
+    let .Ok { options: c_opts } = parse_argv(["control", "list", "--json"]) else {
+        assert false
+        return
+    }
+    assert c_opts.rpc_cmd == "control"
+    assert c_opts.v5.control_action == "list"
+
+    let .Ok { options: p_opts } = parse_argv(["control", "permission", "--op", "grant", "--package", "com.example.app", "--permission", "android.permission.CAMERA"]) else {
+        assert false
+        return
+    }
+    assert p_opts.v5.control_op == "grant"
+    assert p_opts.v5.control_package == "com.example.app"
+    assert p_opts.v5.control_permission == "android.permission.CAMERA"
+
+    let .Ok { options: d_opts } = parse_argv(["display", "create", "--owner", "agent-1", "--width", "720", "--height", "1280", "--dpi", "320", "--ttl-ms", "60000", "--json"]) else {
+        assert false
+        return
+    }
+    assert d_opts.rpc_cmd == "display"
+    assert d_opts.v5.display_action == "create"
+    assert d_opts.v5.owner == "agent-1"
+    assert d_opts.v5.display_width == 720
+    assert d_opts.v5.display_ttl_ms == 60_000
+    assert parse_argv(["display", "create", "--width", "720"]) is .Err(_)
+    assert parse_argv(["display", "destroy", "--lease-id", "vd-1-s0"]) is .Err(_)
+
+    let .Ok { options: t_opts } = parse_argv(["trace", "capture", "--preset", "full", "--duration-ms", "1500", "--buffer-kb", "2048", "--out", "/tmp/t.pftrace", "--json"]) else {
+        assert false
+        return
+    }
+    assert t_opts.rpc_cmd == "trace"
+    assert t_opts.v5.trace_preset == "full"
+    assert t_opts.v5.trace_duration_ms == 1_500
+    assert t_opts.v5.trace_buffer_kb == 2_048
+    assert t_opts.v5.trace_out_path == "/tmp/t.pftrace"
+    assert parse_argv(["trace", "capture", "--duration-ms", "100", "--out", "/tmp/t.pftrace"]) is .Err(_)
+}

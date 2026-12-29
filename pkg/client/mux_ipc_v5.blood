@@ -1,0 +1,239 @@
+namespace hydraulics.client
+
+/// Decoded Hydraulics v5 mux request (`control`, `display_*`, `trace_capture`).
+@derive(Eq, Show)
+pub enum MuxV5Request {
+    Control {
+        serial: str
+        peer: str
+        adb_endpoint: str
+        request_json: str
+    }
+    DisplayCreate {
+        serial: str
+        peer: str
+        adb_endpoint: str
+        owner: str
+        width: u32
+        height: u32
+        dpi: u32
+        ttl_ms: u64
+    }
+    DisplayList {
+        serial: str
+        peer: str
+        adb_endpoint: str
+    }
+    DisplayDestroy {
+        serial: str
+        peer: str
+        adb_endpoint: str
+        lease_id: str
+        owner: str
+        force: bool
+    }
+    TraceCapture {
+        serial: str
+        peer: str
+        adb_endpoint: str
+        preset: str
+        duration_ms: u64
+        buffer_kb: u64
+        out_path: str
+    }
+}
+
+/// Reports whether a mux JSON request line targets a Hydraulics v5 op.
+pub fn is_v5_mux_op(raw: [u8]) -> bool {
+    let text = std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => return false,
+    }
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let c = std.json.Cursor.new(trimmed)
+    let kind = c.kind() catch {
+        std.json.Bad { .. } => return false,
+    }
+    if !(kind is .Object) {
+        return false
+    }
+    loop {
+        let field_opt = c.next_field() catch {
+            std.json.Bad { .. } => return false,
+        }
+        let .Some(f) = field_opt else { break false }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return false,
+        }
+        if key == "op" {
+            let op = f.value.as_str() catch {
+                std.json.Bad { .. } => return false,
+            }
+            return op == "control"
+                || op == "display_create"
+                || op == "display_list"
+                || op == "display_destroy"
+                || op == "trace_capture"
+        }
+        f.value.skip_value() catch {
+            std.json.Bad { .. } => return false,
+        }
+    }
+}
+
+priv fn push_v5_target_fields(mut w: std.json.Writer, serial: str, peer: str, adb_endpoint: str) {
+    if !serial.is_empty() { w.field_str("serial", serial) }
+    if !peer.is_empty() { w.field_str("peer", peer) }
+    if !adb_endpoint.is_empty() { w.field_str("adb_endpoint", adb_endpoint) }
+}
+
+/// Encodes a `MuxV5Request` as a single newline-terminated JSON line.
+pub fn encode_v5_mux_request(req: MuxV5Request) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    match req {
+        .Control { serial, peer, adb_endpoint, request_json } => {
+            w.field_str("op", "control")
+            push_v5_target_fields(mut w, serial, peer, adb_endpoint)
+            w.field_str("request_json", request_json)
+        }
+        .DisplayCreate { serial, peer, adb_endpoint, owner, width, height, dpi, ttl_ms } => {
+            w.field_str("op", "display_create")
+            push_v5_target_fields(mut w, serial, peer, adb_endpoint)
+            w.field_str("owner", owner)
+            w.field_u64("width", width.to_u64())
+            w.field_u64("height", height.to_u64())
+            w.field_u64("dpi", dpi.to_u64())
+            w.field_u64("ttl_ms", ttl_ms)
+        }
+        .DisplayList { serial, peer, adb_endpoint } => {
+            w.field_str("op", "display_list")
+            push_v5_target_fields(mut w, serial, peer, adb_endpoint)
+        }
+        .DisplayDestroy { serial, peer, adb_endpoint, lease_id, owner, force } => {
+            w.field_str("op", "display_destroy")
+            push_v5_target_fields(mut w, serial, peer, adb_endpoint)
+            w.field_str("lease_id", lease_id)
+            w.field_str("owner", owner)
+            w.field_bool("force", force)
+        }
+        .TraceCapture { serial, peer, adb_endpoint, preset, duration_ms, buffer_kb, out_path } => {
+            w.field_str("op", "trace_capture")
+            push_v5_target_fields(mut w, serial, peer, adb_endpoint)
+            w.field_str("preset", preset)
+            w.field_u64("duration_ms", duration_ms)
+            w.field_u64("buffer_kb", buffer_kb)
+            w.field_str("out_path", out_path)
+        }
+    }
+    w.end_object()
+    let line = w.finish()
+    line.push("\n")
+    line
+}
+
+/// Strictly decodes a Hydraulics v5 mux request line.
+pub fn decode_v5_mux_request_bytes(raw: [u8]) -> Result<MuxV5Request, str> {
+    if raw.len() > MUX_MAX_REQ_BYTES {
+        return .Err("v5 mux request exceeds $MUX_MAX_REQ_BYTES bytes")
+    }
+    let text = std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => return .Err("v5 mux request is not valid UTF-8"),
+    }
+    let trimmed = text.trim()
+    let c = std.json.Cursor.new(trimmed)
+    let kind = c.kind() catch {
+        std.json.Bad { .. } => return .Err("malformed v5 mux request JSON"),
+    }
+    if !(kind is .Object) {
+        return .Err("v5 mux request must be a JSON object")
+    }
+    let seen: Vec<str> = []
+    let op = ""
+    let serial = ""
+    let peer = ""
+    let adb_endpoint = ""
+    let request_json = ""
+    let owner = ""
+    let width: u32 = 1_080
+    let height: u32 = 1_920
+    let dpi: u32 = 420
+    let ttl_ms: u64 = 0
+    let lease_id = ""
+    let force = false
+    let preset = "ui"
+    let duration_ms: u64 = 5_000
+    let buffer_kb: u64 = 8_192
+    let out_path = ""
+    loop {
+        let field_opt = c.next_field() catch {
+            std.json.Bad { .. } => return .Err("malformed v5 mux request field"),
+        }
+        let .Some(f) = field_opt else { break }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .Err("malformed v5 mux request key"),
+        }
+        for k in seen {
+            if k == key {
+                return .Err("duplicate key '$key' in v5 mux request")
+            }
+        }
+        if seen.len() >= MUX_MAX_TOP_LEVEL_KEYS {
+            return .Err("too many keys in v5 mux request")
+        }
+        seen.push(key.clone())
+        match key {
+            "op" => op = f.value.as_str() catch { std.json.Bad { .. } => return .Err("op must be a string") }
+            "serial" => serial = f.value.as_str() catch { std.json.Bad { .. } => return .Err("serial must be a string") }
+            "peer" => peer = f.value.as_str() catch { std.json.Bad { .. } => return .Err("peer must be a string") }
+            "adb_endpoint" => adb_endpoint = f.value.as_str() catch { std.json.Bad { .. } => return .Err("adb_endpoint must be a string") }
+            "request_json" => request_json = f.value.as_str() catch { std.json.Bad { .. } => return .Err("request_json must be a string") }
+            "owner" => owner = f.value.as_str() catch { std.json.Bad { .. } => return .Err("owner must be a string") }
+            "width" => {
+                let v = f.value.as_u64() catch { std.json.Bad { .. } => return .Err("width must be an integer") }
+                if v > std.u32.MAX.to_u64() { return .Err("width out of u32 range") }
+                width = v.to_u32()
+            }
+            "height" => {
+                let v = f.value.as_u64() catch { std.json.Bad { .. } => return .Err("height must be an integer") }
+                if v > std.u32.MAX.to_u64() { return .Err("height out of u32 range") }
+                height = v.to_u32()
+            }
+            "dpi" => {
+                let v = f.value.as_u64() catch { std.json.Bad { .. } => return .Err("dpi must be an integer") }
+                if v > std.u32.MAX.to_u64() { return .Err("dpi out of u32 range") }
+                dpi = v.to_u32()
+            }
+            "ttl_ms" => ttl_ms = f.value.as_u64() catch { std.json.Bad { .. } => return .Err("ttl_ms must be an integer") }
+            "lease_id" => lease_id = f.value.as_str() catch { std.json.Bad { .. } => return .Err("lease_id must be a string") }
+            "force" => force = f.value.as_bool() catch { std.json.Bad { .. } => return .Err("force must be a boolean") }
+            "preset" => preset = f.value.as_str() catch { std.json.Bad { .. } => return .Err("preset must be a string") }
+            "duration_ms" => duration_ms = f.value.as_u64() catch { std.json.Bad { .. } => return .Err("duration_ms must be an integer") }
+            "buffer_kb" => buffer_kb = f.value.as_u64() catch { std.json.Bad { .. } => return .Err("buffer_kb must be an integer") }
+            "out_path" => out_path = f.value.as_str() catch { std.json.Bad { .. } => return .Err("out_path must be a string") }
+            _ => return .Err("unknown key '$key' in v5 mux request"),
+        }
+    }
+    if !c.at_end() {
+        return .Err("trailing data after v5 mux request JSON")
+    }
+    if !serial.is_empty() && !has_no_ctrl_bytes(serial) {
+        return .Err("invalid serial in v5 mux request")
+    }
+    if !peer.is_empty() && !hydraulics.core.is_valid_ssh_peer(peer) {
+        return .Err("invalid peer in v5 mux request")
+    }
+    if !adb_endpoint.is_empty() && !has_no_ctrl_bytes(adb_endpoint) {
+        return .Err("invalid adb_endpoint in v5 mux request")
+    }
+    match op {
+        "control" => .Ok(.Control { serial, peer, adb_endpoint, request_json })
+        "display_create" => .Ok(.DisplayCreate { serial, peer, adb_endpoint, owner, width, height, dpi, ttl_ms })
+        "display_list" => .Ok(.DisplayList { serial, peer, adb_endpoint })
+        "display_destroy" => .Ok(.DisplayDestroy { serial, peer, adb_endpoint, lease_id, owner, force })
+        "trace_capture" => .Ok(.TraceCapture { serial, peer, adb_endpoint, preset, duration_ms, buffer_kb, out_path })
+        _ => .Err("unknown v5 mux op '$op'"),
+    }
+}

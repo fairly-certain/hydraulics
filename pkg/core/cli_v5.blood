@@ -1,0 +1,472 @@
+namespace hydraulics.core
+
+/// Hydraulics v5 CLI options embedded inside `Options` so `options.blood` stays compact.
+@derive(Eq, Show)
+pub struct V5Options {
+    pub previous_tag: str = ""
+    pub if_tag: str = ""
+    pub owner: str = ""
+
+    // `hydraulics control`
+    pub control_action: str = ""
+    pub control_mode: str = ""
+    pub control_scale_set: bool = false
+    pub control_scale_raw: str = ""
+    pub control_op: str = ""
+    pub control_package: str = ""
+    pub control_permission: str = ""
+    pub control_text_set: bool = false
+    pub control_text: str = ""
+    pub control_tag: str = ""
+    pub control_level_set: bool = false
+    pub control_level: u32 = 0
+    pub control_ac_set: bool = false
+    pub control_ac: bool = false
+    pub control_usb_set: bool = false
+    pub control_usb: bool = false
+    pub control_reset: bool = false
+    pub control_lat_set: bool = false
+    pub control_lat_raw: str = ""
+    pub control_lon_set: bool = false
+    pub control_lon_raw: str = ""
+    pub control_alt_set: bool = false
+    pub control_alt_raw: str = ""
+    pub control_profile: str = ""
+    pub control_request_json: str = ""
+
+    // `hydraulics display`
+    pub display_action: str = ""
+    pub display_lease_id: str = ""
+    pub display_width: u32 = 1_080
+    pub display_height: u32 = 1_920
+    pub display_dpi: u32 = 420
+    pub display_ttl_ms: u64 = 0
+    pub display_force: bool = false
+
+    // `hydraulics trace`
+    pub trace_action: str = ""
+    pub trace_preset: str = "ui"
+    pub trace_duration_ms: u64 = 5_000
+    pub trace_buffer_kb: u64 = 8_192
+    pub trace_out_path: str = ""
+}
+
+/// Reports whether `s` is one of the Hydraulics v5 CLI subcommands.
+pub fn is_v5_subcommand(s: str) -> bool {
+    match s {
+        "control" | "display" | "trace" => true
+        _ => false
+    }
+}
+
+priv fn take_v5_val(args: [str], mut idx: u64, move eq_val: Option<str>, flag: str) -> Result<str, str> {
+    if move eq_val is .Some(v) {
+        return .Ok(v)
+    }
+    if idx >= args.len() {
+        return .Err("missing value for $flag")
+    }
+    let v = args[idx].clone()
+    idx += 1
+    .Ok(v)
+}
+
+priv fn parse_v5_bool_val(s: str, flag: str) -> Result<bool, str> {
+    match s {
+        "true" | "1" | "on" | "yes" => .Ok(true)
+        "false" | "0" | "off" | "no" => .Ok(false)
+        _ => .Err("invalid boolean value '$s' for $flag (expected true/false)"),
+    }
+}
+
+priv fn parse_v5_u64_range(s: str, lo: u64, hi: u64, label: str) -> Result<u64, str> {
+    if s.is_empty() {
+        return .Err("empty value for $label")
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .Err("invalid integer '$s' for $label")
+        }
+    }
+    let v = std.num.parse_u64(s) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .Err("integer out of range for $label: $s"),
+    }
+    if v < lo || v > hi {
+        return .Err("$label value $v out of range ($lo..=$hi)")
+    }
+    .Ok(v)
+}
+
+/// Applies v5-specific long flags across `ui`, `act`, `input`, `batch`, `shot`, `launch`,
+/// `control`, `display`, and `trace`. Returns `Ok(true)` if consumed.
+pub fn apply_v5_subcmd_long_option(
+    cmd: str,
+    name: view str,
+    move eq_val: Option<str>,
+    args: [str],
+    mut idx: u64,
+    mut opts: Options,
+) -> Result<bool, str> {
+    match name {
+        "previous-tag" => {
+            if cmd != "ui" {
+                return .Err("unknown option for $cmd: --previous-tag")
+            }
+            let tag = take_v5_val(args, mut idx, move eq_val, "--previous-tag")?
+            if !is_valid_ui_tag(tag) {
+                return .Err("invalid --previous-tag '$tag' (expected 16 lowercase hex chars)")
+            }
+            opts.v5.previous_tag = tag
+            .Ok(true)
+        }
+        "if-tag" => {
+            if cmd != "act" && cmd != "input" && cmd != "batch" {
+                return .Err("unknown option for $cmd: --if-tag")
+            }
+            let tag = take_v5_val(args, mut idx, move eq_val, "--if-tag")?
+            if !is_valid_ui_tag(tag) {
+                return .Err("invalid --if-tag '$tag' (expected 16 lowercase hex chars)")
+            }
+            opts.v5.if_tag = tag
+            .Ok(true)
+        }
+        "owner" => {
+            if cmd != "display" && cmd != "launch" && cmd != "input" && cmd != "ui" && cmd != "act" && cmd != "shot" {
+                return .Err("unknown option for $cmd: --owner")
+            }
+            let owner = take_v5_val(args, mut idx, move eq_val, "--owner")?
+            if !is_valid_vdisplay_owner(owner) {
+                return .Err("invalid --owner '$owner' (expected [A-Za-z0-9._-]{1,64})")
+            }
+            opts.v5.owner = owner
+            .Ok(true)
+        }
+        "mode" => {
+            if cmd != "control" { return .Err("unknown option for $cmd: --mode") }
+            opts.v5.control_mode = take_v5_val(args, mut idx, move eq_val, "--mode")?
+            .Ok(true)
+        }
+        "scale" => {
+            if cmd != "control" { return .Err("unknown option for $cmd: --scale") }
+            opts.v5.control_scale_raw = take_v5_val(args, mut idx, move eq_val, "--scale")?
+            opts.v5.control_scale_set = true
+            .Ok(true)
+        }
+        "op" => {
+            if cmd != "control" { return .Err("unknown option for $cmd: --op") }
+            opts.v5.control_op = take_v5_val(args, mut idx, move eq_val, "--op")?
+            .Ok(true)
+        }
+        "permission" => {
+            if cmd != "control" { return .Err("unknown option for $cmd: --permission") }
+            opts.v5.control_permission = take_v5_val(args, mut idx, move eq_val, "--permission")?
+            .Ok(true)
+        }
+        "tag" => {
+            if cmd != "control" { return .Ok(false) }
+            opts.v5.control_tag = take_v5_val(args, mut idx, move eq_val, "--tag")?
+            .Ok(true)
+        }
+        "ac" => {
+            if cmd != "control" { return .Err("unknown option for $cmd: --ac") }
+            opts.v5.control_ac = parse_v5_bool_val(take_v5_val(args, mut idx, move eq_val, "--ac")?, "--ac")?
+            opts.v5.control_ac_set = true
+            .Ok(true)
+        }
+        "usb" => {
+            if cmd != "control" { return .Err("unknown option for $cmd: --usb") }
+            opts.v5.control_usb = parse_v5_bool_val(take_v5_val(args, mut idx, move eq_val, "--usb")?, "--usb")?
+            opts.v5.control_usb_set = true
+            .Ok(true)
+        }
+        "reset" => {
+            if cmd != "control" { return .Err("unknown option for $cmd: --reset") }
+            if eq_val is .Some(_) { return .Err("--reset does not take a value") }
+            opts.v5.control_reset = true
+            .Ok(true)
+        }
+        "lat" | "latitude" => {
+            if cmd != "control" { return .Err("unknown option for $cmd: --$name") }
+            opts.v5.control_lat_raw = take_v5_val(args, mut idx, move eq_val, "--$name")?
+            opts.v5.control_lat_set = true
+            .Ok(true)
+        }
+        "lon" | "longitude" => {
+            if cmd != "control" { return .Err("unknown option for $cmd: --$name") }
+            opts.v5.control_lon_raw = take_v5_val(args, mut idx, move eq_val, "--$name")?
+            opts.v5.control_lon_set = true
+            .Ok(true)
+        }
+        "alt" | "altitude" => {
+            if cmd != "control" { return .Err("unknown option for $cmd: --$name") }
+            opts.v5.control_alt_raw = take_v5_val(args, mut idx, move eq_val, "--$name")?
+            opts.v5.control_alt_set = true
+            .Ok(true)
+        }
+        "profile" => {
+            if cmd != "control" { return .Err("unknown option for $cmd: --profile") }
+            opts.v5.control_profile = take_v5_val(args, mut idx, move eq_val, "--profile")?
+            .Ok(true)
+        }
+        "request" => {
+            if cmd != "control" { return .Err("unknown option for $cmd: --request") }
+            opts.v5.control_request_json = take_v5_val(args, mut idx, move eq_val, "--request")?
+            .Ok(true)
+        }
+        "width" => {
+            if cmd != "display" { return .Err("unknown option for $cmd: --width") }
+            opts.v5.display_width = parse_v5_u64_range(
+                take_v5_val(args, mut idx, move eq_val, "--width")?,
+                MIN_VDISPLAY_DIM.to_u64(),
+                MAX_VDISPLAY_DIM.to_u64(),
+                "width",
+            )?.to_u32()
+            .Ok(true)
+        }
+        "height" => {
+            if cmd != "display" { return .Err("unknown option for $cmd: --height") }
+            opts.v5.display_height = parse_v5_u64_range(
+                take_v5_val(args, mut idx, move eq_val, "--height")?,
+                MIN_VDISPLAY_DIM.to_u64(),
+                MAX_VDISPLAY_DIM.to_u64(),
+                "height",
+            )?.to_u32()
+            .Ok(true)
+        }
+        "dpi" => {
+            if cmd != "display" { return .Err("unknown option for $cmd: --dpi") }
+            opts.v5.display_dpi = parse_v5_u64_range(
+                take_v5_val(args, mut idx, move eq_val, "--dpi")?,
+                MIN_VDISPLAY_DPI.to_u64(),
+                MAX_VDISPLAY_DPI.to_u64(),
+                "dpi",
+            )?.to_u32()
+            .Ok(true)
+        }
+        "ttl-ms" => {
+            if cmd != "display" { return .Err("unknown option for $cmd: --ttl-ms") }
+            opts.v5.display_ttl_ms = parse_v5_u64_range(
+                take_v5_val(args, mut idx, move eq_val, "--ttl-ms")?,
+                1,
+                MAX_VDISPLAY_TTL_MS,
+                "ttl-ms",
+            )?
+            .Ok(true)
+        }
+        "lease-id" => {
+            if cmd != "display" { return .Err("unknown option for $cmd: --lease-id") }
+            opts.v5.display_lease_id = take_v5_val(args, mut idx, move eq_val, "--lease-id")?
+            .Ok(true)
+        }
+        "force" => {
+            if cmd != "display" { return .Err("unknown option for $cmd: --force") }
+            if eq_val is .Some(_) { return .Err("--force does not take a value") }
+            opts.v5.display_force = true
+            .Ok(true)
+        }
+        "preset" => {
+            if cmd != "trace" { return .Err("unknown option for $cmd: --preset") }
+            let p = take_v5_val(args, mut idx, move eq_val, "--preset")?
+            if p != "ui" && p != "full" {
+                return .Err("invalid --preset '$p' (expected ui or full)")
+            }
+            opts.v5.trace_preset = p
+            .Ok(true)
+        }
+        "duration-ms" => {
+            if cmd != "trace" { return .Err("unknown option for $cmd: --duration-ms") }
+            opts.v5.trace_duration_ms = parse_v5_u64_range(
+                take_v5_val(args, mut idx, move eq_val, "--duration-ms")?,
+                500,
+                60_000,
+                "duration-ms",
+            )?
+            .Ok(true)
+        }
+        "buffer-kb" => {
+            if cmd != "trace" { return .Err("unknown option for $cmd: --buffer-kb") }
+            opts.v5.trace_buffer_kb = parse_v5_u64_range(
+                take_v5_val(args, mut idx, move eq_val, "--buffer-kb")?,
+                1_024,
+                32_768,
+                "buffer-kb",
+            )?
+            .Ok(true)
+        }
+        "package" => {
+            if cmd != "control" { return .Ok(false) }
+            opts.v5.control_package = take_v5_val(args, mut idx, move eq_val, "--package")?
+            .Ok(true)
+        }
+        "text" => {
+            if cmd != "control" { return .Ok(false) }
+            opts.v5.control_text = take_v5_val(args, mut idx, move eq_val, "--text")?
+            opts.v5.control_text_set = true
+            .Ok(true)
+        }
+        "level" => {
+            if cmd != "control" { return .Ok(false) }
+            opts.v5.control_level = parse_v5_u64_range(
+                take_v5_val(args, mut idx, move eq_val, "--level")?,
+                0,
+                100,
+                "level",
+            )?.to_u32()
+            opts.v5.control_level_set = true
+            .Ok(true)
+        }
+        "out" => {
+            if cmd != "trace" { return .Ok(false) }
+            let path = take_v5_val(args, mut idx, move eq_val, "--out")?
+            if path.is_empty() || !has_no_ascii_ctrl(path) {
+                return .Err("invalid --out path")
+            }
+            opts.v5.trace_out_path = path
+            .Ok(true)
+        }
+        _ => .Ok(false),
+    }
+}
+
+priv fn parse_cli_f64(raw: str, label: str) -> Result<f64, str> {
+    let v = std.num.parse_f64(raw.trim()) catch {
+        std.Malformed { .. } => return .Err("invalid number '$raw' for $label"),
+    }
+    if v != v {
+        return .Err("$label must be finite")
+    }
+    .Ok(v)
+}
+
+/// Converts parsed `Options` into a validated `ControlAction` (before device-type gating).
+pub fn build_control_action_from_options(opts: Options) -> Result<ControlAction, str> {
+    if !opts.v5.control_request_json.is_empty() {
+        return parse_control_request_json(opts.v5.control_request_json)
+    }
+    let act: ControlAction = match opts.v5.control_action {
+        "list" => .List
+        "theme" => .Theme { mode: opts.v5.control_mode.clone() }
+        "font_scale" | "font-scale" => {
+            if !opts.v5.control_scale_set {
+                return .Err("control font_scale requires --scale <0.5..=2.0>")
+            }
+            .FontScale { scale: parse_cli_f64(opts.v5.control_scale_raw, "--scale")? }
+        }
+        "permission" => .Permission {
+            op: opts.v5.control_op.clone()
+            package_name: opts.v5.control_package.clone()
+            permission: opts.v5.control_permission.clone()
+        }
+        "clipboard" => {
+            if opts.v5.control_op == "get" {
+                if opts.v5.control_text_set {
+                    return .Err("control clipboard --op get does not accept --text")
+                }
+                .ClipboardGet
+            } else if opts.v5.control_op == "set" {
+                if !opts.v5.control_text_set {
+                    return .Err("control clipboard --op set requires --text")
+                }
+                .ClipboardSet { text: opts.v5.control_text.clone() }
+            } else {
+                return .Err("control clipboard requires --op get|set")
+            }
+        }
+        "locale" => .Locale { tag: opts.v5.control_tag.clone() }
+        "stay_awake" | "stay-awake" => {
+            if opts.v5.control_mode == "on" {
+                .StayAwake { enabled: true }
+            } else if opts.v5.control_mode == "off" {
+                .StayAwake { enabled: false }
+            } else {
+                return .Err("control stay_awake requires --mode on|off")
+            }
+        }
+        "battery" => .Battery {
+            level: if opts.v5.control_level_set { .Some(opts.v5.control_level) } else { .None }
+            ac: if opts.v5.control_ac_set { .Some(opts.v5.control_ac) } else { .None }
+            usb: if opts.v5.control_usb_set { .Some(opts.v5.control_usb) } else { .None }
+            reset: opts.v5.control_reset
+        }
+        "gps" => {
+            if !opts.v5.control_lat_set || !opts.v5.control_lon_set {
+                return .Err("control gps requires --lat and --lon")
+            }
+            let alt_opt: Option<f64> = if opts.v5.control_alt_set {
+                .Some(parse_cli_f64(opts.v5.control_alt_raw, "--alt")?)
+            } else {
+                .None
+            }
+            .Gps {
+                latitude: parse_cli_f64(opts.v5.control_lat_raw, "--lat")?
+                longitude: parse_cli_f64(opts.v5.control_lon_raw, "--lon")?
+                altitude: alt_opt
+            }
+        }
+        "network" => .Network { profile: opts.v5.control_profile.clone() }
+        _ => return .Err("unknown control action '${opts.v5.control_action}'"),
+    }
+    validate_control_action(act, true)?
+    .Ok(act)
+}
+
+/// Validates positional arguments for `control`, `display`, and `trace` subcommands.
+pub fn validate_v5_subcommand(
+    cmd: str,
+    positionals: [str],
+    mut opts: Options,
+) -> Result<(), str> {
+    match cmd {
+        "control" => {
+            if !opts.v5.control_request_json.is_empty() {
+                if !positionals.is_empty() {
+                    return .Err("hydraulics control --request cannot be combined with a positional action")
+                }
+                let _ = parse_control_request_json(opts.v5.control_request_json)?
+                return .Ok(())
+            }
+            if positionals.len() != 1 {
+                return .Err("usage: hydraulics control <list|theme|font_scale|permission|clipboard|locale|stay_awake|battery|gps|network> [FLAGS]")
+            }
+            opts.v5.control_action = positionals[0].clone()
+            let _ = build_control_action_from_options(opts)?
+            .Ok(())
+        }
+        "display" => {
+            if positionals.len() != 1 {
+                return .Err("usage: hydraulics display <create|list|destroy> [FLAGS]")
+            }
+            let action = positionals[0]
+            if action != "create" && action != "list" && action != "destroy" {
+                return .Err("unknown display action '$action' (expected create, list, or destroy)")
+            }
+            opts.v5.display_action = action.clone()
+            if action == "create" {
+                if opts.v5.owner.is_empty() {
+                    return .Err("hydraulics display create requires --owner <NAME>")
+                }
+                validate_vdisplay_geometry(opts.v5.display_width, opts.v5.display_height, opts.v5.display_dpi)?
+            } else if action == "destroy" {
+                if opts.v5.display_lease_id.is_empty() {
+                    return .Err("hydraulics display destroy requires --lease-id <ID>")
+                }
+                if !opts.v5.display_force && opts.v5.owner.is_empty() {
+                    return .Err("hydraulics display destroy requires --owner <NAME> or --force")
+                }
+            }
+            .Ok(())
+        }
+        "trace" => {
+            if positionals.len() != 1 || positionals[0] != "capture" {
+                return .Err("usage: hydraulics trace capture [--preset ui|full] [--duration-ms N] [--buffer-kb N] --out <PATH>")
+            }
+            if opts.v5.trace_out_path.is_empty() {
+                return .Err("hydraulics trace capture requires --out <PATH>")
+            }
+            opts.v5.trace_action = "capture"
+            .Ok(())
+        }
+        _ => .Err("unknown v5 subcommand '$cmd'"),
+    }
+}

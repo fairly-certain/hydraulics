@@ -564,6 +564,9 @@ pub struct Options {
     pub rpc_events_kinds: Vec<str> = []
     pub rpc_events_max_events: u64 = 0
     pub rpc_events_timeout_ms: u64 = 0
+
+    // Hydraulics v5 options (if_tag, previous_tag, control, display, trace)
+    pub v5: V5Options = V5Options {}
 }
 
 /// Returns default scrcpy v5.2 + hydraulics options.

@@ -1,0 +1,395 @@
+namespace hydraulics.host
+
+pub const MIN_TRACE_DURATION_MS: u64 = 500
+pub const MAX_TRACE_DURATION_MS: u64 = 60_000
+pub const DEFAULT_TRACE_DURATION_MS: u64 = 5_000
+pub const MIN_TRACE_BUFFER_KB: u64 = 1_024
+pub const MAX_TRACE_BUFFER_KB: u64 = 32_768
+pub const DEFAULT_TRACE_BUFFER_KB: u64 = 8_192
+pub const MAX_TRACE_BYTES: u64 = 67_108_864
+const MAX_TRACE_PATH_BYTES: u64 = 4_096
+
+/// Generates a bounded Perfetto textproto configuration for `ui` or `full` presets.
+pub fn build_perfetto_config(
+    preset: str,
+    duration_ms: u64,
+    buffer_kb: u64,
+) -> Result<str, str> {
+    if preset != "ui" && preset != "full" {
+        return .Err("invalid trace preset '$preset' (expected ui or full)")
+    }
+    if duration_ms < MIN_TRACE_DURATION_MS || duration_ms > MAX_TRACE_DURATION_MS {
+        return .Err("trace duration_ms $duration_ms out of range ($MIN_TRACE_DURATION_MS..=$MAX_TRACE_DURATION_MS)")
+    }
+    if buffer_kb < MIN_TRACE_BUFFER_KB || buffer_kb > MAX_TRACE_BUFFER_KB {
+        return .Err("trace buffer_kb $buffer_kb out of range ($MIN_TRACE_BUFFER_KB..=$MAX_TRACE_BUFFER_KB)")
+    }
+    let out = std.bytes.Bytes.with_capacity(1_024)
+    out.push_str("buffers: {\n  size_kb: ")
+    out.push_u64(buffer_kb)
+    out.push_str("\n  fill_policy: RING_BUFFER\n}\n")
+    out.push_str("duration_ms: ")
+    out.push_u64(duration_ms)
+    out.push_str("\ndata_sources: {\n  config {\n    name: \"linux.ftrace\"\n    ftrace_config {\n")
+    out.push_str("      atrace_categories: \"gfx\"\n")
+    out.push_str("      atrace_categories: \"view\"\n")
+    out.push_str("      atrace_categories: \"sched\"\n")
+    out.push_str("      atrace_categories: \"binder_driver\"\n")
+    out.push_str("      ftrace_events: \"sched/sched_switch\"\n")
+    out.push_str("      ftrace_events: \"sched/sched_wakeup\"\n")
+    if preset == "full" {
+        out.push_str("      atrace_categories: \"am\"\n")
+        out.push_str("      atrace_categories: \"wm\"\n")
+        out.push_str("      atrace_categories: \"input\"\n")
+        out.push_str("      atrace_categories: \"res\"\n")
+    }
+    out.push_str("    }\n  }\n}\n")
+    out.push_str("data_sources: {\n  config {\n    name: \"android.surfaceflinger.frametimeline\"\n  }\n}\n")
+    if preset == "full" {
+        out.push_str("data_sources: {\n  config {\n    name: \"linux.sys_stats\"\n    sys_stats_config {\n")
+        out.push_str("      meminfo_period_ms: 500\n")
+        out.push_str("      meminfo_counters: MEMINFO_MEM_TOTAL\n")
+        out.push_str("      meminfo_counters: MEMINFO_MEM_FREE\n")
+        out.push_str("      meminfo_counters: MEMINFO_MEM_AVAILABLE\n")
+        out.push_str("    }\n  }\n}\n")
+    }
+    .Ok(out.into_str_lossy())
+}
+
+/// Validates a trace output file path (non-empty, bounded, no control/NUL chars, not a directory token).
+pub fn validate_trace_output_path(path: str) -> Result<str, str> {
+    if path.is_empty() || path.len() > MAX_TRACE_PATH_BYTES {
+        return .Err("invalid trace output path length")
+    }
+    if !has_no_ctrl_chars(path) {
+        return .Err("trace output path must not contain control characters")
+    }
+    if path.ends_with("/") || path == "." || path == ".." {
+        return .Err("trace output path '$path' must name a file")
+    }
+    let parts = path.split("/")
+    let last = parts[parts.len() - 1]
+    if last.is_empty() || last == "." || last == ".." {
+        return .Err("trace output path '$path' has invalid filename")
+    }
+    .Ok(path.clone())
+}
+
+/// Builds a same-directory temporary staging path for atomic trace output rename.
+pub fn trace_atomic_tmp_path(dest_path: str, pid: u32, nonce: u64) -> Result<str, str> {
+    let clean = validate_trace_output_path(dest_path)?
+    let suffix = ".hyd-trace-${pid}-${nonce}.tmp"
+    match try std.path.parent(clean) {
+        .Ok(dir) => {
+            if dir.is_empty() || dir == "." {
+                .Ok(suffix)
+            } else {
+                .Ok(std.path.join(dir, suffix))
+            }
+        }
+        .Err(_) => .Ok(suffix),
+    }
+}
+
+/// Strictly single-quotes a UTF-8 argument for Android's remote POSIX `/system/bin/sh`,
+/// escaping embedded `'` as `'\''` and rejecting NUL bytes.
+pub fn posix_single_quote_literal(s: str) -> Result<str, str> {
+    if !has_no_nul(s) {
+        return .Err("argument must not contain NUL byte")
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    out.push_byte('\'')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\'' {
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('\'')
+    .Ok(out.into_str_lossy())
+}
+
+/// One or more non-interpolated `adb` argv invocations implementing a typed control action.
+@derive(Eq, Show)
+pub struct AdbControlPlan {
+    pub commands: Vec<Vec<str>>
+    pub is_emulator_only: bool
+}
+
+priv fn adb_prefix(serial: str) -> Vec<str> {
+    let args: Vec<str> = []
+    if !serial.is_empty() {
+        args.push("-s")
+        args.push(serial.clone())
+    }
+    args
+}
+
+priv fn push_adb_shell_cmd(mut plan: Vec<Vec<str>>, serial: str, tail: Vec<str>) {
+    let args = adb_prefix(serial)
+    args.push("shell")
+    for t in tail {
+        args.push(t.clone())
+    }
+    plan.push(args)
+}
+
+priv fn push_adb_emu_cmd(mut plan: Vec<Vec<str>>, serial: str, tail: Vec<str>) {
+    let args = adb_prefix(serial)
+    args.push("emu")
+    for t in tail {
+        args.push(t.clone())
+    }
+    plan.push(args)
+}
+
+/// Translates a validated `ControlAction` into safe non-interpolated `adb` argv commands.
+pub fn build_adb_control_plan(
+    serial: str,
+    act: hydraulics.core.ControlAction,
+    is_emulator: bool,
+) -> Result<AdbControlPlan, str> {
+    if !serial.is_empty() && !has_no_ctrl_chars(serial) {
+        return .Err("invalid device serial")
+    }
+    hydraulics.core.validate_control_action(act, is_emulator)?
+    let cmds: Vec<Vec<str>> = []
+    match act {
+        .List => (),
+        .Theme { mode } => {
+            let arg = match mode {
+                "dark" => "yes"
+                "light" => "no"
+                "auto" => "auto"
+                _ => return .Err("invalid theme mode '$mode'"),
+            }
+            push_adb_shell_cmd(mut cmds, serial, ["cmd", "uimode", "night", arg])
+        }
+        .FontScale { scale } => {
+            push_adb_shell_cmd(mut cmds, serial, ["settings", "put", "system", "font_scale", "$scale"])
+        }
+        .Permission { op, package_name, permission } => {
+            push_adb_shell_cmd(mut cmds, serial, ["pm", op.clone(), package_name.clone(), permission.clone()])
+        }
+        .ClipboardGet => {
+            push_adb_shell_cmd(mut cmds, serial, ["cmd", "clipboard", "get"])
+        }
+        .ClipboardSet { text } => {
+            let quoted = posix_single_quote_literal(text)?
+            push_adb_shell_cmd(mut cmds, serial, ["cmd", "clipboard", "set", quoted])
+        }
+        .Locale { tag } => {
+            push_adb_shell_cmd(mut cmds, serial, ["cmd", "locale", "set-app-locales", "android", "--locales", tag.clone()])
+        }
+        .StayAwake { enabled } => {
+            let mode = if enabled { "true" } else { "false" }
+            push_adb_shell_cmd(mut cmds, serial, ["svc", "power", "stayon", mode])
+        }
+        .Battery { level, ac, usb, reset } => {
+            if reset {
+                push_adb_shell_cmd(mut cmds, serial, ["dumpsys", "battery", "reset"])
+            } else {
+                if level is .Some(lv) {
+                    push_adb_shell_cmd(mut cmds, serial, ["dumpsys", "battery", "set", "level", "$lv"])
+                }
+                if ac is .Some(v) {
+                    push_adb_shell_cmd(mut cmds, serial, ["dumpsys", "battery", "set", "ac", if v { "1" } else { "0" }])
+                }
+                if usb is .Some(v) {
+                    push_adb_shell_cmd(mut cmds, serial, ["dumpsys", "battery", "set", "usb", if v { "1" } else { "0" }])
+                }
+            }
+        }
+        .Gps { latitude, longitude, altitude } => {
+            // Android emulator console `geo fix` expects <longitude> <latitude> [altitude].
+            let args: Vec<str> = ["geo", "fix", "$longitude", "$latitude"]
+            if altitude is .Some(alt) {
+                args.push("$alt")
+            }
+            push_adb_emu_cmd(mut cmds, serial, args)
+        }
+        .Network { profile } => {
+            match profile {
+                "full" => {
+                    push_adb_emu_cmd(mut cmds, serial, ["gsm", "data", "on"])
+                    push_adb_emu_cmd(mut cmds, serial, ["network", "speed", "full"])
+                }
+                "lte" => {
+                    push_adb_emu_cmd(mut cmds, serial, ["gsm", "data", "on"])
+                    push_adb_emu_cmd(mut cmds, serial, ["network", "speed", "lte"])
+                }
+                "3g" => {
+                    push_adb_emu_cmd(mut cmds, serial, ["gsm", "data", "on"])
+                    push_adb_emu_cmd(mut cmds, serial, ["network", "speed", "umts"])
+                }
+                "edge" => {
+                    push_adb_emu_cmd(mut cmds, serial, ["gsm", "data", "on"])
+                    push_adb_emu_cmd(mut cmds, serial, ["network", "speed", "edge"])
+                }
+                "offline" => {
+                    push_adb_emu_cmd(mut cmds, serial, ["gsm", "data", "off"])
+                }
+                _ => return .Err("invalid network profile '$profile'"),
+            }
+        }
+    }
+    .Ok(AdbControlPlan {
+        commands: cmds
+        is_emulator_only: act.is_emulator_only()
+    })
+}
+
+/// Builds a `HYD1_RPC_DISPLAY` create request body.
+pub fn build_rpc_display_create_json(
+    name: str,
+    width: u32,
+    height: u32,
+    dpi: u32,
+) -> Result<str, str> {
+    if !hydraulics.core.is_valid_vdisplay_owner(name) {
+        return .Err("invalid virtual display name '$name'")
+    }
+    hydraulics.core.validate_vdisplay_geometry(width, height, dpi)?
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    w.field_str("action", "create")
+    w.field_str("name", name)
+    w.field_u64("width", width.to_u64())
+    w.field_u64("height", height.to_u64())
+    w.field_u64("dpi", dpi.to_u64())
+    w.end_object()
+    .Ok(w.finish())
+}
+
+/// Builds a `HYD1_RPC_DISPLAY` list request body.
+pub fn build_rpc_display_list_json() -> str {
+    "{\"action\":\"list\"}"
+}
+
+/// Builds a `HYD1_RPC_DISPLAY` destroy request body.
+pub fn build_rpc_display_destroy_json(display_id: u32) -> Result<str, str> {
+    if display_id == 0 {
+        return .Err("virtual display_id must be > 0")
+    }
+    let w = std.json.Writer.with_capacity(64)
+    w.begin_object()
+    w.field_str("action", "destroy")
+    w.field_u64("display_id", display_id.to_u64())
+    w.end_object()
+    .Ok(w.finish())
+}
+
+/// Builds a structured pre-dispatch `if_tag` failure envelope (`dispatched: false`).
+pub fn build_if_tag_error_json(
+    code: str,
+    expected_tag: str,
+    actual_tag: str,
+    message: str,
+) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_str("code", code)
+    w.field_bool("dispatched", false)
+    w.field_str("expected_tag", expected_tag)
+    if !actual_tag.is_empty() {
+        w.field_str("actual_tag", actual_tag)
+    }
+    w.field_str("error", message)
+    w.end_object()
+    w.finish()
+}
+
+/// Strips a single optional top-level string field from a JSON object, returning `(clean_json, field_val)`.
+pub fn strip_json_string_field(raw: str, target_key: str) -> Result<(str, Option<str>), str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Ok((raw.clone(), .None))
+    }
+    let c = std.json.Cursor.new(trimmed)
+    let kind = c.kind() catch {
+        std.json.Bad { .. } => return .Err("malformed JSON object"),
+    }
+    if !(kind is .Object) {
+        return .Err("expected JSON object")
+    }
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    out.push_byte('{')
+    let first = true
+    let found: Option<str> = .None
+    loop {
+        let field_opt = c.next_field() catch {
+            std.json.Bad { .. } => return .Err("malformed JSON object field"),
+        }
+        let .Some(f) = field_opt else { break }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .Err("malformed JSON object key"),
+        }
+        if key == target_key {
+            if found is .Some(_) {
+                return .Err("duplicate key '$target_key' in JSON object")
+            }
+            let val_s = f.value.as_str() catch {
+                std.json.Bad { .. } => return .Err("field '$target_key' must be a string"),
+            }
+            found = .Some(val_s)
+            continue
+        }
+        let raw_val = f.value.raw() catch {
+            std.json.Bad { .. } => return .Err("malformed JSON field value"),
+        }
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        std.json.push_str_with(mut out, key, std.json.PutStrOptions {})
+        out.push_byte(':')
+        out.push_bytes(raw_val)
+        f.value.skip_value() catch {
+            std.json.Bad { .. } => return .Err("malformed JSON field value"),
+        }
+    }
+    if !c.at_end() {
+        return .Err("trailing data after JSON object")
+    }
+    out.push_byte('}')
+    .Ok((out.into_str_lossy(), found))
+}
+
+/// Extracts an optional `u32` field (e.g. `display_id`) from a JSON object without modifying it.
+pub fn extract_json_u32_field(raw: str, target_key: str) -> Option<u32> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let c = std.json.Cursor.new(trimmed)
+    let kind = c.kind() catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if !(kind is .Object) {
+        return .None
+    }
+    loop {
+        let field_opt = c.next_field() catch {
+            std.json.Bad { .. } => return .None,
+        }
+        let .Some(f) = field_opt else { break .None }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .None,
+        }
+        if key == target_key {
+            let v = f.value.as_u64() catch {
+                std.json.Bad { .. } => return .None,
+            }
+            if v > std.u32.MAX.to_u64() {
+                return .None
+            }
+            return .Some(v.to_u32())
+        }
+        f.value.skip_value() catch {
+            std.json.Bad { .. } => return .None,
+        }
+    }
+}

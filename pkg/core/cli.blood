@@ -1217,12 +1217,10 @@ pub fn resolve_android_keycode(spec: str) -> Option<i32> {
 
 priv fn is_subcommand_name(s: str) -> bool {
     match s {
-        "mirror" | "sessions" | "focus" | "doctor" | "version"
-        | "shot" | "ui" | "input" | "open" | "launch" | "device-info"
-        | "act" | "wait" | "batch"
-        | "logcat" | "app-state" | "replay" | "events"
-        | "daemon" | "serve" | "mux" => true
-        _ => false
+        "mirror" | "sessions" | "focus" | "doctor" | "version" | "shot" | "ui" | "input"
+        | "open" | "launch" | "device-info" | "act" | "wait" | "batch" | "logcat"
+        | "app-state" | "replay" | "events" | "daemon" | "serve" | "mux" => true
+        _ => is_v5_subcommand(s)
     }
 }
 
@@ -1463,16 +1461,12 @@ priv fn apply_subcmd_long_option(
             }
             "serial" => {
                 let s = take_value(args, mut idx, move eq_val, "--serial")?
-                if s.is_empty() {
-                    return .Err("empty device serial")
-                }
+                if s.is_empty() { return .Err("empty device serial") }
                 opts.serial = .Some(s)
             }
             "peer" => {
                 let host = take_value(args, mut idx, move eq_val, "--peer")?
-                if !is_valid_ssh_peer(host) {
-                    return .Err("invalid --peer SSH host: $host")
-                }
+                if !is_valid_ssh_peer(host) { return .Err("invalid --peer SSH host: $host") }
                 opts.peer = host
             }
             "json" => {
@@ -1483,6 +1477,7 @@ priv fn apply_subcmd_long_option(
         }
         return .Ok(())
     }
+    if apply_v5_subcmd_long_option(cmd, name, eq_val.clone(), args, mut idx, mut opts)? { return .Ok(()) }
     match name {
         "help" => {
             if eq_val is .Some(_) { return .Err("--help does not take a value") }
@@ -2501,7 +2496,10 @@ priv fn parse_subcommand_args(
                 _ => return .Err("unknown input action '$kind' (expected tap, swipe, text, or key)")
             }
         }
-        _ => return .Err("unknown subcommand: $cmd")
+        _ => {
+            if is_v5_subcommand(cmd) { validate_v5_subcommand(cmd, positionals.view_of(), mut opts)? }
+            else { return .Err("unknown subcommand: $cmd") }
+        }
     }
     .Ok(())
 }
