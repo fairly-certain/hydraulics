@@ -118,8 +118,16 @@ pub struct AdbControlPlan {
     pub is_emulator_only: bool
 }
 
-priv fn adb_prefix(serial: str) -> Vec<str> {
+/// Builds `adb` targeting prefix args (`-H <host> -P <port>` and `-s <serial>`) so remote
+/// peer tunnels and custom `ADB_SERVER_SOCKET` endpoints never hit local default ADB.
+pub fn build_adb_target_prefix(adb_host: str, adb_port: u16, serial: str) -> Vec<str> {
     let args: Vec<str> = []
+    if adb_port > 0 && !adb_host.is_empty() {
+        args.push("-H")
+        args.push(adb_host.clone())
+        args.push("-P")
+        args.push("$adb_port")
+    }
     if !serial.is_empty() {
         args.push("-s")
         args.push(serial.clone())
@@ -127,26 +135,27 @@ priv fn adb_prefix(serial: str) -> Vec<str> {
     args
 }
 
-priv fn push_adb_shell_cmd(mut plan: Vec<Vec<str>>, serial: str, tail: Vec<str>) {
-    let args = adb_prefix(serial)
+priv fn push_adb_shell_cmd(mut plan: Vec<Vec<str>>, prefix: [str], tail: Vec<str>) {
+    let args: Vec<str> = []
+    for p in prefix { args.push(p.clone()) }
     args.push("shell")
-    for t in tail {
-        args.push(t.clone())
-    }
+    for t in tail { args.push(t.clone()) }
     plan.push(args)
 }
 
-priv fn push_adb_emu_cmd(mut plan: Vec<Vec<str>>, serial: str, tail: Vec<str>) {
-    let args = adb_prefix(serial)
+priv fn push_adb_emu_cmd(mut plan: Vec<Vec<str>>, prefix: [str], tail: Vec<str>) {
+    let args: Vec<str> = []
+    for p in prefix { args.push(p.clone()) }
     args.push("emu")
-    for t in tail {
-        args.push(t.clone())
-    }
+    for t in tail { args.push(t.clone()) }
     plan.push(args)
 }
 
-/// Translates a validated `ControlAction` into safe non-interpolated `adb` argv commands.
-pub fn build_adb_control_plan(
+/// Translates a validated `ControlAction` into safe non-interpolated `adb` argv commands,
+/// targeting the explicit `(adb_host, adb_port, serial)` endpoint.
+pub fn build_adb_control_plan_targeted(
+    adb_host: str,
+    adb_port: u16,
     serial: str,
     act: hydraulics.core.ControlAction,
     is_emulator: bool,
@@ -154,7 +163,11 @@ pub fn build_adb_control_plan(
     if !serial.is_empty() && !has_no_ctrl_chars(serial) {
         return .Err("invalid device serial")
     }
+    if !adb_host.is_empty() && !has_no_ctrl_chars(adb_host) {
+        return .Err("invalid adb host")
+    }
     hydraulics.core.validate_control_action(act, is_emulator)?
+    let prefix = build_adb_target_prefix(adb_host, adb_port, serial)
     let cmds: Vec<Vec<str>> = []
     match act {
         .List => (),
@@ -165,40 +178,36 @@ pub fn build_adb_control_plan(
                 "auto" => "auto"
                 _ => return .Err("invalid theme mode '$mode'"),
             }
-            push_adb_shell_cmd(mut cmds, serial, ["cmd", "uimode", "night", arg])
+            push_adb_shell_cmd(mut cmds, prefix.view_of(), ["cmd", "uimode", "night", arg])
         }
         .FontScale { scale } => {
-            push_adb_shell_cmd(mut cmds, serial, ["settings", "put", "system", "font_scale", "$scale"])
+            push_adb_shell_cmd(mut cmds, prefix.view_of(), ["settings", "put", "system", "font_scale", "$scale"])
         }
         .Permission { op, package_name, permission } => {
-            push_adb_shell_cmd(mut cmds, serial, ["pm", op.clone(), package_name.clone(), permission.clone()])
+            push_adb_shell_cmd(mut cmds, prefix.view_of(), ["pm", op.clone(), package_name.clone(), permission.clone()])
         }
-        .ClipboardGet => {
-            push_adb_shell_cmd(mut cmds, serial, ["cmd", "clipboard", "get"])
+        .ClipboardGet | .ClipboardSet { .. } => {
+            return .Err("clipboard control routes over HYD1_RPC_CLIPBOARD Binder bridge, not adb shell")
         }
-        .ClipboardSet { text } => {
-            let quoted = posix_single_quote_literal(text)?
-            push_adb_shell_cmd(mut cmds, serial, ["cmd", "clipboard", "set", quoted])
-        }
-        .Locale { tag } => {
-            push_adb_shell_cmd(mut cmds, serial, ["cmd", "locale", "set-app-locales", "android", "--locales", tag.clone()])
+        .Locale { package_name, tag } => {
+            push_adb_shell_cmd(mut cmds, prefix.view_of(), ["cmd", "locale", "set-app-locales", package_name.clone(), "--locales", tag.clone()])
         }
         .StayAwake { enabled } => {
             let mode = if enabled { "true" } else { "false" }
-            push_adb_shell_cmd(mut cmds, serial, ["svc", "power", "stayon", mode])
+            push_adb_shell_cmd(mut cmds, prefix.view_of(), ["svc", "power", "stayon", mode])
         }
         .Battery { level, ac, usb, reset } => {
             if reset {
-                push_adb_shell_cmd(mut cmds, serial, ["dumpsys", "battery", "reset"])
+                push_adb_shell_cmd(mut cmds, prefix.view_of(), ["dumpsys", "battery", "reset"])
             } else {
                 if level is .Some(lv) {
-                    push_adb_shell_cmd(mut cmds, serial, ["dumpsys", "battery", "set", "level", "$lv"])
+                    push_adb_shell_cmd(mut cmds, prefix.view_of(), ["dumpsys", "battery", "set", "level", "$lv"])
                 }
                 if ac is .Some(v) {
-                    push_adb_shell_cmd(mut cmds, serial, ["dumpsys", "battery", "set", "ac", if v { "1" } else { "0" }])
+                    push_adb_shell_cmd(mut cmds, prefix.view_of(), ["dumpsys", "battery", "set", "ac", if v { "1" } else { "0" }])
                 }
                 if usb is .Some(v) {
-                    push_adb_shell_cmd(mut cmds, serial, ["dumpsys", "battery", "set", "usb", if v { "1" } else { "0" }])
+                    push_adb_shell_cmd(mut cmds, prefix.view_of(), ["dumpsys", "battery", "set", "usb", if v { "1" } else { "0" }])
                 }
             }
         }
@@ -208,28 +217,28 @@ pub fn build_adb_control_plan(
             if altitude is .Some(alt) {
                 args.push("$alt")
             }
-            push_adb_emu_cmd(mut cmds, serial, args)
+            push_adb_emu_cmd(mut cmds, prefix.view_of(), args)
         }
         .Network { profile } => {
             match profile {
                 "full" => {
-                    push_adb_emu_cmd(mut cmds, serial, ["gsm", "data", "on"])
-                    push_adb_emu_cmd(mut cmds, serial, ["network", "speed", "full"])
+                    push_adb_emu_cmd(mut cmds, prefix.view_of(), ["gsm", "data", "on"])
+                    push_adb_emu_cmd(mut cmds, prefix.view_of(), ["network", "speed", "full"])
                 }
                 "lte" => {
-                    push_adb_emu_cmd(mut cmds, serial, ["gsm", "data", "on"])
-                    push_adb_emu_cmd(mut cmds, serial, ["network", "speed", "lte"])
+                    push_adb_emu_cmd(mut cmds, prefix.view_of(), ["gsm", "data", "on"])
+                    push_adb_emu_cmd(mut cmds, prefix.view_of(), ["network", "speed", "lte"])
                 }
                 "3g" => {
-                    push_adb_emu_cmd(mut cmds, serial, ["gsm", "data", "on"])
-                    push_adb_emu_cmd(mut cmds, serial, ["network", "speed", "umts"])
+                    push_adb_emu_cmd(mut cmds, prefix.view_of(), ["gsm", "data", "on"])
+                    push_adb_emu_cmd(mut cmds, prefix.view_of(), ["network", "speed", "umts"])
                 }
                 "edge" => {
-                    push_adb_emu_cmd(mut cmds, serial, ["gsm", "data", "on"])
-                    push_adb_emu_cmd(mut cmds, serial, ["network", "speed", "edge"])
+                    push_adb_emu_cmd(mut cmds, prefix.view_of(), ["gsm", "data", "on"])
+                    push_adb_emu_cmd(mut cmds, prefix.view_of(), ["network", "speed", "edge"])
                 }
                 "offline" => {
-                    push_adb_emu_cmd(mut cmds, serial, ["gsm", "data", "off"])
+                    push_adb_emu_cmd(mut cmds, prefix.view_of(), ["gsm", "data", "off"])
                 }
                 _ => return .Err("invalid network profile '$profile'"),
             }
@@ -241,26 +250,186 @@ pub fn build_adb_control_plan(
     })
 }
 
-/// Builds a `HYD1_RPC_DISPLAY` create request body.
-pub fn build_rpc_display_create_json(
+/// Convenience wrapper targeting default local ADB endpoint for unit tests and local calls.
+pub fn build_adb_control_plan(
+    serial: str,
+    act: hydraulics.core.ControlAction,
+    is_emulator: bool,
+) -> Result<AdbControlPlan, str> {
+    build_adb_control_plan_targeted("", 0, serial, act, is_emulator)
+}
+
+/// Builds a `HYD1_RPC_CLIPBOARD` JSON request body preserving exact whitespace.
+pub fn build_rpc_clipboard_json(op: str, text: str) -> Result<str, str> {
+    let w = std.json.Writer.with_capacity(64 + text.len())
+    w.begin_object()
+    if op == "get" {
+        w.field_str("op", "get")
+    } else if op == "set" {
+        if !hydraulics.core.is_valid_clipboard_text(text) {
+            return .Err("clipboard text invalid (must be <= ${hydraulics.core.MAX_CONTROL_CLIPBOARD_BYTES} bytes without NUL)")
+        }
+        w.field_str("op", "set")
+        w.field_str("text", text)
+    } else {
+        return .Err("unsupported clipboard op '$op'")
+    }
+    w.end_object()
+    .Ok(w.finish())
+}
+
+/// Builds a `HYD1_RPC_UI_TREE` peek request (`peek: true`, `compact: true`) that does not
+/// overwrite `SnapshotCache` on Android.
+pub fn build_rpc_ui_tree_peek_json(display_id: u32, max_depth: u32, max_nodes: u32) -> str {
+    let w = std.json.Writer.with_capacity(144)
+    w.begin_object()
+    w.field_u64("display_id", display_id.to_u64())
+    w.field_u64("max_depth", max_depth.to_u64())
+    w.field_u64("max_nodes", max_nodes.to_u64())
+    w.field_bool("include_invisible", false)
+    w.field_bool("compact", true)
+    w.field_bool("peek", true)
+    w.end_object()
+    w.finish()
+}
+
+/// Structured v5 JSON error fields always preserving `dispatched: true|false`.
+@derive(Eq, Show)
+pub struct V5ErrorJson {
+    pub code: str
+    pub dispatched: bool
+    pub message: str
+}
+
+/// Builds a structured v5 JSON error object always including `"dispatched"`.
+pub fn build_v5_error_json(err: V5ErrorJson) -> str {
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_str("code", err.code)
+    w.field_bool("dispatched", err.dispatched)
+    w.field_str("error", err.message)
+    w.end_object()
+    w.finish()
+}
+
+priv fn read_proto_varint(data: [u8], mut pos: u64) -> Result<u64, str> {
+    let result: u64 = 0
+    let shift: u64 = 0
+    loop {
+        if pos >= data.len() {
+            return .Err("truncated protobuf varint in perfetto trace")
+        }
+        if shift >= 64 {
+            return .Err("overflowing protobuf varint in perfetto trace")
+        }
+        let b = data[pos]
+        pos += 1
+        let low = (b & 0x7f).to_u64()
+        if shift == 63 && low > 1 {
+            return .Err("overflowing protobuf varint in perfetto trace")
+        }
+        result = result | (low << shift)
+        if (b & 0x80) == 0 {
+            return .Ok(result)
+        }
+        shift += 7
+    }
+}
+
+/// Validates outer protobuf `Trace` framing on captured Perfetto bytes:
+/// requires >= 1 length-delimited `TracePacket` field (`0x0a`), valid varints/wire types,
+/// and exact buffer bounds without trailing garbage. Returns packet count.
+pub fn validate_perfetto_trace_bytes(data: [u8]) -> Result<u64, str> {
+    if data.is_empty() {
+        return .Err("perfetto produced 0 bytes")
+    }
+    let pos: u64 = 0
+    let packet_count: u64 = 0
+    while pos < data.len() {
+        let tag = read_proto_varint(data, mut pos)?
+        if tag == 0 {
+            return .Err("invalid zero protobuf tag in perfetto trace")
+        }
+        let field_num = tag >> 3
+        let wire_type = tag & 0x07
+        if field_num == 0 {
+            return .Err("invalid field number 0 in perfetto trace")
+        }
+        match wire_type {
+            0 => {
+                let _ = read_proto_varint(data, mut pos)?
+            }
+            1 => {
+                if data.len() - pos < 8 {
+                    return .Err("truncated fixed64 field in perfetto trace")
+                }
+                pos += 8
+            }
+            2 => {
+                let flen = read_proto_varint(data, mut pos)?
+                if data.len() - pos < flen {
+                    return .Err("truncated length-delimited field in perfetto trace")
+                }
+                if field_num == 1 {
+                    if flen == 0 {
+                        return .Err("empty TracePacket in perfetto trace")
+                    }
+                    packet_count += 1
+                }
+                pos += flen
+            }
+            5 => {
+                if data.len() - pos < 4 {
+                    return .Err("truncated fixed32 field in perfetto trace")
+                }
+                pos += 4
+            }
+            _ => return .Err("invalid protobuf wire type $wire_type in perfetto trace"),
+        }
+    }
+    if packet_count == 0 {
+        return .Err("perfetto output contained no TracePacket (tag 0x0a) entries")
+    }
+    .Ok(packet_count)
+}
+
+/// Builds a `HYD1_RPC_DISPLAY` create request body with optional explicit `ttl_ms`.
+pub fn build_rpc_display_create_json_with_ttl(
     name: str,
     width: u32,
     height: u32,
     dpi: u32,
+    ttl_ms: u64,
 ) -> Result<str, str> {
     if !hydraulics.core.is_valid_vdisplay_owner(name) {
         return .Err("invalid virtual display name '$name'")
     }
     hydraulics.core.validate_vdisplay_geometry(width, height, dpi)?
-    let w = std.json.Writer.with_capacity(160)
+    let eff_ttl = if ttl_ms == 0 { hydraulics.core.DEFAULT_VDISPLAY_TTL_MS } else { ttl_ms }
+    if eff_ttl > hydraulics.core.MAX_VDISPLAY_TTL_MS {
+        return .Err("virtual display ttl_ms $eff_ttl exceeds max ${hydraulics.core.MAX_VDISPLAY_TTL_MS}")
+    }
+    let w = std.json.Writer.with_capacity(192)
     w.begin_object()
     w.field_str("action", "create")
     w.field_str("name", name)
     w.field_u64("width", width.to_u64())
     w.field_u64("height", height.to_u64())
     w.field_u64("dpi", dpi.to_u64())
+    w.field_u64("ttl_ms", eff_ttl)
     w.end_object()
     .Ok(w.finish())
+}
+
+/// Builds a `HYD1_RPC_DISPLAY` create request body using default TTL.
+pub fn build_rpc_display_create_json(
+    name: str,
+    width: u32,
+    height: u32,
+    dpi: u32,
+) -> Result<str, str> {
+    build_rpc_display_create_json_with_ttl(name, width, height, dpi, 0)
 }
 
 /// Builds a `HYD1_RPC_DISPLAY` list request body.

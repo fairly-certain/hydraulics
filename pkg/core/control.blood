@@ -132,7 +132,7 @@ pub enum ControlAction {
     Permission { op: str, package_name: str, permission: str }
     ClipboardGet
     ClipboardSet { text: str }
-    Locale { tag: str }
+    Locale { package_name: str, tag: str }
     StayAwake { enabled: bool }
     Battery { level: Option<u32>, ac: Option<bool>, usb: Option<bool>, reset: bool }
     Gps { latitude: f64, longitude: f64, altitude: Option<f64> }
@@ -201,7 +201,10 @@ pub fn validate_control_action(act: ControlAction, is_emulator: bool) -> Result<
                 .Err("clipboard text invalid (must be <= $MAX_CONTROL_CLIPBOARD_BYTES bytes without NUL)")
             }
         }
-        .Locale { tag } => {
+        .Locale { package_name, tag } => {
+            if !is_valid_package_name(package_name) {
+                return .Err("invalid Android package name '$package_name' for per-app locale")
+            }
             if is_valid_bcp47_locale(tag) {
                 .Ok(())
             } else {
@@ -305,8 +308,8 @@ pub fn control_catalog_json(is_emulator: bool) -> str {
     )
     push_control_entry(
         mut w, "locale", "universal", true,
-        "Set device BCP-47 locale tag",
-        "{\"type\":\"object\",\"required\":[\"tag\"],\"properties\":{\"tag\":{\"type\":\"string\"}},\"additionalProperties\":false}",
+        "Set per-app BCP-47 locale on Android 13+ (cmd locale set-app-locales)",
+        "{\"type\":\"object\",\"required\":[\"package\",\"tag\"],\"properties\":{\"package\":{\"type\":\"string\"},\"tag\":{\"type\":\"string\"}},\"additionalProperties\":false}",
     )
     push_control_entry(
         mut w, "stay_awake", "universal", true,
@@ -333,17 +336,51 @@ pub fn control_catalog_json(is_emulator: bool) -> str {
     w.finish()
 }
 
-priv fn push_ctrl_key_unique(mut seen: Vec<str>, key: str) -> Result<(), str> {
+priv fn canonical_control_key(key: str) -> str {
+    match key {
+        "control" => "action"
+        "lat" => "latitude"
+        "lon" => "longitude"
+        "alt" => "altitude"
+        _ => key.clone(),
+    }
+}
+
+priv fn validate_control_allowed_keys(action: str, seen: [str]) -> Result<(), str> {
     for k in seen {
-        if k == key {
-            return .Err("duplicate key '$key' in control request")
+        if k == "action" { continue }
+        let ok = match action {
+            "list" => false
+            "theme" => k == "mode"
+            "font_scale" | "font-scale" => k == "scale"
+            "permission" => k == "op" || k == "package" || k == "permission"
+            "clipboard" => k == "op" || k == "text"
+            "locale" => k == "package" || k == "tag"
+            "stay_awake" | "stay-awake" => k == "mode" || k == "enabled"
+            "battery" => k == "level" || k == "ac" || k == "usb" || k == "reset"
+            "gps" => k == "latitude" || k == "longitude" || k == "altitude"
+            "network" => k == "profile"
+            _ => false,
+        }
+        if !ok {
+            return .Err("unexpected field '$k' for control action '$action'")
+        }
+    }
+    .Ok(())
+}
+
+priv fn push_ctrl_key_unique(mut seen: Vec<str>, key: str) -> Result<str, str> {
+    let canon = canonical_control_key(key)
+    for k in seen {
+        if k == canon {
+            return .Err("duplicate key '$canon' in control request")
         }
     }
     if seen.len() >= MAX_CONTROL_KEYS {
         return .Err("too many keys in control request")
     }
-    seen.push(key.clone())
-    .Ok(())
+    seen.push(canon.clone())
+    .Ok(canon)
 }
 
 priv fn parse_json_f64_strict(mut val: std.json.Cursor, field: str) -> Result<f64, str> {
@@ -418,15 +455,12 @@ pub fn parse_control_request_json(raw: str) -> Result<ControlAction, str> {
             std.json.Bad { .. } => return .Err("malformed control JSON field"),
         }
         let .Some(f) = field_opt else { break }
-        let key = f.key_str() catch {
+        let raw_key = f.key_str() catch {
             std.json.Bad { .. } => return .Err("malformed control JSON key"),
         }
-        push_ctrl_key_unique(mut seen, key)?
+        let key = push_ctrl_key_unique(mut seen, raw_key)?
         match key {
-            "action" | "control" => {
-                if !action.is_empty() {
-                    return .Err("duplicate control action field")
-                }
+            "action" => {
                 action = f.value.as_str() catch {
                     std.json.Bad { .. } => return .Err("action must be a string"),
                 }
@@ -498,15 +532,15 @@ pub fn parse_control_request_json(raw: str) -> Result<ControlAction, str> {
                     std.json.Bad { .. } => return .Err("reset must be a boolean"),
                 }
             }
-            "latitude" | "lat" => {
+            "latitude" => {
                 lat = parse_json_f64_strict(mut f.value, "latitude")?
                 lat_set = true
             }
-            "longitude" | "lon" => {
+            "longitude" => {
                 lon = parse_json_f64_strict(mut f.value, "longitude")?
                 lon_set = true
             }
-            "altitude" | "alt" => {
+            "altitude" => {
                 alt_opt = .Some(parse_json_f64_strict(mut f.value, "altitude")?)
             }
             "profile" => {
@@ -523,6 +557,7 @@ pub fn parse_control_request_json(raw: str) -> Result<ControlAction, str> {
     if action.is_empty() {
         return .Err("missing action field in control request")
     }
+    validate_control_allowed_keys(action, seen.view_of())?
     let parsed: ControlAction = match action {
         "list" => .List
         "theme" => .Theme { mode }
@@ -542,8 +577,11 @@ pub fn parse_control_request_json(raw: str) -> Result<ControlAction, str> {
                 return .Err("clipboard requires op 'get' or 'set'")
             }
         }
-        "locale" => .Locale { tag }
+        "locale" => .Locale { package_name: pkg, tag }
         "stay_awake" | "stay-awake" => {
+            if enabled_set && !mode.is_empty() {
+                return .Err("stay_awake accepts either 'enabled' or 'mode', not both")
+            }
             if enabled_set {
                 .StayAwake { enabled }
             } else if mode == "on" {

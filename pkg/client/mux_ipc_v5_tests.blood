@@ -52,4 +52,19 @@ test "mux_ipc_v5 detects, encodes, and strictly decodes all v5 mux ops" {
     assert !is_v5_mux_op(b"{\"op\":\"ping\"}\n")
     assert decode_v5_mux_request_bytes(b"{\"op\":\"control\",\"extra\":1}\n") is .Err(_)
     assert decode_v5_mux_request_bytes(b"{\"op\":\"control\",\"serial\":\"a\",\"serial\":\"b\"}\n") is .Err(_)
+    assert decode_v5_mux_request_bytes(b"{\"op\":\"control\",\"preset\":\"ui\"}\n") is .Err(_)
+    assert decode_v5_mux_request_bytes(b"{\"op\":\"display_list\",\"width\":720}\n") is .Err(_)
+    assert decode_v5_mux_request_bytes(b"{\"op\":\"display_destroy\",\"lease_id\":\"vd-1-s0\",\"ttl_ms\":10}\n") is .Err(_)
+
+    let .Ok(inj) = inject_mux_v5_rpc_meta("{\"display_id\":5}", MuxV5InjectMeta {
+        owner: "agent-a"
+        if_tag: "0123456789abcdef"
+        previous_tag: ""
+    }) else {
+        assert false
+        return
+    }
+    assert inj.contains("\"owner\":\"agent-a\"")
+    assert inj.contains("\"if_tag\":\"0123456789abcdef\"")
+    assert inj.contains("\"display_id\":5")
 }

@@ -228,6 +228,7 @@ pub fn decode_v5_mux_request_bytes(raw: [u8]) -> Result<MuxV5Request, str> {
     if !adb_endpoint.is_empty() && !has_no_ctrl_bytes(adb_endpoint) {
         return .Err("invalid adb_endpoint in v5 mux request")
     }
+    validate_v5_op_allowed_keys(op, seen.view_of())?
     match op {
         "control" => .Ok(.Control { serial, peer, adb_endpoint, request_json })
         "display_create" => .Ok(.DisplayCreate { serial, peer, adb_endpoint, owner, width, height, dpi, ttl_ms })
@@ -236,4 +237,104 @@ pub fn decode_v5_mux_request_bytes(raw: [u8]) -> Result<MuxV5Request, str> {
         "trace_capture" => .Ok(.TraceCapture { serial, peer, adb_endpoint, preset, duration_ms, buffer_kb, out_path })
         _ => .Err("unknown v5 mux op '$op'"),
     }
+}
+
+priv fn validate_v5_op_allowed_keys(op: str, seen: [str]) -> Result<(), str> {
+    for k in seen {
+        if k == "op" || k == "serial" || k == "peer" || k == "adb_endpoint" {
+            continue
+        }
+        let ok = match op {
+            "control" => k == "request_json"
+            "display_create" => k == "owner" || k == "width" || k == "height" || k == "dpi" || k == "ttl_ms"
+            "display_list" => false
+            "display_destroy" => k == "lease_id" || k == "owner" || k == "force"
+            "trace_capture" => k == "preset" || k == "duration_ms" || k == "buffer_kb" || k == "out_path"
+            _ => false,
+        }
+        if !ok {
+            return .Err("unexpected key '$k' for v5 mux op '$op'")
+        }
+    }
+    .Ok(())
+}
+
+/// Optional Hydraulics v5 metadata injected into a mux `Rpc` `body_json`.
+pub struct MuxV5InjectMeta {
+    pub owner: str = ""
+    pub if_tag: str = ""
+    pub previous_tag: str = ""
+}
+
+/// Injects non-empty `owner`, `if_tag`, and `previous_tag` into a top-level JSON object
+/// for `hydraulics-mux` without altering any existing fields.
+pub fn inject_mux_v5_rpc_meta(body_json: str, meta: MuxV5InjectMeta) -> Result<str, str> {
+    if meta.owner.is_empty() && meta.if_tag.is_empty() && meta.previous_tag.is_empty() {
+        return .Ok(body_json.clone())
+    }
+    let trimmed = body_json.trim()
+    if trimmed.is_empty() {
+        return .Err("empty RPC body_json")
+    }
+    let c = std.json.Cursor.new(trimmed)
+    let kind = c.kind() catch {
+        std.json.Bad { .. } => return .Err("malformed RPC body_json"),
+    }
+    if !(kind is .Object) {
+        return .Err("RPC body_json must be a JSON object")
+    }
+    let out = std.bytes.Bytes.with_capacity(trimmed.len() + 96)
+    out.push_byte('{')
+    let first = true
+    if !meta.owner.is_empty() {
+        out.push_str("\"owner\":")
+        std.json.push_str_with(mut out, meta.owner, std.json.PutStrOptions {})
+        first = false
+    }
+    if !meta.if_tag.is_empty() {
+        if !first { out.push_byte(',') }
+        out.push_str("\"if_tag\":")
+        std.json.push_str_with(mut out, meta.if_tag, std.json.PutStrOptions {})
+        first = false
+    }
+    if !meta.previous_tag.is_empty() {
+        if !first { out.push_byte(',') }
+        out.push_str("\"previous_tag\":")
+        std.json.push_str_with(mut out, meta.previous_tag, std.json.PutStrOptions {})
+        first = false
+    }
+    loop {
+        let field_opt = c.next_field() catch {
+            std.json.Bad { .. } => return .Err("malformed RPC body_json field"),
+        }
+        let .Some(f) = field_opt else { break }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .Err("malformed RPC body_json key"),
+        }
+        if (key == "owner" && !meta.owner.is_empty())
+            || (key == "if_tag" && !meta.if_tag.is_empty())
+            || (key == "previous_tag" && !meta.previous_tag.is_empty())
+        {
+            f.value.skip_value() catch {
+                std.json.Bad { .. } => return .Err("malformed RPC body_json field value"),
+            }
+            continue
+        }
+        let raw_val = f.value.raw() catch {
+            std.json.Bad { .. } => return .Err("malformed RPC body_json value"),
+        }
+        if !first { out.push_byte(',') }
+        first = false
+        std.json.push_str_with(mut out, key, std.json.PutStrOptions {})
+        out.push_byte(':')
+        out.push_bytes(raw_val)
+        f.value.skip_value() catch {
+            std.json.Bad { .. } => return .Err("malformed RPC body_json value"),
+        }
+    }
+    if !c.at_end() {
+        return .Err("trailing data after RPC body_json")
+    }
+    out.push_byte('}')
+    .Ok(out.into_str_lossy())
 }

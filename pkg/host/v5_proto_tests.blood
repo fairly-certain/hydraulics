@@ -55,11 +55,19 @@ test "build_adb_control_plan emits non-interpolated argv and gates emulator-only
     assert !theme_plan.is_emulator_only
     assert theme_plan.commands == [["-s", "R58M123", "shell", "cmd", "uimode", "night", "yes"]]
 
-    let .Ok(clip_plan) = build_adb_control_plan("R58M123", .ClipboardSet { text: "a'b;id$(x)" }, false) else {
+    assert build_adb_control_plan("R58M123", .ClipboardSet { text: "a'b" }, false) is .Err(_)
+
+    let .Ok(clip_rpc) = build_rpc_clipboard_json("set", "  exact\nspace\t ") else {
         assert false
         return
     }
-    assert clip_plan.commands[0][6] == "'a'\\''b;id$(x)'"
+    assert clip_rpc.contains("  exact\\nspace\\t ")
+
+    let .Ok(loc_plan) = build_adb_control_plan_targeted("127.0.0.1", 41234, "emulator-5554", .Locale { package_name: "com.example.app", tag: "ga-IE" }, true) else {
+        assert false
+        return
+    }
+    assert loc_plan.commands == [["-H", "127.0.0.1", "-P", "41234", "-s", "emulator-5554", "shell", "cmd", "locale", "set-app-locales", "com.example.app", "--locales", "ga-IE"]]
 
     assert build_adb_control_plan("R58M123", .Gps { latitude: 53.3, longitude: -6.2, altitude: .None }, false) is .Err(_)
     let .Ok(gps_plan) = build_adb_control_plan("emulator-5554", .Gps { latitude: 53.3, longitude: -6.2, altitude: .Some(10.0) }, true) else {
@@ -98,11 +106,23 @@ test "strip_json_string_field and build_if_tag_error_json handle v5 guard fields
     assert err.contains("\"actual_tag\":\"bbbbbbbbbbbbbbbb\"")
 }
 
+test "validate_perfetto_trace_bytes accepts valid TracePacket protobuf and rejects garbage" {
+    // Field 1 (TracePacket), wire type 2 (len-delimited), len=3, payload="abc"
+    assert validate_perfetto_trace_bytes([0x0a, 0x03, 0x61, 0x62, 0x63]) == .Ok(1)
+    assert validate_perfetto_trace_bytes(b"") is .Err(_)
+    assert validate_perfetto_trace_bytes(b"perfetto: error starting trace") is .Err(_)
+    assert validate_perfetto_trace_bytes([0x0a, 0x05, 0x61, 0x62]) is .Err(_)
+    assert validate_perfetto_trace_bytes([0x0a, 0x00]) is .Err(_)
+}
+
 test "build_rpc_display builders validate bounds" {
     assert build_rpc_display_create_json("agent-1", 720, 1280, 320) is .Ok(_)
+    assert build_rpc_display_create_json_with_ttl("agent-1", 720, 1280, 320, 60_000) is .Ok(_)
+    assert build_rpc_display_create_json_with_ttl("agent-1", 720, 1280, 320, 3_600_001) is .Err(_)
     assert build_rpc_display_create_json("bad name", 720, 1280, 320) is .Err(_)
     assert build_rpc_display_create_json("agent-1", 100, 1280, 320) is .Err(_)
     assert build_rpc_display_destroy_json(0) is .Err(_)
     assert build_rpc_display_destroy_json(9) == .Ok("{\"action\":\"destroy\",\"display_id\":9}")
     assert build_rpc_display_list_json() == "{\"action\":\"list\"}"
+    assert build_rpc_ui_tree_peek_json(0, 48, 2000).contains("\"peek\":true")
 }

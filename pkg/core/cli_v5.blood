@@ -373,7 +373,10 @@ pub fn build_control_action_from_options(options: Options) -> Result<ControlActi
                 return .Err("control clipboard requires --op get|set")
             }
         }
-        "locale" => .Locale { tag: options.v5.control_tag.clone() }
+        "locale" => .Locale {
+            package_name: options.v5.control_package.clone()
+            tag: options.v5.control_tag.clone()
+        }
         "stay_awake" | "stay-awake" => {
             if options.v5.control_mode == "on" {
                 .StayAwake { enabled: true }

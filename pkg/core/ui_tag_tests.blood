@@ -53,4 +53,13 @@ test "inject_ui_tree_tag_and_ts adds or replaces top-level tag and frame_ts_ns w
         }
     }
     assert unch == "{\"ok\":true,\"unchanged\":true,\"tag\":\"85944171f73967e8\",\"frame_ts_ns\":42000}"
+    let unch_sid = match format_ui_unchanged_json_with_snapshot("85944171f73967e8", 42_000, "snap-77") {
+        .Ok(s) => s
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert unch_sid == "{\"ok\":true,\"unchanged\":true,\"tag\":\"85944171f73967e8\",\"frame_ts_ns\":42000,\"snapshot_id\":\"snap-77\"}"
+    assert extract_ui_tree_snapshot_id("{\"snapshot_id\":\"g1234-s9\"}") == .Some("g1234-s9")
 }

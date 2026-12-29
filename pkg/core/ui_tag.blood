@@ -243,17 +243,63 @@ pub fn inject_ui_tree_tag_and_ts(
     .Ok(out.into_str_lossy())
 }
 
-/// Builds the compact unchanged reply emitted when `previous_tag` matches the fresh tree tag.
-pub fn format_ui_unchanged_json(tag: str, frame_ts_ns: u64) -> Result<str, str> {
+/// Reads an optional string `snapshot_id` field from a top-level UI tree JSON object.
+pub fn extract_ui_tree_snapshot_id(tree_json: str) -> Option<str> {
+    let trimmed = tree_json.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let c = std.json.Cursor.new(trimmed)
+    let kind = c.kind() catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if !(kind is .Object) {
+        return .None
+    }
+    loop {
+        let field_opt = c.next_field() catch {
+            std.json.Bad { .. } => return .None,
+        }
+        let .Some(f) = field_opt else { break .None }
+        let key = f.key_str() catch {
+            std.json.Bad { .. } => return .None,
+        }
+        if key == "snapshot_id" {
+            let s = f.value.as_str() catch {
+                std.json.Bad { .. } => return .None,
+            }
+            return if s.is_empty() { .None } else { .Some(s) }
+        }
+        f.value.skip_value() catch {
+            std.json.Bad { .. } => return .None,
+        }
+    }
+}
+
+/// Builds the compact unchanged reply emitted when `previous_tag` matches the fresh tree tag,
+/// preserving `snapshot_id` when available.
+pub fn format_ui_unchanged_json_with_snapshot(
+    tag: str,
+    frame_ts_ns: u64,
+    snapshot_id: str,
+) -> Result<str, str> {
     if !is_valid_ui_tag(tag) {
         return .Err("invalid UI tree tag '$tag'")
     }
-    let w = std.json.Writer.with_capacity(96)
+    let w = std.json.Writer.with_capacity(144)
     w.begin_object()
     w.field_bool("ok", true)
     w.field_bool("unchanged", true)
     w.field_str("tag", tag)
     w.field_u64("frame_ts_ns", frame_ts_ns)
+    if !snapshot_id.is_empty() {
+        w.field_str("snapshot_id", snapshot_id)
+    }
     w.end_object()
     .Ok(w.finish())
+}
+
+/// Builds the compact unchanged reply emitted when `previous_tag` matches the fresh tree tag.
+pub fn format_ui_unchanged_json(tag: str, frame_ts_ns: u64) -> Result<str, str> {
+    format_ui_unchanged_json_with_snapshot(tag, frame_ts_ns, "")
 }
