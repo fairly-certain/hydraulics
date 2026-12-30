@@ -37,3 +37,44 @@ fix = "Run make hygiene and make check before committing."
 error_regex = "(tag-uncacheable-tests|no-lint-allowlist-regressions|no-monolithic-mirror-regression)"
 path_globs = ["pkg/**", "apps/**", "android/**", "scripts/file-size-owed.json", "blood-lint.json"]
 trust = "human-authored"
+
+[[notes]]
+target = "repo:hydraulics@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "UsbBulkIo and UsbAuthSigner decouple direct-USB logic from UsbSys; tests wire UsbBulkIo.Mock(shared). Never place stateful or cleanup-bearing provide blocks between scope and fork (rejected with service_wiring)."
+fix = "Move provide outside scope, open an inner scope inside provide, or provide directly inside the fork body."
+error_needle = "service_wiring"
+path_globs = ["apps/hydraulics/direct_usb*.blood", "apps/hydraulics/daemon_client*.blood", "pkg/media_native/io_sinks*.blood"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:hydraulics@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "Keep owned std.bytes.Bytes/Vec transfers explicit with move (e.g. into_vec(move b), push(move item)). Keep view slices read-only; clone borrowed str locals before reassigning an owned or interpolated str."
+fix = "Use explicit move on ownership transfer and .clone() before mutating or reassigning borrowed str locals."
+path_globs = ["pkg/proto/**", "pkg/core/**", "apps/hydraulics/**"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:hydraulics@local"
+kind = "repo_override"
+severity = 2
+knowledge_class = "private-org"
+fact = "pkg/adb and pkg/client take narrow std.sys.* services instead of std.sys.Host so framing and state machines stay deterministic under std.sim.NetEnv and std.tasks.Tasks.Deterministic."
+fix = "Declare minimal needs { std.sys.Net, std.sys.Poll, std.sys.Clock } rather than Host or ambient globals."
+path_globs = ["pkg/adb/**", "pkg/client/**"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:hydraulics@local"
+kind = "repo_override"
+severity = 2
+knowledge_class = "private-org"
+fact = "IoSinkSys and UsbSys are shareable extern services; non-shareable services cannot be captured into fork closures. Keep raw extern service provides at entry roots or thread them through helper needs."
+fix = "Thread required services in helper needs clauses and provide layers at main/test roots or inside fork."
+path_globs = ["apps/hydraulics/**", "pkg/media_native/**"]
+trust = "human-authored"
