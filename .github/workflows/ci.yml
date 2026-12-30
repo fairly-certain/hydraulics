@@ -9,6 +9,7 @@ on:
       - 'AGENTS.md'
       - '!docs/**'
       - '!LICENSE*'
+      - '!.offcut/**'
   pull_request:
     paths:
       - '**'
@@ -16,6 +17,7 @@ on:
       - 'AGENTS.md'
       - '!docs/**'
       - '!LICENSE*'
+      - '!.offcut/**'
   workflow_dispatch:
 
 concurrency:
