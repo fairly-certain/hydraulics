@@ -23,6 +23,7 @@ severity = 3
 knowledge_class = "private-org"
 fact = "Apache-2.0 clean-room boundary: never link or vendor GPL libraries. upstream/ checkouts are gitignored and read-only, and no scrcpy-server fallback exists."
 fix = "Keep C shims minimal behind extern service and rely solely on hydraulics-server.jar."
+error_needle = "legacy scrcpy"
 path_globs = ["pkg/media*/**", "android/**", "apps/hydraulics/**"]
 trust = "human-authored"
 
@@ -33,5 +34,6 @@ severity = 2
 knowledge_class = "private-org"
 fact = "Tag tests with @tag(\"fuzz\"), @tag(\"uncached\"), @tag(\"slow\"), or @tag(\"sim\") as required. Keep blood-lint.json allow empty, mirror*.blood functions <= 500 lines, and .blood files <= 750 lines (or scripts/file-size-owed.json)."
 fix = "Run make hygiene and make check before committing."
+error_regex = "(tag-uncacheable-tests|no-lint-allowlist-regressions|no-monolithic-mirror-regression)"
 path_globs = ["pkg/**", "apps/**", "android/**", "scripts/file-size-owed.json", "blood-lint.json"]
 trust = "human-authored"
