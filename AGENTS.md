@@ -1,6 +1,6 @@
 # Hydraulics Agent Guide
 
-`hydraulics` (v3, `HYD1` protocol v1) is a native **Blood** (`v0.0.25`) Android screen mirroring, resident daemon, and agent RPC runtime with zero `scrcpy-server` dependency, targeting **Vulkan Video + Wayland + PipeWire** as the primary Linux backend, **SDL3 + FFmpeg** as the cross-platform fallback, a hybrid `android-arm64` / `x86_64` native Blood server (`hydraulics-server.jar`), and integration with [`fairly-certain/cradle`](https://github.com/fairly-certain/cradle) (`../cradle`).
+`hydraulics` (v3, `HYD1` protocol v1) is a native **Blood** (`v0.0.28`) Android screen mirroring, resident daemon, and agent RPC runtime with zero `scrcpy-server` dependency, targeting **Vulkan Video + Wayland + PipeWire** as the primary Linux backend, **SDL3 + FFmpeg** as the cross-platform fallback, a hybrid `android-arm64` / `x86_64` native Blood server (`hydraulics-server.jar`), and integration with [`fairly-certain/cradle`](https://github.com/fairly-certain/cradle) (`../cradle`).
 
 ## Locked Repo & Licence Rules
 - Public repository: `fairly-certain/hydraulics` (Apache-2.0).
@@ -30,7 +30,6 @@
 - `make hygiene`: runs `python3 scripts/check-dev-hygiene.py` (8 static rules; `--self-test` verifies all rules and parser edge cases).
 - `make test-scripts`: runs `bash scripts/test-check-tier.sh` and `python3 scripts/check-dev-hygiene.py --self-test`.
 - Builds: `make build-dev` (`--dev`), `make build` (`--release --opt 2 --lto off`, configurable via `BLOOD_OPT`/`BLOOD_LTO`), `make build-dist` (`--release --opt 3 --lto thin`, used by `make install`), `make test-release` (`blood test --release --skip-tag sim` + `blood test --dev --tag sim`).
-- Daemon: `make daemon-start`, `make daemon-stop`, `make daemon-status`. Use `BLOOD_DAEMON=1` for local serial work.
 - Test cohort tags: `@tag("fuzz")` on `(seed: u64)` property tests, `@tag("uncached")` on tests using `extern service`, `std.perf.now_ns`, or `fork {`, `@tag("slow")` on long simulations/oracles, and `@tag("sim")` on deterministic VM-fiber (`Tasks.Deterministic`/`SimClock`) simulations.
 
 ## Verification & Hill-Climbing Discipline

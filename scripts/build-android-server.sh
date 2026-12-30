@@ -705,7 +705,7 @@ build_arm64_so() {
     rm -f "${ARM64_STAMP}"
     (
         cd "${ROOT}"
-        run_clean_env "BLOOD_DAEMON=0" "BLOOD_DB=${arm64_db}" \
+        run_clean_env "BLOOD_DB=${arm64_db}" \
             "${BLOOD_BIN}" build "${BLOOD_MODE_FLAG}" --target android-arm64 --emit cdylib android/server -o "${NATIVE_ARM64_SO}"
     )
     if [ ! -f "${NATIVE_ARM64_SO}" ]; then
@@ -729,7 +729,7 @@ build_x64_so() {
     rm -f "${X64_STAMP}"
     (
         cd "${ROOT}"
-        run_clean_env "BLOOD_DAEMON=0" "BLOOD_DB=${x64_db}" "BLOOD_CC=${X64_WRAPPER}" \
+        run_clean_env "BLOOD_DB=${x64_db}" "BLOOD_CC=${X64_WRAPPER}" \
             "${BLOOD_BIN}" build "${BLOOD_MODE_FLAG}" --target linux-x64 --emit cdylib android/server -o "${NATIVE_X64_SO}"
     )
     if [ ! -f "${NATIVE_X64_SO}" ]; then

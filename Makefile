@@ -37,7 +37,7 @@ NON_BLOOD_STAMPS := \
 	check-contracts test-c test-wl-csd test-png-encode test-vk-video-parse test-vk-live \
 	test-macos-metal test-macos-audio test-hyd1 test-java test-bench \
 	build-dev build build-dist pgo-build build-pgo install \
-	daemon-start daemon-stop daemon-status pre-push clean
+	pre-push clean
 
 FORCE:
 
@@ -652,15 +652,6 @@ install: build-dist
 		fi; \
 		printf '[Desktop Entry]\nType=Application\nName=Hydraulics\nComment=Low-latency Android screen mirroring\nExec=%s/hydraulics\nIcon=hydraulics\nStartupWMClass=hydraulics\nCategories=Utility;\nNoDisplay=true\n' "$(PREFIX)" > "$(HOME)/.local/share/applications/hydraulics.desktop"; \
 	fi
-
-daemon-start:
-	"$(BLOOD)" daemon start
-
-daemon-stop:
-	"$(BLOOD)" daemon stop
-
-daemon-status:
-	"$(BLOOD)" daemon status
 
 pre-push: hygiene typecheck lint test-scripts check-non-blood test-release build-dist
 

@@ -13,7 +13,7 @@
   <a href="https://github.com/fairly-certain/hydraulics/actions/workflows/ci.yml"><img src="https://github.com/fairly-certain/hydraulics/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2B2E33.svg" alt="License: Apache-2.0"></a>
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-2B2E33.svg" alt="Platform: Linux | macOS">
-  <img src="https://img.shields.io/badge/blood-0.0.23-2B2E33.svg" alt="Blood 0.0.23">
+  <img src="https://img.shields.io/badge/blood-0.0.28-2B2E33.svg" alt="Blood 0.0.28">
 </p>
 
 > [!NOTE]
@@ -34,7 +34,7 @@ Hydraulics mirrors Android devices and executes fast, scriptable device operatio
 
 ### Requirements
 
-- [Blood](https://github.com/anomalyco/blood) `0.0.23` (`~/.blood/bin/blood`)
+- [Blood](https://github.com/anomalyco/blood) `0.0.28` (`~/.blood/bin/blood`)
 - `adb` (Android Platform Tools) on `PATH`
 - **Android server build (`build/android/hydraulics-server.jar`):** JDK 17+ (`javac`), Android SDK (`platforms;android-35` and `build-tools;35.0.0`), Android NDK `29` (`29.0.14206865`), and `zip` (plus `unzip` or `python3` to verify the JAR marker). Not required if installing with a prebuilt `SERVER_JAR=/path/to/hydraulics-server.jar`.
 - **Linux dev headers:** `libwayland-dev`, `libxkbcommon-dev`, `libpipewire-0.3-dev`, `libvulkan-dev`, `libavcodec-dev`, `libavformat-dev`, `libavutil-dev`, `libopus-dev`, `libusb-1.0-0-dev`, and SDL3 headers (for Debian/Ubuntu releases without `libsdl3-dev`, use `scripts/fetch-linux-headers.sh` on 25.04+ or stage `SDL3-3.4.2/include/SDL3` into `/usr/local/include/SDL3`).

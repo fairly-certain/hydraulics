@@ -447,7 +447,7 @@ check-tier [smoke]: no code files changed (base=origin/main)" ""
 
 # 12. Workspace triggers: workspace.blood, package.lock, blood-lint.json, outside *.blood/*.h
 make_repo ws; repo="$REPO"
-printf 'Workspace { toolchain: "0.0.25" }\n' > "$repo/workspace.blood"
+printf 'Workspace { toolchain: "0.0.28" }\n' > "$repo/workspace.blood"
 run_check_tier_env "$repo" "origin/main" "1" fast
 assert_case "workspace.blood fast" 0 \
 "check-tier [fast]: base=origin/main scope=workspace
