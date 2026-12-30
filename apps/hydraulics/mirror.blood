@@ -1235,7 +1235,7 @@ priv fn enqueue_and_flush_hyd1_stream_ctrl(
 ) -> Result<(), str> needs { std.sys.Net, std.sys.Poll } {
     payload_buf.clear()
     hydraulics.proto.encode_hyd1_stream_ctrl(
-        hydraulics.proto.Hyd1StreamCtrl { action, arg0, arg1 },
+        hydraulics.proto.Hyd1StreamControl { action, arg0, arg1 },
         mut payload_buf,
     )
     enqueue_and_flush_hyd1_frame(
@@ -1293,7 +1293,7 @@ priv fn enqueue_and_flush_abr_action_hyd1(
     }
     payload_buf.clear()
     hydraulics.proto.encode_hyd1_stream_ctrl(
-        hydraulics.proto.Hyd1StreamCtrl {
+        hydraulics.proto.Hyd1StreamControl {
             action: hydraulics.proto.HYD1_SCTRL_SET_BITRATE
             arg0: action.bitrate_bps
             arg1: 0
@@ -1309,7 +1309,7 @@ priv fn enqueue_and_flush_abr_action_hyd1(
     if action.max_fps != last_fps {
         payload_buf.clear()
         hydraulics.proto.encode_hyd1_stream_ctrl(
-            hydraulics.proto.Hyd1StreamCtrl {
+            hydraulics.proto.Hyd1StreamControl {
                 action: hydraulics.proto.HYD1_SCTRL_SET_MAX_FPS
                 arg0: action.max_fps.saturating_mul(1_000)
                 arg1: 0
@@ -1327,7 +1327,7 @@ priv fn enqueue_and_flush_abr_action_hyd1(
     if action.request_keyframe {
         payload_buf.clear()
         hydraulics.proto.encode_hyd1_stream_ctrl(
-            hydraulics.proto.Hyd1StreamCtrl {
+            hydraulics.proto.Hyd1StreamControl {
                 action: hydraulics.proto.HYD1_SCTRL_REQUEST_KEYFRAME
                 arg0: 0
                 arg1: 0

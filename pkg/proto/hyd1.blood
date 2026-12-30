@@ -745,7 +745,7 @@ pub fn decode_hyd1_audio_meta(raw: [u8]) -> Hyd1AudioMeta fails { WireError } {
 
 /// 9-byte big-endian stream control payload: `[action: u8, arg0: u32, arg1: u32]`.
 @derive(Copy, Eq, Show)
-pub struct Hyd1StreamCtrl {
+pub struct Hyd1StreamControl {
     pub action: u8
     pub arg0: u32
     pub arg1: u32
@@ -763,17 +763,17 @@ priv fn is_valid_sctrl_action(action: u8) -> bool {
     }
 }
 
-/// Encodes `Hyd1StreamCtrl` (9B BE) into `out` without allocating when reserved.
+/// Encodes `Hyd1StreamControl` (9B BE) into `out` without allocating when reserved.
 @budget(max_heap_allocs: 0)
-pub fn encode_hyd1_stream_ctrl(ctrl: Hyd1StreamCtrl, mut out: std.bytes.Bytes) {
+pub fn encode_hyd1_stream_ctrl(ctrl: Hyd1StreamControl, mut out: std.bytes.Bytes) {
     out.push_byte(ctrl.action)
     out.push_u32_be(ctrl.arg0)
     out.push_u32_be(ctrl.arg1)
 }
 
-/// Decodes `Hyd1StreamCtrl` (exact 9B BE) from `raw` with zero heap allocations.
+/// Decodes `Hyd1StreamControl` (exact 9B BE) from `raw` with zero heap allocations.
 @budget(max_heap_allocs: 0)
-pub fn decode_hyd1_stream_ctrl(raw: [u8]) -> Hyd1StreamCtrl fails { WireError } {
+pub fn decode_hyd1_stream_ctrl(raw: [u8]) -> Hyd1StreamControl fails { WireError } {
     if raw.len() < HYD1_STREAM_CTRL_LEN {
         fail .Truncated
     }
@@ -784,7 +784,7 @@ pub fn decode_hyd1_stream_ctrl(raw: [u8]) -> Hyd1StreamCtrl fails { WireError } 
     if !is_valid_sctrl_action(action) {
         fail .UnknownMessageType
     }
-    Hyd1StreamCtrl {
+    Hyd1StreamControl {
         action
         arg0: std.bytes.load_u32_be(raw, 1)
         arg1: std.bytes.load_u32_be(raw, 5)

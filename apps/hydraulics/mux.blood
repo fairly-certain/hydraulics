@@ -1584,7 +1584,7 @@ priv fn recv_token_bounded(
 }
 
 @derive(Copy)
-priv struct MuxUsbCfg {
+priv struct MuxUsbConfig {
     usb_ch: view std.sync.Channel<MuxUsbBridgeTask>
     usb_init_tok: view std.sync.Channel<u8>
 }
@@ -1693,7 +1693,7 @@ priv fn install_direct_usb_bridge_locked(
 
 priv fn ensure_direct_usb_bridge_shared(
     pool_s: view std.sync.Shared<std.sync.Mutex<MuxPool>>,
-    usb_cfg: MuxUsbCfg,
+    usb_cfg: MuxUsbConfig,
     host_env: MuxHostEnv,
     serial_req: str,
     now_ns: u64,
@@ -1881,7 +1881,7 @@ priv fn connect_device_via_endpoint_shared(
                         }
                     }
                     .Err(.LocalConfig(msg)) => return .Err { code: "invalid_config", message: msg },
-                    .Err(.StaleOrMismatch(_)) | .Err(.Other(_)) => {
+                    .Err(.StaleOrMismatch(_)) | .Err(.Transport(_)) => {
                         if std.sys.Clock.now() >= deadline_ns {
                             return .Err { code: "timeout", message: "deadline expired during cached daemon connect" }
                         }
@@ -1969,7 +1969,7 @@ priv fn connect_device_via_endpoint_shared(
 
 priv fn connect_real_for_mux_req_shared(
     pool_s: view std.sync.Shared<std.sync.Mutex<MuxPool>>,
-    usb_cfg: MuxUsbCfg,
+    usb_cfg: MuxUsbConfig,
     host_env: MuxHostEnv,
     adb_endpoint_key: str,
     local_endpoint: Option<hydraulics.adb.Endpoint>,
@@ -2173,7 +2173,7 @@ priv fn connect_real_for_mux_req_shared(
 priv fn connect_with_backend_shared(
     backend: MuxBackend,
     pool_s: view std.sync.Shared<std.sync.Mutex<MuxPool>>,
-    usb_cfg: MuxUsbCfg,
+    usb_cfg: MuxUsbConfig,
     host_env: MuxHostEnv,
     adb_endpoint_key: str,
     local_endpoint: Option<hydraulics.adb.Endpoint>,
@@ -2373,7 +2373,7 @@ priv fn is_cancel_fd_disconnected(
 priv fn dispatch_mux_rpc_shared(
     backend: MuxBackend,
     pool_s: view std.sync.Shared<std.sync.Mutex<MuxPool>>,
-    usb_cfg: MuxUsbCfg,
+    usb_cfg: MuxUsbConfig,
     host_env: MuxHostEnv,
     stop_flag: std.sync.Atomic<bool>,
     stop_waker: std.sys.Waker,
@@ -4087,7 +4087,7 @@ priv struct MuxReleasedLease {
 }
 
 @derive(Copy)
-priv struct MuxEventHubCfg {
+priv struct MuxEventHubConfig {
     hub_dir_s: view std.sync.Shared<std.sync.Mutex<MuxEventHubDir>>
     hub_ch: view std.sync.Channel<MuxHubCmd>
     hub_shrink_ch: view std.sync.Channel<MuxHubShrinkReq>
@@ -5538,7 +5538,7 @@ priv fn mux_event_hub_loop(
 priv fn open_event_upstream_hyd1(
     backend: MuxBackend,
     pool_s: view std.sync.Shared<std.sync.Mutex<MuxPool>>,
-    usb_cfg: MuxUsbCfg,
+    usb_cfg: MuxUsbConfig,
     host_env: MuxHostEnv,
     eff_adb_endpoint: str,
     local_endpoint: Option<hydraulics.adb.Endpoint>,
@@ -5683,7 +5683,7 @@ priv fn mux_event_shrink_loop(
     move hub_waker: std.sys.Waker,
     backend: MuxBackend,
     move pool_s: std.sync.Shared<std.sync.Mutex<MuxPool>>,
-    usb_cfg: MuxUsbCfg,
+    usb_cfg: MuxUsbConfig,
     host_env: MuxHostEnv,
     stop_flag: std.sync.Atomic<bool>,
     move stop_waker: std.sys.Waker,
@@ -5825,8 +5825,8 @@ priv fn mux_handle_subscribe_events(
     move sub_fd: std.os.Fd,
     backend: MuxBackend,
     pool_s: view std.sync.Shared<std.sync.Mutex<MuxPool>>,
-    usb_cfg: MuxUsbCfg,
-    hub_ctx: MuxEventHubCfg,
+    usb_cfg: MuxUsbConfig,
+    hub_ctx: MuxEventHubConfig,
     host_env: MuxHostEnv,
     stop_flag: std.sync.Atomic<bool>,
     active_cold_setups: std.sync.Atomic<u64>,
@@ -6246,8 +6246,8 @@ priv fn mux_handle_client(
     move cfd: std.os.Fd,
     backend: MuxBackend,
     pool_s: view std.sync.Shared<std.sync.Mutex<MuxPool>>,
-    usb_cfg: MuxUsbCfg,
-    hub_ctx: MuxEventHubCfg,
+    usb_cfg: MuxUsbConfig,
+    hub_ctx: MuxEventHubConfig,
     host_env: MuxHostEnv,
     stop_flag: std.sync.Atomic<bool>,
     active_clients: std.sync.Atomic<u64>,
@@ -6549,7 +6549,7 @@ priv fn mux_worker_loop(
     work_ch: std.sync.Channel<MuxWorkItem>,
     backend: MuxBackend,
     move pool_s: std.sync.Shared<std.sync.Mutex<MuxPool>>,
-    usb_cfg: MuxUsbCfg,
+    usb_cfg: MuxUsbConfig,
     hub_ch: std.sync.Channel<MuxHubCmd>,
     hub_shrink_ch: std.sync.Channel<MuxHubShrinkReq>,
     move hub_dir_s: std.sync.Shared<std.sync.Mutex<MuxEventHubDir>>,
@@ -6581,7 +6581,7 @@ priv fn mux_worker_loop(
         std.sys.Waker.release(move hub_waker)
         std.sys.Waker.release(move stop_waker)
     }
-    let hub_ctx = MuxEventHubCfg {
+    let hub_ctx = MuxEventHubConfig {
         hub_dir_s
         hub_ch
         hub_shrink_ch
@@ -6782,7 +6782,7 @@ priv fn run_mux_accept_loop(
 
 priv fn spawn_mux_usb_runners_and_serve(
     remaining_usb: u64,
-    usb_cfg: MuxUsbCfg,
+    usb_cfg: MuxUsbConfig,
     listener: std.os.Fd,
     mut poller: std.sys.Poller,
     mut listener_registered: bool,
@@ -6947,7 +6947,7 @@ priv fn spawn_mux_workers_and_serve(
     mut listener_registered: bool,
     sig_watcher_opt: Option<std.sys.SignalWatcher>,
     work_ch: std.sync.Channel<MuxWorkItem>,
-    usb_cfg: MuxUsbCfg,
+    usb_cfg: MuxUsbConfig,
     hub_ch: std.sync.Channel<MuxHubCmd>,
     hub_shrink_ch: std.sync.Channel<MuxHubShrinkReq>,
     hub_dir_s: view std.sync.Shared<std.sync.Mutex<MuxEventHubDir>>,
@@ -7277,7 +7277,7 @@ pub fn run_mux_serve_with_backend_and_env(
         std.sync.Channel.close(usb_init_tok)
         std.sync.Channel.release(move usb_init_tok)
     }
-    let usb_cfg = MuxUsbCfg {
+    let usb_cfg = MuxUsbConfig {
         usb_ch
         usb_init_tok
     }

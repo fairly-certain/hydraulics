@@ -197,7 +197,7 @@ pub fn handle_mux_control_op(
     req: hydraulics.client.MuxV5Request,
     backend: MuxBackend,
     pool_s: view std.sync.Shared<std.sync.Mutex<MuxPool>>,
-    usb_cfg: MuxUsbCfg,
+    usb_cfg: MuxUsbConfig,
     host_env: MuxHostEnv,
     stop_flag: std.sync.Atomic<bool>,
     stop_waker: std.sys.Waker,

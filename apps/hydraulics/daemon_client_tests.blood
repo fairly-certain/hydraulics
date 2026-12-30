@@ -612,7 +612,7 @@ priv fn client_jar_hash_retry(
     std.sys.Net.close_quiet(move conn2)
     assert hello2.jar_hash == good_sha
     assert !hydraulics.host.should_retry_daemon_connect(.LocalConfig("bad crop option"))
-    assert !hydraulics.host.should_retry_daemon_connect(.Other("transport failed"))
+    assert !hydraulics.host.should_retry_daemon_connect(.Transport("transport failed"))
     assert hydraulics.host.should_retry_daemon_connect(.StaleOrMismatch("daemon jar_hash mismatch"))
     .Ok(())
 }
@@ -1856,7 +1856,7 @@ test "B2 invalid local TLV option fails immediately without contacting or killin
             .Err(std.sys.IoError { kind, .. }) => assert kind is .WouldBlock,
         }
         assert !hydraulics.host.should_retry_daemon_connect(.LocalConfig("invalid config"))
-        assert !hydraulics.host.should_retry_daemon_connect(.Other("network error"))
+        assert !hydraulics.host.should_retry_daemon_connect(.Transport("network error"))
         assert hydraulics.host.should_retry_daemon_connect(.StaleOrMismatch("auth rejected"))
     }
 }
@@ -2326,7 +2326,7 @@ test "B4 run_rpc_bytes_on_state_typed_until honours tight 100ms absolute deadlin
         let stop = std.sync.Atomic.new<bool>(false)
         let release_ch: std.sync.Channel<bool> = std.sync.Channel.new(1)
         defer std.sync.Channel.release(move release_ch)
-        let (elapsed_ms, outcome): (u64, Result<hydraulics.host.Hyd1RpcCallOutcome, hydraulics.host.DaemonConnectErr>) = scope {
+        let (elapsed_ms, outcome): (u64, Result<hydraulics.host.Hyd1RpcCallOutcome, hydraulics.host.DaemonConnectError>) = scope {
             let srv = fork {
                 hold_tcp_conn_until_release(listener, stop, release_ch)
             }

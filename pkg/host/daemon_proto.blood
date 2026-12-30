@@ -610,23 +610,23 @@ pub fn compute_abr_queue_depth(rx_buffered_bytes: u64, extra_queued_frames: u32)
 /// Typed classification for daemon connect failures so local configuration errors
 /// never terminate or replace a healthy resident daemon.
 @derive(Eq, Show)
-pub enum DaemonConnectErr {
+pub enum DaemonConnectError {
     LocalConfig(str)
     StaleOrMismatch(str)
-    Other(str)
+    Transport(str)
 }
 
-/// Returns the human-readable error message carried by a `DaemonConnectErr`.
-pub fn DaemonConnectErr.message(e: DaemonConnectErr) -> str {
+/// Returns the human-readable error message carried by a `DaemonConnectError`.
+pub fn DaemonConnectError.message(e: DaemonConnectError) -> str {
     match e {
-        .LocalConfig(m) | .StaleOrMismatch(m) | .Other(m) => m.clone()
+        .LocalConfig(m) | .StaleOrMismatch(m) | .Transport(m) => m.clone()
     }
 }
 
 /// Reports whether a failed daemon session connect should trigger one bounded replacement retry.
 /// Only explicit stale-daemon, auth-rejection, version/jar-hash mismatch, or refused-connect
 /// errors on a probed daemon are retryable; local config errors never kill a healthy daemon.
-pub fn should_retry_daemon_connect(err: DaemonConnectErr) -> bool {
+pub fn should_retry_daemon_connect(err: DaemonConnectError) -> bool {
     err is .StaleOrMismatch(_)
 }
 

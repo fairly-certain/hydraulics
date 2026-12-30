@@ -51,12 +51,12 @@ priv fn budget_hyd1_decode_audio_meta(raw: [u8]) -> Hyd1AudioMeta fails { WireEr
 }
 
 @budget(max_heap_allocs: 0)
-priv fn budget_hyd1_encode_stream_ctrl(ctrl: Hyd1StreamCtrl, mut out: std.bytes.Bytes) {
+priv fn budget_hyd1_encode_stream_ctrl(ctrl: Hyd1StreamControl, mut out: std.bytes.Bytes) {
     encode_hyd1_stream_ctrl(ctrl, mut out)
 }
 
 @budget(max_heap_allocs: 0)
-priv fn budget_hyd1_decode_stream_ctrl(raw: [u8]) -> Hyd1StreamCtrl fails { WireError } {
+priv fn budget_hyd1_decode_stream_ctrl(raw: [u8]) -> Hyd1StreamControl fails { WireError } {
     decode_hyd1_stream_ctrl(raw)?
 }
 
@@ -546,7 +546,7 @@ test "hyd1 media meta, reset, stream ctrl, ping, pong, rpc header round-trip zer
     assert (try decode_hyd1_audio_meta(buf.view_of()[0..15])) is .Err(.Truncated)
 
     buf.clear()
-    let sc = Hyd1StreamCtrl { action: HYD1_SCTRL_SET_BITRATE, arg0: 4_000_000, arg1: 0 }
+    let sc = Hyd1StreamControl { action: HYD1_SCTRL_SET_BITRATE, arg0: 4_000_000, arg1: 0 }
     budget_hyd1_encode_stream_ctrl(sc, mut buf)
     assert buf.len() == HYD1_STREAM_CTRL_LEN
     assert budget_hyd1_decode_stream_ctrl(buf.view_of())? == sc
@@ -781,7 +781,7 @@ priv fn hyd1_bench_audio_inputs(i: u64) -> (Hyd1FrameHeader, Hyd1AudioMeta) {
     (hdr, meta)
 }
 
-priv fn hyd1_bench_sctrl_inputs(i: u64) -> (Hyd1FrameHeader, Hyd1StreamCtrl) {
+priv fn hyd1_bench_sctrl_inputs(i: u64) -> (Hyd1FrameHeader, Hyd1StreamControl) {
     let hdr = Hyd1FrameHeader {
         frame_type: HYD1_FRAME_STREAM_CTRL
         flags: 0
@@ -790,13 +790,13 @@ priv fn hyd1_bench_sctrl_inputs(i: u64) -> (Hyd1FrameHeader, Hyd1StreamCtrl) {
     }
     let is_max_fps = ((i >> 2) & 1) != 0
     let ctrl = if is_max_fps {
-        Hyd1StreamCtrl {
+        Hyd1StreamControl {
             action: HYD1_SCTRL_SET_MAX_FPS
             arg0: if ((i >> 3) & 1) == 0 { 60_000 } else { 120_000 }
             arg1: 0
         }
     } else {
-        Hyd1StreamCtrl {
+        Hyd1StreamControl {
             action: HYD1_SCTRL_SET_BITRATE
             arg0: (4_000_000 + (i.wrapping_mul(257) & 0xffff)).to_u32()
             arg1: 0

@@ -525,7 +525,7 @@ pub fn hyd1_send_stream_ctrl_buffered(
 ) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     payload_buf.clear()
     hydraulics.proto.encode_hyd1_stream_ctrl(
-        hydraulics.proto.Hyd1StreamCtrl { action, arg0, arg1 },
+        hydraulics.proto.Hyd1StreamControl { action, arg0, arg1 },
         mut payload_buf,
     )
     hyd1_send_frame_buffered(
@@ -632,7 +632,7 @@ pub fn hyd1_send_control_msg(
     hyd1_send_control_msg_buffered(fd, msg, mut body, mut frame_buf, deadline_ns)
 }
 
-priv fn classify_hyd1_handshake_err_code(code: u32, msg: str) -> hydraulics.host.DaemonConnectErr {
+priv fn classify_hyd1_handshake_err_code(code: u32, msg: str) -> hydraulics.host.DaemonConnectError {
     if code == hydraulics.proto.HYD1_ERR_INVALID_CONFIG {
         .LocalConfig(msg.clone())
     } else if code == hydraulics.proto.HYD1_ERR_AUTH_FAILED
@@ -640,7 +640,7 @@ priv fn classify_hyd1_handshake_err_code(code: u32, msg: str) -> hydraulics.host
     {
         .StaleOrMismatch(msg.clone())
     } else {
-        .Other(msg.clone())
+        .Transport(msg.clone())
     }
 }
 
@@ -652,7 +652,7 @@ priv fn hyd1_handshake_on_fd_typed(
     expected_jar_sha256: Option<str>,
     warm_hit: bool,
     deadline_ns: u64,
-) -> Result<hydraulics.proto.Hyd1ServerHello, hydraulics.host.DaemonConnectErr> needs {
+) -> Result<hydraulics.proto.Hyd1ServerHello, hydraulics.host.DaemonConnectError> needs {
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
@@ -678,17 +678,17 @@ priv fn hyd1_handshake_on_fd_typed(
         tx.view_of(),
         deadline_ns,
     ) is .Err(msg) {
-        return .Err(.Other(msg))
+        return .Err(.Transport(msg))
     }
     let rx_buf = std.bytes.Bytes.with_capacity(256)
     let hdr = hydraulics.proto.Hyd1FrameHeader { frame_type: 0, flags: 0, stream_id: 0, payload_len: 0 }
     let payload = std.bytes.Bytes.with_capacity(256)
     if hyd1_recv_frame(fd, mut rx_buf, mut hdr, mut payload, deadline_ns) is .Err(msg) {
-        return .Err(.Other(msg))
+        return .Err(.Transport(msg))
     }
     if hdr.frame_type == hydraulics.proto.HYD1_FRAME_ERROR {
         let err_frame = hydraulics.proto.decode_hyd1_error(payload.view_of()) catch {
-            e => return .Err(.Other("daemon returned malformed ERROR frame: ${e}")),
+            e => return .Err(.Transport("daemon returned malformed ERROR frame: ${e}")),
         }
         return .Err(classify_hyd1_handshake_err_code(
             err_frame.code,
@@ -696,10 +696,10 @@ priv fn hyd1_handshake_on_fd_typed(
         ))
     }
     if hdr.frame_type != hydraulics.proto.HYD1_FRAME_SERVER_HELLO {
-        return .Err(.Other("expected HYD1 SERVER_HELLO, got frame type ${hdr.frame_type}"))
+        return .Err(.Transport("expected HYD1 SERVER_HELLO, got frame type ${hdr.frame_type}"))
     }
     let server_hello = hydraulics.proto.decode_hyd1_server_hello(payload.view_of()) catch {
-        e => return .Err(.Other("failed decoding HYD1 ServerHello: ${e}")),
+        e => return .Err(.Transport("failed decoding HYD1 ServerHello: ${e}")),
     }
     if server_hello.status != 0 {
         return .Err(classify_hyd1_handshake_err_code(
@@ -735,7 +735,7 @@ priv fn hyd1_handshake_on_fd(
 
 /// Performs the 1-RTT `HYD1` `CLIENT_HELLO` / `SERVER_HELLO` handshake over `fd`,
 /// strictly verifying `hello.jar_hash == expected_jar_sha256`, and returning a typed
-/// `DaemonConnectErr` on rejection or failure.
+/// `DaemonConnectError` on rejection or failure.
 pub fn hyd1_connect_session_typed(
     move fd: std.os.Fd,
     token_hex: str,
@@ -744,7 +744,7 @@ pub fn hyd1_connect_session_typed(
     expected_jar_sha256: str,
     warm_hit: bool,
     deadline_ns: u64,
-) -> Result<(std.os.Fd, hydraulics.proto.Hyd1ServerHello, bool), hydraulics.host.DaemonConnectErr> needs {
+) -> Result<(std.os.Fd, hydraulics.proto.Hyd1ServerHello, bool), hydraulics.host.DaemonConnectError> needs {
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
@@ -1029,9 +1029,9 @@ priv fn smart_open_localabstract_deadline_typed(
     socket_name: str,
     warm_hit: bool,
     deadline_ns: u64,
-) -> Result<std.os.Fd, hydraulics.host.DaemonConnectErr> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> Result<std.os.Fd, hydraulics.host.DaemonConnectError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let fd = hydraulics.adb.smart_open_transport_deadline(endpoint, serial, deadline_ns) catch {
-        e => return .Err(.Other("adb transport open failed: ${e}")),
+        e => return .Err(.Transport("adb transport open failed: ${e}")),
     }
     if (try hydraulics.adb.smart_open_localabstract_on_transport_deadline(fd, socket_name, deadline_ns)) is .Err(e) {
         std.sys.Net.close_quiet(move fd)
@@ -1039,7 +1039,7 @@ priv fn smart_open_localabstract_deadline_typed(
         return if warm_hit && is_localabstract_socket_missing(e) {
             .Err(.StaleOrMismatch(msg))
         } else {
-            .Err(.Other(msg))
+            .Err(.Transport(msg))
         }
     }
     .Ok(move fd)
@@ -1650,7 +1650,7 @@ priv fn connect_to_daemon_state_with_tlvs(
     warm_hit: bool,
     jar_sha256: str,
     cache_hit: bool,
-) -> Result<Hyd1ConnectedSession, hydraulics.host.DaemonConnectErr> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> Result<Hyd1ConnectedSession, hydraulics.host.DaemonConnectError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let caps = hydraulics.host.build_hyd1_client_caps(options)
     let deadline_ns = std.sys.Clock.now().saturating_add(HANDSHAKE_TIMEOUT_NS)
     let fd = smart_open_localabstract_deadline_typed(endpoint, serial, state.socket, warm_hit, deadline_ns)?
@@ -1710,7 +1710,7 @@ pub fn hyd1_connect_mirror_with_jar(
             ) {
                 .Ok(sess) => return .Connected(move sess),
                 .Err(.LocalConfig(msg)) => return .Error(msg),
-                .Err(.StaleOrMismatch(_)) | .Err(.Other(_)) => (),
+                .Err(.StaleOrMismatch(_)) | .Err(.Transport(_)) => (),
             }
         }
     }
@@ -1845,7 +1845,7 @@ pub fn hyd1_connect_mirror_from_candidates(
                                 selected_jar_stat_id: .None
                                 selected_jar_sha256: ""
                             },
-                            .Err(.StaleOrMismatch(_)) | .Err(.Other(_)) => (),
+                            .Err(.StaleOrMismatch(_)) | .Err(.Transport(_)) => (),
                         }
                     }
                 }
@@ -2467,7 +2467,7 @@ priv fn hyd1_connect_and_rpc_on_fd(
     match hyd1_connect_and_rpc_on_fd_typed(move fd, token_hex, jar_sha256, true, opcode, req_bytes, deadline_ns) {
         .Ok(outcome) => outcome
         .Err(.LocalConfig(msg)) => .PreDispatchErr { code: "invalid_config", message: msg }
-        .Err(.StaleOrMismatch(msg)) | .Err(.Other(msg)) => .PreDispatchErr { code: "daemon_unavailable", message: msg }
+        .Err(.StaleOrMismatch(msg)) | .Err(.Transport(msg)) => .PreDispatchErr { code: "daemon_unavailable", message: msg }
     }
 }
 
@@ -2479,7 +2479,7 @@ priv fn hyd1_connect_and_rpc_on_fd_typed(
     opcode: u16,
     req_bytes: [u8],
     deadline_ns: u64,
-) -> Result<hydraulics.host.Hyd1RpcCallOutcome, hydraulics.host.DaemonConnectErr> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> Result<hydraulics.host.Hyd1RpcCallOutcome, hydraulics.host.DaemonConnectError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let empty_tlvs: Vec<hydraulics.proto.Hyd1TlvEntry> = []
     match hyd1_connect_session_typed(
         move fd,
@@ -2506,9 +2506,9 @@ pub fn run_rpc_bytes_on_state_typed_until(
     opcode: u16,
     req_bytes: [u8],
     deadline_ns: u64,
-) -> Result<hydraulics.host.Hyd1RpcCallOutcome, hydraulics.host.DaemonConnectErr> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> Result<hydraulics.host.Hyd1RpcCallOutcome, hydraulics.host.DaemonConnectError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if std.sys.Clock.now() >= deadline_ns {
-        return .Err(.Other("daemon RPC deadline expired before connect"))
+        return .Err(.Transport("daemon RPC deadline expired before connect"))
     }
     let fd = smart_open_localabstract_deadline_typed(endpoint, serial, state.socket, warm_hit, deadline_ns)?
     hyd1_connect_and_rpc_on_fd_typed(move fd, state.token_hex, state.jar_sha256, warm_hit, opcode, req_bytes, deadline_ns)
@@ -2522,7 +2522,7 @@ priv fn run_rpc_bytes_on_state_typed(
     opcode: u16,
     req_bytes: [u8],
     timeout_ns: u64,
-) -> Result<hydraulics.host.Hyd1RpcCallOutcome, hydraulics.host.DaemonConnectErr> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> Result<hydraulics.host.Hyd1RpcCallOutcome, hydraulics.host.DaemonConnectError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let deadline_ns = std.sys.Clock.now().saturating_add(timeout_ns)
     run_rpc_bytes_on_state_typed_until(endpoint, serial, state, warm_hit, opcode, req_bytes, deadline_ns)
 }
@@ -2614,7 +2614,7 @@ priv fn ensure_and_run_hyd1_rpc_on_until(
                 .Err(.LocalConfig(msg)) => {
                     return .PreDispatchErr { code: "invalid_config", message: msg }
                 }
-                .Err(.StaleOrMismatch(_)) | .Err(.Other(_)) => {
+                .Err(.StaleOrMismatch(_)) | .Err(.Transport(_)) => {
                     if std.sys.Clock.now() >= deadline_ns {
                         return .PreDispatchErr { code: "timeout", message: "daemon RPC deadline expired" }
                     }

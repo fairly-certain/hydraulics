@@ -3189,7 +3189,7 @@ test "wave 4 M7 open_event_upstream_hyd1 rejects mismatched stream_id on RPC_RES
             let res = open_event_upstream_hyd1(
                 .TcpLoopback { port, token_hex: tok_hex, jar_sha256: sha.clone() },
                 pool_s,
-                MuxUsbCfg { usb_ch, usb_init_tok: usb_tok },
+                MuxUsbConfig { usb_ch, usb_init_tok: usb_tok },
                 host_env,
                 "127.0.0.1:5037",
                 .None,
@@ -3759,7 +3759,7 @@ test "wave 4 B9 cold SSH setup transfers peer lease atomically without eviction 
             let conn = connect_with_backend_shared(
                 .TcpLoopback { port: hyd_port, token_hex: tok_hex, jar_sha256: sha.clone() },
                 pool_s,
-                MuxUsbCfg { usb_ch, usb_init_tok: usb_tok },
+                MuxUsbConfig { usb_ch, usb_init_tok: usb_tok },
                 host_env,
                 "",
                 .None,
@@ -4040,7 +4040,7 @@ priv fn m5_verify_cold_and_ctrl_reserve(
         default_endpoint: hydraulics.adb.Endpoint { host: "127.0.0.1", port: 5037 }
         ssh_bin: "ssh"
     }
-    let hub_ctx = MuxEventHubCfg {
+    let hub_ctx = MuxEventHubConfig {
         hub_dir_s
         hub_ch
         hub_shrink_ch
@@ -4057,7 +4057,7 @@ priv fn m5_verify_cold_and_ctrl_reserve(
     let rpc_res = dispatch_mux_rpc_shared(
         .Real,
         pool_s,
-        MuxUsbCfg { usb_ch, usb_init_tok: usb_tok },
+        MuxUsbConfig { usb_ch, usb_init_tok: usb_tok },
         host_env,
         stop_flag,
         stop_waker,
@@ -4085,7 +4085,7 @@ priv fn m5_verify_cold_and_ctrl_reserve(
         move sa,
         .Real,
         pool_s,
-        MuxUsbCfg { usb_ch, usb_init_tok: usb_tok },
+        MuxUsbConfig { usb_ch, usb_init_tok: usb_tok },
         hub_ctx,
         host_env,
         stop_flag,
@@ -4130,7 +4130,7 @@ priv fn m5_verify_cold_and_ctrl_reserve(
     })
     let _ = send_all_unix_deadline(rb, std.bytes.of_str(rpc_wire).view_of(), sub_dl)
     mux_handle_client(
-        move ra, .Real, pool_s, MuxUsbCfg { usb_ch, usb_init_tok: usb_tok }, hub_ctx, host_env,
+        move ra, .Real, pool_s, MuxUsbConfig { usb_ch, usb_init_tok: usb_tok }, hub_ctx, host_env,
         stop_flag, active_clients, active_non_ctrl, active_cold_setups, stop_waker, 42, "/tmp/m.sock", now_ns,
     )
     match recv_line_unix_deadline(rb, 4_096, sub_dl) {
@@ -4145,7 +4145,7 @@ priv fn m5_verify_cold_and_ctrl_reserve(
     let _ = active_clients.fetch_add(1, .AcqRel)
     let _ = send_all_unix_deadline(pb, std.bytes.of_str(hydraulics.client.encode_mux_request(.Ping)).view_of(), sub_dl)
     mux_handle_client(
-        move pa, .Real, pool_s, MuxUsbCfg { usb_ch, usb_init_tok: usb_tok }, hub_ctx, host_env,
+        move pa, .Real, pool_s, MuxUsbConfig { usb_ch, usb_init_tok: usb_tok }, hub_ctx, host_env,
         stop_flag, active_clients, active_non_ctrl, active_cold_setups, stop_waker, 42, "/tmp/m.sock", now_ns,
     )
     match recv_line_unix_deadline(pb, 4_096, sub_dl) {
@@ -4166,7 +4166,7 @@ priv fn m5_verify_cold_and_ctrl_reserve(
     })
     let _ = send_all_unix_deadline(lb, std.bytes.of_str(li_wire).view_of(), sub_dl)
     mux_handle_client(
-        move la, .Real, pool_s, MuxUsbCfg { usb_ch, usb_init_tok: usb_tok }, hub_ctx, host_env,
+        move la, .Real, pool_s, MuxUsbConfig { usb_ch, usb_init_tok: usb_tok }, hub_ctx, host_env,
         stop_flag, active_clients, active_non_ctrl, active_cold_setups, stop_waker, 42, "/tmp/m.sock", now_ns,
     )
     match recv_line_unix_deadline(lb, 4_096, sub_dl) {
@@ -4549,7 +4549,7 @@ priv fn m5_backpressure_inner(
         default_endpoint: hydraulics.adb.Endpoint { host: "127.0.0.1", port: 5037 }
         ssh_bin: "ssh"
     }
-    let hub_ctx = MuxEventHubCfg {
+    let hub_ctx = MuxEventHubConfig {
         hub_dir_s
         hub_ch
         hub_shrink_ch
@@ -4598,7 +4598,7 @@ priv fn m5_backpressure_inner(
         mux_handle_client(
             move ra,
             .TcpLoopback { port: hyd_port, token_hex: tok_hex, jar_sha256: sha.clone() },
-            pool_s, MuxUsbCfg { usb_ch, usb_init_tok: usb_tok }, hub_ctx, host_env,
+            pool_s, MuxUsbConfig { usb_ch, usb_init_tok: usb_tok }, hub_ctx, host_env,
             stop_flag, active_clients, active_non_ctrl, active_cold_setups, stop_waker, 42, "/tmp/m.sock", now_ns,
         )
         std.tasks.Task.join_ok(move obs_t)
@@ -4620,7 +4620,7 @@ priv fn m5_backpressure_inner(
     let _ = active_clients.fetch_add(1, .AcqRel)
     let _ = send_all_unix_deadline(xb, std.bytes.of_str(rpc_wire).view_of(), dl)
     mux_handle_client(
-        move xa, .Real, pool_s, MuxUsbCfg { usb_ch, usb_init_tok: usb_tok }, hub_ctx, host_env,
+        move xa, .Real, pool_s, MuxUsbConfig { usb_ch, usb_init_tok: usb_tok }, hub_ctx, host_env,
         stop_flag, active_clients, active_non_ctrl, active_cold_setups, stop_waker, 42, "/tmp/m.sock", now_ns,
     )
     match recv_line_unix_deadline(xb, 4_096, dl) {
@@ -4634,7 +4634,7 @@ priv fn m5_backpressure_inner(
     let _ = active_clients.fetch_add(1, .AcqRel)
     let _ = send_all_unix_deadline(pb, std.bytes.of_str(hydraulics.client.encode_mux_request(.Ping)).view_of(), dl)
     mux_handle_client(
-        move pa, .Real, pool_s, MuxUsbCfg { usb_ch, usb_init_tok: usb_tok }, hub_ctx, host_env,
+        move pa, .Real, pool_s, MuxUsbConfig { usb_ch, usb_init_tok: usb_tok }, hub_ctx, host_env,
         stop_flag, active_clients, active_non_ctrl, active_cold_setups, stop_waker, 42, "/tmp/m.sock", now_ns,
     )
     match recv_line_unix_deadline(pb, 4_096, dl) {
@@ -4648,7 +4648,7 @@ priv fn m5_backpressure_inner(
     let _ = active_clients.fetch_add(1, .AcqRel)
     let _ = send_all_unix_deadline(stb, std.bytes.of_str(hydraulics.client.encode_mux_request(.Status)).view_of(), dl)
     mux_handle_client(
-        move sta, .Real, pool_s, MuxUsbCfg { usb_ch, usb_init_tok: usb_tok }, hub_ctx, host_env,
+        move sta, .Real, pool_s, MuxUsbConfig { usb_ch, usb_init_tok: usb_tok }, hub_ctx, host_env,
         stop_flag, active_clients, active_non_ctrl, active_cold_setups, stop_waker, 42, "/tmp/m.sock", now_ns,
     )
     match recv_line_unix_deadline(stb, 8_192, dl) {
