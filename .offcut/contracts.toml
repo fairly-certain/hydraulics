@@ -31,7 +31,7 @@ target = "repo:hydraulics@local"
 kind = "repo_override"
 severity = 2
 knowledge_class = "private-org"
-fact = "Tag tests with @tag(\"fuzz\"), @tag(\"uncached\"), @tag(\"slow\"), or @tag(\"sim\") as required. Keep blood-lint.json allow empty, mirror*.blood functions <= 500 lines, and .blood files <= 750 lines (or their shrinking ceiling in scripts/file-size-owed.json)."
+fact = "Tag tests with @tag(\"fuzz\"), @tag(\"uncached\"), @tag(\"slow\"), or @tag(\"sim\") as required. Keep blood-lint.json allow empty, mirror*.blood functions <= 500 lines, and .blood files <= 750 lines (or scripts/file-size-owed.json)."
 fix = "Run make hygiene and make check before committing."
 path_globs = ["pkg/**", "apps/**", "android/**", "scripts/file-size-owed.json", "blood-lint.json"]
 trust = "human-authored"
