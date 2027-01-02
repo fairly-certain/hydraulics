@@ -31,7 +31,7 @@ jobs:
   check:
     uses: fairly-certain/.github/.github/workflows/reusable-check-blood.yml@main
     with:
-      blood-version: v0.0.28
+      blood-version: v0.0.30
       macos-size: small
       linux-apt-packages: >-
         libwayland-dev

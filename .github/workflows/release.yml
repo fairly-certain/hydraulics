@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  BLOOD_VERSION: v0.0.28
+  BLOOD_VERSION: v0.0.30
   SDL3_VERSION: 3.4.2
   ANDROID_NDK_VERSION: "29.0.14206865"
 
